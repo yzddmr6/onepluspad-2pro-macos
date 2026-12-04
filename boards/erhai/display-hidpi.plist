@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<plist version="1.0">
+<dict>
+	<key>DisplayProductID</key>
+	<integer>34640</integer>
+	<key>DisplayVendorID</key>
+	<integer>1552</integer>
+	<key>IOGFlags</key>
+	<integer>4</integer>
+	<key>scale-resolutions</key>
+	<array>
+		<data>
+		AAARqgAADIA=
+		</data>
+		<data>
+		AAAPJAAACrY=
+		</data>
+		<data>
+		AAANQAAACWA=
+		</data>
+		<data>
+		AAALyAAACFY=
+		</data>
+		<data>
+		AAAKmgAAB4A=
+		</data>
+	</array>
+</dict>
+</plist>

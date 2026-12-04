@@ -174,6 +174,8 @@ def backlight():
             '-i', adapter / 'erhai-dpu.patch')
         run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
             '-i', DRIVERS / 'soc/display/display-smoothness.patch')
+        run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
+            '-i', DRIVERS / 'soc/display/gop-native-scaling.patch')
         dpu = stage / 'package/PianoDpu'
         compile_driver('PianoDpu', [dpu / n for n in ('PianoDpu.cpp', 'DpuFlip.cpp', 'DpuSlices.cpp')],
                        [INCLUDE], ['PIANO_DPU_IOSURFACE_CACHE_MODE=1'], descriptor=adapter / 'PianoDpu.json')

@@ -604,3 +604,11 @@ Apple inputs (never included)
   (pins/kernel-build.lock.toml). They stay in the external cache and build
   directories. Only their names, download locations and digests are
   recorded in this repository.
+
+QSEED scaling and hardware cursor register specifications
+  drivers/soc/display/gop-native-scaling.patch contains an independent BSD
+  implementation using the register facts in Linux msm/dpu1 dpu_hw_util.c,
+  dpu_hw_sspp.c, dpu_hw_lm.c, dpu_hw_ctl.c and the SM8750 catalog, at
+  yzddmr6/linux-sm8750 658c139dd9f3f51acd019545febb65f7a7956be2.
+  Source paths and SHA-256 values are in pins/display-scaling.lock.toml.
+  No Linux code or scaler coefficient tables are copied.

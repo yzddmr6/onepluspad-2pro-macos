@@ -1,0 +1,47 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Install the board's display policy into the writable macOS Data volume.
+set -eu
+
+case "${1:-}" in
+  -h|--help)
+    echo 'Usage: sudo tools/display-hidpi [--check]'
+    echo 'Requires the Erhai built-in display identity/scaling driver. Restart after installation.'
+    exit 0 ;;
+  ''|--check) ;;
+  *) echo 'Unsupported argument; use --help.' >&2; exit 2 ;;
+esac
+
+source_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+profile="$source_dir/boards/erhai/display-hidpi.plist"
+/usr/bin/plutil -lint "$profile" >/dev/null
+registry=$(/usr/sbin/ioreg -r -c NativeGopDisplay -l -w0)
+case "$registry" in
+  *'"ProductName"="OnePlus Pad 2 Pro"'*) ;;
+  *) echo 'Refusing: OnePlus Pad 2 Pro NativeGopDisplay was not found.' >&2; exit 1 ;;
+esac
+if ! printf '%s\n' "$registry" | /usr/bin/grep -Eq '"hardware-scale-api"[[:space:]]*=[[:space:]]*3[[:space:]]*$'; then
+  echo 'Refusing: install the matching hardware-scaling driver before applying this profile.' >&2
+  exit 1
+fi
+if [ "${1:-}" = --check ]; then
+  echo 'OnePlus Pad 2 Pro display found; profile is valid.'
+  exit 0
+fi
+if [ "$(/usr/bin/id -u)" != 0 ]; then
+  echo 'Run this installer with sudo.' >&2
+  exit 1
+fi
+
+target=/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610
+/usr/bin/install -d -o root -g wheel -m 755 "$target"
+/usr/bin/install -o root -g wheel -m 644 "$profile" "$target/DisplayProductID-8750"
+/usr/bin/defaults write /Library/Preferences/com.apple.windowserver DisplayResolutionEnabled -bool true
+console_user=$(/usr/bin/stat -f %Su /dev/console)
+case "$console_user" in
+  root|loginwindow|_mbsetupuser|nobody) ;;
+  *) console_uid=$(/usr/bin/id -u "$console_user")
+     /bin/launchctl asuser "$console_uid" /usr/bin/sudo -u "$console_user" \
+       /usr/bin/defaults write com.apple.Displays-Settings.extension showListByDefault -bool false ;;
+esac
+echo 'Installed five 2x HiDPI choices: 150%, 175%, 200%, 225%, 250%. Restart macOS to reload the display policy.'

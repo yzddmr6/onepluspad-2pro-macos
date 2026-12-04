@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Read as register specifications; no Linux implementation is imported.
+[source]
+url = "https://github.com/yzddmr6/linux-sm8750"
+commit = "658c139dd9f3f51acd019545febb65f7a7956be2"
+
+[[file]]
+path = "drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_12_0_sm8750.h"
+sha256 = "7ff16f4a2db785d95e310d12fcf27c0675431ea67627c1bfc9b11c3a3e2ec71a"
+
+[[file]]
+path = "drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c"
+sha256 = "534c18bd108c5ecbdce870e933484c031555b0239a28b32dcbdfa7d974d22f5b"
+
+[[file]]
+path = "drivers/gpu/drm/msm/disp/dpu1/dpu_hw_catalog.c"
+sha256 = "e16f67b3c6f0a4fd841e271cd535ac8a169c5d7017481f2d63a653824f8307aa"
+
+[[file]]
+path = "drivers/gpu/drm/msm/disp/dpu1/dpu_hw_catalog.h"
+sha256 = "209d193bbd3af25773139c56d7f673a43d230c651128ac0d8b8224ea6f4c4c66"
+
+[[file]]
+path = "drivers/gpu/drm/msm/disp/dpu1/dpu_hw_ctl.c"
+sha256 = "3a77430c53eecd5229ff7d3b4c6fa2e835e9b3164cf62f84030d71a8515b5743"
+
+[[file]]
+path = "drivers/gpu/drm/msm/disp/dpu1/dpu_hw_lm.c"
+sha256 = "41edab9c68ae61f34e999b919a381cfe78d400cbb2532c37b75e53bf8d82ba2b"
+
+[[file]]
+path = "drivers/gpu/drm/msm/disp/dpu1/dpu_hw_lm.h"
+sha256 = "9baa6f8587f96cfe67ba636b5874badb5815fcee76b6b838ccaf6ea561aa424e"
+
+[[file]]
+path = "drivers/gpu/drm/msm/disp/dpu1/dpu_hw_mdss.h"
+sha256 = "c66a80dde1a8cd1c5d8a3f09286ac7a94de0d6dc4e2f126297e9f9e4dd891ff3"
+
+[[file]]
+path = "drivers/gpu/drm/msm/disp/dpu1/dpu_hw_sspp.c"
+sha256 = "0d71a8c897aae490f63cfc8306a9bf62157a6b3288dbf07e7da06e3a74e45c22"
+
+[[file]]
+path = "drivers/gpu/drm/msm/disp/dpu1/dpu_hw_sspp.h"
+sha256 = "e855b2904a931b81448f57ed2de126e8a093d41412edecbc9cbed0ce279fc852"
+
+[[file]]
+path = "drivers/gpu/drm/msm/disp/dpu1/dpu_hw_util.c"
+sha256 = "53182dc2918efd6cd13c239e6819665b986893e3087fcdb4a4315fe49c82733f"
+
+[[file]]
+path = "drivers/gpu/drm/msm/disp/dpu1/dpu_hw_util.h"
+sha256 = "aa074953da15bfdbfac65c03b0ad582638a52c5dc4cde88689222a237b597e1c"
+
+[[file]]
+path = "drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c"
+sha256 = "ed427b5536a45942e52aa6039662f2a26ac72084cc379277311cb0439b499dc0"
