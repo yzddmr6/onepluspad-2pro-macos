@@ -6,28 +6,126 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
  #include "A830Profile.h"
  #include "A830Regs.h"
  #include "Adreno830Status.h"
-+#ifdef ADRENO830_MACOS
++#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
 +#include "FrameTrace.h"   /* erhai: the frame timeline ring (PianoA830.cpp), off by default */
 +extern "C" ErhaiTraceRing erhai_trace_gpu;
 +#endif
  
  extern "C" {
  /* PaganiInput's touch frame counter. A weak zero definition here keeps the archive linkable without the input driver
-@@ -656,6 +660,9 @@ void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille
+@@ -259,6 +263,16 @@ void A830Dcvs::noteFenceDeadline(uint32_t fence,uint64_t deadlineNs)
+             deadlineInbox_[i].fence=fence;
+             deadlineInbox_[i].triggerNs=triggerNs;
+             __atomic_store_n(&deadlineInbox_[i].state,2u,__ATOMIC_RELEASE);
++#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
++            if(erhaiTraceOn(&erhai_trace_gpu)) {
++                const uint64_t now=env_.nowNs(env_.context);
++                const uint64_t remDeadlineUs=deadlineNs>now?(deadlineNs-now)/1000u:0u;
++                const uint64_t remTriggerUs=triggerNs>now?(triggerNs-now)/1000u:0u;
++                const uint32_t b=remDeadlineUs>0xFFFFFFFFu?0xFFFFFFFFu:uint32_t(remDeadlineUs);
++                const uint32_t trigClamped=remTriggerUs>0xFFFFFFu?0xFFFFFFu:uint32_t(remTriggerUs);
++                erhaiTraceSlow(&erhai_trace_gpu,kErhaiTraceGpuDeadline,fence,b,trigClamped<<8);
++            }
++#endif
+             env_.wake(env_.context);
+             return;
+         }
+@@ -394,12 +408,29 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
+ #else
+         const bool due=teMode?vsyncs-windowVsyncs_>=2u || now-lastWindow_>=ms(config_.teTimeoutMs)
+                              :now-lastWindow_>=ms(config_.windowMs);
++#endif
++#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
++        const bool traceIdleExit=wasIdle && __atomic_load_n(&submits_,__ATOMIC_RELAXED)!=seenSubmits_ &&
++                                 erhaiTraceOn(&erhai_trace_gpu);
++        const uint64_t idleSpanMs=traceIdleExit && now>=lastWindow_?(now-lastWindow_)/NsPerMs:0;
++        const uint8_t idleOldLevel=level_;
+ #endif
+         if(due || !haveSample_)window(now);
+         uint64_t nextDeadlineTrigger=0;
+         checkDeadlineBoost(now,&nextDeadlineTrigger);
+         /* Boosts can start between windows (first submission after idle, a touch, a fence deadline): apply them right away. */
+         steer(now);
++#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
++        if(traceIdleExit && !__atomic_load_n(&idle_,__ATOMIC_ACQUIRE)) {
++            const uint64_t submitNs=__atomic_load_n(&lastSubmitNs_,__ATOMIC_ACQUIRE);
++            const uint64_t doneNs=env_.nowNs(env_.context);
++            const uint64_t exitUs=doneNs>submitNs?(doneNs-submitNs)/1000u:0u;
++            const uint32_t a=exitUs>0xFFFFFFFFu?0xFFFFFFFFu:uint32_t(exitUs);
++            const uint32_t b=idleSpanMs>0xFFFFFFFFu?0xFFFFFFFFu:uint32_t(idleSpanMs);
++            const uint32_t c=uint32_t(idleOldLevel)|uint32_t(level_)<<8|uint32_t(bus_)<<16|(waking?1u<<24:0u);
++            erhaiTraceSlow(&erhai_trace_gpu,kErhaiTraceGpuIdleExit,a,b,c);
++        }
++#endif
+ #if defined(ADRENO830_MACOS) || defined(ADRENO830_HOST_TEST)
+         /* After the window and the steer: the window may have begun the idle, a submission the steer saw ended it. */
+         const uint32_t nextMs=__atomic_load_n(&idle_,__ATOMIC_ACQUIRE) && config_.idleWindowMs?config_.idleWindowMs:config_.windowMs;
+@@ -616,9 +647,19 @@ void A830Dcvs::checkDeadlineBoost(uint64_t now,uint64_t *nextTrigger)
+         return;
+     }
+     if(deadlineBoostActive_ && now>=deadlineBoostUntil_) {
++        const uint8_t expiredFrom=deadlineBoostLevel_;
+         deadlineBoostActive_=false;
+         deadlineBoostLevel_=0;
+         deadlineBoostUntil_=0;
++#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
++        if(erhaiTraceOn(&erhai_trace_gpu)) {
++            const uint8_t nextLevel=wanted(now);
++            erhaiTraceSlow(&erhai_trace_gpu,kErhaiTraceGpuDeadline,0,khz(nextLevel)/1000,
++                           2u|uint32_t(expiredFrom)<<8|uint32_t(nextLevel)<<16);
++        }
++#else
++        (void)expiredFrom;
++#endif
+     }
+     const uint32_t retired=power_->retiredSeqno();
+     for(unsigned i=0;i<kDeadlineInboxSize;++i) {
+@@ -646,11 +687,13 @@ void A830Dcvs::checkDeadlineBoost(uint64_t now,uint64_t *nextTrigger)
+         }
+     }
+     bool triggered=false;
++    uint32_t triggerFence=0;
+     uint64_t earliest=0;
+     for(unsigned j=0;j<kDeadlinePendingMax;++j) {
+         if(!deadlines_[j].active)continue;
+         if(fencePassed(retired,deadlines_[j].fence)) {deadlines_[j].active=false;continue;}
+         if(now>=deadlines_[j].triggerNs) {
++            triggerFence=deadlines_[j].fence;
+             deadlines_[j].active=false;
+             triggered=true;
+         } else if(!earliest || deadlines_[j].triggerNs<earliest) {
+@@ -666,6 +709,16 @@ void A830Dcvs::checkDeadlineBoost(uint64_t now,uint64_t *nextTrigger)
+         deadlineBoostUntil_=now+ms(config_.deadlineBoostHoldMs);
+         deadlineBoostActive_=true;
+         ++stats_.deadlineBoosts;
++#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
++        if(erhaiTraceOn(&erhai_trace_gpu)) {
++            const uint8_t boostBus=deadlineBoostLevel_>=1 && deadlineBoostLevel_<=table_.count
++                ?table_.levels[deadlineBoostLevel_-1].bus_max:0;
++            erhaiTraceSlow(&erhai_trace_gpu,kErhaiTraceGpuDeadline,triggerFence,khz(deadlineBoostLevel_)/1000,
++                           1u|uint32_t(level_)<<8|uint32_t(deadlineBoostLevel_)<<16|uint32_t(boostBus)<<24);
++        }
++#else
++        (void)triggerFence;
++#endif
+     }
+     *nextTrigger=earliest;
+ }
+@@ -772,6 +825,9 @@ void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille
      }
      account(now);
      level_=level;bus_=bus;
-+#ifdef ADRENO830_MACOS
++#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
 +    erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuFreq,khz(level)/1000,0,uint32_t(level)|uint32_t(bus)<<8|1u<<16);
 +#endif
      ++stats_.votes;
      adreno830_status_add32(&adreno830_status.votes,1);
  }
-@@ -845,6 +852,9 @@ void A830Dcvs::periodic(uint64_t now)
+@@ -961,6 +1017,9 @@ void A830Dcvs::periodic(uint64_t now)
      }
      adreno830_status_dcvs(khz(level_)/1000,stats_.busyPermille,level_,bus_,khz(floor_)/1000,khz(ceiling())/1000,1,table_.count,
                            residency);
-+#ifdef ADRENO830_MACOS
++#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
 +    erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuFreq,khz(level_)/1000,stats_.busyPermille,uint32_t(level_)|uint32_t(bus_)<<8);
 +#endif
  }
@@ -39,7 +137,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
  #include "A830Regs.h"
  #include "Adreno830Status.h"
  #include "NativeAdrenoRing.h"
-+#ifdef ADRENO830_MACOS
++#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
 +#include "FrameTrace.h"   /* erhai: the frame timeline ring (PianoA830.cpp), off by default */
 +extern "C" ErhaiTraceRing erhai_trace_gpu;
 +#endif
@@ -50,19 +148,179 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
       * accountant owns (seen, done] once across IRQ/wait/DCVS callers; recovery's forced seqnos were skipped above. Count the
       * whole wrap-safe delta, including completions too old for the latency stamp ring, without changing the status ABI. */
      adreno830_status_add64(&adreno830_status.retired,uint32_t(done-seen));
-+#ifdef ADRENO830_MACOS
++#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
 +    erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuRetire,done,seen,polled?1u:0u);
 +#endif
      /* Only the newest A830FenceQueueStamps seqnos can still have their stamp. */
      uint32_t first=seen+1,missed=0;
      if(done-seen>A830FenceQueueStamps) {missed=done-seen-A830FenceQueueStamps;first=done-A830FenceQueueStamps+1;}
+--- a/package/PianoA830/adreno830/A830Irq.cpp
++++ b/package/PianoA830/adreno830/A830Irq.cpp
+@@ -3,6 +3,10 @@
+ #include "A830Fence.h"
+ #include "A830Regs.h"
+ #include "Adreno830Status.h"
++#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
++#include "FrameTrace.h"   /* erhai: the frame timeline ring (PianoA830.cpp), off by default */
++extern "C" ErhaiTraceRing erhai_trace_gpu;
++#endif
+ 
+ /* Resolve kernel SPI exports as imports. The native collection linker keeps local
+  * weak definitions, so an unsupported fallback here would shadow the real GIC. */
+@@ -298,11 +302,18 @@ void A830Irq::primary()
+     adreno830_status_add64(&adreno830_status.irqs,1);
+     if(!__atomic_load_n(&gx_on_,__ATOMIC_ACQUIRE)) {
+         /* GX is off (slumber, recovery): nothing may be read. A level line cannot be pending; count it as no progress. */
++#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
++        ERHAI_TRACE(&erhai_trace_gpu,kErhaiTraceGpuIrq,0,0,0);
++#endif
+         bump(stats_.spurious);
+         gpu_guard_.noteProgress(false);
+         return;
+     }
+     const bool ifpc=this->ifpc();
++#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
++    const bool traceIrq=erhaiTraceOn(&erhai_trace_gpu);
++    const uint64_t tKeep0=traceIrq && ifpc?a830Now():0;
++#endif
+     if(ifpc && !keepAlive(true)) {
+         /* The AHB fence stayed closed: status and clear are unreachable (KGSL gen8_irq_handler: GMU fault). */
+         bump(stats_.keepalive_timeouts);
+@@ -315,6 +326,17 @@ void A830Irq::primary()
+     /* 1. read, clear what was read, then dispatch (Linux a8xx_irq, KGSL gen8_irq_handler). */
+     const uint32_t status=gpuRead(A8XX_RBBM_INT_0_STATUS);
+     if(status)gpuWrite(A8XX_RBBM_INT_CLEAR_CMD,status);
++#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
++    if(traceIrq) {
++        uint32_t keepUs=0;
++        if(ifpc) {
++            const uint64_t us=a830AbsToNs(a830Now()-tKeep0)/1000u;
++            keepUs=us>0xFFFFu?0xFFFFu:uint32_t(us);
++        }
++        const uint32_t completed=config_.fence?config_.fence->completed():0;
++        erhaiTraceSlow(&erhai_trace_gpu,kErhaiTraceGpuIrq,status,completed,(ifpc?1u:0u)|2u|(keepUs<<16));
++    }
++#endif
+     /* 2. */
+     __atomic_fetch_or(&pending_,status,__ATOMIC_RELAXED);
+     __atomic_store_n(&stats_.last_status,status,__ATOMIC_RELAXED);
+@@ -383,9 +405,23 @@ void A830Irq::retireWork()
+ {
+     A830Fence *fence=config_.fence;
+     if(!fence)return;
++#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
++    const bool traceRetire=erhaiTraceOn(&erhai_trace_gpu);
++    const uint64_t tStart=traceRetire?a830Now():0;
++#endif
+     const uint32_t completed=fence->completed();
+     if(config_.hooks.retire)config_.hooks.retire(config_.hooks.cookie,completed);
+     fence->noteRetired(completed);
++#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
++    if(traceRetire) {
++        const uint64_t lastIrq=__atomic_load_n(&stats_.last_fence_irq,__ATOMIC_ACQUIRE);
++        const uint64_t irqLagNs=lastIrq && tStart>=lastIrq?a830AbsToNs(tStart-lastIrq):0;
++        const uint64_t workNs=a830AbsToNs(a830Now()-tStart);
++        const uint32_t lagUs=irqLagNs/1000u>0xFFFFFFFFu?0xFFFFFFFFu:uint32_t(irqLagNs/1000u);
++        const uint32_t durUs=workNs/1000u>0xFFFFFFFFu?0xFFFFFFFFu:uint32_t(workNs/1000u);
++        erhaiTraceSlow(&erhai_trace_gpu,kErhaiTraceGpuRetireWork,completed,lagUs,durUs);
++    }
++#endif
+ }
+ 
+ void A830Irq::kickRetire()
+--- a/package/PianoA830/adreno830/Adreno830Start.cpp
++++ b/package/PianoA830/adreno830/Adreno830Start.cpp
+@@ -3470,3 +3470,15 @@ extern "C" uint64_t erhai_gpu_irq_diagnostic(unsigned which)
+     default:return __atomic_load_n(&adreno830_status.late_wakeups,__ATOMIC_RELAXED);
+     }
+ }
++
++extern "C" void erhai_gpu_gmu_power_state(uint32_t *rpmh_state,uint32_t *gx_pwr_clk)
++{
++    uint32_t rpmh=0xFFu,gx=0x3u;
++    if(g830.power_state.accessBegin(false)) {
++        rpmh=powerWinRead(nullptr,A830PowerWinGmu,A830_GMU_REG_BYTE(A8XX_GMUCX_RPMH_POWER_STATE));
++        gx=powerWinRead(nullptr,A830PowerWinGmu,A830_GMU_REG_BYTE(A8XX_GMUCX_GFX_PWR_CLK_STATUS));
++        g830.power_state.accessEnd(false);
++    }
++    if(rpmh_state)*rpmh_state=rpmh;
++    if(gx_pwr_clk)*gx_pwr_clk=gx;
++}
+--- a/package/PianoA830/adreno830/NativeAdrenoPublish.cpp
++++ b/package/PianoA830/adreno830/NativeAdrenoPublish.cpp
+@@ -46,6 +46,12 @@ struct NativeAdrenoSubmitRefusal {};
+ #include "A830Fence.h"
+ #include "A830PowerState.h"
+ #include "A830Recovery.h"
++#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
++#include "FrameTrace.h"   /* erhai: the frame timeline ring (PianoA830.cpp), off by default */
++extern "C" ErhaiTraceRing erhai_trace_gpu;
++extern "C" uint32_t adreno830_dcvs_idle(void);
++extern "C" void erhai_gpu_gmu_power_state(uint32_t *rpmh_state,uint32_t *gx_pwr_clk);
++#endif
+ #ifdef ADRENO830_MACOS
+ #include "PianoGpuIdle.h"   /* UniXNU-piano: the mailbox server's pace (board/PianoGpuIdle.h) */
+ #endif
+@@ -993,12 +999,29 @@ IOReturn AGXDeviceUserClient::submit(const void *input,size_t input_size,void *o
+             /* M13 (ARCHITECTURE 4.17): a submission holds the GPU awake; under P1/P2 acquire() wakes it from slumber, under
+              * the default P0 it is two atomics. A transition or a recovery in progress is waited out like a full ring. */
+             A830PowerState *power=adreno830_power_state();
++#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
++            const bool traceSubmit=erhaiTraceOn(&erhai_trace_gpu);
++            const uint32_t phaseBefore=traceSubmit && power?uint32_t(power->phase()):0xFu;
++            const uint32_t wakesBefore=traceSubmit && power?power->stats().wakes:0u;
++            const uint32_t dcvsIdleBefore=traceSubmit?adreno830_dcvs_idle():0u;
++            const uint32_t wptrRetriesBefore=traceSubmit && g.ring?g.ring->wptrStats().retries:0u;
++            const uint64_t tAcquire0=traceSubmit?nowUs():0;
++#endif
+             if(power && power->acquire()!=kIOReturnSuccess) {
+                 if(lost())return NativeAdrenoReturnNotResponding;
+                 *retry_fence=0;
+                 native_adreno_submit_outer[0]=native_adreno_submit_outer[0]+1;
+                 return NativeAdrenoSubmitRetry;
+             }
++#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
++            uint32_t rpmhState=0xFFu,gxPwrClk=0x3u,acquireUs=0,woke=0;
++            if(traceSubmit) {
++                const uint64_t dt=nowUs()-tAcquire0;
++                acquireUs=dt>0xFFFFFu?0xFFFFFu:uint32_t(dt);
++                woke=power && power->stats().wakes!=wakesBefore?1u:0u;
++                erhai_gpu_gmu_power_state(&rpmhState,&gxPwrClk);
++            }
++#endif
+             lockMetered(lock_,Adreno830WaitConnection);
+             IOReturn result=live_ && !closing_?box_->core.dispatch(NativeAdrenoMethodSubmit,input,input_size,output,output_size,&g.clock):
+                 kIOReturnNotReady;
+@@ -1008,6 +1031,22 @@ IOReturn AGXDeviceUserClient::submit(const void *input,size_t input_size,void *o
+             if(refusal)*refusal=result && live_ && !closing_?box_->core.lastSubmitRefusal():NativeAdrenoSubmitRefusal{};
+ #endif
+             IOLockUnlock(lock_);
++#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
++            if(traceSubmit && result==kIOReturnSuccess) {
++                uint32_t fenceOut=g.ring?g.ring->lastSubmitted():0;
++                if(output && output_size>=sizeof(NativeAdrenoAbiSubmitReply)) {
++                    NativeAdrenoAbiSubmitReply reply{};
++                    memcpy(&reply,output,sizeof(reply));
++                    fenceOut=uint32_t(reply.fence);
++                }
++                const uint32_t wptrDelta=g.ring?g.ring->wptrStats().retries-wptrRetriesBefore:0u;
++                const uint32_t b=(phaseBefore&0xFu)|((power && power->ifpcActive()?1u:0u)<<4)|
++                    ((dcvsIdleBefore&1u)<<5)|(woke<<6)|((rpmhState&0xFFu)<<8)|((gxPwrClk&0x3u)<<16)|
++                    (uint32_t(power?power->votedLevel():0u)<<24);
++                const uint32_t c=acquireUs|((wptrDelta>0xFFFu?0xFFFu:wptrDelta)<<20);
++                erhaiTraceSlow(&erhai_trace_gpu,kErhaiTraceGpuSubmitState,fenceOut,b,c);
++            }
++#endif
+             if(power)power->release();
+             if(result==kIOReturnSuccess) {
+                 /* The fence watchdog learns of the work in flight even when nobody waits on it (ARCHITECTURE 4.13.3). */
 --- a/package/PianoA830/adreno830/NativeAdrenoSubmit.cpp
 +++ b/package/PianoA830/adreno830/NativeAdrenoSubmit.cpp
 @@ -2,6 +2,11 @@
  #include "NativeAdrenoSubmit.h"
  #include "AdrenoPM4.h"
  #include <IOKit/IOLib.h>
-+#ifdef ADRENO830_MACOS
++#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
 +#include "FrameTrace.h"   /* erhai: the frame timeline ring (PianoA830.cpp), off by default */
 +extern "C" ErhaiTraceRing erhai_trace_gpu;
 +extern "C" int proc_selfpid(void);
@@ -74,7 +332,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
      ++stats_.submissions;
      const size_t now_outstanding=outstandingLocked();
      if(now_outstanding>stats_.peak_jobs)stats_.peak_jobs=now_outstanding;
-+#ifdef ADRENO830_MACOS
++#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
 +    ERHAI_TRACE(&erhai_trace_gpu,kErhaiTraceGpuSubmit,value,uint32_t(proc_selfpid()),queue);
 +#endif
      *fence=value;

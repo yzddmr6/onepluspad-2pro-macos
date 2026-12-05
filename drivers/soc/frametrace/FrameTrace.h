@@ -18,7 +18,15 @@ enum {
   kErhaiTraceGpuSubmit = 1,   // a: fence handed out, b: submitting pid, c: queue
   kErhaiTraceGpuRetire = 2,   // a: newest completed fence seen by this pass, b: previous one, c: 1 when the pass came from a poll
   kErhaiTraceGpuFreq = 3,     // a: MHz, b: busy permille (0 on a vote), c: GMU level | bus level << 8 | (1 << 16 on a vote)
-  // 32+: reserved for additional GPU trace kinds
+  kErhaiTraceGpuIrq = 4,          // a: RBBM_INT_0_STATUS, b: memptrs fence, c: bit0 IFPC, bit1 GX on, [31:16] keep-alive us (all 0: GX off)
+  kErhaiTraceGpuRetireWork = 5,   // a: completed fence, b: interrupt-to-work us, c: work us
+  kErhaiTraceGpuSubmitState = 6,  // a: fence, b: phase | IFPC << 4 | DCVS idle << 5 | woke << 6 | RPMh state << 8 | GX clk << 16 | level << 24,
+                                  // c: acquire us [19:0] | wptr retries << 20
+  kErhaiTraceGpuDeadline = 7,     // c[3:0] 0 armed (a: fence, b: us to the deadline, c: us to the trigger << 8),
+                                  // 1 fired (a: fence, b: target MHz, c: old level << 8 | new level << 16 | bus << 24),
+                                  // 2 expired (b: MHz handed back to, c: boost level << 8 | next level << 16)
+  kErhaiTraceGpuIdleExit = 8,     // a: submit-to-vote us, b: idle window ms, c: old level | new level << 8 | bus << 16 | closed window << 24
+  // 9..15: free for GPU kinds
   // Display ring (NativeGopDisplay, 16..31)
   kErhaiTraceSwapSubmit = 16,   // a: swap id (IOMobileFramebuffer swap_submit, before the family's fence gate)
   kErhaiTraceSwapProgram = 17,  // a: swap id, b: GPU fence the frame waits for (0: none), c: content generation (low 32 bits)
