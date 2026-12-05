@@ -59,10 +59,14 @@ class RootInputs(unittest.TestCase):
             shutil.copytree(REPO / name, copy / name, ignore=shutil.ignore_patterns('__pycache__'))
         with patch.object(root_inputs, 'REPO', copy):
             self.assertEqual(root_inputs.identity(digests['SystemOS']), built)
-            script = copy / 'image/system-template.sh'
-            script.write_text(script.read_text() + 'mkdir -p System/Library/Example\n')
+            if sys.platform == 'darwin':
+                script = copy / 'image/system-macos.toml'
+                script.write_text(script.read_text().replace('sbin/mount.real', 'sbin/mount.example'))
+            else:
+                script = copy / 'image/system-template.sh'
+                script.write_text(script.read_text() + 'mkdir -p System/Library/Example\n')
             changed_script = root_inputs.identity(digests['SystemOS'])
-            script.write_text((REPO / 'image/system-template.sh').read_text())
+            script.write_text((REPO / 'image' / script.name).read_text())
             lock = copy / 'pins/apple.lock.toml'
             pin = re.search(r'plain_sha256 = "([0-9a-f]{64})"', lock.read_text())[1]
             lock.write_text(lock.read_text().replace(pin, '0' * 64))

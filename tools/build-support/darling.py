@@ -2,10 +2,12 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Run the pinned Apple ld-classic for an isolated Linux cross-compiler."""
 from contextlib import contextmanager
+import hashlib
 import json
 import lzma
 import os
 from pathlib import Path
+import runpy
 import shlex
 import shutil
 import socketserver
@@ -18,6 +20,22 @@ import tomllib
 
 PROJECT = Path(__file__).resolve().parents[2]
 PIN = tomllib.loads((PROJECT / 'pins/kernel-build.lock.toml').read_text())
+
+
+def linker_identity():
+    if sys.platform != 'darwin':
+        return json.dumps([PIN['cltools'], PIN['darling']], sort_keys=True).encode()
+    bridge = PROJECT / 'tools/build-support/darling_macos.py'
+    ld = runpy.run_path(str(bridge))['find_ld_classic']()
+    if ld is None:
+        raise RuntimeError('install Xcode Command Line Tools with ld-classic')
+    state = hashlib.sha256(bridge.read_bytes())
+    state.update(subprocess.check_output(['/usr/bin/xcrun', 'clang', '--version']))
+    for path in (ld, *(ld.parents[1] / 'lib' / name for name in ('libtapi.dylib', 'libswiftDemangle.dylib'))):
+        if path.is_file():
+            with path.open('rb') as stream:
+                state.update(hashlib.file_digest(stream, 'sha256').digest())
+    return state.digest()
 
 
 def linker_tools(output, inputs, stage_file):

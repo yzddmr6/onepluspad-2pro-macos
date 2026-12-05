@@ -19,6 +19,7 @@ below one of those directories; the image records them in /.project-mounts for t
 import argparse
 import io
 from pathlib import Path, PurePosixPath
+import sys
 import tarfile
 import tempfile
 import tomllib
@@ -216,7 +217,6 @@ def main():
     parser.add_argument('--size-mib', type=int)
     args = parser.parse_args()
     work = args.work.resolve()
-    tools = Tools(work, args.release, args.kernel)
     vol = args.volume
     members = tomllib.loads((HERE.parent/'pins/apple.lock.toml').read_text())['member']
     def image(name):
@@ -227,19 +227,39 @@ def main():
     recipe = tomllib.loads(args.recipe.read_text()) if args.recipe else {}
     if args.recipe:
         recipe['base'] = args.recipe.parent
+    macos = sys.platform == 'darwin'
+    tools = None if macos else Tools(work, args.release, args.kernel)
     with tempfile.TemporaryDirectory(dir=work) as tmpdir:
         tmp = Path(tmpdir)
         disk = tmp / {'SystemOS': 'systemos.img', 'Data': 'data.img', 'Project': 'project.img'}[vol]
         default_mib = 16384 if vol == 'SystemOS' else project_size_mib(recipe) if vol == 'Project' else 2048
         empty(disk, (args.size_mib or default_mib) << 20)
-        run([tools.mkapfs(), '-L', vol, '-u', UUID[vol], disk])
-        if vol == 'SystemOS':
-            disks = [(disk, True), (image('Cryptex1,SystemOS'), False), (image('Cryptex1,AppOS'), False)]
-            job(tools, 'cryptex', ARCHIVE_OPTIONS + (HERE/'system-cryptex.sh').read_text(), disks, work/'cryptex.log')
-        if vol == 'Project':
-            project(tools, disk, tmp, recipe)
+        if macos:
+            import apfs_macos
+            apfs_macos.format_volume(disk, vol, UUID[vol])
+            if vol == 'SystemOS':
+                apfs_macos.stage_cryptex(disk, image('Cryptex1,SystemOS'), image('Cryptex1,AppOS'), work / 'cryptex.log')
+            archive = tmp / 'overlay.tar'
+            if vol == 'Project':
+                overlay(archive, 'Project', recipe, {}, {})
+                apfs_macos.stage_project(disk, archive, MOUNTS, work / 'Project.log')
+            else:
+                settings = recipe.get('settings', {})
+                originals = apfs_macos.original_settings(os_image) if vol == 'Data' else {}
+                overlay(archive, vol, recipe, settings, originals)
+                if vol == 'SystemOS':
+                    apfs_macos.stage_system(disk, os_image, archive, work / 'SystemOS.log')
+                else:
+                    apfs_macos.stage_data(disk, os_image, archive, settings, work / 'Data.log')
         else:
-            stage(tools, vol, disk, os_image, tmp, recipe)
+            run([tools.mkapfs(), '-L', vol, '-u', UUID[vol], disk])
+            if vol == 'SystemOS':
+                disks = [(disk, True), (image('Cryptex1,SystemOS'), False), (image('Cryptex1,AppOS'), False)]
+                job(tools, 'cryptex', ARCHIVE_OPTIONS + (HERE/'system-cryptex.sh').read_text(), disks, work/'cryptex.log')
+            if vol == 'Project':
+                project(tools, disk, tmp, recipe)
+            else:
+                stage(tools, vol, disk, os_image, tmp, recipe)
         if vol != 'SystemOS':
             packed = tmp / ('scratch-data.img' if vol == 'Data' else 'scratch-project.img')
             print(pack(disk, packed))
