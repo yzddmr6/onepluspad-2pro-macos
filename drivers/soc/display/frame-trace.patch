@@ -2,7 +2,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
 
 --- a/package/NativeGopDisplay/GopRefresh.h
 +++ b/package/NativeGopDisplay/GopRefresh.h
-@@ -54,4 +54,100 @@
+@@ -54,4 +54,199 @@
      return due + ((now - due) / period + 1) * period;
  }
  
@@ -17,11 +17,12 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
 +};
 +
 +// Decide whether VBL ticks come from PianoDpu's INTF1 vsync interrupt or fall back to the software timer.
-+// When vsyncLock and hwIrqLive are both true on the internal panel, the software timer never runs; otherwise
-+// the existing idle/dark software timer rules apply unchanged.
-+constexpr VblDecision chooseVblSource(bool vsyncLock, bool hwIrqLive, bool panelOff, bool external, bool plugged,
++// When hwIrqLive is true on the internal panel, the software timer never runs; otherwise
++// the existing idle/dark software timer rules apply while preserving active VSync clients or held timed swaps.
++constexpr VblDecision chooseVblSource(bool hwIrqLive, bool panelOff, bool external, bool plugged,
 +                                      bool idleStop, bool darkStop, unsigned refreshLeft, bool unfinished,
-+                                      bool waiting, bool queued, bool recentActivity)
++                                      bool waiting, bool queued, bool recentActivity,
++                                      bool vsyncClients = false, bool timedHeld = false)
 +{
 +    VblDecision d;
 +    if (external && !plugged && !queued) {
@@ -35,13 +36,13 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
 +            return d;
 +        }
 +    }
-+    if (vsyncLock && hwIrqLive && !external && !panelOff) {
-+        d.keepHwVsync = queued || waiting || refreshLeft != 0 || unfinished || recentActivity;
++    if (hwIrqLive && !external && !panelOff) {
++        d.keepHwVsync = queued || waiting || refreshLeft != 0 || unfinished || recentActivity || vsyncClients || timedHeld;
 +        d.source = d.keepHwVsync ? VblSource::HardwareVsync : VblSource::Stopped;
 +        d.idleStopped = !d.keepHwVsync;
 +        return d;
 +    }
-+    if (idleStop && !refreshLeft && !unfinished && (waiting || !queued)) {
++    if (idleStop && !refreshLeft && !unfinished && !vsyncClients && !timedHeld && (waiting || !queued)) {
 +        d.source = VblSource::Stopped;
 +        d.idleStopped = true;
 +        return d;
@@ -71,23 +72,121 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
 +    return targetVsync > marginAbs ? targetVsync - marginAbs : 0;
 +}
 +
-+// Signed microsecond difference (infoTimeCont - contOffset) - latchAbs, for kErhaiTraceShown's c field.
-+// Returns 0x80000000 (INT32_MIN) when infoTimeCont is 0 (not written).
-+template <class AbsToNs>
-+inline uint32_t signedDeltaUs(uint64_t infoTimeCont, uint64_t latchAbs, uint64_t contOffset, AbsToNs absToNs)
-+{
-+    if (!infoTimeCont)
-+        return 0x80000000u;
-+    const uint64_t infoAbs = infoTimeCont >= contOffset ? infoTimeCont - contOffset : 0;
-+    const bool neg = infoAbs < latchAbs;
-+    const uint64_t diffAbs = neg ? (latchAbs - infoAbs) : (infoAbs - latchAbs);
-+    const uint64_t us64 = absToNs(diffAbs) / 1000ull;
-+    if (neg) {
-+        const uint64_t clamped = us64 > 0x7fffffffull ? 0x7fffffffull : us64;
-+        return static_cast<uint32_t>(-static_cast<int32_t>(clamped));
++// Track true panel VBlank period across a 64-frame span so intermediate interrupt latencies cancel out,
++// smoothing successive spans with a 3:1 exponential moving average.
++struct VblankPeriodTracker {
++    static constexpr uint32_t kCalibrationWindow = 64;
++    uint64_t windowStart = 0;
++    uint64_t lastEdge = 0;
++    uint32_t steps = 0;
++    uint64_t periodAbs = 0;
++
++    constexpr void breakRun()
++    {
++        windowStart = 0;
++        lastEdge = 0;
++        steps = 0;
 +    }
-+    const uint64_t clamped = us64 > 0x7fffffffull ? 0x7fffffffull : us64;
-+    return static_cast<uint32_t>(static_cast<int32_t>(clamped));
++
++    constexpr void reset()
++    {
++        breakRun();
++        periodAbs = 0;
++    }
++
++    constexpr bool record(uint64_t edgeAbs, uint64_t nominalAbs)
++    {
++        if (!nominalAbs || !edgeAbs) {
++            breakRun();
++            return false;
++        }
++        if (!lastEdge || edgeAbs <= lastEdge) {
++            lastEdge = edgeAbs;
++            windowStart = edgeAbs;
++            steps = 0;
++            return false;
++        }
++        const uint64_t delta = edgeAbs - lastEdge;
++        if (delta < nominalAbs - nominalAbs / 8 || delta > nominalAbs + nominalAbs / 8) {
++            lastEdge = edgeAbs;
++            windowStart = edgeAbs;
++            steps = 0;
++            return false;
++        }
++        lastEdge = edgeAbs;
++        if (++steps < kCalibrationWindow)
++            return false;
++        const uint64_t spanAvg = (edgeAbs - windowStart + kCalibrationWindow / 2) / kCalibrationWindow;
++        periodAbs = periodAbs ? (periodAbs * 3 + spanAvg + 2) / 4 : spanAvg;
++        windowStart = edgeAbs;
++        steps = 0;
++        return true;
++    }
++
++    constexpr uint64_t effective(uint64_t nominalAbs) const { return periodAbs ? periodAbs : nominalAbs; }
++    constexpr bool calibrated() const { return periodAbs != 0; }
++};
++
++enum class PresentVerdict : uint8_t {
++    Due = 0,
++    DueUnphased = 1,
++    EscapeLatchup = 2,
++    HoldUntilEdge = 3,
++    HoldForPhase = 4,
++};
++
++constexpr bool presentReady(PresentVerdict v)
++{
++    return v == PresentVerdict::Due || v == PresentVerdict::DueUnphased || v == PresentVerdict::EscapeLatchup;
++}
++
++struct PresentQuery {
++    uint64_t nowAbs = 0;
++    uint64_t nowCont = 0;
++    uint64_t anchorAbs = 0;
++    uint64_t periodAbs = 0;
++    uint64_t horizonAbs = 0;
++    uint64_t acceptedCont = 0;
++    bool calibrated = false;
++};
++
++// Decide whether a swap's requested presentation timestamp is due for the upcoming VBlank edge.
++// Defers explicit future targets (e.g. 60 fps video) while releasing 2-frame latch-up stamps early.
++constexpr PresentVerdict evaluatePresent(uint64_t requestedCont, const PresentQuery &q)
++{
++    if (!requestedCont || !q.periodAbs || q.nowCont < q.nowAbs)
++        return PresentVerdict::Due;
++    const uint64_t sleepDelta = q.nowCont - q.nowAbs;
++    if (requestedCont <= sleepDelta)
++        return PresentVerdict::Due;
++    const uint64_t targetAbs = requestedCont - sleepDelta;
++    if (targetAbs <= q.nowAbs + q.periodAbs / 2 || targetAbs - q.nowAbs > q.horizonAbs)
++        return PresentVerdict::Due;
++    const uint64_t acceptedAbs = q.acceptedCont > sleepDelta ? (q.acceptedCont - sleepDelta) : 0;
++    const bool singleFrame = acceptedAbs != 0 && targetAbs <= acceptedAbs + q.periodAbs + q.periodAbs / 16;
++
++    constexpr uint64_t kMaxCalibratedAge = 120;
++    constexpr uint64_t kMaxRawAge = 16;
++    const uint64_t anchor = q.anchorAbs > q.nowAbs ? q.nowAbs : q.anchorAbs;
++    const uint64_t elapsed = anchor ? (q.nowAbs - anchor) : 0;
++    const uint64_t age = elapsed / q.periodAbs;
++    if (!anchor || age >= (q.calibrated ? kMaxCalibratedAge : kMaxRawAge))
++        return singleFrame ? PresentVerdict::DueUnphased : PresentVerdict::HoldForPhase;
++
++    uint64_t nextEdge = anchor + q.periodAbs;
++    if (age > 0) {
++        const uint64_t grid = anchor + ((elapsed + q.periodAbs / 2) / q.periodAbs) * q.periodAbs;
++        const uint64_t gap = grid > q.nowAbs ? (grid - q.nowAbs) : (q.nowAbs - grid);
++        const uint64_t drift = age * (q.calibrated ? (q.periodAbs / 4096) : (q.periodAbs / 512));
++        if (gap <= drift)
++            return singleFrame ? PresentVerdict::DueUnphased : PresentVerdict::HoldForPhase;
++        nextEdge = grid > q.nowAbs ? grid : (grid + q.periodAbs);
++    }
++    if (targetAbs <= nextEdge + q.periodAbs / 2)
++        return PresentVerdict::Due;
++    if (age <= 2 && targetAbs > nextEdge + (q.periodAbs * 3) / 4 && targetAbs < nextEdge + q.periodAbs - q.periodAbs / 16)
++        return PresentVerdict::EscapeLatchup;
++    return PresentVerdict::HoldUntilEdge;
 +}
 +
 +// Pack swap_wait(swapID, options) results and kLastCompletedSwap into two 32-bit trace fields.
@@ -134,7 +233,36 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
  // Every line of an instance names it: "NativeGopDisplay: " (the panel), "NativeGopDisplay-ext: " (D6's second display).
  #define GOPLOG(fmt, ...) IOLog("NativeGopDisplay%s: " fmt, logTag(), ##__VA_ARGS__)
  #define GOPSTATUS(...) do { if (fStatusLog) GOPLOG(__VA_ARGS__); } while (0)
-@@ -296,6 +311,7 @@
+@@ -147,6 +162,7 @@
+ static constexpr size_t kSystemPowerState = 8652;
+ static constexpr size_t kAPIPowerState = 8656;
+ static constexpr size_t kHardwarePowered = 8660;
++static constexpr size_t kVsyncClients = 0x2078;
+ // 27.0.1's kSwapInfoHeld (+7634) is AppleParavirtDisplay's own field in the family's tail padding (no family function touches it,
+ // and a NativeGopDisplay never writes it: always 0 there); in 27.3's larger instance that place is the family's. Not read: never held.
+ static constexpr size_t kSwapInfoTime = 264;
+@@ -156,6 +172,7 @@
+ static constexpr size_t kSwapID = 1140;
+ static constexpr size_t kSwapDropReasons = 1164;
+ static constexpr size_t kSwapInfoA = 1072;
++static constexpr size_t kSwapAcceptedTime = 1080;
+ static constexpr size_t kSwapInfoB = 1136;
+ static constexpr size_t kSwapMainSurface = 3336;
+ static constexpr unsigned kSwapLayerCount = gopcompose::kLayers;
+@@ -255,6 +272,12 @@
+ bool iomfbSetDisplayRefreshProperties(IOMobileFramebufferLegacy *) __asm("__ZN25IOMobileFramebufferLegacy27setDisplayRefreshPropertiesEv");
+ void iomfbSwapInfoDispatch(IOMobileFramebufferLegacy *, void *)
+     __asm("__ZN25IOMobileFramebufferLegacy31swap_info_notify_dispatch_gatedEPNS_12SwapInfoBlobE");
++#if NATIVE_GOP_IOMFB_ABI == 2
++IOReturn iomfbRelbufInfoDispatch(IOMobileFramebufferLegacy *, uint32_t, uint64_t, uint64_t)
++    __asm("__ZN25IOMobileFramebufferLegacy26relbufinfo_notify_dispatchEjyy");
++void iomfbSwapNotifyDispatch(IOMobileFramebufferLegacy *, uint64_t, uint64_t, uint64_t)
++    __asm("__ZN25IOMobileFramebufferLegacy26swap_notify_dispatch_gatedEyyy");
++#endif
+ IOReturn userClientSendAsyncResult(io_user_reference_t *reference, IOReturn, io_user_reference_t *args, UInt32 count, IOOptionBits)
+     __asm("__ZN12IOUserClient28sendAsyncResult64WithOptionsEPyiS0_jj");   // protected in IOUserClient.h
+ uint64_t ioSurfaceWidth(const IOSurface *) __asm("__ZNK9IOSurface8getWidthEv");
+@@ -296,6 +319,7 @@
      IOReturn stop_hardware_gated() override;
      IOReturn swap_begin_gated() override;
      IOReturn swap_wait(IOMobileFramebufferUserClient *, unsigned int, unsigned int, unsigned int) override;
@@ -142,17 +270,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
      IOReturn swap_submit(IOMFBSwapRec *, IOUserClient *, unsigned int *) override;
      IOReturn verify_swap(IOMFBSwapIORequest *) override;
      IOReturn swap_layer_map(IOMFBSwapIORequest *, unsigned int) override;
-@@ -319,7 +335,9 @@
-     IOReturn do_swap_info_notify_gated(IOMFBNotifyRequest *, const SwapInfoBlob *) override;
-     IOReturn notify_swap_done_gated(unsigned int, ::SwapInfoBlob *, unsigned int *, unsigned int) override;
-     IOReturn notify_crc_ready_gated(unsigned int) override;
-+    bool finfo_support_io_shared_queue() override;
-     bool are_timings_enabled() const override;
-+    void onVsyncLockChanged(bool enabled);
-     IOReturn do_power_state_change_gated() override;
-     IOReturn get_timing_attributes_gated(IOMFB::RefreshTimingAttributes *, bool) const override;
- 
-@@ -450,6 +468,7 @@
+@@ -450,6 +474,7 @@
      // completions it climbed in every animation and looked like a stall (queue6's images, 114-400 a boot).
      uint64_t fSubmitted, fStalled, fBehind;
      uint64_t fSubmitTime[16], fFenceWaits, fFenceWaitNs, fFenceWaitMaxNs;   // swap submitted -> programmed (IOSurface fences)
@@ -160,7 +278,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
      uint64_t fLastFrameTime, fSecondStart, fSecondFrames, fPeakFps;
      uint64_t fCopyRequestTime, fWakeMaxNs, fWakeLate, fVBLDue, fVBLLateMaxNs, fVBLLate;
      // The kernel mappings of the last surfaces copied (WindowServer swaps a few framebuffers in turn). Since 2026-11-12 a surface's
-@@ -627,9 +646,31 @@
+@@ -627,9 +652,33 @@
      // (each such frame reads black: its "cannot map" line).
      uint64_t fReadOnlyPrepares = 0, fMapFailures = 0;
      uint64_t fRefreshSkipped, fInvalidateNs, fInvalidates;
@@ -173,17 +291,19 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
 +    IOInterruptEventSource *fVsyncEvent = nullptr;
 +    bool fDpuVsyncRegistered = false;
 +    bool fHwVsyncLive = false;
-+    bool fFrameInfoLogged = false;
 +    volatile uint64_t fVsyncAbs = 0;
 +    volatile uint64_t fVsyncPrevAbs = 0;
 +    volatile uint64_t fVsyncSeq = 0;
-+    volatile uint64_t fVsyncPeriodAbs = 0;
-+    volatile uint64_t fContOffset = 0;
 +    volatile uint64_t fLastLatchAbs = 0;
-+    uint64_t fSwapCompleteTimeCont = 0;
-+    volatile bool fVsyncModeKick = false;
++    goprefresh::VblankPeriodTracker fPeriodTracker{};
++    uint64_t fCalibratedPeriodAbs = 0;
++    uint64_t fLastVsyncNotifyAbs = 0;
++    uint64_t fPendingRelbufAbs = 0;
 +    uint64_t fHwVsyncTicks = 0;
-+    void refreshContOffset();
++    bool vsyncClientsWanted() const;
++    uint64_t effectivePeriodAbs() const;
++    void dispatchVsyncNotify(uint64_t edgeAbs, uint64_t periodAbs);
++    bool swapNotDue(IOMFBSwapIORequest *swap) const;
 +    IOService *lookupDpuForVsync(bool allowThrottle);
 +    void ensureDpuVsync();
 +    void dpuVsyncActivity();
@@ -193,64 +313,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
      SwapInfo fSwapInfo[kSwapInfoRing];   // held while kSwapInfoHeld is set, sent in order afterwards
      // The frame on screen (fPipe's layer 0) is composed again on a few ticks after its swap (1, 2, 4, 8, 16, 30): a renderer that
      // swapped before its work was done (a GPU) is shown complete once it finishes. Only while the family keeps it on screen (it does
-@@ -707,6 +748,56 @@
-     return 0;
- }
- 
-+namespace {
-+volatile uint32_t gErhaiVsyncLock = 1;
-+struct sysctl_oid gVsyncLockOid;
-+bool gVsyncLockRegistered = false;
-+NativeGopDisplay *volatile gPanelDisplay = nullptr;
-+
-+int erhaiVsyncLockSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
-+{
-+    int value = static_cast<int>(__atomic_load_n(&gErhaiVsyncLock, __ATOMIC_ACQUIRE));
-+    const int err = sysctl_handle_int(oidp, &value, 0, req);
-+    if (err || !req->newptr)
-+        return err;
-+    if (value != 0 && value != 1)
-+        return EINVAL;
-+    __atomic_store_n(&gErhaiVsyncLock, static_cast<uint32_t>(value), __ATOMIC_RELEASE);
-+    NativeGopDisplay *panel = __atomic_load_n(&gPanelDisplay, __ATOMIC_ACQUIRE);
-+    if (panel)
-+        panel->onVsyncLockChanged(value != 0);
-+    IOLog("NativeGopDisplay: vsync lock %s (machdep.erhai_vsync_lock=%d)\n", value ? "on (hardware)" : "off (software)", value);
-+    return 0;
-+}
-+
-+void registerVsyncLockSysctl(NativeGopDisplay *panel)
-+{
-+    __atomic_store_n(&gPanelDisplay, panel, __ATOMIC_RELEASE);
-+    if (gVsyncLockRegistered)
-+        return;
-+    bzero(&gVsyncLockOid, sizeof gVsyncLockOid);
-+    gVsyncLockOid.oid_parent = &sysctl__machdep_children;
-+    gVsyncLockOid.oid_number = OID_AUTO;
-+    gVsyncLockOid.oid_kind = static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
-+    gVsyncLockOid.oid_name = "erhai_vsync_lock";
-+    gVsyncLockOid.oid_handler = erhaiVsyncLockSysctl;
-+    gVsyncLockOid.oid_fmt = "I";
-+    gVsyncLockOid.oid_descr = "NativeGopDisplay: hardware vsync VBL and swap timestamps (1 hw, 0 legacy)";
-+    gVsyncLockOid.oid_version = SYSCTL_OID_VERSION;
-+    sysctl_register_oid(&gVsyncLockOid);
-+    gVsyncLockRegistered = true;
-+}
-+
-+void unregisterVsyncLockSysctl()
-+{
-+    __atomic_store_n(&gPanelDisplay, nullptr, __ATOMIC_RELEASE);
-+    if (!gVsyncLockRegistered)
-+        return;
-+    sysctl_unregister_oid(&gVsyncLockOid);
-+    gVsyncLockRegistered = false;
-+}
-+}  // namespace
-+
- static IOPMPowerState gPowerStates[2] = {   // AppleParavirtDisplay's gPowerState
-     {1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
-     {1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0},
-@@ -903,6 +994,8 @@
+@@ -903,6 +952,8 @@
      PE_parse_boot_argn("native-gop-display-gpu-fence", &gpuFence, sizeof(gpuFence));
      fGpuFences = gpuFence != 0;
      fGpuFenceSymbol = OSSymbol::withCStringNoCopy("native-adreno-fences");
@@ -259,12 +322,10 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
      PE_parse_boot_argn("native-gop-display-copy", &fCopyMode, sizeof(fCopyMode));
      fCopyThreads = 6;
      PE_parse_boot_argn("native-gop-display-copy-threads", &fCopyThreads, sizeof(fCopyThreads));
-@@ -912,6 +1005,13 @@
+@@ -912,6 +963,11 @@
          __atomic_store_n(&gCopyThreads, fCopyThreads, __ATOMIC_RELEASE);
          registerNativeGopCopyThreadsSysctl();
          fCopyThreadsSysctl = true;
-+        registerVsyncLockSysctl(this);
-+        refreshContOffset();
 +        fTrace = &gDisplayTrace;
 +        if (!gDisplayTraceRegistered) {
 +            erhaiTraceRegister(gDisplayTraceOids, "erhai_trace_display_on", "erhai_trace_display", displayTraceControl, displayTraceRead);
@@ -273,12 +334,10 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
      }
      unsigned copyAB = 0;
      PE_parse_boot_argn("native-gop-display-copy-ab", &copyAB, sizeof(copyAB));
-@@ -1171,6 +1271,14 @@
+@@ -1171,6 +1227,12 @@
          unregisterNativeGopCopyThreadsSysctl();
          fCopyThreadsSysctl = false;
      }
-+    if (!fExternal)
-+        unregisterVsyncLockSysctl();
 +    if (fTrace == &gDisplayTrace && gDisplayTraceRegistered) {
 +        __atomic_store_n(&gDisplayTrace.on, 0u, __ATOMIC_RELEASE);
 +        sysctl_unregister_oid(&gDisplayTraceOids[1]);
@@ -288,7 +347,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
      IOMobileFramebufferLegacy::stop(provider);
      stopCopies();
      releaseSurfaceMaps();
-@@ -1202,8 +1310,11 @@
+@@ -1202,8 +1264,11 @@
      OSSafeReleaseNULL(fPlugTimer);
      OSSafeReleaseNULL(fGpu);
      OSSafeReleaseNULL(fGpuFenceSymbol);
@@ -300,7 +359,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
      OSSafeReleaseNULL(fJobDone);
      OSSafeReleaseNULL(fDpuSlices);
      OSSafeReleaseNULL(fDpuSwapSymbol);
-@@ -1234,6 +1345,13 @@
+@@ -1234,6 +1299,13 @@
          fDefer = gopcompose::kDeferNever;
          GOPLOG("no work-loop source for the deferred completions: every swap completes at once, flip mode off\n");
      }
@@ -314,12 +373,30 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
      if (fExternal) {   // D6: the plug schedule's timer, on the same work loop
          fPlugTimer = IOTimerEventSource::timerEventSource(this, plugFired);
          if (!fPlugTimer || getWorkLoop()->addEventSource(fPlugTimer) != kIOReturnSuccess) {
-@@ -1276,6 +1394,20 @@
+@@ -1262,8 +1334,14 @@
+     }
+     // The panel is always there: report it plugged in (the digital out state IOMobileFramebufferGetDigitalOutState answers). Unplugged
+     // (0), WindowServer kept the display disabled and composited a virtual one as the main display.
++#if NATIVE_GOP_IOMFB_ABI == 2
++    setProperty("SupportRelbufInfoCb", 1ULL, 32);
++    hotPlug_notify(1);
++    GOPLOG("hardware started (VBL %u Hz, SupportRelbufInfoCb=1, power states registered, hot plug 1)\n", fRefreshHz);
++#else
+     hotPlug_notify(1);
+     GOPLOG("hardware started (VBL timer %u Hz, power states registered, hot plug 1)\n", fRefreshHz);
++#endif
+     return true;
+ }
+ 
+@@ -1276,6 +1354,23 @@
      }
      if (fJobDone)   // released in stop(), once the copy thread (which fires it) has ended
          getWorkLoop()->removeEventSource(fJobDone);
 +    if (fVsyncEvent) {
 +        dpuVsyncDisable();
++        fPeriodTracker.reset();
++        __atomic_store_n(&fCalibratedPeriodAbs, 0ull, __ATOMIC_RELEASE);
++        fLastVsyncNotifyAbs = 0;
 +        if (fDpuVsyncRegistered) {
 +            if (IOService *dpu = lookupDpuForVsync(false)) {
 +                PianoDpuVsyncRequest req{};
@@ -335,7 +412,59 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
      if (fPlugTimer) {   // released in stop()
          fPlugTimer->cancelTimeout();
          getWorkLoop()->removeEventSource(fPlugTimer);
-@@ -1525,33 +1657,33 @@
+@@ -1336,6 +1431,8 @@
+         if (late > display->fVBLLateMaxNs)
+             display->fVBLLateMaxNs = late;
+     }
++    if (!display->fExternal && !display->fHwVsyncLive)
++        display->dispatchVsyncNotify(now, display->effectivePeriodAbs());
+     display->swap_begin_gated();
+ }
+ 
+@@ -1364,8 +1461,13 @@
+         return kIOReturnSuccess;
+     }
+     uint64_t frames = fFrames;
++    bool timedHeld = false;
+     while (clean_queue_gated()) {
+         IOMFBSwapIORequest *swap = at<IOMFBSwapIORequest *>(this, kSwapQueueFirst);
++        if (swapNotDue(swap)) {
++            timedHeld = true;
++            break;
++        }
+         at<IOMFBSwapIORequest *>(this, kCurrentSwap) = swap;
+         iomfbUpdateSwapInfoState(this, swap, 2);
+         IOMFBSwapIORequest *next = at<IOMFBSwapIORequest *>(swap, kSwapNext);
+@@ -1397,16 +1499,18 @@
+         fThumbRequested = true;
+         queueRefresh(refresh);
+     }
+-    switch (gopcompose::queueTick(at<IOMFBSwapIORequest *>(this, kSwapQueueFirst) != nullptr,
+-                                  at<IOMFBSwapIORequest *>(this, kCurrentSwap) != nullptr)) {
+-    case gopcompose::QueueTick::Behind:
+-        fBehind++;
+-        break;
+-    case gopcompose::QueueTick::Stalled:
+-        fStalled++;
+-        break;
+-    case gopcompose::QueueTick::Idle:
+-        break;
++    if (!timedHeld) {
++        switch (gopcompose::queueTick(at<IOMFBSwapIORequest *>(this, kSwapQueueFirst) != nullptr,
++                                      at<IOMFBSwapIORequest *>(this, kCurrentSwap) != nullptr)) {
++        case gopcompose::QueueTick::Behind:
++            fBehind++;
++            break;
++        case gopcompose::QueueTick::Stalled:
++            fStalled++;
++            break;
++        case gopcompose::QueueTick::Idle:
++            break;
++        }
+     }
+     // About every 10 s while swaps arrive (by the clock since 2026-11-12: the tick stops while nothing moves, so counting its calls no
+     // longer measures time; a period that spans such a stop is longer, and its length is logged).
+@@ -1525,33 +1629,44 @@
          fWakeLate = fWakeMaxNs = fVBLLate = fVBLLateMaxNs = 0;
          fCopies = fCopyNs = fCopyMaxNs = fPrepareNs = fReadNs = fConvertNs = fWriteNs = 0;
      }
@@ -351,34 +480,22 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
 -        if (!fVblIdle)
 -            fIdleStops++;
 -        fVblIdle = true;
--        fVBLDue = 0;
--        return kIOReturnSuccess;
--    }
--    fVblIdle = false;
--    // The display off: no tick while nothing needs one (the panel is dark; a submitted swap calls this anyway, the power-on restarts it).
--    if (gopcompose::vblStops(fVblDarkStop, fPowerPublished && !fPowerPublishedOn, fPipe.refreshLeft,
--                             __atomic_load_n(&fUnfinished, __ATOMIC_ACQUIRE), fWaitingSwap != nullptr,
--                             at<IOMFBSwapIORequest *>(this, kSwapQueueFirst) != nullptr)) {
--        if (!fVblStopped && (++fVblStops <= 4 || fVblStops % 64 == 0))
--            GOPLOG("display off: the VBL tick stopped, nothing queued or to refresh (stop %u; native-gop-display-vbl=0 keeps it)\n", fVblStops);
--        fVblStopped = true;
-+    const bool vsyncLock = !fExternal && __atomic_load_n(&gErhaiVsyncLock, __ATOMIC_ACQUIRE) != 0;
-+    if (!fExternal)
-+        refreshContOffset();
++    const bool vsyncClients = !fExternal && vsyncClientsWanted();
 +    const bool hasActivity = fFrames != frames ||
 +                             at<IOMFBSwapIORequest *>(this, kSwapQueueFirst) != nullptr ||
 +                             fWaitingSwap != nullptr || fPipe.refreshLeft != 0 ||
-+                             __atomic_load_n(&fUnfinished, __ATOMIC_ACQUIRE);
-+    if (vsyncLock && fVsyncEvent) {
++                             __atomic_load_n(&fUnfinished, __ATOMIC_ACQUIRE) ||
++                             vsyncClients || timedHeld;
++    if (!fExternal && fVsyncEvent) {
 +        ensureDpuVsync();
 +        if (hasActivity)
 +            dpuVsyncActivity();
 +    }
 +    const goprefresh::VblDecision vbl = goprefresh::chooseVblSource(
-+        vsyncLock, fHwVsyncLive && fVsyncEvent != nullptr, fPowerPublished && !fPowerPublishedOn,
++        fHwVsyncLive && fVsyncEvent != nullptr, fPowerPublished && !fPowerPublishedOn,
 +        fExternal, fPlugged, fFlipMode || fVblIdleStop, fVblDarkStop, fPipe.refreshLeft,
 +        __atomic_load_n(&fUnfinished, __ATOMIC_ACQUIRE), fWaitingSwap != nullptr,
-+        at<IOMFBSwapIORequest *>(this, kSwapQueueFirst) != nullptr, hasActivity);
++        at<IOMFBSwapIORequest *>(this, kSwapQueueFirst) != nullptr, hasActivity, vsyncClients, timedHeld);
 +    if (vbl.idleStopped && !fVblIdle)
 +        fIdleStops++;
 +    fVblIdle = vbl.idleStopped;
@@ -389,19 +506,111 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
          fVBLDue = 0;
          return kIOReturnSuccess;
      }
+-    fVblIdle = false;
+-    // The display off: no tick while nothing needs one (the panel is dark; a submitted swap calls this anyway, the power-on restarts it).
+-    if (gopcompose::vblStops(fVblDarkStop, fPowerPublished && !fPowerPublishedOn, fPipe.refreshLeft,
+-                             __atomic_load_n(&fUnfinished, __ATOMIC_ACQUIRE), fWaitingSwap != nullptr,
+-                             at<IOMFBSwapIORequest *>(this, kSwapQueueFirst) != nullptr)) {
+-        if (!fVblStopped && (++fVblStops <= 4 || fVblStops % 64 == 0))
+-            GOPLOG("display off: the VBL tick stopped, nothing queued or to refresh (stop %u; native-gop-display-vbl=0 keeps it)\n", fVblStops);
+-        fVblStopped = true;
+-        fVBLDue = 0;
+-        return kIOReturnSuccess;
++    if (timedHeld) {
++        const uint64_t effPeriod = effectivePeriodAbs();
++        uint64_t periodNs = 0;
++        absolutetime_to_nanoseconds(effPeriod, &periodNs);
++        uint64_t waitUs = periodNs ? periodNs / 2000ull : (500000ull / (fRefreshHz ? fRefreshHz : 60u));
++        if (waitUs < 500ull)
++            waitUs = 500ull;
++        if (waitUs > 16000ull)
++            waitUs = 16000ull;
++        fVBLDue = mach_absolute_time() + effPeriod / 2;
++        return fVBL->setTimeoutUS(static_cast<UInt32>(waitUs));
+     }
 -    fVblStopped = false;
      uint64_t period;
      nanoseconds_to_absolutetime(1000000000ULL / fRefreshHz, &period);
      if (fRefreshContract) {   // GopRefresh.h nextDeadline: on a grid one period apart; a submission mid-period keeps the phase
-@@ -1562,6 +1694,126 @@
+@@ -1562,6 +1677,177 @@
      return fVBL->setTimeoutUS(1000000 / fRefreshHz);
  }
  
-+void NativeGopDisplay::refreshContOffset()
++bool NativeGopDisplay::vsyncClientsWanted() const
 +{
-+    const uint64_t cont = get_current_absolute_time();
-+    const uint64_t abs = mach_absolute_time();
-+    __atomic_store_n(&fContOffset, cont >= abs ? cont - abs : 0, __ATOMIC_RELEASE);
++#if NATIVE_GOP_IOMFB_ABI == 2
++    void *head = nullptr;
++    memcpy(&head, reinterpret_cast<const uint8_t *>(this) + kVsyncClients, sizeof(head));
++    return head != nullptr;
++#else
++    return false;
++#endif
++}
++
++uint64_t NativeGopDisplay::effectivePeriodAbs() const
++{
++    const uint64_t calibrated = __atomic_load_n(&fCalibratedPeriodAbs, __ATOMIC_ACQUIRE);
++    if (calibrated)
++        return calibrated;
++    uint64_t nominal = 0;
++    nanoseconds_to_absolutetime(1000000000ULL / (fRefreshHz ? fRefreshHz : 60u), &nominal);
++    return nominal;
++}
++
++void NativeGopDisplay::dispatchVsyncNotify(uint64_t edgeAbs, uint64_t periodAbs)
++{
++    if (fExternal || !edgeAbs || !periodAbs)
++        return;
++    if (fPowerPublished && !fPowerPublishedOn)
++        return;
++    if (!vsyncClientsWanted())
++        return;
++    if (fLastVsyncNotifyAbs && (edgeAbs <= fLastVsyncNotifyAbs || edgeAbs - fLastVsyncNotifyAbs < (periodAbs * 3) / 4))
++        return;
++    const uint64_t nowAbs = mach_absolute_time();
++    const uint64_t nowCont = get_current_absolute_time();
++    const uint64_t sleepDelta = nowCont >= nowAbs ? nowCont - nowAbs : 0;
++    const uint64_t edgeCont = edgeAbs + sleepDelta;
++    if (!edgeCont)
++        return;
++    fLastVsyncNotifyAbs = edgeAbs;
++#if NATIVE_GOP_IOMFB_ABI == 2
++    iomfbSwapNotifyDispatch(this, edgeAbs, edgeCont, periodAbs);
++#else
++    (void)edgeCont;
++#endif
++}
++
++bool NativeGopDisplay::swapNotDue(IOMFBSwapIORequest *swap) const
++{
++#if NATIVE_GOP_IOMFB_ABI == 2
++    if (fExternal || !swap || !fHwVsyncLive)
++        return false;
++    uint64_t requestedCont = 0, acceptedCont = 0;
++    memcpy(&requestedCont, reinterpret_cast<const uint8_t *>(swap) + kSwapInfoA, sizeof(requestedCont));
++    if (!requestedCont)
++        return false;
++    memcpy(&acceptedCont, reinterpret_cast<const uint8_t *>(swap) + kSwapAcceptedTime, sizeof(acceptedCont));
++    const uint64_t calibrated = __atomic_load_n(&fCalibratedPeriodAbs, __ATOMIC_ACQUIRE);
++    const uint64_t periodAbs = effectivePeriodAbs();
++    if (!periodAbs)
++        return false;
++    uint64_t horizonAbs = 0;
++    nanoseconds_to_absolutetime(1000000000ULL, &horizonAbs);
++    const goprefresh::PresentQuery query{
++        mach_absolute_time(),
++        get_current_absolute_time(),
++        __atomic_load_n(&fVsyncAbs, __ATOMIC_ACQUIRE),
++        periodAbs,
++        horizonAbs,
++        acceptedCont,
++        calibrated != 0,
++    };
++    return !goprefresh::presentReady(goprefresh::evaluatePresent(requestedCont, query));
++#else
++    (void)swap;
++    return false;
++#endif
 +}
 +
 +IOService *NativeGopDisplay::lookupDpuForVsync(bool allowThrottle)
@@ -466,52 +675,33 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
 +    dpu->callPlatformFunction(fDpuVsyncSymbol, false, &req, nullptr, nullptr, nullptr);
 +}
 +
-+void NativeGopDisplay::onVsyncLockChanged(bool enabled)
-+{
-+    if (fExternal)
-+        return;
-+    if (!enabled) {
-+        dpuVsyncDisable();
-+        __atomic_store_n(&at<uint64_t>(this, kSwapInfoTime), 0ull, __ATOMIC_RELEASE);
-+    }
-+    __atomic_store_n(&fVsyncModeKick, true, __ATOMIC_RELEASE);
-+    if (fJobDone)
-+        fJobDone->interruptOccurred(nullptr, nullptr, 0);
-+}
-+
 +void NativeGopDisplay::vsyncIrqCallback(void *context, uint64_t tsAbs, uint64_t seq)
 +{
 +    auto *self = static_cast<NativeGopDisplay *>(context);
 +    const uint64_t prev = __atomic_load_n(&self->fVsyncAbs, __ATOMIC_RELAXED);
 +    uint32_t deltaUs = 0;
 +    if (prev && tsAbs > prev) {
-+        const uint64_t dt = tsAbs - prev;
 +        uint64_t ns = 0;
-+        absolutetime_to_nanoseconds(dt, &ns);
++        absolutetime_to_nanoseconds(tsAbs - prev, &ns);
 +        deltaUs = ns / 1000ull > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(ns / 1000ull);
-+        const uint64_t nomNs = 1000000000ULL / (self->fRefreshHz ? self->fRefreshHz : 60u);
-+        if (ns >= nomNs / 2 && ns <= nomNs * 3 / 2)
-+            __atomic_store_n(&self->fVsyncPeriodAbs, dt, __ATOMIC_RELEASE);
 +    }
 +    __atomic_store_n(&self->fVsyncPrevAbs, prev, __ATOMIC_RELEASE);
 +    __atomic_store_n(&self->fVsyncAbs, tsAbs, __ATOMIC_RELEASE);
 +    __atomic_store_n(&self->fVsyncSeq, seq, __ATOMIC_RELEASE);
-+    const bool lock = __atomic_load_n(&gErhaiVsyncLock, __ATOMIC_RELAXED) != 0;
-+    ERHAI_TRACE(self->fTrace, kErhaiTraceVsync, static_cast<uint32_t>(seq), deltaUs, (lock ? 1u : 0u) | 2u);
-+    if (lock) {
-+        const uint64_t contOffset = __atomic_load_n(&self->fContOffset, __ATOMIC_RELAXED);
-+        __atomic_store_n(&at<uint64_t>(self, kSwapInfoTime), tsAbs + contOffset, __ATOMIC_RELEASE);
-+        if (self->fVsyncEvent)
-+            self->fVsyncEvent->interruptOccurred(nullptr, nullptr, 0);
-+    }
++    ERHAI_TRACE(self->fTrace, kErhaiTraceVsync, static_cast<uint32_t>(seq), deltaUs, 3u);
++    if (self->fVsyncEvent)
++        self->fVsyncEvent->interruptOccurred(nullptr, nullptr, 0);
 +}
 +
 +void NativeGopDisplay::vsyncAction(OSObject *owner, IOInterruptEventSource *, int)
 +{
 +    auto *display = static_cast<NativeGopDisplay *>(owner);
-+    if (!__atomic_load_n(&gErhaiVsyncLock, __ATOMIC_ACQUIRE))
-+        return;
-+    display->refreshContOffset();
++    const uint64_t edgeAbs = __atomic_load_n(&display->fVsyncAbs, __ATOMIC_ACQUIRE);
++    uint64_t nominalAbs = 0;
++    nanoseconds_to_absolutetime(1000000000ULL / (display->fRefreshHz ? display->fRefreshHz : 60u), &nominalAbs);
++    if (edgeAbs && display->fPeriodTracker.record(edgeAbs, nominalAbs))
++        __atomic_store_n(&display->fCalibratedPeriodAbs, display->fPeriodTracker.periodAbs, __ATOMIC_RELEASE);
++    display->dispatchVsyncNotify(edgeAbs, display->effectivePeriodAbs());
 +    display->fTickRuns++;
 +    display->fHwVsyncTicks++;
 +    display->swap_begin_gated();
@@ -520,7 +710,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
  // CoreAnimation asks swap_wait, without blocking, whether its last swaps are done before it composes the next frame. The family
  // answers kIOReturnBusy for the last completed swap as long as no later one replaces it (a display controller is still scanning it
  // out). Here the panel shows a copy, so it is done: told it is busy, WindowServer updated at about 10 frames a second however little
-@@ -1569,11 +1821,14 @@
+@@ -1569,11 +1855,14 @@
  // later swap replaces it, and such a swap waits while the copy thread reads it: GopCompose.h admitSwap).
  IOReturn NativeGopDisplay::swap_wait(IOMobileFramebufferUserClient *client, unsigned int swapID, unsigned int options, unsigned int timeout)
  {
@@ -537,7 +727,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
      if (result != kIOReturnSuccess && (++fWaitFailures <= 20 || fWaitFailures % 1000 == 0))
          GOPLOG("swap_wait(%u, 0x%x, %u) = 0x%x (%llu failures): last %u power %u/%u powered %u started 0x%x current %p queue %p\n",
                swapID, options, timeout, result, fWaitFailures, at<uint32_t>(this, kLastCompletedSwap), at<uint32_t>(this, kSystemPowerState),
-@@ -1582,12 +1837,24 @@
+@@ -1582,12 +1871,24 @@
      return result;
  }
  
@@ -558,21 +748,25 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
          fSubmitTime[reinterpret_cast<const uint32_t *>(rec)[38] % 16] = mach_absolute_time();
 +        erhaiTrace(fTrace, kErhaiTraceSwapSubmit, reinterpret_cast<const uint32_t *>(rec)[38]);
 +    }
-+    if (!fExternal && __atomic_load_n(&gErhaiVsyncLock, __ATOMIC_ACQUIRE))
++    if (!fExternal)
 +        dpuVsyncActivity();
      if (rec && fBacklightCallout)
          swapBrightness(reinterpret_cast<const uint8_t *>(rec));
      return IOMobileFramebufferLegacy::swap_submit(rec, client, out);
-@@ -1628,6 +1895,8 @@
+@@ -1628,6 +1929,12 @@
      fDisplayOn = on;
      at<uint32_t>(this, kHardwarePowered) = on;
      GOPLOG("display %s\n", on ? "on" : "off");
-+    if (!on && !fExternal)
++    if (!on && !fExternal) {
 +        dpuVsyncDisable();
++        fPeriodTracker.reset();
++        __atomic_store_n(&fCalibratedPeriodAbs, 0ull, __ATOMIC_RELEASE);
++        fLastVsyncNotifyAbs = 0;
++    }
      // y12m merge (M4 + M5): with piano-dpu-panel=1 the copy worker hands the transition to PianoDpu synchronously (setPanelPower,
      // M5a), and PianoDpu replays Night Shift inside that wake; Night Shift alone keeps M4's notify from this gate
      if (!fDpuPanel && fDpuNightShift) {   // PCC replay only (PianoDpu's thread)
-@@ -1891,10 +2160,24 @@
+@@ -1891,10 +2198,21 @@
          layers.mask &= ~2u;
          layers.surface[1] = nullptr;
      }
@@ -585,12 +779,9 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
 +    erhaiTrace(fTrace, kErhaiTraceSwapProgram, swapID, fenced ? fence : 0, uint32_t(job.content));
 +    if (!fExternal && fenced && job.kind != Job::kNone && static_cast<int32_t>(retired - fence) < 0 &&
 +        fGpu && fGpuDeadlineSymbol) {
-+        uint64_t nominalPeriodAbs = 0, marginAbs = 0;
-+        nanoseconds_to_absolutetime(1000000000ULL / (fRefreshHz ? fRefreshHz : 60u), &nominalPeriodAbs);
++        uint64_t marginAbs = 0;
 +        nanoseconds_to_absolutetime(500000ULL, &marginAbs);
-+        uint64_t periodAbs = __atomic_load_n(&fVsyncPeriodAbs, __ATOMIC_ACQUIRE);
-+        if (!periodAbs)
-+            periodAbs = nominalPeriodAbs;
++        const uint64_t periodAbs = effectivePeriodAbs();
 +        const uint64_t deadlineAbs = goprefresh::fenceDeadlineAbs(
 +            mach_absolute_time(), __atomic_load_n(&fVsyncAbs, __ATOMIC_ACQUIRE), periodAbs, marginAbs);
 +        fGpu->callPlatformFunction(fGpuDeadlineSymbol, false, reinterpret_cast<void *>(uintptr_t(fence)),
@@ -599,44 +790,18 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
      for (const void *taken : change.taken)   // the layers' own references
          if (taken)
              reinterpret_cast<const OSObject *>(taken)->retain();
-@@ -2030,6 +2313,7 @@
- void NativeGopDisplay::jobDoneAction(OSObject *owner, IOInterruptEventSource *, int)
- {
-     auto *display = static_cast<NativeGopDisplay *>(owner);
-+    const bool modeKick = __atomic_exchange_n(&display->fVsyncModeKick, false, __ATOMIC_ACQ_REL);
-     IOMFBSwapIORequest *swap = display->fWaitingSwap;
-     IOLockLock(display->fCopyLock);
-     const bool wake = display->fPanelPower.wakeComplete;
-@@ -2045,8 +2329,11 @@
-         if (!done)
-             display->swap_begin_gated();
-     }
--    if (!done)
-+    if (!done) {
-+        if (modeKick && !wake)
-+            display->swap_begin_gated();
-         return;
-+    }
-     display->fWaitingSwap = nullptr;
-     uint64_t waited = 0;
-     absolutetime_to_nanoseconds(mach_absolute_time() - display->fDeferStart, &waited);
-@@ -2055,6 +2342,15 @@
+@@ -2055,8 +2373,10 @@
      if (waited > display->fDeferMaxNs)
          display->fDeferMaxNs = waited;
      display->fPipe.swapDone(__atomic_load_n(&display->fLastFlipped, __ATOMIC_ACQUIRE));
-+    if (!display->fExternal && __atomic_load_n(&gErhaiVsyncLock, __ATOMIC_ACQUIRE)) {
-+        display->refreshContOffset();
-+        const uint64_t latchAbs = __atomic_load_n(&display->fLastLatchAbs, __ATOMIC_ACQUIRE);
-+        if (latchAbs) {
-+            const uint64_t contOffset = __atomic_load_n(&display->fContOffset, __ATOMIC_ACQUIRE);
-+            display->fSwapCompleteTimeCont = latchAbs + contOffset;
-+            __atomic_store_n(&at<uint64_t>(display, kSwapInfoTime), display->fSwapCompleteTimeCont, __ATOMIC_RELEASE);
-+        }
-+    }
++    display->fPendingRelbufAbs = display->fExternal ? 0ull : __atomic_load_n(&display->fLastLatchAbs, __ATOMIC_ACQUIRE);
      if (at<IOMFBSwapIORequest *>(display, kCurrentSwap) == swap)
          display->swap_complete_gated();
++    display->fPendingRelbufAbs = 0;
      display->swap_begin_gated();
-@@ -2245,7 +2541,11 @@
+ }
+ 
+@@ -2245,7 +2565,11 @@
      PianoDpuFlipRequest request{};
      bool copied = false, latched = false;
      if (plan.tryFlip) {
@@ -649,7 +814,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
              *flipped = true;
              latched = request.latched != 0;
              fFlips++;
-@@ -2301,6 +2601,22 @@
+@@ -2301,6 +2625,16 @@
      if (!fExternal && (latched || copied) && job.content && job.content != fPresentedContent) {
          fPresentedContent = job.content;
          ++fPresented;
@@ -661,18 +826,12 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
 +            latchAbs = hwVsyncAbs ? hwVsyncAbs : mach_absolute_time();
 +        }
 +        __atomic_store_n(&fLastLatchAbs, latchAbs, __ATOMIC_RELEASE);
-+        const uint64_t infoTimeCont = __atomic_load_n(&at<uint64_t>(this, kSwapInfoTime), __ATOMIC_ACQUIRE);
-+        const uint64_t contOffset = __atomic_load_n(&fContOffset, __ATOMIC_RELAXED);
-+        const uint32_t deltaUs = goprefresh::signedDeltaUs(infoTimeCont, latchAbs, contOffset, [](uint64_t abs) {
-+            uint64_t ns = 0;
-+            absolutetime_to_nanoseconds(abs, &ns);
-+            return ns;
-+        });
-+        erhaiTrace(fTrace, kErhaiTraceShown, uint32_t(job.content), latched ? 1u : 0u, deltaUs);
++        erhaiTrace(fTrace, kErhaiTraceShown, uint32_t(job.content), latched ? 1u : 0u,
++                   static_cast<uint32_t>(__atomic_load_n(&fCalibratedPeriodAbs, __ATOMIC_RELAXED)));
          if (latched) ++fPresentedFlips; else ++fPresentedCopies;
          setProperty("frames-shown", fPresented, 64);
          setProperty("frames-flipped", fPresentedFlips, 64);
-@@ -2309,7 +2625,7 @@
+@@ -2309,7 +2643,7 @@
  }
  
  // The newest fence the GPU handed out (the swap path only: it also looks PianoA830's service up, once a second until found).
@@ -681,7 +840,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
  {
      if (!fGpuFences || !fGpuFenceSymbol)
          return false;
-@@ -2331,7 +2647,10 @@
+@@ -2331,7 +2665,10 @@
                gpu->getName(), fGpuFenceWaitMs);
      }
      uint32_t retired = 0;
@@ -693,7 +852,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
  }
  
  // The copy thread: until the GPU retired fence (32-bit sequence numbers), at most fGpuFenceWaitMs (the hang guard). True when the GPU
-@@ -2453,6 +2772,8 @@
+@@ -2453,6 +2790,8 @@
          bool answered = false;   // a GPU that does not answer has no fence to go by: drawn as without fences
          const bool retired = !job.fenced || waitGpuFence(job.fence, &answered) || !answered;
          const bool covered = job.fenced && answered && retired;
@@ -702,70 +861,26 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
          bool flipped = false;
          if (fShotEnabled)
              __atomic_add_fetch(&fShotEpoch, 1, __ATOMIC_ACQ_REL);
-@@ -3702,10 +4023,37 @@
-     at<uint32_t>(request, kNotifyMask) = mask;
-     return kIOReturnSuccess;
- }
--IOReturn NativeGopDisplay::supported_frame_info(unsigned int, unsigned int *, char (*)[64], unsigned int *) {return kIOReturnUnsupported;}
-+IOReturn NativeGopDisplay::supported_frame_info(unsigned int index, unsigned int *totalCount, char (*nameOut)[64],
-+                                              unsigned int *useSharedQueue)
-+{
-+    if (fExternal)
-+        return kIOReturnUnsupported;
-+    static const char *const kFrameInfoNames[] = {
-+        "Presentation_time",
-+        "Presentation_delta",
-+        "Requested_presentation",
-+        "Vbl_FrameTime",
-+    };
-+    constexpr unsigned kCount = sizeof(kFrameInfoNames) / sizeof(kFrameInfoNames[0]);
-+    if (totalCount)
-+        *totalCount = kCount;
-+    if (useSharedQueue)
-+        *useSharedQueue = 0;
-+    if (index >= kCount || !nameOut)
-+        return kIOReturnBadArgument;
-+    strlcpy(*nameOut, kFrameInfoNames[index], sizeof(*nameOut));
-+    return kIOReturnSuccess;
-+}
- IOReturn NativeGopDisplay::factory_portal(void *, task *) {return kIOReturnUnsupported;}
- IOReturn NativeGopDisplay::executeFactoryConfigurations_gated() {return kIOReturnUnsupported;}
--IOReturn NativeGopDisplay::set_frame_info_notification_state_gated(IOMFBNotifyRequest *, bool) {return kIOReturnSuccess;}
-+IOReturn NativeGopDisplay::set_frame_info_notification_state_gated(IOMFBNotifyRequest *, bool enable)
-+{
-+    if (!fFrameInfoLogged) {
-+        fFrameInfoLogged = true;
-+        GOPLOG("frame-info notifications %s\n", enable ? "enabled" : "disabled");
-+    }
-+    return kIOReturnSuccess;
-+}
- 
- // AppleParavirtDisplay::notify_swap_done_gated: the family calls it as the current swap completes; the swap info goes to the
- // clients (swap_info_notify_dispatch_gated, which calls do_swap_info_notify_gated per request) unless notifications are held.
-@@ -3715,7 +4063,21 @@
-     if (at<uint32_t>(swap, kSwapDropReasons))
+@@ -3712,8 +4051,17 @@
+ IOReturn NativeGopDisplay::notify_swap_done_gated(unsigned int swapID, ::SwapInfoBlob *, unsigned int *, unsigned int)
+ {
+     IOMFBSwapIORequest *swap = at<IOMFBSwapIORequest *>(this, kCurrentSwap);
+-    if (at<uint32_t>(swap, kSwapDropReasons))
++    if (at<uint32_t>(swap, kSwapDropReasons)) {
++        fPendingRelbufAbs = 0;
          return kIOReturnUnsupported;
-     SwapInfo *info = &fSwapInfo[fSwapInfoWrite];
--    *info = {swapID, {at<uint64_t>(this, kSwapInfoTime), 0, at<uint64_t>(swap, kSwapInfoA), at<uint32_t>(swap, kSwapInfoB), 0}};
-+    if (!fExternal) {
-+        uint64_t ts = 0;
-+        if (__atomic_load_n(&gErhaiVsyncLock, __ATOMIC_ACQUIRE)) {
-+            ts = fSwapCompleteTimeCont ? fSwapCompleteTimeCont : __atomic_load_n(&at<uint64_t>(this, kSwapInfoTime), __ATOMIC_ACQUIRE);
-+            if (!ts)
-+                ts = get_current_absolute_time();
-+        } else {
-+            ts = get_current_absolute_time();
-+        }
-+        fSwapCompleteTimeCont = 0;
-+        *info = {swapID, {ts, 0, at<uint64_t>(swap, kSwapInfoA), ts, 0}};
-+    } else {
-+        fSwapCompleteTimeCont = 0;
-+        *info = {swapID, {at<uint64_t>(this, kSwapInfoTime), 0, at<uint64_t>(swap, kSwapInfoA), at<uint32_t>(swap, kSwapInfoB), 0}};
 +    }
++#if NATIVE_GOP_IOMFB_ABI == 2
++    if (!fExternal && swapID) {
++        const uint64_t shownAbs = fPendingRelbufAbs ? fPendingRelbufAbs : mach_absolute_time();
++        (void)iomfbRelbufInfoDispatch(this, swapID, shownAbs, shownAbs);
++    }
++#endif
++    fPendingRelbufAbs = 0;
+     SwapInfo *info = &fSwapInfo[fSwapInfoWrite];
+     *info = {swapID, {at<uint64_t>(this, kSwapInfoTime), 0, at<uint64_t>(swap, kSwapInfoA), at<uint32_t>(swap, kSwapInfoB), 0}};
      if (swapInfoHeld(this)) {
-         fSwapInfoWrite = (fSwapInfoWrite + 1) % kSwapInfoRing;
-         return kIOReturnSuccess;
-@@ -3736,7 +4098,8 @@
+@@ -3736,7 +4084,8 @@
      for (unsigned word = 0; word < 5; word++) {
          if (!(mask >> word & 1))
              continue;
@@ -775,43 +890,43 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
          unsigned need = mask >> 31 ? 2 : 1;
          if (count + need > 12) {
              IOLog("IOMFB Packer put: ran out of space\n");
-@@ -3754,6 +4117,7 @@
-                                      kIOUserNotifyOptionCanDrop);
- }
- IOReturn NativeGopDisplay::notify_crc_ready_gated(unsigned int) {return kIOReturnSuccess;}
-+bool NativeGopDisplay::finfo_support_io_shared_queue() {return false;}
- bool NativeGopDisplay::are_timings_enabled() const {return false;}
- 
- // UniXNU-piano (2026-11-11): the display's nub, here so the native collection needs no other display kext. IOMobileFramebuffer.framework
 --- a/package/NativeGopDisplay/tests/gop_host.cpp
 +++ b/package/NativeGopDisplay/tests/gop_host.cpp
-@@ -2068,11 +2068,60 @@
+@@ -2068,11 +2068,148 @@
      CHECK(p.forcedRefreshJob(&refresh) && refresh.content==second.content);
  }
  
 +static void testVsyncPacing()
 +{
 +    using namespace goprefresh;
-+    // Hardware vsync suppresses software timer when vsyncLock and hwIrqLive are active.
-+    auto d = chooseVblSource(true, true, false, false, true, true, true, 0, false, false, false, true);
++    // Hardware vsync suppresses software timer when hwIrqLive is active and work or vsync clients are present.
++    auto d = chooseVblSource(true, false, false, true, true, true, 0, false, false, false, true, false, false);
 +    CHECK(d.source == VblSource::HardwareVsync && !d.armSoftTimer && d.keepHwVsync && !d.idleStopped);
 +
-+    // Idle with no activity stops hardware vsync cleanly without arming software timer.
-+    d = chooseVblSource(true, true, false, false, true, true, true, 0, false, false, false, false);
++    // Active VSync clients or timed-held swap keep hardware vsync alive even without queued/waiting swap.
++    d = chooseVblSource(true, false, false, true, true, true, 0, false, false, false, false, true, false);
++    CHECK(d.source == VblSource::HardwareVsync && !d.armSoftTimer && d.keepHwVsync && !d.idleStopped);
++    d = chooseVblSource(true, false, false, true, true, true, 0, false, false, false, false, false, true);
++    CHECK(d.source == VblSource::HardwareVsync && !d.armSoftTimer && d.keepHwVsync && !d.idleStopped);
++
++    // Idle with no activity, no vsync clients, and no timed hold stops hardware vsync cleanly without arming software timer.
++    d = chooseVblSource(true, false, false, true, true, true, 0, false, false, false, false, false, false);
 +    CHECK(d.source == VblSource::Stopped && !d.armSoftTimer && !d.keepHwVsync && d.idleStopped);
 +
-+    // Fallback to software timer when erhai_vsync_lock=0 or hardware IRQ is unavailable (e.g. queued swap).
-+    d = chooseVblSource(false, true, false, false, true, true, true, 0, false, false, true, true);
++    // Fallback to software timer when hardware IRQ is unavailable (keeps running for queued swap, vsync clients, or timed hold).
++    d = chooseVblSource(false, false, false, true, true, true, 0, false, false, true, true, false, false);
 +    CHECK(d.source == VblSource::SoftwareTimer && d.armSoftTimer);
-+    d = chooseVblSource(true, false, false, false, true, true, true, 0, false, false, true, true);
++    d = chooseVblSource(false, false, false, true, true, true, 0, false, false, false, false, true, false);
++    CHECK(d.source == VblSource::SoftwareTimer && d.armSoftTimer);
++    d = chooseVblSource(false, false, false, true, true, true, 0, false, false, false, false, false, true);
 +    CHECK(d.source == VblSource::SoftwareTimer && d.armSoftTimer);
 +
 +    // Panel off with nothing pending stops both.
-+    d = chooseVblSource(true, true, true, false, true, true, true, 0, false, false, false, false);
++    d = chooseVblSource(true, true, false, true, true, true, 0, false, false, false, false, true, false);
 +    CHECK(d.source == VblSource::Stopped && !d.armSoftTimer && d.darkStopped);
 +
-+    // External D6 display keeps software timer regardless of vsyncLock.
-+    d = chooseVblSource(true, true, false, true, true, false, true, 0, false, false, false, false);
++    // External D6 display keeps software timer (fVblIdleStop is false on external).
++    d = chooseVblSource(true, false, true, true, false, true, 0, false, false, false, false, false, false);
 +    CHECK(d.source == VblSource::SoftwareTimer && d.armSoftTimer);
 +
 +    // GPU fence deadline projection onto hardware vsync grid (24 MHz ticks: 200000 = 8.333 ms, margin 12000 = 500 us).
@@ -823,18 +938,96 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
 +    CHECK(fenceDeadlineAbs(1000000 + 125 * P, 1000000, P, M) == 1000000 + 126 * P - M);
 +    CHECK(fenceDeadlineAbs(100, 0, P, P + 5000) == 0);  // no underflow
 +
-+    // Signed delta in us for kErhaiTraceShown (+264 continuous time vs latch abs time).
-+    auto absToNs = [](uint64_t abs) { return abs * 1000 / 24; };
-+    CHECK(signedDeltaUs(0, 1000000, 5000, absToNs) == 0x80000000u);
-+    CHECK(static_cast<int32_t>(signedDeltaUs(1005000, 1000000, 5000, absToNs)) == 0);
-+    CHECK(static_cast<int32_t>(signedDeltaUs(1005000 + 2400, 1000000, 5000, absToNs)) == 100);
-+    CHECK(static_cast<int32_t>(signedDeltaUs(1005000 - 3600, 1000000, 5000, absToNs)) == -150);
-+
 +    // swap_wait packing preserves 16-bit IOReturns, 24-bit swapID, options bits [6:0] and bit 31.
 +    const uint32_t b = packSwapWaitB(static_cast<int32_t>(0xe00002d1u), 0);
 +    CHECK((b & 0xffffu) == 0x02d1u && (b >> 16) == 0u);
 +    const uint32_t c = packSwapWaitC(12345u, 0x80000003u);
 +    CHECK((c & 0x00ffffffu) == 12345u && ((c >> 24) & 0x7fu) == 3u && (c & 0x80000000u) != 0);
++}
++
++static void testPeriodTracker()
++{
++    using namespace goprefresh;
++    constexpr uint64_t nominal = 200000;
++    constexpr uint64_t actual = 200128;
++
++    // 64-frame telescoping window cancels +/- intermediate IRQ jitter.
++    VblankPeriodTracker tracker;
++    uint64_t t = 1000000;
++    CHECK(!tracker.record(t, nominal));
++    bool updated = false;
++    for (uint32_t i = 1; i <= VblankPeriodTracker::kCalibrationWindow; ++i) {
++        const int64_t jitter = (i == VblankPeriodTracker::kCalibrationWindow) ? 0 : ((i & 1) ? 4000 : -4000);
++        const uint64_t edge = t + i * actual + static_cast<uint64_t>(jitter);
++        if (tracker.record(edge, nominal))
++            updated = true;
++    }
++    CHECK(updated && tracker.calibrated() && tracker.periodAbs == actual);
++
++    // Out-of-band gap (e.g. idle off) resets run without erasing calibrated periodAbs.
++    const uint64_t afterIdle = t + VblankPeriodTracker::kCalibrationWindow * actual + 5 * nominal;
++    CHECK(!tracker.record(afterIdle, nominal));
++    CHECK(tracker.periodAbs == actual && tracker.steps == 0);
++
++    // Second 64-frame span applies 3:1 EMA smoothing.
++    constexpr uint64_t shifted = 200208;
++    updated = false;
++    for (uint32_t i = 1; i <= VblankPeriodTracker::kCalibrationWindow; ++i) {
++        if (tracker.record(afterIdle + i * shifted, nominal))
++            updated = true;
++    }
++    CHECK(updated && tracker.periodAbs == (actual * 3 + shifted + 2) / 4);
++
++    tracker.reset();
++    CHECK(!tracker.calibrated() && tracker.effective(nominal) == nominal);
++}
++
++static void testTimedPresent()
++{
++    using namespace goprefresh;
++    constexpr uint64_t P = 200000;
++    constexpr uint64_t H = 24000000;
++    const uint64_t now = 100000000;
++
++    // Immediate Due cases: 0 requested, past/near deadline, or beyond 1 s horizon.
++    const PresentQuery base{now, now, now - P / 4, P, H, now - 1000, true};
++    CHECK(evaluatePresent(0, base) == PresentVerdict::Due && presentReady(PresentVerdict::Due));
++    CHECK(evaluatePresent(now + P / 2, base) == PresentVerdict::Due);
++    CHECK(evaluatePresent(now + H + 100, base) == PresentVerdict::Due);
++
++    // Sleep offset invariance: nowCont = nowAbs + asleep.
++    const uint64_t asleep = 500000000ULL;
++    const PresentQuery slept{now, now + asleep, now - P / 4, P, H, now + asleep - 1000, true};
++    const uint64_t nextEdge = (now - P / 4) + P;
++    CHECK(evaluatePresent(nextEdge + asleep + P, slept) == PresentVerdict::HoldUntilEdge);
++    CHECK(!presentReady(PresentVerdict::HoldUntilEdge));
++
++    // Anchor expiration & single-frame unphased pass vs explicit future hold.
++    PresentQuery staleCal = base;
++    staleCal.anchorAbs = now - 120 * P;
++    CHECK(evaluatePresent(now + P + P / 32, staleCal) == PresentVerdict::DueUnphased);
++    CHECK(evaluatePresent(now + 2 * P, staleCal) == PresentVerdict::HoldForPhase);
++
++    PresentQuery staleRaw = base;
++    staleRaw.calibrated = false;
++    staleRaw.anchorAbs = now - 16 * P;
++    CHECK(evaluatePresent(now + 2 * P, staleRaw) == PresentVerdict::HoldForPhase);
++
++    // Explicit 60 fps target (>= nextEdge + P) holds; macOS 27.3 2-frame latch-up stamp (nextEdge + 0.875*P) escapes.
++    CHECK(evaluatePresent(nextEdge + P, base) == PresentVerdict::HoldUntilEdge);
++    CHECK(evaluatePresent(nextEdge + (P * 7) / 8, base) == PresentVerdict::EscapeLatchup);
++    CHECK(presentReady(PresentVerdict::EscapeLatchup));
++
++    // Drift uncertainty band: calibrated age=50 gives drift = 50*(200000/4096)=2400; gap<=drift triggers phase hold/unphased.
++    PresentQuery nearBoundary = base;
++    nearBoundary.anchorAbs = now - 50 * P - 1000;
++    CHECK(evaluatePresent(now + P + P / 32, nearBoundary) == PresentVerdict::DueUnphased);
++    CHECK(evaluatePresent(now + 2 * P, nearBoundary) == PresentVerdict::HoldForPhase);
++
++    // Stale >2 periods anchor does not trigger latch-up escape for 0.875*P.
++    PresentQuery aged = base;
++    aged.anchorAbs = now - 3 * P - P / 4;
++    CHECK(evaluatePresent(nextEdge + (P * 7) / 8, aged) == PresentVerdict::HoldUntilEdge);
 +}
 +
  int main()
@@ -843,6 +1036,8 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
      testShotBusyDiagnostics();
      testRefreshContract();
 +    testVsyncPacing();
++    testPeriodTracker();
++    testTimedPresent();
      testFencePoll();
      testColorLog();
    testGeometry();
@@ -1322,7 +1517,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
 +enum PianoDpuVsyncOp : uint32_t {
 +  kPianoDpuVsyncRegister = 0,   // set/clear primary-IRQ callback and query state
 +  kPianoDpuVsyncActivity = 1,   // mark display active: keep INTF1 vsync IRQ on for idleFrames (0 -> default)
-+  kPianoDpuVsyncDisable = 2,    // clear keep-alive (e.g. erhai_vsync_lock=0 or display off)
++  kPianoDpuVsyncDisable = 2,    // clear keep-alive (e.g. display off or teardown)
 +  kPianoDpuVsyncQuery = 3,      // read latest (timestampAbs, seq, irqLive, active) without mutating state
 +};
 +

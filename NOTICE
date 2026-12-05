@@ -512,6 +512,20 @@ Native DPU and display interface
   drivers/gpu/drm/msm/disp/dpu1/{dpu_hw_util.c,dpu_hw_sspp.c,dpu_plane.c,catalog/dpu_12_0_sm8750.h}
   in yzddmr6/linux-sm8750 658c139dd9f3f51acd019545febb65f7a7956be2; no Linux
   code or scaler coefficient tables are copied.
+  drivers/soc/display/frame-trace.patch (BSD-2-Clause-Patent) adopts the
+  SupportRelbufInfoCb property publication and IOMobileFramebufferLegacy
+  relbufinfo_notify_dispatch / swap_notify_dispatch_gated dispatch convention
+  from UniXNU/GopFramebuffer (Jelly10086, RinnRei;
+  d0848aa9d5eea9fd0796fe976d5f100d8432a98a, merged in
+  2bb3503f0d6206a14011abe5104448e82700f19d, BSD-2-Clause-Patent), and the
+  macOS 27.3 (26C5035r) relbufinfo_notify_dispatch,
+  swap_notify_dispatch_gated, VSync client list (+0x2078), and
+  IOMFBSwapIORequest (+1072/+1080) timed-present integration pattern over
+  hardware DPU VBlank from breezeczz/UniXNU-caihong (breezecz;
+  d940c3b1d2604cb7232950530ae99ec4f9c8e975, BSD-2-Clause-Patent). The
+  64-frame VblankPeriodTracker and evaluatePresent (including 2-frame
+  latch-up escape) in GopRefresh.h are independent clean-room
+  implementations (BSD-2-Clause-Patent); no GPL code is copied.
 
 USB host controller and Type-C observations
   UniXNU-xiaomipad8pro (Leo Zhang), BSD-2-Clause-Patent. The USB host and
