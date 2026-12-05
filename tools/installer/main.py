@@ -482,14 +482,15 @@ class Installer:
                                            '--execute']), flush=True)
             return None
 
-    def identity_file(self, directory=None):
-        """The identity this run writes to the ESP (tools/installer/identity.py), generated once on the host and kept:
-        in --work/identity for an installation, in the run's backup directory for an update."""
-        path = (directory or self.work / 'identity') / 'IDENTITY.BIN'
+    def identity_file(self):
+        """The v2 identity this installation writes to the ESP (tools/installer/identity.py), prepared through
+        identity.ensure() and kept in --work/identity."""
+        path = self.work / 'identity/IDENTITY.BIN'
         if not path.is_file():
+            data = identity.ensure(None)
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open('xb') as stream:
-                stream.write(identity.generate())
+                stream.write(data)
                 stream.flush()
                 os.fsync(stream.fileno())
         return path
@@ -730,7 +731,8 @@ class Installer:
         self.preview('umount /run/esp')
         self.preview('when the ESP has no sensor pack:')
         self.preview_sensor_read()
-        self.preview('when the ESP has no identity: generate ' + str(backup / 'IDENTITY.BIN'))
+        self.preview('when the ESP identity is absent or v1: ensure v2 ' + str(backup / 'IDENTITY.BIN') +
+                     ' (preserving existing ECID/MAC) and write it before boot components')
         for role, rel, prev_rel in managed:
             name = PurePosixPath(rel).name
             self.preview(f'upload {self.file(role)} -> /run/{name}.NEW; sha256sum /run/{name}.NEW')
@@ -785,6 +787,15 @@ class Installer:
             changed = [(role, rel, prev_rel) for role, rel, prev_rel in managed
                        if live.get(role) != self.manifest['files'][role]['sha256']]
             has_pack, has_identity = present(sensors.PACK), present(identity.FILE)
+            existing_identity = None
+            if has_identity:
+                id_sha = self.channel.run(f'sha256sum /run/esp/{identity.FILE}').split()[0]
+                prev_id = backup / 'IDENTITY.BIN.prev'
+                self.channel.download('/run/esp/' + identity.FILE, prev_id)
+                need(digest(prev_id) == id_sha, f'{identity.FILE} backup transfer mismatch')
+                existing_identity = prev_id.read_bytes()
+            ensured_identity = identity.ensure(existing_identity)
+            identity_changed = ensured_identity != existing_identity
             for role, rel, _ in changed:
                 if role in live:
                     dst = backup / PurePosixPath(rel).name
@@ -793,6 +804,14 @@ class Installer:
             self.channel.run('umount /run/esp')
 
             pack = None if has_pack else self.sensor_pack()
+            # Write the v2 identity before updating the loader and kernel collection, which only accept v2.
+            if identity_changed:
+                id_path = backup / 'IDENTITY.BIN'
+                with id_path.open('xb') as stream:
+                    stream.write(ensured_identity)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                self.install_files([(id_path, identity.FILE)], esp_device)
             if changed:
                 for role, rel, _ in changed:
                     staged = '/run/' + PurePosixPath(rel).name + '.NEW'
@@ -817,16 +836,14 @@ class Installer:
         finally:
             self.channel.run('if grep -q " /run/esp " /proc/mounts; then umount /run/esp; fi')
 
-        extra_files = (
-            ([] if has_identity else [(self.identity_file(backup), identity.FILE)])
-            + ([(pack, sensors.PACK)] if pack else [])
-        )
-        if extra_files:
-            self.install_files(extra_files, esp_device)
+        if pack:
+            self.install_files([(pack, sensors.PACK)], esp_device)
         self.channel.reboot_bootloader()
+        identity_note = ('; identity added' if existing_identity is None
+                         else ('; identity upgraded to v2' if identity_changed else ''))
         print('ESP boot components ' + ('updated' if changed else 'unchanged') +
               ('; sensor pack added' if pack else '') +
-              ('' if has_identity else '; identity added') +
+              identity_note +
               '. boot_a, Root and Data were not written.')
         self.fb.run('reboot')
 

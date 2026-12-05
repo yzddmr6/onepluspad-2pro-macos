@@ -128,7 +128,14 @@ REGISTRY = {'registry/registry/sns_reg_accel': b'{"accel": 1}\n', 'registry/regi
             'registry/sns_reg_version': b'4\n', 'registry/parsed_file_list.csv': b'a.json,1\n'}
 SOCINFO = ('SOC0 soc_id 639\nSOC0 revision 2.0\nSOCINFO hardware_platform 8\n'
            'SOCINFO hardware_platform_subtype 0\nSOCINFO platform_version 65536')
-INSTALLED_IDENTITY = identity.pack(bytes.fromhex('1122334455667788'), bytes.fromhex('020000000001'))
+INSTALLED_IDENTITY = identity.pack(
+    bytes.fromhex('1122334455667788'), bytes.fromhex('020000000001'), 'C02ABCDEF1', 'C021234567890ABCD',
+)
+
+
+def pack_identity_v1(ecid, mac):
+    body = b'DRID' + struct.pack('<HH', 1, 0) + ecid + mac + bytes(6)
+    return body + struct.pack('<I', zlib.crc32(body))
 ANDROID_SOC0 = dict(hw_platform=b'MTP\n', platform_subtype=b'Unknown\n', platform_subtype_id=b'0\n',
                     platform_version=b'65536\n', revision=b'2.0\n', soc_id=b'639\n')
 
@@ -1149,45 +1156,106 @@ class Acceptance(unittest.TestCase):
             self.run_app(app)
             data = (app.work / 'identity/IDENTITY.BIN').read_bytes()
             self.assertEqual(app.channel.files['/run/esp/' + identity.FILE], data)
-            ecid, mac = identity.unpack(data)
+            ecid, mac, serial, mlb = identity.unpack(data)
             self.assertEqual(mac[0] & 3, 2)
-            kept.append((ecid, mac))
-        self.assertEqual(len(set(e for e, _ in kept)), 3)
-        self.assertEqual(len(set(m for _, m in kept)), 3)
+            self.assertEqual(len(serial), identity.SERIAL_LEN)
+            self.assertEqual(len(mlb), identity.MLB_LEN)
+            kept.append((ecid, mac, serial, mlb))
+        self.assertEqual(len(set(e for e, _, _, _ in kept)), 3)
+        self.assertEqual(len(set(m for _, m, _, _ in kept)), 3)
+        self.assertEqual(len(set(s for _, _, s, _ in kept)), 3)
+        self.assertEqual(len(set(b for _, _, _, b in kept)), 3)
 
     def test_update_keeps_the_identity_and_adds_a_missing_one(self):
-        for present in (True, False):
-            with self.subTest(present=present):
+        v1_ecid, v1_mac = bytes.fromhex('1122334455667788'), bytes.fromhex('020000000001')
+        v1_identity = pack_identity_v1(v1_ecid, v1_mac)
+        for case in ('v2', 'v1', 'missing'):
+            with self.subTest(case=case):
                 self.log = io.StringIO()
                 app = self.app(action='update', apply=True, layout='linux-macos')
-                app.args.work = app.work = self.root / f'update-identity-{present}'
-                if not present:
+                app.args.work = app.work = self.root / f'update-identity-{case}'
+                if case == 'missing':
                     del app.channel.files['/run/esp/' + identity.FILE]
+                elif case == 'v1':
+                    app.channel.files['/run/esp/' + identity.FILE] = v1_identity
                 self.run_app(app)
                 written = app.channel.files['/run/esp/' + identity.FILE]
                 self.assertEqual(app.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN'], app.file('payload').read_bytes())
-                if present:
+                if case == 'v2':
                     self.assertEqual(written, INSTALLED_IDENTITY)
                     self.assertFalse(any('IDENTITY' in c for c in app.channel.commands if c.startswith(('UPLOAD', 'cp '))))
                     self.assertNotIn('identity added', self.log.getvalue())
+                    self.assertNotIn('identity upgraded', self.log.getvalue())
                 else:
                     run, = (app.work / 'update-backup').iterdir()
                     self.assertEqual(written, (run / 'IDENTITY.BIN').read_bytes())
-                    identity.unpack(written)
-                    self.assertIn('identity added', self.log.getvalue())
+                    ecid, mac, serial, mlb = identity.unpack(written)
+                    self.assertEqual(len(serial), identity.SERIAL_LEN)
+                    self.assertEqual(len(mlb), identity.MLB_LEN)
+                    # Identity must be written before BOOT.BIN / UniXNU.efi (the new loader only accepts v2).
+                    id_write = next(i for i, c in enumerate(app.channel.commands)
+                                    if '/run/esp/' + identity.FILE + '.NEW' in c)
+                    boot_write = next(i for i, c in enumerate(app.channel.commands)
+                                      if '/run/esp/EFI/DARWIN/BOOT.BIN.NEW' in c)
+                    self.assertLess(id_write, boot_write)
+                    if case == 'v1':
+                        self.assertEqual((run / 'IDENTITY.BIN.prev').read_bytes(), v1_identity)
+                        self.assertEqual((ecid, mac), (v1_ecid, v1_mac))
+                        self.assertIn('identity upgraded to v2', self.log.getvalue())
+                    else:
+                        self.assertIn('identity added', self.log.getvalue())
+
+        # Corrupt existing identity is refused without touching the ESP (never silently regenerate ECID).
+        corrupt_app = self.app(action='update', apply=True, layout='linux-macos')
+        corrupt_app.args.work = corrupt_app.work = self.root / 'update-identity-corrupt'
+        corrupt_app.channel.files['/run/esp/' + identity.FILE] = b'DRID' + bytes(60)
+        with self.assertRaises(ValueError):
+            self.run_app(corrupt_app)
+        self.assertFalse(self.writes(corrupt_app))
 
     def test_identity_file_layout(self):
-        data = identity.pack(bytes.fromhex('0102030405060708'), bytes.fromhex('0a0b0c0d0e0f'))
-        self.assertEqual(len(data), 32)
-        self.assertEqual(data[:8], b'DRID\x01\x00\x00\x00')
-        self.assertEqual(data[8:22], bytes.fromhex('0102030405060708' '0a0b0c0d0e0f'))
-        self.assertEqual(struct.unpack_from('<I', data, 28)[0], zlib.crc32(data[:28]))
-        for bad in (data[:31], data[:20] + b'\xff' + data[21:], b'DRIE' + data[4:]):
+        ecid, mac = bytes.fromhex('0102030405060708'), bytes.fromhex('0a0b0c0d0e0f')
+        serial, mlb = 'C02ABCDEF1', 'C021234567890ABCD'
+        data = identity.pack(ecid, mac, serial, mlb)
+        self.assertEqual(len(data), 64)
+        self.assertEqual(data[:8], b'DRID\x02\x00\x00\x00')
+        self.assertEqual(data[8:22], ecid + mac)
+        self.assertEqual(data[22:28], bytes(6))
+        self.assertEqual(data[28:38], serial.encode('ascii'))
+        self.assertEqual(data[38:55], mlb.encode('ascii'))
+        self.assertEqual(data[55:60], bytes(5))
+        self.assertEqual(struct.unpack_from('<I', data, 60)[0], zlib.crc32(data[:60]))
+        self.assertEqual(identity.unpack(data), (ecid, mac, serial, mlb))
+        self.assertEqual(identity.ensure(data), data)
+
+        # ensure() upgrades v1 to v2 preserving ECID and MAC, and generates valid v2 from None.
+        upgraded = identity.ensure(pack_identity_v1(ecid, mac))
+        u_ecid, u_mac, u_serial, u_mlb = identity.unpack(upgraded)
+        self.assertEqual((u_ecid, u_mac), (ecid, mac))
+        self.assertEqual(len(u_serial), identity.SERIAL_LEN)
+        self.assertEqual(len(u_mlb), identity.MLB_LEN)
+        fresh = identity.ensure(None)
+        f_ecid, f_mac, f_serial, f_mlb = identity.unpack(fresh)
+        self.assertTrue(any(f_ecid))
+        self.assertEqual(f_mac[0] & 3, 2)
+        self.assertEqual(len(f_serial), identity.SERIAL_LEN)
+        self.assertEqual(len(f_mlb), identity.MLB_LEN)
+
+        for bad in (data[:63], pack_identity_v1(ecid, mac), data[:20] + b'\xff' + data[21:], b'DRIE' + data[4:]):
             with self.assertRaises(ValueError):
                 identity.unpack(bad)
-        for ecid, mac in ((bytes(8), bytes.fromhex('020000000001')), (b'\1' * 8, bytes.fromhex('010000000001'))):
+        for bad in (data[:63], data[:20] + b'\xff' + data[21:], b'DRIE' + data[4:]):
             with self.assertRaises(ValueError):
-                identity.pack(ecid, mac)
+                identity.ensure(bad)
+        for bad_ecid, bad_mac, bad_s, bad_m in (
+            (bytes(8), bytes.fromhex('020000000001'), serial, mlb),
+            (b'\1' * 8, bytes.fromhex('010000000001'), serial, mlb),
+            (ecid, mac, 'short', mlb),
+            (ecid, mac, 'lowercase1', mlb),
+            (ecid, mac, serial, 'BAD-MLB-VALUE1234'),
+        ):
+            with self.assertRaises(ValueError):
+                identity.pack(bad_ecid, bad_mac, bad_s, bad_m)
 
     def test_installer_pack_native_stages_esp_for_macos_and_linux_layouts(self):
         pack_dir = self.root / 'pack-src'
