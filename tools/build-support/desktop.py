@@ -30,7 +30,7 @@ PROJECT_MOUNTS = (
     'Library/Firmware/PianoVideo',
     'Library/Firmware/WCN7860',
     'Library/Firmware/novatek',
-    'Library/GPUBundles',
+    'System/Library/Extensions',
     'System/Library/LaunchAgents',
     'System/Library/LaunchDaemons',
     'opt/erhai',
@@ -190,7 +190,7 @@ def desktop_recipe(output, recipe, work, development=False):
     add(*touch_firmware())
     add(*video_firmware())
     for src in sorted(path for path in bundle.rglob('*') if path.is_file()):
-        target = Path('Library/GPUBundles') / BUNDLE / src.relative_to(bundle)
+        target = Path('System/Library/Extensions') / BUNDLE / src.relative_to(bundle)
         add(src, str(target), mode=src.stat().st_mode & 0o777)
     for name in ('adreno-firmware', 'erhai-metal-probe'):
         add(graphics / name, 'Library/PrivilegedHelperTools/' + name, mode=0o755)
