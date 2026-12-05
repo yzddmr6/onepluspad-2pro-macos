@@ -32,6 +32,23 @@ def seeded(originals=None, **settings):
 
 
 class NativeDefaults(unittest.TestCase):
+    def test_desktop_keeps_default_media_routing(self):
+        overrides = plistlib.loads(seed.launchd_overrides({'auto_login': True}, None))
+        self.assertNotIn('com.apple.audiomxd', overrides)
+        self.assertIs(overrides['com.apple.watchdogd'], True)
+
+    def test_existing_seed_removes_only_the_old_media_routing_disable(self):
+        for auto in (False, True):
+            for old in (False, True):
+                with self.subTest(auto_login=auto, previous=old):
+                    settings = {'auto_login': auto}
+                    previous = plistlib.dumps({'com.apple.audiomxd': old, 'other.job': True})
+                    updated = seed.launchd_overrides(settings, previous)
+                    overrides = plistlib.loads(updated)
+                    self.assertIs(overrides.get('com.apple.audiomxd'), None if old else False)
+                    self.assertIs(overrides['other.job'], True)
+                    self.assertEqual(seed.launchd_overrides(settings, updated), updated)
+
     def test_wallpaper_screen_saver_and_lock_delay_stay_macos_defaults(self):
         for auto in (True, False):
             entries = seeded(auto_login=auto)
