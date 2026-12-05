@@ -1,0 +1,167 @@
+SPDX-License-Identifier: MIT
+Copyright (c) 2026 NativeMetal contributors
+Author: allenwdk <15620209105@163.com>
+Origin: https://github.com/UniXNU/AdrenoMetal 545f65bf3395ad80407faffc13aec7bf98e458d9
+(fix(frontend): avoid caller-held command buffer monitor deadlocks, 2026-11-29)
+
+Consumers may hold @synchronized(commandBuffer) across waitUntilScheduled or
+waitUntilCompleted. Replace @synchronized(self) on NBCommandBuffer's callback
+and surface-retirement paths with private _callbackLock and _surfaceUseLock
+mutexes and an atomic _schedulingDelivered flag, running handlers,
+dispatch_group_leave and IOSurfaceDecrementUseCount outside the locks.
+Ported to this frontend: covers __waitUntilCompletedAsync: and _surfacesInUse
+in addition to the upstream callback paths.
+
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index ef3a854..9067144 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -2996,6 +2996,12 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
+  if(manifest)fclose(manifest);
+ }
+ @interface NBCommandBuffer : NBObject {
++@private
++ // Consumers may hold @synchronized(commandBuffer) across a completion wait.
++ // Scheduling, completion and surface retirement must not acquire that monitor.
++ std::mutex _callbackLock;
++ std::mutex _surfaceUseLock;
++ std::atomic<bool> _schedulingDelivered;
+ @public
+  EncodedWork encodedWork;   // the command buffer's single encoder thread, not global counter deltas
+  uint64_t createdUs;
+@@ -3016,7 +3022,7 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
+ @property(nonatomic) uint32_t commitIndex;
+ @property(nonatomic,strong) NSMutableArray *scheduledHandlers,*completedHandlers;
+ @property(nonatomic,strong) NSMutableArray *completionWaiters;
+-@property(nonatomic) BOOL completionDelivered;   // protected with completionWaiters by @synchronized(self)
++@property(nonatomic) BOOL completionDelivered;   // protected with completionWaiters by _callbackLock
+ @property(nonatomic,strong) NSMutableSet *surfaces;
+ @property(nonatomic,strong) NSMutableArray *surfacesInUse;   // counted in use from commit to completion (macOS compositor, in-place video)
+ // Of those, the textures it may write (attachments, blits, shader-writable textures and resources used for writing): surfacesync.
+@@ -3032,7 +3038,6 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
+ - (void)watchTexture:(NBTexture *)texture;
+ @property(nonatomic,strong) dispatch_group_t handlers;
+ @property(nonatomic,strong) dispatch_group_t schedulingHandlers;
+-@property(nonatomic) BOOL schedulingDelivered;
+ // NATIVE_METAL_DUMP_CB: the textures this command buffer wrote, met while it was encoded (dumpTargets), the render pass's attachments
+ // waiting for their encoder (dumpPending), how many passes and kernels it encoded so far, and whether it is the plugin's own readback.
+ @property(nonatomic,strong) NSMutableArray *dumpTargets,*dumpPending;
+@@ -4620,16 +4625,15 @@ static void completed(NBCommandBuffer *commandBuffer) {
+ // IOGPUMetalCommandBuffer's userDictionary: a mutable dictionary per command buffer, which MPS keeps its per-buffer state in (nil lost it).
+ static char kUserDictionaryKey;
+ - (id)userDictionary {
+- @synchronized(self) {
+-  NSMutableDictionary *dictionary=objc_getAssociatedObject(self,&kUserDictionaryKey);
+-  if(!dictionary){dictionary=[NSMutableDictionary dictionary];objc_setAssociatedObject(self,&kUserDictionaryKey,dictionary,OBJC_ASSOCIATION_RETAIN_NONATOMIC);}
+-  return dictionary;
+- }
++ std::lock_guard<std::mutex> lock(_callbackLock);
++ NSMutableDictionary *dictionary=objc_getAssociatedObject(self,&kUserDictionaryKey);
++ if(!dictionary){dictionary=[NSMutableDictionary dictionary];objc_setAssociatedObject(self,&kUserDictionaryKey,dictionary,OBJC_ASSOCIATION_RETAIN_NONATOMIC);}
++ return dictionary;
+ }
+ // iPadOS 27: QuartzCore names the tasks a command buffer works for (GPU time attribution), on every buffer; there is no such accounting here.
+ - (void)setResponsibleTaskIDs:(const void *)ids count:(NSUInteger)count {(void)ids;(void)count;}
+ - (instancetype)init {
+- if((self=[super init])){_scheduledHandlers=[NSMutableArray array];_completedHandlers=[NSMutableArray array];_surfaces=[NSMutableSet set];_writtenSurfaces=[NSMutableSet set];_resourceOwners=[NSMutableSet set];_handlers=dispatch_group_create();_schedulingHandlers=dispatch_group_create();}
++ if((self=[super init])){_schedulingDelivered=false;_scheduledHandlers=[NSMutableArray array];_completedHandlers=[NSMutableArray array];_surfaces=[NSMutableSet set];_writtenSurfaces=[NSMutableSet set];_resourceOwners=[NSMutableSet set];_handlers=dispatch_group_create();_schedulingHandlers=dispatch_group_create();}
+  if(self){traceNumber=++gFrameNumber;createdUs=nowUs();createCpu=threadCpuUs();createTid=threadIdLow();earlyEligible=onRenderServerThread();if(earlyEligible){pthread_t none=nullptr;gEncodeReference.compare_exchange_strong(none,pthread_self());traceThread(1);}frontStage(traceNumber,0,1);}
+  return self;
+ }
+@@ -4899,11 +4903,12 @@ static void noteSampleBuffers(id attachments,const char *what) {
+  }
+  return made;
+ }
+-- (void)addScheduledHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_scheduledHandlers addObject:[block copy]];}}
+-- (void)addCompletedHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_completedHandlers addObject:[block copy]];}}
++- (void)addScheduledHandler:(MTLCommandBufferHandler)block {if(block){std::lock_guard<std::mutex> lock(_callbackLock);[_scheduledHandlers addObject:[block copy]];}}
++- (void)addCompletedHandler:(MTLCommandBufferHandler)block {if(block){std::lock_guard<std::mutex> lock(_callbackLock);[_completedHandlers addObject:[block copy]];}}
+ // Swift's async wait resumes after actual completion and the ordinary completed handlers, including registration after completion.
+ - (void)__waitUntilCompletedAsync:(MTLCommandBufferHandler)block {
+- @synchronized(self){
++ {
++  std::lock_guard<std::mutex> lock(_callbackLock);
+   if(!_completionDelivered){
+    if(!_completionWaiters)_completionWaiters=[NSMutableArray array];
+    [_completionWaiters addObject:[block copy]];return;
+@@ -4940,9 +4945,10 @@ static void noteSampleBuffers(id attachments,const char *what) {
+ // own-wait deadlock checks, or where a held scheduling was let through. The queue's completionQueue routes completed handlers only.
+ - (void)deliverScheduled {
+  NSArray *handlers;
+- @synchronized(self){
++ {
++  std::lock_guard<std::mutex> lock(_callbackLock);
+   if(_schedulingDelivered)return;
+-  _schedulingDelivered=YES;handlers=[_scheduledHandlers copy];[_scheduledHandlers removeAllObjects];
++  _schedulingDelivered=true;handlers=[_scheduledHandlers copy];[_scheduledHandlers removeAllObjects];
+  }
+  for(MTLCommandBufferHandler block in handlers)block((id<MTLCommandBuffer>)self);
+  dispatch_group_leave(_schedulingHandlers);
+@@ -4974,8 +4980,9 @@ static void noteSampleBuffers(id attachments,const char *what) {
+  // Actual GPU completion (or a local refusal that never submitted) is the
+  // release point. A retained completed command must not pin every old frame.
+  frontStage(traceNumber,self.commitIndex,10);
+- for(NBTexture *texture in _surfacesInUse)IOSurfaceDecrementUseCount(texture.surface);
+- _surfacesInUse=nil;
++ NSArray *releaseSurfaces;
++ {std::lock_guard<std::mutex> lock(_surfaceUseLock);releaseSurfaces=_surfacesInUse;_surfacesInUse=nil;}
++ for(NBTexture *texture in releaseSurfaces)IOSurfaceDecrementUseCount(texture.surface);
+  [_surfaces removeAllObjects];[_writtenSurfaces removeAllObjects];[self disown];
+  self.wallpaperOutput=nil;
+  @synchronized(gInFlight){[gInFlight removeObject:self];}
+@@ -4991,11 +4998,14 @@ static void noteSampleBuffers(id attachments,const char *what) {
+   nmb_command_buffer_release(handle);
+  }
+  NSArray *completedHandlers;
+- @synchronized(self){
++ bool leaveScheduling=false;
++ {
++  std::lock_guard<std::mutex> lock(_callbackLock);
+   // A frontend refusal or a failed submission never scheduled. Unblock its waiter without inventing a scheduled event.
+-  if(!_schedulingDelivered){_schedulingDelivered=YES;[_scheduledHandlers removeAllObjects];dispatch_group_leave(_schedulingHandlers);}
++  if(!_schedulingDelivered){_schedulingDelivered=true;[_scheduledHandlers removeAllObjects];leaveScheduling=true;}
+   completedHandlers=[_completedHandlers copy];[_completedHandlers removeAllObjects];
+  }
++ if(leaveScheduling)dispatch_group_leave(_schedulingHandlers);
+  if(!watched.empty()) {
+   // A command buffer refused before its commit never hashed its sources.
+   for(const WatchedSource &source:watched)
+@@ -5015,7 +5025,7 @@ static void noteSampleBuffers(id attachments,const char *what) {
+   DetailCommandScope commandScope(self->traceNumber);
+   for(MTLCommandBufferHandler block in completedHandlers){DetailSpan timing(3,(uintptr_t)(__bridge void *)block,blockInvoke(block),true);block((id<MTLCommandBuffer>)self);}
+   NSArray *waiters;
+-  @synchronized(self){self->_completionDelivered=YES;waiters=self->_completionWaiters;self->_completionWaiters=nil;}
++  {std::lock_guard<std::mutex> lock(self->_callbackLock);self->_completionDelivered=YES;waiters=self->_completionWaiters;self->_completionWaiters=nil;}
+   for(MTLCommandBufferHandler block in waiters)block((id<MTLCommandBuffer>)self);
+   frontStage(self->traceNumber,self.commitIndex,13);
+   dispatch_group_leave(self->_handlers);
+@@ -5045,11 +5055,15 @@ static void noteSampleBuffers(id attachments,const char *what) {
+  // displayed slots while IOSurfaceIsInUse stays true, and the lock screen's video decoder pool grew to 44 surfaces (1.2 GB). Every
+  // compositor surface, and in-place video imports in other clients, is counted from commit until the GPU completed (failed
+  // submissions too), recorded on the caller's thread so queued work is covered before the encoding thread submits it.
+- if((kMacOS && isRenderServer()) || ycbcrPlanesInPlace())for(NBTexture *texture in _surfaces)
+-  if(texture.surface) {
+-   if(!_surfacesInUse)_surfacesInUse=[NSMutableArray array];
+-   IOSurfaceIncrementUseCount(texture.surface);[_surfacesInUse addObject:texture];
+-  }
++ if((kMacOS && isRenderServer()) || ycbcrPlanesInPlace()) {
++  NSMutableArray *counted=nil;
++  for(NBTexture *texture in _surfaces)
++   if(texture.surface) {
++    if(!counted)counted=[NSMutableArray array];
++    IOSurfaceIncrementUseCount(texture.surface);[counted addObject:texture];
++   }
++  if(counted){std::lock_guard<std::mutex> lock(_surfaceUseLock);_surfacesInUse=counted;}
++ }
+  surfaceTicket=surfacesync::begin(_surfaces,_writtenSurfaces);   // before the commit returns: the caller may lock a surface next
+  frontStage(traceNumber,self.commitIndex,2);
+  ENCODE([self submit]);
+@@ -5101,7 +5115,7 @@ static void noteSampleBuffers(id attachments,const char *what) {
+ - (void)fireEarly {
+  if(!earlyEligible || encodedWork.passes==0 || !earlyOn())return;
+  NSArray *handlers;
+- @synchronized(self){handlers=[_completedHandlers copy];[_completedHandlers removeAllObjects];}
++ {std::lock_guard<std::mutex> lock(_callbackLock);handlers=[_completedHandlers copy];[_completedHandlers removeAllObjects];}
+  if(!handlers.count)return;
+  dispatch_queue_t queue=_queue.completionQueue?:dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE,0);
+  dispatch_async(queue,^{for(MTLCommandBufferHandler block in handlers)block((id<MTLCommandBuffer>)self);});

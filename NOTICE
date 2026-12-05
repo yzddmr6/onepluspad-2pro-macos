@@ -180,7 +180,12 @@ Native build inputs
   The host builds the Metal frontend and bridge using Droid-VM/NativeMetal
   7e5c5210c5b17d9f41bf0063b7ec5f4cb71d42f5 and steelbrain/metal2vulkan
   46e7cc96a284150bdf19b4a6a7890b0a8bc0ef71, the revisions pinned in the
-  builder's configs/env.lock.json. The native Turnip tree is
+  builder's configs/env.lock.json. The Metal patches
+  metal-command-buffer-monitor-deadlock, metal-compositor-worker-scheduling
+  and metal-runtime-worker-start port UniXNU/AdrenoMetal (MIT)
+  545f65bf3395ad80407faffc13aec7bf98e458d9 and
+  bfb49d4e7230e03898a51dea0d51c2ba79e69645; metal-compositor-worker-adapt
+  fits them to the pinned metal2vulkan. The native Turnip tree is
   Mesa (MIT) 6faf5977d56fb4d7b859a6047590e30b2573f811 from
   https://gitlab.freedesktop.org/mesa/mesa with the series in
   userland/turnip/patches (MIT, as the Mesa files). The series imports the
