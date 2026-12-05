@@ -33,8 +33,8 @@ SKIP_PANES = (
     'TouchIDPrompt UnlockWithWatch Wallpaper Welcome'
 ).split()
 
-# The static cryptex union and offline local login do not use these services.
-OFFLINE_SERVICES = ('com.apple.security.cryptexd', 'com.apple.apsd')
+# The static cryptex union does not use this service.
+OFFLINE_SERVICES = ('com.apple.security.cryptexd',)
 
 # System-domain jobs with no hardware or network behind them on this tablet. The same Data seed
 # becomes the installed system, so Spotlight indexing (mds.index, mds.scan) stays on.
@@ -119,9 +119,11 @@ def launchd_overrides(settings, previous):
     disabled = original.copy()
     if settings.get('auto_login'):
         disabled.update(dict.fromkeys(DESKTOP_DISABLED, True))
-    # Older desktop seeds disabled the service that supplies Safari's default media route.
-    if disabled.get('com.apple.audiomxd') is True:
-        del disabled['com.apple.audiomxd']
+    # Older desktop seeds disabled the service that supplies Safari's default media route,
+    # and disabled apsd before networking and /product/sub-product-type were in place.
+    for job in ('com.apple.audiomxd', 'com.apple.apsd'):
+        if disabled.get(job) is True:
+            del disabled[job]
     if settings.get('disable_fskitd', False):
         disabled['com.apple.filesystems.fskitd'] = True
     else:
