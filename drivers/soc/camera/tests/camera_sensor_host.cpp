@@ -2,8 +2,12 @@
 #include "SmartSens.h"
 #include "CameraPreview.h"
 #include "CameraLease.h"
+#include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <map>
 #include <string>
 #include <vector>
@@ -119,9 +123,54 @@ static void colourTests() {
     assert(!erhaiPreview(raw,w,h,stride,kPianoCameraRGGB,64,1,work,rgb,bgra,&st));
     assert(rgb[0]<rgb[2] && rgb[7*3+2]<rgb[7*3]);                 // the old report swaps them
 }
+static void srgbTableTests() {
+    const uint8_t *lut = pianoSrgbTable();
+    assert(pianoSrgbTable() == lut);
+    int worst = 0;
+    for (uint32_t i = 0; i <= (1u << 20); ++i) {
+        const float v = float(i) / float(1u << 20);
+        worst = std::max(worst, std::abs(int(lut[pianoSrgbIndex(v)]) - int(pianoSrgb8(v))));
+    }
+    assert(worst <= 1);
+    for (uint32_t i = 1; i <= kPianoSrgbSteps; ++i) assert(lut[i] >= lut[i - 1]);
+    assert(lut[0] == 0 && lut[kPianoSrgbSteps] == 255);
+    assert(pianoSrgbIndex(NAN) == 0 && pianoSrgbIndex(-1.f) == 0 && pianoSrgbIndex(0.f) == 0);
+    assert(pianoSrgbIndex(std::nextafter(1.f, 0.f)) == kPianoSrgbSteps && pianoSrgbIndex(1.f) == kPianoSrgbSteps &&
+           pianoSrgbIndex(2.f) == kPianoSrgbSteps && pianoSrgbIndex(INFINITY) == kPianoSrgbSteps);
+    // Ramp frame through pianoIsp against direct pianoSrgb8 on the same work buffer.
+    const uint32_t w = 2104, h = 1560, stride = ((w / 4 * 5) + 15) & ~15u;
+    std::vector<uint8_t> raw(size_t(stride) * h);
+    for (uint32_t y = 0; y < h; ++y)
+        for (uint32_t g = 0; g < w / 4; ++g) {
+            uint8_t *q = raw.data() + size_t(y) * stride + g * 5;
+            q[4] = 0;
+            for (uint32_t k = 0; k < 4; ++k) {
+                const uint32_t v = ((g * 4 + k) * 1024u / w + y) & 1023u;
+                q[k] = uint8_t(v >> 2);
+                q[4] |= uint8_t((v & 3u) << (2 * k));
+            }
+        }
+    PianoIspLayout layout;
+    assert(pianoIspLayout(w, h, stride, raw.size(), 1, &layout) == 0);
+    std::vector<float> work(layout.samples);
+    std::vector<uint8_t> rgb(layout.samples), ref(layout.samples), rgb2(layout.samples);
+    PianoIspStats st{}, again{};
+    assert(pianoIsp(raw.data(), raw.size(), w, h, stride, pianocamera::kSensorBayer, 64, 1,
+                    work.data(), layout.samples, rgb.data(), layout.samples, &st) == 0);
+    const float full = float(1023u - 64u);
+    for (size_t i = 0; i < layout.samples / 3; ++i)
+        for (int ch = 0; ch < 3; ++ch)
+            ref[i * 3 + ch] = pianoSrgb8(work[i * 3 + ch] * st.gain[ch] * st.digital / full);
+    int diff = 0;
+    for (size_t i = 0; i < layout.samples; ++i) diff = std::max(diff, std::abs(int(rgb[i]) - int(ref[i])));
+    assert(diff <= 1);
+    assert(pianoIsp(raw.data(), raw.size(), w, h, stride, pianocamera::kSensorBayer, 64, 1,
+                    work.data(), layout.samples, rgb2.data(), layout.samples, &again) == 0);
+    assert(!std::memcmp(&st, &again, sizeof st) && rgb == rgb2);
+}
 int main() {
     assert(phyTimerRcg(4)==0x10084 && phyTimerBranch(4)==0x1009c && phyBranch(4)==0x100a0);
     assert(phyTimerRcg(5)==0x100a4 && phyTimerBranch(5)==0x100bc && phyBranch(5)==0x100c0);
-    sensorTests(Sensor::rear,rear); sensorTests(Sensor::front,front); ispTests(); colourTests();
+    sensorTests(Sensor::rear,rear); sensorTests(Sensor::front,front); ispTests(); colourTests(); srgbTableTests();
     puts("camera_sensor_host: sensor sequencing, failure cleanup, shared rails, tables, controls, ISP and colour order passed");
 }
