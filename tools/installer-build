@@ -63,7 +63,7 @@ def native(work):
         subprocess.run(['dpkg-deb', '-x', work / 'inputs' / deb['filename'], sysroot], check=True)
     shutil.copy2(sysroot / 'usr/bin/busybox', root / 'bin/busybox')
     shutil.copy2(sysroot / 'sbin/sgdisk', root / 'bin/sgdisk')
-    applets = 'sh mount umount mkdir ln cat sed head tr awk sleep sync stty watchdog blockdev dd base64 gzip gunzip sha256sum stat cp mv rm printf reboot insmod tar'.split()
+    applets = 'sh mount umount mkdir ln cat sed head tr awk sleep sync stty watchdog blockdev dd devmem base64 gzip gunzip sha256sum stat cp mv rm printf reboot insmod tar'.split()
     for name in applets:
         (root / 'bin' / name).symlink_to('busybox')
     libraries = ('ld-linux-aarch64.so.1', 'libc.so.6', 'libm.so.6', 'libgcc_s.so.1',
@@ -86,12 +86,13 @@ def native(work):
     # released kernel's socinfo module, which its RAM image does not load.
     (root / 'lib/modules').mkdir()
     shutil.copyfile(REPO / 'boot/installer/socinfo.ko', root / 'lib/modules/socinfo.ko')
+    board = REPO / 'boards/erhai/board.toml'
+    config = tomllib.loads(board.read_text())['installer']
+    hook = runpy.run_path(str(REPO / 'tools/boot-hook.py'))
+    mailbox = hook['load_board_config'](board)['mailbox_base']
     subprocess.run(['clang', '--target=aarch64-linux-gnu', '-nostdlib', '-static', '-fuse-ld=lld', '-Wl,-s',
                     '-Wl,--build-id=none', REPO / 'boot/installer/reboot-bootloader.S', '-o', root / 'bin/reboot-bootloader'],
                    check=True)
-    board = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())
-    config = board['installer']
-    mailbox = board['boot']['stage0']['mailbox_base']
     options = json.loads((work / 'options.json').read_text())
     seconds = options['session_seconds']
     (root / 'etc/installer-board').write_text(
@@ -100,7 +101,6 @@ def native(work):
     runnable(root)
     newc(root, work / 'initramfs.cpio.gz')
     (work / 'initramfs.list').write_text('\n'.join(str(p.relative_to(root)) for p in sorted(root.rglob('*'))) + '\n')
-    hook = runpy.run_path(str(REPO / 'tools/boot-hook.py'))
     cmdline = b'rdinit=/init erhai.installer=1 console=tty0 panic=10 softlockup_panic=1 cpuidle.off=1'
     # Disable deep idle in this short maintenance boot so the hypervisor does
     # not freeze the watchdog while the entire guest is idle.

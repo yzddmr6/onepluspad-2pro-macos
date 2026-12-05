@@ -4,8 +4,6 @@
 # 0d1d32e870c94e5aff06f5b5b01aa5f3372ceaaf, tools/install.py (adapted workflow).
 """Standalone host installation, upgrade and recovery transactions."""
 import argparse
-import base64
-import binascii
 from dataclasses import asdict, replace
 import hashlib
 import json
@@ -65,6 +63,14 @@ TRIAL_BOOT_ARGS = f'piano-reset-after={TRIAL_RESET_SECONDS}'
 # Derived from TRIAL_RESET_SECONDS plus the 120 s RAM-session reconnect ceiling: measured pre-XNU boot
 # (ABL + UEFI + 3 s multi-OS menu + DarwinBoot) is ~20 s and warm reset into the RAM installer is <25 s.
 TRIAL_RECONNECT_SECONDS = TRIAL_RESET_SECONDS + 120
+
+
+def parse_mailbox_u64(report):
+    mb_match = re.search(r'^MAILBOX_U64=([^\n]*)$', report, re.M)
+    try:
+        return b''.join(int(w, 16).to_bytes(8, 'little') for w in (mb_match[1].split() if mb_match else ()))
+    except (ValueError, OverflowError):
+        return b''
 
 
 def digest(path):
@@ -579,12 +585,8 @@ class Installer:
             self.channel.reboot_bootloader()
         need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
 
-        mb_match = re.search(r'^MAILBOX_B64=(\S*)$', report, re.M)
+        mb = parse_mailbox_u64(report)
         console = report.partition('\nCONSOLE\n')[2]
-        try:
-            mb = base64.b64decode(mb_match[1]) if mb_match and mb_match[1] else b''
-        except binascii.Error:
-            mb = b''
         handoff_written = (
             len(mb) == STAGE0_MAILBOX_BYTES
             and any(mb[STAGE0_HANDOFF_BODY_START:STAGE0_HANDOFF_BODY_END])
