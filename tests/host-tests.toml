@@ -112,6 +112,22 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 '''
 
 [[test]]
+name = "wifi-datapath"
+paths = ["drivers/soc/wifi/", "pins/wifi.lock.toml"]
+needs = ["BUILD"]
+run = '''
+c=$(python3 -c 'import tomllib; print(tomllib.load(open("pins/wifi.lock.toml","rb"))["source"]["commit"])')
+git -C "$BUILD/wifi-upstream" archive "$c" package/PianoWifi package/include | tar -x -C "$OUT"
+patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/wifi/erhai-wifi.patch"
+python3 drivers/soc/wifi/board-header.py boards/erhai/board.toml "$OUT/ErhaiWifiBoard.h"
+wifi="$OUT/package/PianoWifi"
+for test in drivers/soc/wifi/tests/datapath.cpp "$wifi/tests/net_host.cpp" "$wifi/tests/dp_host.cpp"; do
+  c++ -std=c++20 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" -I"$wifi" "$test" -o "$OUT/t"
+  "$OUT/t"
+done
+'''
+
+[[test]]
 name = "camera"
 paths = ["drivers/soc/camera/", "boards/erhai/board.toml", "pins/camera.lock.toml"]
 needs = ["BUILD"]
