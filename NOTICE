@@ -191,8 +191,14 @@ Native build inputs
   2438556c77c90c22c7b76e57eb8b40c44b35f1af (tooling/metal/turnip-a830/mesa;
   Leo Zhang), rebased onto that Mesa commit, followed by this project's own
   patches, then four later darwin fixes from Droid-VM/UniXNU
-  8789b8d36e85a3fe543446b911ef338598319ebf (patches/mesa; HuJK). Each patch
-  names its origin, authors and what the rebase changed.
+  8789b8d36e85a3fe543446b911ef338598319ebf (patches/mesa; HuJK), the
+  autotune attachment-key fix from Thxsry/unixnu-elden
+  07f558214c57ed651e75227e763ea5b6a12387c5 (turnip-r40; Thxsry), and the
+  timeline wait-many watcher and fence-watcher QoS from UniXNU/UniXNU
+  2fb08828e6dcc0d1a5ac95dae74bc5cea7f61a7e and
+  9051705b8d56da1faedb04f16baf6c4b7cfc8223 (patches/mesa; Jelly10086,
+  allenwdk). Each patch names its origin, authors and what the rebase
+  changed.
 
   Graphics linking uses the Apple Command Line Tools package locally with
   Darling e947f0d5a3c6bba27e3631d9bf0da2a9840e6894 (recorded in the
