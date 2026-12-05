@@ -17,11 +17,15 @@ constexpr uint8_t kProtocolPerf = 0x13;
 enum : uint8_t {
   kVersion = 0x0,
   kAttributes = 0x1,
+  kMessageAttributes = 0x2,
   kDomainAttributes = 0x3,
   kDescribeLevels = 0x4,
   kLevelSet = 0x7,
   kLevelGet = 0x8,
+  kDescribeFastchannel = 0xb,
 };
+// PROTOCOL_MESSAGE_ATTRIBUTES & PERF_DESCRIBE_FASTCHANNEL attributes
+constexpr uint32_t kMsgFastChannel = 1u << 0, kFcDoorbell = 1u << 0;
 // PERFORMANCE_DOMAIN_ATTRIBUTES attributes
 constexpr uint32_t kDomSetLimits = 1u << 31, kDomSetLevel = 1u << 30, kDomFastChannel = 1u << 27, kDomLevelIndexing = 1u << 25;
 
@@ -290,6 +294,166 @@ inline int32_t levelSet(Channel &ch, const Domain &d, uint32_t domain, unsigned 
   const uint32_t in[2] = {domain, d.levels[index].key};
   unsigned n = 0;
   return ch.call(kLevelSet, in, 2, nullptr, &n);
+}
+
+inline void ioBarrier()
+{
+#if defined(__aarch64__)
+  __builtin_arm_dsb(0xf);
+#else
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+
+struct FastChannelDesc {
+  bool valid = false;
+  bool hasDoorbell = false;
+  uint8_t dbWidth = 0;        // 1, 2, 4, or 8 bytes
+  uint32_t rateLimitUs = 0;   // bits [19:0]
+  uint32_t chanSize = 0;
+  uint64_t chanAddr = 0;
+  uint64_t dbAddr = 0;
+  uint64_t dbSet = 0;
+  uint64_t dbPreserve = 0;
+};
+
+struct DomainFastChannels {
+  FastChannelDesc set;
+  FastChannelDesc get;
+  int32_t setStatus = -1;
+  int32_t getStatus = -1;
+};
+
+inline int32_t messageAttributes(Channel &ch, uint8_t messageId, uint32_t &attributes)
+{
+  attributes = 0;
+  const uint32_t in = messageId;
+  uint32_t out[1]{};
+  unsigned n = 1;
+  const int32_t r = ch.call(kMessageAttributes, &in, 1, out, &n);
+  if (r) return r;
+  if (n < 1) return kErrShort;
+  attributes = out[0];
+  return 0;
+}
+
+// Describe one SCMI fast channel (PERF_DESCRIBE_FASTCHANNEL 0xB), matching Linux
+// scmi_common_fastchannel_init (drivers/firmware/arm_scmi/driver.c) and QUIRK_PERF_FC_FORCE.
+inline int32_t describeFastChannel(Channel &ch, uint32_t domain, uint8_t messageId, uint32_t validSize,
+                                   bool wantDoorbell, bool force, FastChannelDesc &fc)
+{
+  fc = {};
+  uint32_t msgAttr = 0;
+  int32_t r = messageAttributes(ch, messageId, msgAttr);
+  if (!r && force) msgAttr |= kMsgFastChannel;
+  if (r) return r;
+  if (!(msgAttr & kMsgFastChannel)) return -1;
+
+  const uint32_t in[2] = {domain, messageId};
+  uint32_t out[11]{};
+  unsigned n = 11;
+  r = ch.call(kDescribeFastchannel, in, 2, out, &n);
+  if (r) return r;
+  if (n < 5) return kErrShort;
+
+  const uint32_t attr = out[0];
+  const uint32_t rateLimit = out[1] & 0xfffffu;
+  const uint64_t chanAddr = uint64_t(out[2]) | (uint64_t(out[3]) << 32);
+  const uint32_t chanSize = out[4];
+  if (chanSize != validSize || !chanAddr) return -2;
+
+  fc.rateLimitUs = rateLimit;
+  fc.chanSize = chanSize;
+  fc.chanAddr = chanAddr;
+  if (wantDoorbell && (attr & kFcDoorbell)) {
+    if (n < 11) return kErrShort;
+    const uint64_t dbAddr = uint64_t(out[5]) | (uint64_t(out[6]) << 32);
+    if (!dbAddr) return -2;
+    fc.hasDoorbell = true;
+    fc.dbWidth = uint8_t(1u << ((attr >> 1) & 3u));
+    fc.dbAddr = dbAddr;
+    fc.dbSet = uint64_t(out[7]) | (uint64_t(out[8]) << 32);
+    fc.dbPreserve = uint64_t(out[9]) | (uint64_t(out[10]) << 32);
+  }
+  fc.valid = true;
+  return 0;
+}
+
+// Probe LEVEL_GET (with QUIRK_PERF_FC_FORCE) and LEVEL_SET fast channels for one perf domain,
+// matching scmi_perf_domain_init_fc (drivers/firmware/arm_scmi/perf.c).
+inline void describeDomainFastChannels(Channel &ch, const Domain &d, uint32_t domain, DomainFastChannels &out)
+{
+  out = {};
+  out.setStatus = -1;
+  out.getStatus = -1;
+  if (!(d.attributes & kDomFastChannel)) return;
+  out.getStatus = describeFastChannel(ch, domain, kLevelGet, 4, false, true, out.get);
+  if (d.canSet) out.setStatus = describeFastChannel(ch, domain, kLevelSet, 4, true, false, out.set);
+}
+
+// Mapped fast channel MMIO handle (level register + optional doorbell).
+struct FastChannel {
+  volatile uint32_t *chan = nullptr;
+  volatile void *db = nullptr;
+  uint8_t dbWidth = 0;
+  uint64_t dbSet = 0;
+  uint64_t dbPreserve = 0;
+  uint32_t rateLimitUs = 0;
+
+  bool ready() const { return chan != nullptr; }
+
+  uint32_t readKey() const
+  {
+    const uint32_t key = *chan;
+    ioBarrier();
+    return key;
+  }
+
+  // Ring fastchannel doorbell matching scmi_common_fastchannel_db_ring().
+  void ringDoorbell() const
+  {
+    if (!db) return;
+    if (dbWidth == 1) {
+      auto *p = static_cast<volatile uint8_t *>(db);
+      uint8_t val = dbPreserve ? uint8_t(*p & dbPreserve) : 0;
+      *p = uint8_t(dbSet) | val;
+    } else if (dbWidth == 2) {
+      auto *p = static_cast<volatile uint16_t *>(db);
+      uint16_t val = dbPreserve ? uint16_t(*p & dbPreserve) : 0;
+      *p = uint16_t(dbSet) | val;
+    } else if (dbWidth == 4) {
+      auto *p = static_cast<volatile uint32_t *>(db);
+      uint32_t val = dbPreserve ? uint32_t(*p & dbPreserve) : 0;
+      *p = uint32_t(dbSet) | val;
+    } else {
+      auto *p = static_cast<volatile uint64_t *>(db);
+      uint64_t val = dbPreserve ? (*p & dbPreserve) : 0;
+      *p = dbSet | val;
+    }
+    ioBarrier();
+  }
+
+  void writeKey(uint32_t key) const
+  {
+    *chan = key;
+    ioBarrier();
+    ringDoorbell();
+  }
+};
+
+inline bool fastLevelSet(const FastChannel &fc, const Domain &d, unsigned index)
+{
+  if (!fc.ready() || index >= d.count) return false;
+  fc.writeKey(d.levels[index].key);
+  return true;
+}
+
+inline bool fastLevelGet(const FastChannel &fc, const Domain &d, int &index)
+{
+  index = -1;
+  if (!fc.ready()) return false;
+  index = indexOfKey(d, fc.readKey());
+  return index >= 0;
 }
 
 // The fastest level at or under khz (0 when even the slowest is faster), the slowest at or over khz (the fastest when none is).

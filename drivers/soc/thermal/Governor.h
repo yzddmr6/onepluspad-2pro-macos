@@ -72,11 +72,12 @@ inline uint32_t moveToward(uint32_t util, uint32_t target, uint64_t f)
 }
 
 // Hardware rate limit matching Linux drivers/cpufreq/scmi-cpufreq.c + drivers/cpufreq/cpufreq.c
-// cpufreq_policy_transition_delay_us(): SCMI domain rate_limit_us if nonzero, else 1.5x max-OPP
-// transition latency (defaulting to CPUFREQ_DEFAULT_TRANSITION_LATENCY_NS = 1000 us).
+// cpufreq_policy_transition_delay_us(): FC rate_limit if nonzero, else SCMI domain rate_limit_us
+// if nonzero, else 1.5x max-OPP transition latency (defaulting to CPUFREQ_DEFAULT_TRANSITION_LATENCY_NS = 1000 us).
 constexpr uint32_t kDefaultLatencyUs = 1000;
-inline uint32_t rateLimitUs(const scmi::Domain &dom)
+inline uint32_t rateLimitUs(const scmi::Domain &dom, uint32_t fcRateLimitUs = 0)
 {
+  if (fcRateLimitUs) return fcRateLimitUs;
   if (dom.rateLimitUs) return dom.rateLimitUs;
   const uint32_t latUs = (dom.count && dom.levels[dom.count - 1].latencyUs)
                              ? dom.levels[dom.count - 1].latencyUs
@@ -241,18 +242,24 @@ inline unsigned loadLevel(const scmi::Domain &dom, unsigned current, unsigned pe
   return scmi::slowestAtLeast(dom, uint32_t(uint64_t(dom.levels[current].khz) * permille / kTargetPermille));
 }
 
-// Per-domain lock-free schedutil state shared between IRQ-disabled csw callbacks and IOWorkLoop.
+// Per-domain schedutil state shared between IRQ-disabled csw fast-switch and the 100 ms poll loop.
 struct SchedutilDomain {
   uint64_t rateLimitAbs = 0;
   uint64_t lastUpdate = 0;
   uint32_t nextLevel = 0;
-  uint32_t pending = 0;
+  uint32_t maxLevel = 0;   // atomic upper OPP ceiling (thermal / cap* / fixed* / mode 0/1)
   uint32_t savedIdle[Tracker::kCores]{};
 
   bool shouldUpdate(uint64_t now) const
   {
     const uint64_t prev = __atomic_load_n(&lastUpdate, __ATOMIC_ACQUIRE);
     return !prev || (now >= prev && now - prev >= rateLimitAbs);
+  }
+
+  unsigned clampLevel(unsigned target) const
+  {
+    const uint32_t cap = __atomic_load_n(&maxLevel, __ATOMIC_ACQUIRE);
+    return target > cap ? cap : target;
   }
 
   // sugov_hold_freq: maintain current OPP when reducing frequency without an intervening idle.
@@ -263,25 +270,16 @@ struct SchedutilDomain {
     return idleNow == prev;
   }
 
-  // Commit a new target level if rate limit allows; returns true iff workloop needs a wakeup (0 -> 1).
-  bool commitTarget(uint64_t now, unsigned target, bool *changed = nullptr)
+  // Commit a fast-channel switch if ceiling-clamped target differs and rate limit allows (or force=true
+  // when clamping down for thermal/cap changes). Caller serializes concurrent writers per domain.
+  bool commitFast(uint64_t now, unsigned target, bool force = false, unsigned *committed = nullptr)
   {
-    if (changed) *changed = false;
-    uint64_t prev = __atomic_load_n(&lastUpdate, __ATOMIC_ACQUIRE);
-    if (prev && (now < prev || now - prev < rateLimitAbs)) return false;
-    if (target == __atomic_load_n(&nextLevel, __ATOMIC_ACQUIRE)) return false;
-    if (!__atomic_compare_exchange_n(&lastUpdate, &prev, now, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-      return false;
+    target = clampLevel(target);
+    if (!force && !shouldUpdate(now)) return false;
+    if (target == __atomic_load_n(&nextLevel, __ATOMIC_RELAXED)) return false;
+    __atomic_store_n(&lastUpdate, now, __ATOMIC_RELEASE);
     __atomic_store_n(&nextLevel, uint32_t(target), __ATOMIC_RELEASE);
-    if (changed) *changed = true;
-    return __atomic_exchange_n(&pending, 1u, __ATOMIC_SEQ_CST) == 0;
-  }
-
-  // Clear pending BEFORE reading nextLevel (matching sugov_work) so a concurrent csw is never lost.
-  bool takePending(unsigned &target)
-  {
-    if (__atomic_exchange_n(&pending, 0u, __ATOMIC_SEQ_CST) == 0) return false;
-    target = __atomic_load_n(&nextLevel, __ATOMIC_ACQUIRE);
+    if (committed) *committed = target;
     return true;
   }
 };

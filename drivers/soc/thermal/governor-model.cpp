@@ -87,6 +87,7 @@ Result run(std::vector<Thread> threads, Policy policy, double seconds)
     }
     sched[d].rateLimitAbs = uint64_t(governor::rateLimitUs(dom[d])) * kTicksPerUs;
     sched[d].nextLevel = policy == Policy::max ? 15u : 0u;
+    sched[d].maxLevel = 15u;
   }
   unsigned level[2] = {policy == Policy::max ? 15u : 0u, policy == Policy::max ? 15u : 0u};
   governor::Tracker tracker;
@@ -168,12 +169,10 @@ Result run(std::vector<Thread> threads, Policy policy, double seconds)
         } else {
           sched[d].savedIdle[c] = idleNow;
         }
-        if (sched[d].commitTarget(now, target)) {
-          unsigned applied = level[d];
-          if (sched[d].takePending(applied) && applied != level[d]) {
-            level[d] = applied;
-            result.trace[d].push_back({now, applied});
-          }
+        unsigned committed = 0;
+        if (sched[d].commitFast(now, target, false, &committed) && committed != level[d]) {
+          level[d] = committed;
+          result.trace[d].push_back({now, committed});
         }
       }
     }
@@ -206,11 +205,10 @@ Result run(std::vector<Thread> threads, Policy policy, double seconds)
         const uint32_t curKhz = dom[d].levels[level[d]].khz;
         const uint32_t reqKhz = tracker.domainDemandKhz(domainMask[d], now, curKhz, dom[d].levels[15].khz);
         const unsigned liveTarget = scmi::slowestAtLeast(dom[d], reqKhz);
-        sched[d].commitTarget(now, liveTarget);
-        sched[d].pending = 0;
-        if (sched[d].nextLevel != level[d]) {
-          level[d] = sched[d].nextLevel;
-          result.trace[d].push_back({now, level[d]});
+        unsigned committed = 0;
+        if (sched[d].commitFast(now, liveTarget, false, &committed) && committed != level[d]) {
+          level[d] = committed;
+          result.trace[d].push_back({now, committed});
         }
       }
       result.levels[d].push_back(level[d]);
@@ -284,10 +282,135 @@ int main()
     scmi::Domain d{};
     d.count = 16;
     check(governor::rateLimitUs(d) == 1500u, "rateLimitUs defaults to 1.5x CPUFREQ_DEFAULT_TRANSITION_LATENCY_NS (1500 us)");
+    d.levels[15].latencyUs = 30;
+    check(governor::rateLimitUs(d) == 45u, "rateLimitUs derives 1.5x SM8750 30 us latency (45 us)");
     d.levels[15].latencyUs = 800;
     check(governor::rateLimitUs(d) == 1200u, "rateLimitUs derives 1.5x domain max-OPP latency");
     d.rateLimitUs = 2000;
     check(governor::rateLimitUs(d) == 2000u, "rateLimitUs honors firmware SCMI rate_limit_us");
+    check(governor::rateLimitUs(d, 45u) == 45u, "rateLimitUs prefers fastchannel rate_limit when nonzero");
+  }
+  {
+    governor::SchedutilDomain sd{};
+    sd.rateLimitAbs = 100;
+    sd.maxLevel = 6;
+    unsigned committed = 99;
+    check(sd.commitFast(1000, 15, false, &committed) && committed == 6,
+          "SchedutilDomain: commitFast clamps target by maxLevel");
+    check(sd.commitFast(1010, 4, true, &committed) && committed == 4,
+          "SchedutilDomain: force=true overrides rate limit for thermal/cap clamp");
+  }
+  {
+    // Mock SCMI channel testing PERF_DESCRIBE_FASTCHANNEL (0xB), QUIRK_PERF_FC_FORCE,
+    // fastLevelSet/fastLevelGet, doorbell widths (8/32/64-bit), and unsupported FC rejection.
+    struct MockScmi {
+      uint32_t shmem[scmi::kShmemBytes / 4]{};
+      bool hasFastAttr = true;
+      bool levelSetSupported = true;
+      bool levelGetAttrBit = false;   // Qualcomm firmware omits bit 0 on LEVEL_GET -> QUIRK_PERF_FC_FORCE
+      uint32_t chanSize = 4;
+      uint32_t dbAttr = 1u | (2u << 1);   // doorbell supported, width=4 bytes
+      uint64_t setChanAddr = 0x17b50000ULL, getChanAddr = 0x17b50100ULL, dbAddr = 0x17831000ULL;
+      uint64_t dbSet = 0x10ULL, dbPreserve = 0x0fULL;
+    } mock;
+    mock.shmem[scmi::kChanStatus / 4] = scmi::kStatusFree;
+    scmi::Channel ch{};
+    ch.io = {
+      &mock,
+      [](void *ctx, uint32_t off) { return static_cast<MockScmi *>(ctx)->shmem[off / 4]; },
+      [](void *ctx, uint32_t off, uint32_t val) { static_cast<MockScmi *>(ctx)->shmem[off / 4] = val; },
+      [](void *ctx) {
+        auto *m = static_cast<MockScmi *>(ctx);
+        const auto h = scmi::decodeHeader(m->shmem[scmi::kHeader / 4]);
+        const uint32_t *in = m->shmem + scmi::kPayload / 4;
+        const uint32_t in0 = in[0], in1 = in[1];
+        uint32_t *out = m->shmem + scmi::kPayload / 4;
+        uint32_t words = 1;
+        out[0] = 0;
+        if (h.message == scmi::kMessageAttributes) {
+          const uint32_t msgId = in0;
+          if (msgId == scmi::kLevelSet) out[1] = m->levelSetSupported ? scmi::kMsgFastChannel : 0u;
+          else if (msgId == scmi::kLevelGet) out[1] = m->levelGetAttrBit ? scmi::kMsgFastChannel : 0u;
+          else out[1] = 0u;
+          words = 2;
+        } else if (h.message == scmi::kDescribeFastchannel) {
+          const uint32_t msgId = in1;
+          if (msgId == scmi::kLevelSet && m->hasFastAttr && m->levelSetSupported) {
+            out[1] = m->dbAttr;
+            out[2] = 45;
+            out[3] = uint32_t(m->setChanAddr);
+            out[4] = uint32_t(m->setChanAddr >> 32);
+            out[5] = m->chanSize;
+            out[6] = uint32_t(m->dbAddr);
+            out[7] = uint32_t(m->dbAddr >> 32);
+            out[8] = uint32_t(m->dbSet);
+            out[9] = uint32_t(m->dbSet >> 32);
+            out[10] = uint32_t(m->dbPreserve);
+            out[11] = uint32_t(m->dbPreserve >> 32);
+            words = 12;
+          } else if (msgId == scmi::kLevelGet && m->hasFastAttr) {
+            out[1] = 0;
+            out[2] = 0;
+            out[3] = uint32_t(m->getChanAddr);
+            out[4] = uint32_t(m->getChanAddr >> 32);
+            out[5] = m->chanSize;
+            words = 6;
+          } else {
+            out[0] = uint32_t(-1);
+          }
+        }
+        m->shmem[scmi::kLength / 4] = 4 + 4 * words;
+        m->shmem[scmi::kChanStatus / 4] = scmi::kStatusFree;
+      },
+      [](void *) -> uint64_t { return 0; },
+      [](void *, uint32_t) {},
+    };
+    scmi::Domain dom{};
+    dom.attributes = scmi::kDomSetLevel | scmi::kDomFastChannel;
+    dom.canSet = true;
+    dom.count = 4;
+    for (unsigned i = 0; i < 4; ++i) {
+      dom.levels[i] = {100u + i * 10u, 100u + i * 10u, 1000000u + i * 500000u, 30u};
+    }
+
+    scmi::DomainFastChannels fcs{};
+    scmi::describeDomainFastChannels(ch, dom, 0, fcs);
+    check(fcs.setStatus == 0 && fcs.set.valid && fcs.set.chanAddr == mock.setChanAddr &&
+          fcs.set.rateLimitUs == 45 && fcs.set.hasDoorbell && fcs.set.dbWidth == 4 &&
+          fcs.set.dbAddr == mock.dbAddr && fcs.set.dbSet == 0x10ULL && fcs.set.dbPreserve == 0x0fULL,
+          "SCMI fastchannel: PERF_DESCRIBE_FASTCHANNEL parses LEVEL_SET and doorbell");
+    check(fcs.getStatus == 0 && fcs.get.valid && fcs.get.chanAddr == mock.getChanAddr && !fcs.get.hasDoorbell,
+          "SCMI fastchannel: QUIRK_PERF_FC_FORCE probes LEVEL_GET despite missing msg attr bit");
+
+    volatile uint32_t setReg = 0, getReg = 120, db32 = 0xa5;
+    scmi::FastChannel fcSet{&setReg, &db32, fcs.set.dbWidth, fcs.set.dbSet, fcs.set.dbPreserve, fcs.set.rateLimitUs};
+    scmi::FastChannel fcGet{&getReg, nullptr, 0, 0, 0, 0};
+    check(scmi::fastLevelSet(fcSet, dom, 2) && setReg == 120 && db32 == ((0xa5u & 0x0fu) | 0x10u),
+          "SCMI fastchannel: fastLevelSet writes key and rings 32-bit RMW doorbell");
+    int idx = -1;
+    check(scmi::fastLevelGet(fcGet, dom, idx) && idx == 2,
+          "SCMI fastchannel: fastLevelGet maps register key to level index");
+
+    volatile uint8_t db8 = 0x55;
+    scmi::FastChannel fc8{&setReg, &db8, 1, 0x04, 0, 0};
+    check(scmi::fastLevelSet(fc8, dom, 3) && setReg == 130 && db8 == 0x04,
+          "SCMI fastchannel: 8-bit doorbell without preserve writes set mask directly");
+    volatile uint64_t db64 = 0x1234000000000005ULL;
+    scmi::FastChannel fc64{&setReg, &db64, 8, 0x1000000000ULL, 0x000000000000000fULL, 0};
+    check(scmi::fastLevelSet(fc64, dom, 1) && setReg == 110 && db64 == 0x1000000005ULL,
+          "SCMI fastchannel: 64-bit doorbell preserves masked bits");
+
+    mock.chanSize = 8;
+    scmi::DomainFastChannels badSize{};
+    scmi::describeDomainFastChannels(ch, dom, 0, badSize);
+    check(!badSize.set.valid && badSize.setStatus == -2,
+          "SCMI fastchannel: rejects mismatched channel size");
+
+    dom.attributes &= ~scmi::kDomFastChannel;
+    scmi::DomainFastChannels noAttr{};
+    scmi::describeDomainFastChannels(ch, dom, 0, noAttr);
+    check(!noAttr.set.valid && !noAttr.get.valid,
+          "SCMI fastchannel: skips probe when domain lacks fastchannel attribute");
   }
   {
     auto threads = std::vector<Thread>{spin("bench", 20, kP, kNone)};
