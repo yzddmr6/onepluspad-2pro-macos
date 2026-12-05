@@ -7,6 +7,15 @@
 # C and C++ tests build with -Wall -Wextra -Werror and AddressSanitizer/UndefinedBehaviorSanitizer unless noted.
 
 [[test]]
+name = "read-only-syscfg"
+paths = ["boards/erhai/board.toml", "drivers/common/platform/", "tools/build-support/drivers.py", "tests/collection/syscfg/", "tests/collection/test_syscfg.py"]
+run = '''
+python3 -m unittest discover -s tests/collection -p test_syscfg.py
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Itests/collection/syscfg tests/collection/syscfg/start.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "trackpad-binding"
 paths = ["tools/build-support/collection.py", "tests/collection/"]
 run = "python3 -m unittest discover -s tests/collection"
