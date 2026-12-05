@@ -62,6 +62,7 @@ Plan gPlan;
 // Level 5 (the user client, first version: one capture per call; PianoCameraABI.h): the request words under gServeLock, the last
 // capture's description, and memory type 0 (the last capture's RAW10 frame, kRawCap bytes: the rear's 16 MiB frame buffer's worth).
 constexpr uint64_t kRawCap = 16ull << 20;
+static_assert(kLiveArenaCap == kRawCap, "two live targets must fit the early DMA reserve");
 IOLock *gServeLock;
 bool gRequestPending, gRequestDone, gRequestAbandoned, gServing;
 IOReturn gRequestResult;
@@ -80,6 +81,9 @@ uint32_t gCaptures;
 LiveSlotState gSlotState[kPianoCameraSlots];
 PianoCameraLiveFrame gSlots[kPianoCameraSlots];
 PianoCameraLiveStatus gLiveStatus;
+// Under gServeLock, cleared with gLiveStatus; only the stop line reports them (the ABI's status is unchanged): the frames the
+// hardware did not write (liveFrame/livePaced `missing`) and the frames dropped with all three slots taken.
+uint64_t gLiveMissed, gLiveSlotFull;
 IOBufferMemoryDescriptor *gLiveMemory;
 uint64_t gLiveToken;
 bool gLiveActive, gLiveStop, gSuspended, gHardwareUnsafe;
@@ -959,6 +963,7 @@ class Ops {
     IOLockLock(gServeLock);
     ++gLiveStatus.paced;
     gLiveStatus.dropped += missing;
+    gLiveMissed += missing;
     IOLockUnlock(gServeLock);
   }
   void liveFrame(const uint8_t *buf, const StreamResult &r, uint64_t sequence, uint64_t sof, uint64_t missing)
@@ -966,6 +971,7 @@ class Ops {
     const uint32_t bytes = r.frameBytes;
     IOLockLock(gServeLock);
     gLiveStatus.dropped += missing;
+    gLiveMissed += missing;
     if (gLiveStop) {
       IOLockUnlock(gServeLock);
       return;
@@ -974,6 +980,7 @@ class Ops {
     while (slot < kPianoCameraSlots && gSlotState[slot] != slotFree) ++slot;
     if (slot == kPianoCameraSlots || bytes > kPianoCameraSlotBytes || !bytes) {
       ++gLiveStatus.dropped;
+      ++gLiveSlotFull;
       IOLockUnlock(gServeLock);
       return;
     }
@@ -1492,10 +1499,13 @@ void PianoCamera::serveLive(uint32_t sensor)
   gLiveStatus.aeSamples = result ? result->aeCount : 0;
   gLiveStatus.state = !result || result->ok ? kPianoCameraStopped : kPianoCameraFailed;
   if (!gLiveStatus.cleanOff || gLiveStatus.guardFault || gLiveStatus.smmuFault) gHardwareUnsafe = true;
-  note("abi2 live stopped sensor=%u state=%u clean=%u guard=%u smmu=%#x frames=%llu drops=%llu paced=%llu ae=%u failedStep=%d",
+  note("abi2 live stopped sensor=%u state=%u clean=%u guard=%u smmu=%#x frames=%llu drops=%llu paced=%llu ae=%u failedStep=%d "
+       "sof=%u bufdone=%u missed=%llu slotfull=%llu drained=%u targets=%u",
        sensor, gLiveStatus.state, gLiveStatus.cleanOff, gLiveStatus.guardFault, gLiveStatus.smmuFault,
        (unsigned long long)gLiveStatus.produced, (unsigned long long)gLiveStatus.dropped,
-       (unsigned long long)gLiveStatus.paced, gLiveStatus.aeSamples, int(gLiveStatus.failedStep));
+       (unsigned long long)gLiveStatus.paced, gLiveStatus.aeSamples, int(gLiveStatus.failedStep),
+       result ? result->sof : 0u, result ? result->bufDone : 0u, (unsigned long long)gLiveMissed,
+       (unsigned long long)gLiveSlotFull, result ? result->liveDrained : 0u, result ? result->liveTargets : 0u);
   IOBufferMemoryDescriptor *mem = gLiveMemory;
   gLiveMemory = nullptr;
   gLiveActive = false;
@@ -1691,6 +1701,7 @@ IOReturn PianoCameraUserClient::startLive(const PianoCameraLiveStartArgs &args)
   token_ = ++gLiveToken;
   gLiveSensor = args.sensor;
   gLiveStatus = {};
+  gLiveMissed = gLiveSlotFull = 0;
   gLiveStatus.version = kPianoCameraLiveVersion;
   gLiveStatus.sensor = args.sensor;
   gLiveStatus.state = kPianoCameraStarting;

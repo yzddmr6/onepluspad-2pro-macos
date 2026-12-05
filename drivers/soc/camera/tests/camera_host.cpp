@@ -30,6 +30,7 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -197,6 +198,14 @@ struct Board {
   bool pll0NoLock = false, csidResetStuck = false, sensorMute = false, framePadded = false, dmaFail = false;
   bool wmStopStuck = false;
   unsigned extraLines = 0;   // a frame longer than the mode by this many lines (an overflow)
+  // Live alternating-target injections and checks: extraLinesAtFrame makes only that written frame (1: the first) longer by
+  // extraLines; controlFailAfter fails that exposure write (0x3e00, counted from 1, tables and configuration included);
+  // strictWmOff (live cases only) records disabling the write master with an address still queued; aupWhilePending counts an
+  // AUP with one queued.
+  unsigned extraLinesAtFrame = 0, controlFailAfter = 0, exposureWrites = 0, aupWhilePending = 0;
+  bool strictWmOff = false;
+  std::function<void(unsigned frame, bool before)> frameHook;   // around each written frame (frame: 1 the first)
+  std::function<void(uint32_t addr)> aupHook;                   // on every AUP with the latched WM image address (>> 8)
   bool mm1On = false;
   // The tablet's rules (tabletC1/tabletC3): an MCLK RCG on the XO has a root and its branch runs only while GCC's camera XO branch
   // is enabled (inferred from c2r/c2f, 2026-11-12); a BUF_DONE set at once at stream-on, before any frame (a stale bit).
@@ -479,7 +488,10 @@ struct Board {
     if (inRange(pa, kSmmu, kSmmuBytes) && !smmuHeld) violations.push_back("SMMU write without lock");
     if (inRange(pa, kSmmu, kSmmuBytes)) return smmuStore(uint32_t(pa - kSmmu), value);
     if (wmStopStuck && pa == kTfeLite0 + kWm0 + kWmCfg && !(value & kWmEnable)) return;
-    if (pa == kTfeLite0 + kWm0 + kWmCfg && !(value & kWmEnable) && wmEnabled()) events.push_back("wm off");
+    if (pa == kTfeLite0 + kWm0 + kWmCfg && !(value & kWmEnable) && wmEnabled()) {
+      events.push_back("wm off");
+      if (strictWmOff && !aupFifo.empty()) violations.push_back("WM disabled with a queued address");
+    }
     if (pa == kCsidLite0 + kCsidRdiCtrl && !(value & 1u) && (v(pa) & 1u)) events.push_back("rdi stop");
     if (pa == kCsidLite0 + kCsidRstCmd) events.push_back("csid reset");
     for (unsigned n : {4u, 5u}) {
@@ -681,7 +693,12 @@ struct Board {
       return;
     case kCsidRupAup:
       // Each write with the AUP bit latches the write master's address; the RUP bit takes effect at the next frame's start.
-      if (value & kCsidAupRdi0) aupFifo.push_back(v(kTfeLite0 + kWm0 + kWmImageAddr));
+      if (value & kCsidAupRdi0) {
+        const uint32_t addr = v(kTfeLite0 + kWm0 + kWmImageAddr);
+        if (aupHook) aupHook(addr);
+        if (!aupFifo.empty()) ++aupWhilePending;
+        aupFifo.push_back(addr);
+      }
       if (aupFifo.size() > 4) aupFifo.erase(aupFifo.begin());
       if (value & kCsidRupRdi0) rupPending = true;
       r[c + off] = value;
@@ -776,7 +793,9 @@ struct Board {
     const bool rear = phyOf() == 4;
     const auto &sensor = rear ? rearSlave.reg : frontSlave.reg;
     const unsigned width = unsigned(sensor.at(0x3208))<<8 | sensor.at(0x3209);
-    const unsigned height = (unsigned(sensor.at(0x320a))<<8 | sensor.at(0x320b)) + extraLines;
+    const unsigned frame = framesWritten + 1;
+    unsigned height = (unsigned(sensor.at(0x320a))<<8 | sensor.at(0x320b));
+    if (!extraLinesAtFrame || frame == extraLinesAtFrame) height += extraLines;
     r[c + kCsidRdiStatus] |= kRdiInputSof | kRdiCamifSof;
     if (rupPending) {
       r[c + kCsidRdiStatus] |= kRdiRupDone;
@@ -790,6 +809,7 @@ struct Board {
     }
     const uint64_t base = uint64_t(aupFifo.front()) << 8;
     aupFifo.erase(aupFifo.begin());
+    if (frameHook) frameHook(frame, true);
     const uint32_t bpl = raw10Bytes(width), stride = framePadded ? (bpl + 15u) & ~15u : bpl;
     const bool bars = rear && rearSlave.reg.count(0x0601) && rearSlave.reg.at(0x0601) == 2;
     const unsigned si = rear ? 0 : 1;
@@ -813,6 +833,7 @@ struct Board {
     r[c + kCsidBufStatus] |= kCsidBufRdi0;
     r[c + kCsidTopStatus] |= kCsidTopBufDone;
     ++framesWritten;
+    if (frameHook) frameHook(frame, false);
   }
   void tick()
   {
@@ -885,7 +906,10 @@ struct Board {
           bytes.push_back(uint8_t(queue[q][word] >> (8 * (b % 4))));
         }
         i += (count + 1 + 3) / 4 - 1;
-        if (!cciPinsPulled || address != rearSlave.address || !sensorReady(true)) {
+        const bool exposure = count >= 2 && uint16_t(bytes[0] << 8 | bytes[1]) == 0x3e00;
+        if (exposure) ++exposureWrites;
+        if (!cciPinsPulled || address != rearSlave.address || !sensorReady(true) ||
+            (exposure && controlFailAfter && exposureWrites == controlFailAfter)) {
           error = true;
           status |= cciNack(m, q) | (1u << 13);
           break;
@@ -1098,17 +1122,49 @@ struct TestOps {
   int cancelStep = 0;
   uint64_t cancelAtUs = 0;
   uint64_t liveSequence = 0, liveSOF = 0;
+  // Live alternating-target checks: liveFrameDelayUs advances the clock (frames due meanwhile are produced) inside the
+  // liveFrameDelayAt-th liveFrame (0: every one); muteAfter silences the sensor after that many liveFrames.
+  unsigned liveFrameDelayUs = 0, liveFrameDelayAt = 0, muteAfter = 0;
+  bool allowMissing = false, contiguous = false;
+  uint64_t missingSum = 0;
+  const uint8_t *lastRaw = nullptr, *firstRaw = nullptr;
   bool liveCancelled()
   {
     return (liveLimit && liveFrames >= liveLimit) || (cancelAtUs && b.now >= cancelAtUs) ||
            (cancelStep && !steps.empty() && steps.back() >= cancelStep);
   }
   uint64_t hostTicks() { return b.now; }
-  void livePaced(uint64_t missing) { liveSkips += 1 + missing; }
+  void livePaced(uint64_t missing)
+  {
+    liveSkips += 1 + missing;
+    missingSum += missing;
+  }
+  // DMA target checks: one target leaves nothing queued while the CPU reads; two queue only the other target and alternate
+  // frames by pairLayout's `second`.
+  void checkTargets(const uint8_t *raw, const StreamResult &result, uint64_t seq, uint64_t missing)
+  {
+    if (result.liveTargets != 2) {
+      CHECK(b.aupFifo.empty());
+      return;
+    }
+    PairLayout pair;
+    CHECK(pairLayout(result.width, result.height, pair));
+    const uint8_t *a = b.mem.data();
+    CHECK(raw == a || raw == a + pair.second);
+    const uint64_t other = kIovaWindowBase + (raw == a ? pair.second : 0);
+    CHECK(b.aupFifo.size() == 1 && b.aupFifo.front() == uint32_t(other >> 8));
+    if (lastRaw && seq == liveSequence + 1 && !missing)   // consecutive frames come from alternate targets
+      CHECK(raw != lastRaw && uint64_t(raw > lastRaw ? raw - lastRaw : lastRaw - raw) == pair.second);
+  }
   void liveFrame(const uint8_t *raw, const StreamResult &result, uint64_t seq, uint64_t sof, uint64_t missing)
   {
     CHECK(seq > liveSequence && sof > liveSOF);
-    CHECK(missing == 0 && b.aupFifo.empty());
+    if (contiguous && liveSequence) CHECK(seq == liveSequence + 1);
+    if (!allowMissing) CHECK(missing == 0);
+    checkTargets(raw, result, seq, missing);
+    missingSum += missing;
+    if (!firstRaw) firstRaw = raw;
+    lastRaw = raw;
     liveSequence = seq;
     liveSOF = sof;
     LiveSlotState state[3]={slotWriting,slotFree,slotFree}; PianoCameraLiveFrame frames[3]={};
@@ -1123,6 +1179,8 @@ struct TestOps {
     CHECK(pianoRaw10(payload.data(),0)>f.black);
     CHECK(releaseLease(state,frames,{2,slot,seq}));
     ++liveFrames;
+    if (liveFrameDelayUs && (!liveFrameDelayAt || liveFrames == liveFrameDelayAt)) udelay(liveFrameDelayUs);
+    if (muteAfter && liveFrames == muteAfter) b.sensorMute = true;
   }
   uint64_t nowUs() { return b.now; }
   void msleep(unsigned ms) { udelay(ms * 1000); }
@@ -1325,9 +1383,228 @@ static void testClient() {
   CHECK(releaseLease(states,frames,{2,2,11})); CHECK(releaseLease(states,frames,{2,1,12}));
   for (auto state:states) CHECK(state==slotFree);
 }
+// --------------------------------------------------------------------------------------- alternating live DMA targets
+static void testPairLayout() {
+  struct { unsigned w, h; uint32_t payload, second, arena, guardA, tailRoom; } want[] = {
+      {2104, 1560, 4118400, 4382720, 10u << 20, 264320, 1984640}, {1632, 1224, 2506752, 2768896, 6u << 20, 262144, 1015808}};
+  for (const auto &m : want) {
+    PairLayout p;
+    CHECK(pairLayout(m.w, m.h, p));
+    CHECK(p.payload == m.payload && p.second == m.second && p.arena == m.arena);
+    CHECK(p.second - p.payload == m.guardA && p.arena - p.second - p.payload == m.tailRoom);
+    CHECK(p.second % 4096 == 0 && p.second >= p.payload + (256u << 10) && p.arena % (2u << 20) == 0);
+    CHECK(p.second + p.payload + (256u << 10) <= p.arena && p.arena <= kLiveArenaCap);
+  }
+  PairLayout full;
+  CHECK(!pairLayout(4160, 3120, full) && !pairLayout(3264, 2448, full));
+}
+
+// One live run with its own rig (strict write-master rule enabled), configured before run().
+struct LiveRun {
+  Rig r;
+  Survey survey;
+  PowerOptions po;
+  StreamOptions opt;
+  std::unique_ptr<Session<TestOps>> session;
+  std::unique_ptr<Stream<TestOps>> stream;
+  bool front;
+  explicit LiveRun(bool f) : front(f)
+  {
+    survey = r.survey();
+    opt.pattern = false;
+    opt.ae = false;
+    opt.live = true;
+    opt.pollUs = 5000;   // 5 ms simulated poll keeps ASan guard scans fast without changing 33 ms frame timing
+    r.b.strictWmOff = true;
+    r.ops.liveLimit = 8;
+  }
+  const StreamResult &run()
+  {
+    session = std::make_unique<Session<TestOps>>(r.ops, po);
+    stream = std::make_unique<Stream<TestOps>>(r.ops, *session, opt);
+    return stream->run(front ? Sensor::front : Sensor::rear, r.loader, r.pmic, r.so, survey);
+  }
+  bool quarantined() const { return r.ops.logIndex("dma quarantine") >= 0; }
+};
+// verify(), the queued-address rule excepted (a quarantine fences the write master with its target still queued).
+static void verifyFenced(Board &b) {
+  b.violations.erase(std::remove(b.violations.begin(), b.violations.end(), std::string("WM disabled with a queued address")),
+                     b.violations.end());
+  verify(b);
+}
+static void dumpOnFailure(const LiveRun &l, const StreamResult &res, const char *name) {
+  if (res.ok) return;
+  printf("%s front=%u failedStep=%d failure=%s why=%s\n", name, l.front, res.failedStep, streamFailureName(res.failure),
+         res.why ? res.why : "-");
+}
+
+static void testLiveTargets() {
+  for (bool front : {false, true}) {   // T4: alternating targets and exact drain before WM stop
+    LiveRun l(front);
+    l.r.ops.contiguous = true;
+    PairLayout pair;
+    CHECK(pairLayout(front ? 1632 : 2104, front ? 1224 : 1560, pair));
+    unsigned aupChecked = 0;
+    l.r.b.aupHook = [&](uint32_t addr) {
+      const uint64_t off = (uint64_t(addr) << 8) - kIovaWindowBase;
+      CHECK(off == ((aupChecked & 1u) ? pair.second : 0u));
+      ++aupChecked;
+    };
+    const auto &res = l.run();
+    dumpOnFailure(l, res, "T4");
+    CHECK(res.ok && res.cleanOff && res.bufferFreed && l.r.b.frees == 1 && res.liveTargets == 2);
+    CHECK(l.r.ops.liveFrames == 8 && l.r.ops.liveSkips == 0 && l.r.ops.missingSum == 0);
+    CHECK(l.r.b.framesDropped == 0 && l.r.b.aupWhilePending == 0 && res.liveDrained == 1);
+    CHECK(aupChecked == 9);
+    verify(l.r.b);
+  }
+  {   // T6a: two targets absorb a single 40 ms liveFrame delay without dropping the next sensor frame
+    LiveRun l(false);
+    l.r.ops.liveFrameDelayUs = 40000;
+    l.r.ops.liveFrameDelayAt = 4;
+    l.r.ops.contiguous = true;
+    const auto &res = l.run();
+    CHECK(res.ok && res.liveTargets == 2 && l.r.ops.liveFrames == 8);
+    CHECK(l.r.b.framesDropped == 0 && l.r.ops.missingSum == 0);
+    verify(l.r.b);
+  }
+  {   // T6b: single-target fallback (full readout) drops a sensor frame under the same 40 ms delay
+    LiveRun l(true);
+    l.opt.full = true;
+    l.r.ops.liveLimit = 3;
+    l.r.ops.liveFrameDelayUs = 40000;
+    l.r.ops.liveFrameDelayAt = 2;
+    l.r.ops.allowMissing = true;
+    const auto &res = l.run();
+    CHECK(res.ok && res.liveTargets == 1 && l.r.ops.liveFrames == 3);
+    CHECK(l.r.b.framesDropped == 1 && l.r.ops.missingSum == 1);
+    verify(l.r.b);
+  }
+  {   // T6c: every liveFrame takes 40 ms: frames are lost, counted at most once each, and nothing fails
+    LiveRun l(false);
+    l.r.ops.liveFrameDelayUs = 40000;
+    l.r.ops.allowMissing = true;
+    const auto &res = l.run();
+    CHECK(res.ok && l.r.b.framesDropped > 0 && l.r.ops.missingSum <= l.r.b.framesDropped);
+    verify(l.r.b);
+  }
+  for (unsigned frame : {4u, 3u}) {   // T8a (target_[1] overflows), T8b (target_[0]: its guard keeps B's payload)
+    LiveRun l(false);
+    l.r.b.framePadded = true;   // the tablet's rear: two more padded lines run past the payload
+    l.r.b.extraLines = 2;
+    l.r.b.extraLinesAtFrame = frame;
+    PairLayout pair;
+    CHECK(pairLayout(2104, 1560, pair));
+    std::vector<uint8_t> before;
+    bool bIntact = true;
+    l.r.b.frameHook = [&](unsigned k, bool start) {
+      if (k != frame) return;
+      const auto *bp = l.r.b.mem.data() + pair.second;
+      if (start) before.assign(bp, bp + pair.payload);
+      else bIntact = std::equal(before.begin(), before.end(), bp);
+    };
+    const auto &res = l.run();
+    CHECK(!res.ok && res.failure == StreamFailure::guard && l.quarantined() && !res.bufferFreed);
+    const long fenceIdx = l.r.ops.logIndex("dma fence ");
+    CHECK(fenceIdx >= 0);
+    CHECK(l.r.ops.log[size_t(fenceIdx)].find(frame == 4 ? " target=1 " : " target=0 ") != std::string::npos);
+    if (frame == 3) CHECK(bIntact && !before.empty());
+    verifyFenced(l.r.b);
+  }
+  {   // T9: cancelled mid-stream
+    LiveRun l(false);
+    l.r.ops.liveLimit = 0;
+    l.r.ops.cancelDelayUs = 150000;
+    const auto &res = l.run();
+    CHECK(res.ok && res.cleanOff && res.bufferFreed && res.liveDrained <= 1 && l.r.ops.liveFrames <= res.bufDone);
+    CHECK(l.r.ops.liveFrames > 0);
+    verify(l.r.b);
+  }
+  {   // T10: full readout stays single
+    LiveRun l(false);
+    l.opt.full = true;
+    l.r.ops.liveLimit = 3;
+    const auto &res = l.run();
+    CHECK(res.ok && res.liveTargets == 1 && res.liveDrained == 0 && l.r.ops.liveFrames == 3);
+    verify(l.r.b);
+  }
+  for (bool front : {false, true}) {   // T12: the exposure loop reads only the CPU's target
+    LiveRun l(front);
+    l.opt.ae = true;
+    l.r.ops.liveLimit = 14;
+    PairLayout pair;
+    CHECK(pairLayout(front ? 1632 : 2104, front ? 1224 : 1560, pair));
+    unsigned overlaps = 0;
+    l.r.ops.invalidateHook = [&](const void *p, uint64_t n) {
+      if (l.r.b.aupFifo.empty() || l.r.b.mem.empty()) return;
+      const uintptr_t q = reinterpret_cast<uintptr_t>(l.r.b.mem.data()) + ((uint64_t(l.r.b.aupFifo.front()) << 8) - kIovaWindowBase);
+      const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+      if (a < q + pair.payload && q < a + uintptr_t(n)) ++overlaps;
+    };
+    const auto &res = l.run();
+    dumpOnFailure(l, res, "T12");
+    CHECK(res.ok && overlaps == 0 && res.aeCount > 0 && res.aeWrites > 0 && l.r.ops.missingSum == 0);
+    verify(l.r.b);
+  }
+  {   // T13: the bounded probe with two targets
+    LiveRun l(true);
+    l.r.ops.liveLimit = 0;
+    l.opt.liveProbeFrames = 10;
+    const auto &res = l.run();
+    CHECK(res.ok && res.bufferFreed && res.bufDone == 10 && res.liveDrained == 1 && l.r.ops.liveFrames == 0);
+    verify(l.r.b);
+  }
+  {   // T14a: a failed exposure write drains the armed target, then stops normally
+    LiveRun l(false);
+    l.opt.ae = true;
+    l.r.ops.stepHook = [&](int step) {   // the first exposure write of the stream's loop (the tables write 0x3e00 too)
+      if (step == kStepL3Stream) l.r.b.controlFailAfter = l.r.b.exposureWrites + 1;
+    };
+    const auto &res = l.run();
+    CHECK(!res.ok && res.failure == StreamFailure::table && res.liveDrained == 1);
+    CHECK(!l.quarantined() && res.cleanOff && res.bufferFreed);
+    verify(l.r.b);
+  }
+  {   // T14b: the bounded run's deadline passes while waiting: quarantined, as with one target
+    LiveRun l(true);
+    l.r.ops.liveLimit = 0;
+    l.opt.liveProbeFrames = 30;
+    l.opt.timeoutMs = 260;
+    const auto &res = l.run();
+    CHECK(!res.ok && res.failure == StreamFailure::frameTimeout && l.quarantined() && !res.bufferFreed);
+    verifyFenced(l.r.b);
+  }
+  {   // T14c: the sensor stops mid-stream
+    LiveRun l(false);
+    l.r.ops.muteAfter = 5;
+    const auto &res = l.run();
+    CHECK(!res.ok && res.failure == StreamFailure::frameTimeout && l.quarantined() && !res.bufferFreed);
+    verifyFenced(l.r.b);
+  }
+  {   // T14d: after leaving the live loop with an armed target, no BUF_DONE within frameMs (200 ms) quarantines and keeps DMA
+    LiveRun l(false);
+    l.r.ops.liveLimit = 5;
+    l.r.ops.muteAfter = 5;
+    const auto &res = l.run();
+    CHECK(!res.ok && res.failure == StreamFailure::frameTimeout && l.quarantined() && !res.bufferFreed && l.r.b.frees == 0);
+    CHECK(l.r.ops.liveFrames == 5 && res.bufDone == 5 && res.liveDrained == 0);
+    verifyFenced(l.r.b);
+  }
+  {   // T15: a stale BUF_DONE at stream-on (poll inside opt.staleUs = 1000 us)
+    LiveRun l(false);
+    l.opt.pollUs = 500;
+    l.r.b.staleBufDoneAtStart = true;
+    l.r.ops.contiguous = true;
+    l.r.ops.liveLimit = 4;
+    const auto &res = l.run();
+    CHECK(res.ok && res.staleBufDone >= 1 && l.r.ops.firstRaw == l.r.b.mem.data() && l.r.ops.missingSum == 0);
+    verify(l.r.b);
+  }
+}
 int main() {
   testBoard(); testSensors(); testClient(); testFailures();
   testStream(false,false); testStream(true,false); testStream(false,true); testStream(true,true); testStream(false,false,true); testStream(true,false,true);
-  printf("camera_host: %s (%d failures)\n",failures ? "FAILED":"L1-L4, failure cleanup, full readout and UserClient leases passed",failures);
+  testPairLayout(); testLiveTargets();
+  printf("camera_host: %s (%d failures)\n",failures ? "FAILED":"L1-L4, failure cleanup, full readout, UserClient leases and alternating live targets passed",failures);
   return failures ? 1:0;
 }

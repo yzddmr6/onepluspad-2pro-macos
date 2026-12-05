@@ -221,6 +221,7 @@ struct StreamResult {
   uint8_t settle = 0;
   unsigned tableWrites = 0, controlWrites = 0, phyWritten = 0, phySkipped = 0;
   unsigned bufDone = 0, sof = 0, eof = 0, rupDone = 0, lateFrames = 0, polls = 0, staleBufDone = 0;
+  unsigned liveTargets = 0, liveDrained = 0;   // live DMA targets used; in-flight BUF_DONEs drained after loop exit
   uint32_t topOr = 0, bufOr = 0, rxOr = 0, rdiOr = 0;
   uint32_t preTop = 0, preBuf = 0, preRx = 0, preRdi = 0;   // the status words just before stream-on (then cleared)
   // Per frame (up to kFrameLog): the time from stream-on of its SOF, EOF and BUF_DONE (the poll that saw them; 0: not seen), the
@@ -273,6 +274,26 @@ inline bool frameLayout(uint32_t width, uint32_t height, FrameLayout &layout)
   const uint32_t payload = uint32_t(stride * height);
   const uint32_t arena = (payload + guard + kIovaBlockBytes - 1) & ~(kIovaBlockBytes - 1);
   layout = {uint32_t(packed), uint32_t(stride), payload, arena};
+  return true;
+}
+
+// Two live targets in one window, each a frame and a guard: A at 0, its guard up to `second` (4 KiB aligned), B at `second`, its
+// guard up to `arena` (2 MiB aligned). The same 256 KiB guard minimum as frameLayout; an arena over kLiveArenaCap (the early
+// reserve) does not fit.
+struct PairLayout {
+  uint32_t payload = 0, second = 0, arena = 0;
+};
+constexpr uint32_t kLiveArenaCap = 16u << 20;   // PianoCamera.cpp: the early DMA reserve (kRawCap)
+inline bool pairLayout(uint32_t width, uint32_t height, PairLayout &p)
+{
+  p = {};
+  FrameLayout f;
+  if (!frameLayout(width, height, f)) return false;
+  constexpr uint32_t guard = 256u << 10, limit = iova::kWindowEnd - kIovaWindowBase;
+  const uint64_t second = (uint64_t(f.payload) + guard + 4095u) & ~uint64_t(4095);
+  const uint64_t arena = (second + f.payload + guard + kIovaBlockBytes - 1) & ~uint64_t(kIovaBlockBytes - 1);
+  if (arena > kLiveArenaCap || arena > limit) return false;
+  p = {f.payload, uint32_t(second), uint32_t(arena)};
   return true;
 }
 
@@ -450,6 +471,13 @@ class Stream {
     liveGuardIntact_ = true;
     targetPending_ = quarantined_ = false;
     guardBadValue_ = 0xa5;
+    targets_ = 1;
+    armed_ = kNone;
+    done_ = guardBadTarget_ = 0;
+    arming_ = true;
+    draining_ = false;
+    second_ = 0;
+    for (Target &t : target_) t = Target();
     r_.attempted = true;
     r_.which = which;
     if (which != Sensor::rear && which != Sensor::front) {
@@ -742,6 +770,14 @@ class Stream {
       return fail(kStepL3Memory, StreamFailure::memory, "the mode does not fit the guarded RAW10 window");
     r_.frameBytes = layout.payload;
     r_.bytes = layout.arena;
+    // Live with two targets (binning): A and B with their guards in the same window; full readout does not fit (single).
+    PairLayout pair;
+    if (opt.live && pairLayout(r_.width, r_.height, pair)) {
+      targets_ = 2;
+      r_.bytes = pair.arena;
+      second_ = pair.second;
+    }
+    r_.liveTargets = opt.live ? targets_ : 0;
     if (!ops.dmaAlloc(r_.bytes, true, d_)) return fail(kStepL3Memory, StreamFailure::memory);
     u_.dma = true;
     if (!d_.cpu || !d_.pa || (d_.pa & (kIovaBlockBytes - 1)) || d_.bytes < r_.bytes ||
@@ -752,8 +788,17 @@ class Stream {
     if (!iova::fitsPhysical(d_.pa, r_.bytes, paLimit) || !iova::fitsPhysical(d_.tablePa, iova::kTableBytes, paLimit))
       return fail(kStepL3Memory, StreamFailure::memory, "DMA allocation outside the SMMU output size");
     r_.pa = d_.pa;
-    memset(d_.cpu, 0, r_.frameBytes);
-    memset(d_.cpu + r_.frameBytes, 0xa5, size_t(r_.bytes - r_.frameBytes));
+    target_[0].cpu = d_.cpu;
+    if (targets_ == 2) {
+      target_[1].cpu = d_.cpu + second_;
+      memset(d_.cpu, 0, r_.frameBytes);
+      memset(d_.cpu + r_.frameBytes, 0xa5, size_t(second_ - r_.frameBytes));
+      memset(d_.cpu + second_, 0, r_.frameBytes);
+      memset(d_.cpu + second_ + r_.frameBytes, 0xa5, size_t(r_.bytes - second_ - r_.frameBytes));
+    } else {
+      memset(d_.cpu, 0, r_.frameBytes);
+      memset(d_.cpu + r_.frameBytes, 0xa5, size_t(r_.bytes - r_.frameBytes));
+    }
     ops.cacheClean(d_.cpu, r_.bytes);
     {
       iova::Window w;
@@ -775,6 +820,8 @@ class Stream {
                  livePhase(), plan_.bank, ops.rd(kSmmu + plan_.window.cb + iova::kCbSctlr), !e);
       if (e) return fail(kStepL3Memory, StreamFailure::smmu, e);
       r_.busAddr = kIovaWindowBase;
+      target_[0].bus = r_.busAddr;
+      if (targets_ == 2) target_[1].bus = r_.busAddr + second_;
     }
     } // Release the SMMU transaction lock before receiver setup and streaming.
     if (stopHere(kStepL3Memory)) return false;
@@ -819,6 +866,7 @@ class Stream {
       // write the same address again while CPU consumption is in progress.
       put(c + kCsidRupAup, kCsidAupRdi0, "CSID RUP_AUP: single private DMA target");
       targetPending_ = true;
+      armed_ = 0;   // target_[0]
       put(c + kCsidRupAup, kCsidRupRdi0, "CSID RUP_AUP: RUP RDI0");
       put(c + kCsidRupAup, kCsidRupRdi0, "CSID RUP_AUP: RUP RDI0");
     } else for (unsigned k = 0; k < 2; ++k) {
@@ -971,15 +1019,36 @@ class Stream {
 
   bool guardIntact()
   {
-    ops.cacheInvalidate(d_.cpu + r_.frameBytes, r_.bytes - r_.frameBytes);
-    for (uint64_t i = r_.frameBytes; i < r_.bytes; ++i)
+    if (targets_ == 2) return guardRange(r_.frameBytes, second_, 0) && guardRange(second_ + r_.frameBytes, r_.bytes, 1);
+    return guardRange(r_.frameBytes, r_.bytes, 0);
+  }
+  bool guardRange(uint64_t from, uint64_t to, unsigned target)
+  {
+    ops.cacheInvalidate(d_.cpu + from, to - from);
+    for (uint64_t i = from; i < to; ++i)
       if (d_.cpu[i] != 0xa5) {
-        r_.stats.guardFirstBad = uint32_t(i - r_.frameBytes);
+        r_.stats.guardFirstBad = uint32_t(i - from);
         guardBadValue_ = d_.cpu[i];
+        guardBadTarget_ = target;
         return false;
       }
     return true;
   }
+
+  // ------------------------------------------------------------------------------------------- the live DMA targets
+  // Linux drivers/media/platform/qcom/camss/camss-vfe.c (vfe_buf_done, vfe_queue_buffer_v2),
+  // camss-vfe-gen4.c (vfe_wm_update) and camss-csid-980.c (__csid_aup_update):
+  // VFE_BUS_WM_IMAGE_ADDR + CSID AUP latch the next write address at the SOF frame boundary, so no software sentinel check is
+  // needed. Keep at most one address in flight (armed_ is kNone when arming).
+  void armTarget(unsigned i)
+  {
+    putQuiet(kTfeLite0 + kWm0 + kWmImageAddr, uint32_t(target_[i].bus >> 8));
+    putQuiet(kCsidLite0 + kCsidRupAup, kCsidAupRdi0);
+    armed_ = i;
+    targetPending_ = true;
+  }
+  // The target the last BUF_DONE wrote (target_[0] outside the live loop).
+  uint8_t *frameCpu() const { return target_[done_].cpu; }
 
   const char *livePhase() const { return opt.liveProbeFrames ? "bounded" : "app"; }
 
@@ -1000,8 +1069,8 @@ class Stream {
              ops.rd(wm + kWmCfg), ops.rd(wm + kWmImageAddr), ops.rd(wm + kWmFrameIncr), ops.rd(wm + kWmImageCfg0),
              ops.rd(wm + kWmImageCfg2), ops.rd(wm + kWmLastConsumed), ops.rd(wm + kWmLastFrame), ops.rd(wm + kWmFifoCount),
              ops.rd(wm + kWmCurrentAddr));
-    ops.note("dma rdi sensor=%u phase=%s n=%u lines=%u measure=%08x bytes-ping=%08x bytes-pong=%08x", rear_ ? 1 : 2,
-             livePhase(), r_.bufDone, measure >> 16, measure, ping, pong);
+    ops.note("dma rdi sensor=%u phase=%s n=%u lines=%u measure=%08x bytes-ping=%08x bytes-pong=%08x target=%u armed=%u",
+             rear_ ? 1 : 2, livePhase(), r_.bufDone, measure >> 16, measure, ping, pong, done_, armed_);
   }
 
   // Called on the detecting thread before any error log, sensor transaction or
@@ -1021,8 +1090,8 @@ class Stream {
     ops.note("dma fault sensor=%u fsr=%08x far=%08x%08x fsynr=%08x gfsr=%08x phase=%s frame=%u", rear_ ? 1 : 2,
              r_.fault.fsr, r_.fault.farHi, r_.fault.farLo, r_.fault.fsynr0, r_.fault.gfsr, livePhase(), r_.bufDone);
     const uint32_t blocked = ops.rd(kSmmu + iova::s2crOffset(plan_.slot));
-    ops.note("dma fence sensor=%u wm-stopped=%u s2cr=%08x pending=%u guard-offset=%u value=%02x", rear_ ? 1 : 2,
-             r_.wmStopped, blocked, targetPending_, r_.stats.guardFirstBad, guardBadValue_);
+    ops.note("dma fence sensor=%u wm-stopped=%u s2cr=%08x pending=%u guard-offset=%u value=%02x target=%u armed=%u", rear_ ? 1 : 2,
+             r_.wmStopped, blocked, targetPending_, r_.stats.guardFirstBad, guardBadValue_, guardBadTarget_, armed_);
   }
 
   bool checkLiveDma(int step)
@@ -1043,30 +1112,22 @@ class Stream {
 
   void streamLive()
   {
-    uint64_t nextPublish = 0;
     AeStep current, previous;
     bool havePrevious = false;
     unsigned nextAe = 1;
-    ops.note("abi2 live %s mode %ux%u RAW10 stride %u", f_->name, r_.width, r_.height, r_.frameBytes / r_.height);
+    ops.note("abi2 live %s mode %ux%u RAW10 stride %u targets=%u", f_->name, r_.width, r_.height,
+             r_.frameBytes / r_.height, targets_);
     while (waitFrame(true)) {
-      // BUF_DONE consumed the single queued address. The private DMA target
-      // stays unarmed during cache synchronization, copy and AE sampling.
+      // BUF_DONE consumed the queued address. One target: it stays unarmed during cache synchronization, copy and AE sampling.
+      // Two: waitFrame armed the other one already; this one (done_) is the CPU's until the loop comes round again.
       if (!checkLiveDma(kStepL3Stream) || ops.liveCancelled()) break;
       if (opt.liveDiagnostics && r_.bufDone <= 20) traceLiveFrame();
       if (opt.liveProbeFrames) {
         if (r_.bufDone >= opt.liveProbeFrames) break;
       } else if (sofTicks_ && sequence_ > completedSequence_) {
         const uint64_t missing = sequence_ - completedSequence_ - 1;
-        const uint64_t at = captureUs_;
-        const bool publish = !nextPublish || at + 2000 >= nextPublish;
-        if (publish) {
-          if (!nextPublish || at > nextPublish + 66667) nextPublish = at;
-          nextPublish += 66667;
-          ops.cacheInvalidate(d_.cpu, r_.frameBytes);
-          ops.liveFrame(d_.cpu, r_, sequence_, sofTicks_, missing);
-        } else {
-          ops.livePaced(missing);
-        }
+        ops.cacheInvalidate(frameCpu(), r_.frameBytes);
+        ops.liveFrame(frameCpu(), r_, sequence_, sofTicks_, missing);
         completedSequence_ = sequence_;
       } else {
         ops.livePaced(1);
@@ -1099,10 +1160,15 @@ class Stream {
         fail(kStepL3Stream, StreamFailure::frameTimeout, "bounded live stream deadline");
         break;
       }
-      putQuiet(kTfeLite0 + kWm0 + kWmImageAddr, uint32_t(r_.busAddr >> 8));
-      putQuiet(kCsidLite0 + kCsidRupAup, kCsidAupRdi0);
-      targetPending_ = true;
+      if (armed_ == kNone) armTarget(targets_ == 2 ? done_ ^ 1 : 0);
     }
+    // Every exit with an address in flight (two targets: armed at the BUF_DONE) waits for its BUF_DONE before stop() disables the
+    // write master: the frame bound (frameMs) applies, the bounded run's deadline does not; no BUF_DONE in time quarantines.
+    arming_ = false;
+    draining_ = true;
+    while (targetPending_ && !quarantined_ && waitFrame(true)) {
+    }
+    draining_ = false;
   }
 
   // One frame (a BUF_DONE of RDI0 at least opt.staleUs after stream-on and after the previous frame), re-arming the write master
@@ -1140,7 +1206,6 @@ class Stream {
         if (opt.live) {
           ++sequence_;
           sofTicks_ = ops.hostTicks();
-          captureUs_ = now;
         }
         ++r_.sof;
         if (sofLogged_ < StreamResult::kFrameLog && sofLogged_ <= r_.bufDone) r_.sofUs[sofLogged_++] = at;
@@ -1174,7 +1239,18 @@ class Stream {
             r_.lastIntervalUs = now - last_;
           }
           bool rearm = true;
-          if (opt.live) targetPending_ = false;
+          if (opt.live) {
+            targetPending_ = false;
+            const unsigned was = armed_;
+            armed_ = kNone;
+            if (was != kNone) done_ = was;
+            if (draining_) {   // the in-flight target after the loop: not a frame of the stream's
+              ++r_.liveDrained;
+              last_ = now;
+              return true;
+            }
+            if (targets_ == 2 && arming_ && !ops.liveCancelled()) armTarget(done_ ^ 1);
+          }
           if (final) {
             const unsigned i = r_.bufDone++;
             if (i < StreamResult::kFrameLog) {
@@ -1199,7 +1275,7 @@ class Stream {
           return true;
         }
       }
-      if (now >= frameDeadline_ || ((!opt.live || opt.liveProbeFrames) && now >= deadline_)) {
+      if (now >= frameDeadline_ || ((!opt.live || (opt.liveProbeFrames && !draining_)) && now >= deadline_)) {
         if (opt.live && targetPending_) quarantineDma();
         ops.note("checkpoint step=320 sensor=%u event=timeout top=%08x buf=%08x rx=%08x rdi=%08x wm=%08x polls=%u", rear_ ? 1 : 2,
                  top, buf, rx, rdi, ops.rd(wm + kWmCfg), r_.polls);
@@ -1231,10 +1307,11 @@ class Stream {
     if (padded == bpl || !aeStride_) {
       if (padded == bpl) return aeStride_ = bpl;
       const uint64_t from = r_.frameBytes > 65536 ? r_.frameBytes - 65536 : 0;
-      ops.cacheInvalidate(d_.cpu + from, r_.frameBytes - from);
+      const uint8_t *frame = frameCpu();
+      ops.cacheInvalidate(frame + from, r_.frameBytes - from);
       uint64_t last = 0;
       for (uint64_t i = r_.frameBytes; i-- > from;)
-        if (d_.cpu[i]) {
+        if (frame[i]) {
           last = i + 1;
           break;
         }
@@ -1254,7 +1331,7 @@ class Stream {
       for (unsigned dy = 0; dy < 2; ++dy) {
         const unsigned y = y0 + dy;
         if (uint64_t(y) * stride + bpl > r_.frameBytes) break;
-        const uint8_t *line = d_.cpu + uint64_t(y) * stride;
+        const uint8_t *line = frameCpu() + uint64_t(y) * stride;
         ops.cacheInvalidate(line, bpl);
         for (unsigned x = 0; x + 3 < r_.width; x += 4) {
           const uint8_t *g = line + x / 4 * 5;
@@ -1507,10 +1584,20 @@ class Stream {
   const SensorFacts *f_ = &kSensors[0];
   const CameraTableMode *mode_ = nullptr;
   uint32_t aeStride_ = 0;
-  uint64_t sofTicks_ = 0, captureUs_ = 0, sequence_ = 0, completedSequence_ = 0;
+  uint64_t sofTicks_ = 0, sequence_ = 0, completedSequence_ = 0;
   bool liveGuardIntact_ = true;
   bool targetPending_ = false, quarantined_ = false;
   uint8_t guardBadValue_ = 0xa5;
+  // The live DMA targets: armed_ the one the write master may write (kNone: none), done_ the one its last BUF_DONE wrote (the
+  // CPU's); arming_ while the loop may arm the next at a BUF_DONE; draining_ while the in-flight one is waited for after it.
+  static constexpr unsigned kNone = 2;
+  struct Target {
+    uint8_t *cpu = nullptr;
+    uint64_t bus = 0;
+  } target_[2];
+  unsigned targets_ = 1, armed_ = kNone, done_ = 0, guardBadTarget_ = 0;
+  bool arming_ = true, draining_ = false;
+  uint32_t second_ = 0;
   // the stream's clock and its per-frame bookkeeping (waitFrame)
   uint64_t t0_ = 0, deadline_ = 0, frameDeadline_ = 0, last_ = 0;
   uint32_t rdiSince_ = 0, rxSince_ = 0;
