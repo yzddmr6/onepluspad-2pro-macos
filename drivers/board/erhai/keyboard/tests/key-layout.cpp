@@ -132,5 +132,28 @@ int main() {
         assert(!erhaiwire::parseInjectReport("02 zz 00 00 00",14,cmd,data));
         assert(!erhaiwire::parseInjectReport("02 700 00 00 00",15,cmd,data));
     }
+    // Lid closed: release clears held keys/media, and closed-lid reports are gated.
+    {
+        KeyState s{};
+        const uint8_t keyDown[8]={0x04,0,0x04,0,0,0,0,0};   // Alt+A (Left Command + A)
+        const uint8_t volUp[4]={0xe9,0x00,0,0};
+        assert(s.applyKeyboard(keyDown,false));
+        assert(s.applyConsumer(volUp,false));
+        Out o{}; s.reports(o.keys,o.usage);
+        assert(keys(o,0x08,{0x04}) && consumer(o)==0xe9);
+        // Closing the cover clears all held keyboard and consumer state.
+        s.release();
+        s.reports(o.keys,o.usage);
+        assert(keys(o,0,{}) && consumer(o)==0);
+        // While closed, both keyboard and consumer reports are ignored.
+        assert(!s.applyKeyboard(keyDown,true));
+        assert(!s.applyConsumer(volUp,true));
+        s.reports(o.keys,o.usage);
+        assert(keys(o,0,{}) && consumer(o)==0);
+        // Reopening restores normal reporting.
+        assert(s.applyKeyboard(keyDown,false));
+        s.reports(o.keys,o.usage);
+        assert(keys(o,0x08,{0x04}));
+    }
     puts("key-layout: ok");
 }
