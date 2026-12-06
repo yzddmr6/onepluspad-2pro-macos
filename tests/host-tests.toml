@@ -133,13 +133,18 @@ needs = ["BUILD"]
 run = '''
 c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/gpu.lock.toml | head -n1)
 git -C "$BUILD/gpu-source" archive "$c" package/PianoA830 package/include | tar -x -C "$OUT"
-for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace; do
+for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace retired-fence-memstore; do
   patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/gpu/$p.patch"
 done
 a="$OUT/package/PianoA830/adreno830"
 cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$a/platform/sm8750" -I"$a" -Idrivers/soc/gpu -I"$OUT/package/include" drivers/soc/gpu/tests/bin-selection.c "$a/platform/sm8750/Sm8750SocInfo.c" -o "$OUT/t"
 "$OUT/t"
 '''
+
+[[test]]
+name = "gpu-retired-fence-memstore"
+paths = ["drivers/soc/gpu/", "userland/turnip/patches/0047-turnip-darwin-retired-fence-memstore.patch"]
+run = "c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all drivers/soc/gpu/tests/retired-fence-memstore.cpp -o $OUT/t && $OUT/t"
 
 # Without -Werror: the upstream A830 headers it includes do not build warning-free with GCC.
 [[test]]
@@ -149,7 +154,7 @@ needs = ["BUILD"]
 run = '''
 c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/gpu.lock.toml | head -n1)
 git -C "$BUILD/gpu-source" archive "$c" package/PianoA830 package/include | tar -x -C "$OUT"
-for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace; do
+for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace retired-fence-memstore; do
   patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/gpu/$p.patch"
 done
 a="$OUT/package/PianoA830/adreno830"

@@ -1,0 +1,122 @@
+SPDX-License-Identifier: MIT
+Against Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811 with the patches before it in this series.
+
+Map the PianoA830 read-only retired-fence memstore page (clientMemoryForType
+selector NativeAdrenoFencePageType = 0x464E with kIOMapReadOnly) when
+opening the GPU connection so darwin_collect_retired() and nonblocking
+dw_wait_fence_raw() polls check completed 32-bit CP fences with an
+acquire load instead of issuing WaitFence(0) IOKit syscalls.
+
+Older kernels that reject the selector or return a mismatched magic/version,
+and devices with lost/polling flags set, fall back unchanged to WaitFence.
+
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+index 5208715..2959ce9 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -23,6 +23,24 @@ static_assert(NativeAdrenoAbiVersion == 2, "Native Adreno wire ABI v2 required")
+ static_assert(sizeof(NativeAdrenoAbiParams) == 24, "Native Adreno params layout");
+ static_assert(sizeof(NativeAdrenoAbiWaitFence) == 16, "Native Adreno fence layout");
+ static_assert(NativeAdrenoAbiMaxBuffers == 128, "Native Adreno submit limit");
++#ifndef NATIVE_ADRENO_FENCE_PAGE_ABI
++#define NATIVE_ADRENO_FENCE_PAGE_ABI 1
++enum {
++   NativeAdrenoFencePageType = 0x464Eu,
++   NativeAdrenoFencePageMagic = (uint32_t)('F') << 24 | (uint32_t)('N') << 16 |
++                                (uint32_t)('C') << 8 | (uint32_t)('1'),
++   NativeAdrenoFencePageVersion = 1u,
++   NativeAdrenoFenceFlagLost = 1u << 0,
++   NativeAdrenoFenceFlagPolling = 1u << 1,
++};
++struct NativeAdrenoAbiFencePage {
++   uint32_t magic;
++   uint32_t version;
++   uint32_t retired;
++   uint32_t flags;
++};
++#endif
++static_assert(sizeof(NativeAdrenoAbiFencePage) == 16, "Native Adreno fence page layout");
+ 
+ 
+ #include "util/os_time.h"
+@@ -205,6 +223,8 @@ static struct {
+    /* Every method served over the guest's virtio GPU instead (tu_knl_darwin_virtgpu.cc). */
+ 
+    uint32_t last_fence;
++   const NativeAdrenoAbiFencePage *fence_page;
++   mach_vm_address_t fence_page_addr;
+    NativeAdrenoAbiDeviceInfo info;
+    NativeAdrenoAbiParams params;
+ } dw = { .lock = PTHREAD_MUTEX_INITIALIZER };
+@@ -424,6 +444,28 @@ dw_open_connection(struct tu_instance *instance)
+    dw.open = true;
+    dw.inflight_count = 0;
+    dw.last_fence = 0;
++   dw.fence_page = NULL;
++   dw.fence_page_addr = 0;
++   {
++      /* Best-effort read-only mapping of the kernel's retired-fence page: older kernels refuse
++       * NativeAdrenoFencePageType and Turnip silently falls back to WaitFence syscalls. */
++      mach_vm_address_t faddr = 0;
++      mach_vm_size_t flen = 0;
++      kern_return_t fkr = IOConnectMapMemory64(
++         dw.conn, NativeAdrenoFencePageType, mach_task_self(), &faddr, &flen,
++         kIOMapAnywhere | kIOMapReadOnly);
++      if (fkr == KERN_SUCCESS && faddr && flen >= sizeof(NativeAdrenoAbiFencePage)) {
++         const NativeAdrenoAbiFencePage *fp =
++            (const NativeAdrenoAbiFencePage *)(uintptr_t)faddr;
++         if (__atomic_load_n(&fp->magic, __ATOMIC_ACQUIRE) == NativeAdrenoFencePageMagic &&
++             __atomic_load_n(&fp->version, __ATOMIC_ACQUIRE) == NativeAdrenoFencePageVersion) {
++            dw.fence_page = fp;
++            dw.fence_page_addr = faddr;
++         } else {
++            IOConnectUnmapMemory64(dw.conn, NativeAdrenoFencePageType, mach_task_self(), faddr);
++         }
++      }
++   }
+    return VK_SUCCESS;
+ }
+ 
+@@ -433,6 +475,11 @@ static void
+ dw_close_connection(void)
+ {
+    if (dw.open) {
++      if (dw.fence_page_addr) {
++         IOConnectUnmapMemory64(dw.conn, NativeAdrenoFencePageType, mach_task_self(), dw.fence_page_addr);
++         dw.fence_page = NULL;
++         dw.fence_page_addr = 0;
++      }
+       IOServiceClose(dw.conn);
+       dw.conn = 0;
+       dw.open = false;
+@@ -487,10 +534,30 @@ dw_status_to_vk(struct tu_device *dev, kern_return_t kr, const char *what)
+    return vk_device_set_lost(&dev->vk, "%s failed: 0x%x", what, kr);
+ }
+ 
++/* Lockless check against the kernel's read-only retired-fence page:
++ * returns 1 if `fence` has retired, 0 if still pending, or -1 to fall back to WaitFence
++ * (unmapped / older kernel / invalid fence 0 / lost device / IRQ polling mode). */
++static inline int
++dw_fence_poll_memstore(uint32_t fence)
++{
++   const NativeAdrenoAbiFencePage *fp = dw.fence_page;
++   if (!fp || !fence)
++      return -1;
++   if (__atomic_load_n(&fp->flags, __ATOMIC_ACQUIRE) != 0)
++      return -1;
++   const uint32_t retired = __atomic_load_n(&fp->retired, __ATOMIC_ACQUIRE);
++   return (int32_t)(retired - fence) >= 0 ? 1 : 0;
++}
++
+ /* Waits for a fence in short kernel waits so the connection lock is never held for long. */
+ static VkResult
+ dw_wait_fence_raw(struct tu_device *dev, uint32_t fence, uint64_t abs_timeout_ns)
+ {
++   const int fast = dw_fence_poll_memstore(fence);
++   if (fast == 1)
++      return VK_SUCCESS;
++   if (fast == 0 && abs_timeout_ns == 0)
++      return VK_TIMEOUT;
+    for (;;) {
+       uint64_t now = os_time_get_nano();
+       /* The rest of the wait, at most 100 ms a call: the kernel sleeps between fence interrupts until the fence or the

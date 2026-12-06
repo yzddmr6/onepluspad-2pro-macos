@@ -201,7 +201,8 @@ def graphics():
             'package/PianoA830', 'package/include')
         with tarfile.open(archive) as files:
             files.extractall(stage, filter='data')
-        for name in ('a830-board', 'smoothness', 'irq-platform', 'fault-report', 'diagnostics-sysctl', 'frame-trace'):
+        for name in ('a830-board', 'smoothness', 'irq-platform', 'fault-report', 'diagnostics-sysctl', 'frame-trace',
+                     'retired-fence-memstore'):
             run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
                 '-i', PROJECT / 'drivers/soc/gpu' / (name + '.patch'))
         compile_graphics(stage / 'package/PianoA830')
