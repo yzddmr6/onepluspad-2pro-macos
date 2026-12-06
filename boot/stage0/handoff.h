@@ -2,13 +2,16 @@
 /*
  * Stage 0 pre-OS boot selector & retained-memory mailbox contract:
  *   - One 4 KiB mailbox page in retained CVP memory (`[boot.stage0] mailbox_base`):
- *       +0x00: 64-byte one-shot request record (STAGE0_REQUEST_MAGIC, written by
- *              UEFI / macOS kext / Linux reboot-to tool; cleared only by Stage 0).
- *       +0x40: 64-byte handoff record (STAGE0_HANDOFF_MAGIC, written by Stage 0
- *              when entering UEFI; consumed and magic-cleared by UEFI).
- *       +0x80: 64-byte boot-guard record (STAGE0_GUARD_MAGIC, cross-reboot attempt
- *              counters incremented before starting an entry / launcher and cleared
- *              once an OS reaches its login screen or desktop).
+ *       +0x000..+0x03F: 64-byte primary one-shot request record (STAGE0_REQUEST_MAGIC,
+ *                       written by UEFI / macOS kext / Linux reboot-to tool; cleared
+ *                       only by Stage 0).
+ *       +0x040..+0x07F: 64-byte handoff record (STAGE0_HANDOFF_MAGIC, written by
+ *                       Stage 0 when entering UEFI; consumed within the same boot).
+ *       +0x080..+0x0BF: 64-byte primary boot-guard record (STAGE0_GUARD_MAGIC,
+ *                       cross-reboot attempt counters incremented before starting an
+ *                       entry / launcher and cleared once an OS reaches desktop).
+ *       +0x100..+0x6BF: 23 redundant 64-byte request mirrors for cross-reset voting.
+ *       +0x700..+0xCBF: 23 redundant 64-byte boot-guard mirrors for cross-reset voting.
  *   - Request, handoff and guard records share `struct stage0_record` and the same
  *     CRC-32 sealing, validation and magic-last MMIO write primitives,
  *     distinguished by their 64-bit magic numbers.
@@ -49,13 +52,26 @@ static inline int stage0_id_is_request_target(unsigned id)
 	return id >= STAGE0_ID_ANDROID && id <= STAGE0_ID_MENU;
 }
 
-/* ---- 4 KiB retained-memory mailbox layout (+0x00 request, +0x40 handoff, +0x80 guard) ---- */
+/* ---- 4 KiB retained-memory mailbox layout (primary slots + cross-reset mirror banks) ---- */
 
-#define STAGE0_MAILBOX_BYTES    4096u
-#define STAGE0_REQUEST_OFFSET   0x00u
-#define STAGE0_HANDOFF_OFFSET   0x40u
-#define STAGE0_GUARD_OFFSET     0x80u
-#define STAGE0_MAILBOX_USED     0xC0u
+#define STAGE0_MAILBOX_BYTES          4096u
+#define STAGE0_REQUEST_OFFSET         0x00u
+#define STAGE0_HANDOFF_OFFSET         0x40u
+#define STAGE0_GUARD_OFFSET           0x80u
+#define STAGE0_MAILBOX_USED           0xC0u
+/*
+ * Retained DRAM across reset can briefly lose refresh and suffer asymmetric
+ * 1->0 bit decay. Both cross-reset records (+0x00 request and +0x80 guard)
+ * are mirrored 23 times inside the same 4 KiB page (+0x100..+0x6BF and
+ * +0x700..+0xCBF, each 256-byte aligned and spanning six 256-byte blocks
+ * across both interleave parities). Bitwise majority vote reconstructs exact
+ * 64-byte records across measured >11% 1->0 bit decay.
+ */
+#define STAGE0_MIRROR_COUNT           23u
+#define STAGE0_MIRROR_BYTES           (STAGE0_MIRROR_COUNT * STAGE0_RECORD_BYTES)
+#define STAGE0_REQUEST_MIRROR_OFFSET  0x100u
+#define STAGE0_GUARD_MIRROR_OFFSET    0x700u
+#define STAGE0_MAILBOX_TOTAL_USED     (STAGE0_GUARD_MIRROR_OFFSET + STAGE0_MIRROR_BYTES)
 
 #define STAGE0_REQUEST_MAGIC    0x5152304547415453ULL /* "STAGE0RQ" little-endian */
 #define STAGE0_HANDOFF_MAGIC    0x4F48304547415453ULL /* "STAGE0HO" little-endian */
@@ -116,6 +132,9 @@ struct stage0_record {
 };
 
 typedef char stage0_record_size_check[(sizeof(struct stage0_record) == STAGE0_RECORD_BYTES) ? 1 : -1];
+typedef char stage0_mirror_layout_check[(STAGE0_REQUEST_MIRROR_OFFSET >= STAGE0_MAILBOX_USED &&
+	STAGE0_REQUEST_MIRROR_OFFSET + STAGE0_MIRROR_BYTES <= STAGE0_GUARD_MIRROR_OFFSET &&
+	STAGE0_MAILBOX_TOTAL_USED <= STAGE0_MAILBOX_BYTES) ? 1 : -1];
 
 #if defined(__GNUC__) || defined(__clang__)
 typedef stage0_u32 stage0_word_a __attribute__((__may_alias__));
@@ -239,16 +258,14 @@ static inline int stage0_record_valid(const struct stage0_record *r, stage0_u64 
  * first and writing magic last so an interrupted write is never mistaken for
  * a valid record.
  */
-static inline void stage0_record_write_mmio(
+static inline void stage0_record_write_sealed_mmio(
 	volatile void *slot,
-	struct stage0_record *r,
-	stage0_u64 magic)
+	const struct stage0_record *r)
 {
 	volatile stage0_u32 *dst = (volatile stage0_u32 *)slot;
 	const stage0_word_a *src = (const stage0_word_a *)r;
 	unsigned i;
 
-	stage0_record_seal(r, magic);
 	dst[0] = 0u;
 	dst[1] = 0u;
 	stage0_mb();
@@ -260,51 +277,220 @@ static inline void stage0_record_write_mmio(
 	stage0_mb();
 }
 
-/*
- * Shared writer for reboot requestors (UEFI boot menu, macOS kext, Linux tool):
- * writes a one-shot request (`target` in 1..4) at `mailbox_base + 0x00` with
- * magic written last and verifies read-back before the caller reboots.
- * Returns 0 on success, -1 on invalid arguments or read-back mismatch.
- */
-static inline int stage0_request_write(volatile void *mailbox_base, unsigned target)
+static inline void stage0_record_write_mmio(
+	volatile void *slot,
+	struct stage0_record *r,
+	stage0_u64 magic)
 {
-	volatile void *slot = stage0_request_slot(mailbox_base);
+	stage0_record_seal(r, magic);
+	stage0_record_write_sealed_mmio(slot, r);
+}
+
+static inline void stage0_record_snapshot_slot(const volatile void *slot,
+					       struct stage0_record *rec)
+{
 	const volatile stage0_u32 *src = (const volatile stage0_u32 *)slot;
-	struct stage0_record req, verify;
 	unsigned i;
 
-	if (!slot || !stage0_id_is_request_target(target))
-		return -1;
-	stage0_record_zero(&req);
-	stage0_record_zero(&verify);
-	req.target = (stage0_u32)target;
-	stage0_record_write_mmio(slot, &req, STAGE0_REQUEST_MAGIC);
 	for (i = 0u; i < STAGE0_RECORD_BYTES / 4u; ++i)
-		((stage0_word_a *)&verify)[i] = src[i];
-	if (!stage0_record_valid(&verify, STAGE0_REQUEST_MAGIC) || verify.target != target)
-		return -1;
+		((stage0_word_a *)rec)[i] = src[i];
+}
+
+static inline int stage0_record_equal_words(const struct stage0_record *a,
+					    const struct stage0_record *b)
+{
+	const stage0_word_a *wa = (const stage0_word_a *)a;
+	const stage0_word_a *wb = (const stage0_word_a *)b;
+	unsigned i;
+
+	for (i = 0u; i < STAGE0_RECORD_BYTES / 4u; ++i) {
+		if (wa[i] != wb[i])
+			return 0;
+	}
+	return 1;
+}
+
+static inline int stage0_mirror_write(volatile void *mailbox_base,
+				      unsigned mirror_offset,
+				      const struct stage0_record *sealed)
+{
+	struct stage0_record verify;
+	unsigned k;
+
+	for (k = 0u; k < STAGE0_MIRROR_COUNT; ++k) {
+		volatile void *mslot = (volatile void *)((volatile stage0_u8 *)mailbox_base +
+							 mirror_offset +
+							 k * STAGE0_RECORD_BYTES);
+
+		stage0_record_write_sealed_mmio(mslot, sealed);
+	}
+	for (k = 0u; k < STAGE0_MIRROR_COUNT; ++k) {
+		const volatile void *mslot =
+			(const volatile void *)((const volatile stage0_u8 *)mailbox_base +
+						mirror_offset +
+						k * STAGE0_RECORD_BYTES);
+
+		stage0_record_snapshot_slot(mslot, &verify);
+		if (!stage0_record_equal_words(&verify, sealed))
+			return -1;
+	}
 	return 0;
 }
 
 /*
- * Read and validate a pending one-shot request at `mailbox_base + 0x00` without
+ * Reconstruct a 64-byte consensus record by bitwise majority vote across a
+ * 23-slot mirror bank. Each mirror word is loaded once via a naturally aligned
+ * 32-bit volatile read (368 uncached loads total), then voted bit-by-bit.
+ */
+static inline void stage0_mirror_vote(const volatile void *mailbox_base,
+				      unsigned mirror_offset,
+				      struct stage0_record *out)
+{
+	const volatile stage0_u32 *base =
+		(const volatile stage0_u32 *)((const volatile stage0_u8 *)mailbox_base +
+					      mirror_offset);
+	stage0_word_a *dst = (stage0_word_a *)out;
+	stage0_u32 col[STAGE0_MIRROR_COUNT];
+	unsigned w, k, bit;
+
+	for (w = 0u; w < STAGE0_RECORD_BYTES / 4u; ++w) {
+		stage0_u32 word = 0u;
+
+		for (k = 0u; k < STAGE0_MIRROR_COUNT; ++k)
+			col[k] = base[k * (STAGE0_RECORD_BYTES / 4u) + w];
+		for (bit = 0u; bit < 32u; ++bit) {
+			unsigned ones = 0u;
+
+			for (k = 0u; k < STAGE0_MIRROR_COUNT; ++k)
+				ones += (col[k] >> bit) & 1u;
+			if (ones > STAGE0_MIRROR_COUNT / 2u)
+				word |= (1u << bit);
+		}
+		dst[w] = word;
+	}
+}
+
+static inline int stage0_mirror_clear(volatile void *mailbox_base, unsigned mirror_offset)
+{
+	volatile stage0_u32 *base =
+		(volatile stage0_u32 *)((volatile stage0_u8 *)mailbox_base + mirror_offset);
+	unsigned i;
+
+	for (i = 0u; i < STAGE0_MIRROR_BYTES / 4u; ++i)
+		base[i] = 0u;
+	stage0_mb();
+	for (i = 0u; i < STAGE0_MIRROR_BYTES / 4u; ++i) {
+		if (base[i] != 0u)
+			return 0;
+	}
+	return 1;
+}
+
+static inline void stage0_request_snapshot(const volatile void *mailbox_base,
+					   struct stage0_record *rec)
+{
+	const volatile void *slot =
+		(const volatile void *)((const volatile stage0_u8 *)mailbox_base + STAGE0_REQUEST_OFFSET);
+
+	stage0_record_snapshot_slot(slot, rec);
+}
+
+static inline void stage0_request_init(struct stage0_record *req, unsigned target)
+{
+	stage0_record_zero(req);
+	req->target = (stage0_u32)target;
+}
+
+/*
+ * Shared writer for reboot requestors (UEFI boot menu, macOS kext, Linux tool):
+ * writes and verifies the primary one-shot request at `mailbox_base + 0x00`
+ * (magic written last), then writes and verifies the 23 mirror copies at
+ * `+0x100..+0x6BF`. On mirror failure, clears `+0x00` and mirrors before
+ * returning -1 so an aborted request is never left live.
+ */
+static inline int stage0_request_clear(volatile void *mailbox_base);
+
+static inline int stage0_request_write(volatile void *mailbox_base, unsigned target)
+{
+	volatile void *slot = stage0_request_slot(mailbox_base);
+	struct stage0_record req, verify;
+
+	if (!slot || !stage0_id_is_request_target(target))
+		return -1;
+	stage0_request_init(&req, target);
+	stage0_record_write_mmio(slot, &req, STAGE0_REQUEST_MAGIC);
+	stage0_request_snapshot(mailbox_base, &verify);
+	if (!stage0_record_valid(&verify, STAGE0_REQUEST_MAGIC) || verify.target != target)
+		return -1;
+	if (stage0_mirror_write(mailbox_base, STAGE0_REQUEST_MIRROR_OFFSET, &req) != 0) {
+		(void)stage0_request_clear(mailbox_base);
+		return -1;
+	}
+	return 0;
+}
+
+/*
+ * Bounded single-record Hamming fallback for legacy single-slot writers or
+ * extreme decay leaving residual bit errors after majority voting.
+ *   - Magic (`STAGE0RQ`, 24 one-bits: 13 low, 11 high): <= 5 flips keeps >= 6
+ *     bits from any half-written magic (>= 11) and >= 19 from cleared (24).
+ *   - Body (bytes 8..63): <= 6 flips stays strictly inside half the 15-bit
+ *     minimum pairwise distance between the four canonical targets (>= 9 away).
+ */
+#define STAGE0_REQUEST_MAGIC_CORRECTABLE_BITS 5u
+#define STAGE0_REQUEST_BODY_CORRECTABLE_BITS  6u
+
+static inline unsigned stage0_popcount64(stage0_u64 bits)
+{
+	unsigned count = 0u;
+
+	while (bits != 0ULL) {
+		bits &= bits - 1ULL;
+		++count;
+	}
+	return count;
+}
+
+static inline unsigned stage0_request_recover(const struct stage0_record *rec)
+{
+	struct stage0_record candidate;
+	const stage0_u8 *received = (const stage0_u8 *)rec;
+	const stage0_u8 *expected = (const stage0_u8 *)&candidate;
+	unsigned target, i, body_dist;
+
+	if (!rec)
+		return STAGE0_ID_NONE;
+	if (stage0_popcount64(rec->magic ^ STAGE0_REQUEST_MAGIC) >
+	    STAGE0_REQUEST_MAGIC_CORRECTABLE_BITS)
+		return STAGE0_ID_NONE;
+	for (target = STAGE0_ID_ANDROID; stage0_id_is_request_target(target); ++target) {
+		stage0_request_init(&candidate, target);
+		stage0_record_seal(&candidate, STAGE0_REQUEST_MAGIC);
+		body_dist = 0u;
+		for (i = sizeof(rec->magic); i < STAGE0_RECORD_BYTES &&
+		     body_dist <= STAGE0_REQUEST_BODY_CORRECTABLE_BITS; ++i) {
+			body_dist += stage0_popcount64((stage0_u64)(received[i] ^ expected[i]));
+		}
+		if (body_dist <= STAGE0_REQUEST_BODY_CORRECTABLE_BITS)
+			return target;
+	}
+	return STAGE0_ID_NONE;
+}
+
+/*
+ * Strictly validate a pending one-shot request at `mailbox_base + 0x00` without
  * modifying memory. Sets `*target_out` to 1..4 and returns 1 when valid; sets
  * `*target_out` to STAGE0_ID_NONE and returns 0 when absent or invalid.
  */
 static inline int stage0_request_read(const volatile void *mailbox_base, unsigned *target_out)
 {
-	const volatile stage0_u32 *src;
 	struct stage0_record rec;
-	unsigned i;
 
 	if (target_out)
 		*target_out = STAGE0_ID_NONE;
 	if (!mailbox_base || !target_out)
 		return 0;
-	stage0_record_zero(&rec);
-	src = (const volatile stage0_u32 *)((const volatile stage0_u8 *)mailbox_base + STAGE0_REQUEST_OFFSET);
-	for (i = 0u; i < STAGE0_RECORD_BYTES / 4u; ++i)
-		((stage0_word_a *)&rec)[i] = src[i];
+	stage0_request_snapshot(mailbox_base, &rec);
 	if (!stage0_record_valid(&rec, STAGE0_REQUEST_MAGIC))
 		return 0;
 	*target_out = rec.target;
@@ -312,20 +498,47 @@ static inline int stage0_request_read(const volatile void *mailbox_base, unsigne
 }
 
 /*
- * Clear the magic field of the request record at `mailbox_base + 0x00` and read
- * back both 32-bit halves to confirm clearing succeeded. Only Stage 0 calls this,
- * and only after `stage0_request_read` returned 1.
+ * First-consumer decode after reset: check primary `+0x00`, then majority-vote
+ * the 23 mirrors (`+0x100..+0x6BF`), then fall back to bounded recovery.
+ */
+static inline unsigned stage0_request_read_after_reset(const volatile void *mailbox_base)
+{
+	struct stage0_record rec, consensus;
+	unsigned target;
+
+	if (!mailbox_base)
+		return STAGE0_ID_NONE;
+	stage0_request_snapshot(mailbox_base, &rec);
+	if (stage0_record_valid(&rec, STAGE0_REQUEST_MAGIC))
+		return rec.target;
+
+	stage0_mirror_vote(mailbox_base, STAGE0_REQUEST_MIRROR_OFFSET, &consensus);
+	if (stage0_record_valid(&consensus, STAGE0_REQUEST_MAGIC))
+		return consensus.target;
+	target = stage0_request_recover(&consensus);
+	if (target != STAGE0_ID_NONE)
+		return target;
+
+	return stage0_request_recover(&rec);
+}
+
+/*
+ * Invalidate a one-shot request: zero and verify all 23 mirrors first, then
+ * clear and verify both magic words in `+0x00` so an interrupted clear never
+ * leaves live mirrors behind a cleared primary slot.
  */
 static inline int stage0_request_clear(volatile void *mailbox_base)
 {
 	volatile stage0_u32 *dst = (volatile stage0_u32 *)stage0_request_slot(mailbox_base);
+	int mirrors_ok;
 
 	if (!dst)
 		return 0;
+	mirrors_ok = stage0_mirror_clear(mailbox_base, STAGE0_REQUEST_MIRROR_OFFSET);
 	dst[0] = 0u;
 	dst[1] = 0u;
 	stage0_mb();
-	return dst[0] == 0u && dst[1] == 0u;
+	return mirrors_ok && dst[0] == 0u && dst[1] == 0u;
 }
 
 /*
@@ -366,39 +579,41 @@ static inline int stage0_handoff_consume(volatile void *mailbox_base, struct sta
 }
 
 /*
- * Read and validate the cross-reboot boot-guard record at `mailbox_base + 0x80`.
+ * Read and validate the cross-reboot boot-guard record at `mailbox_base + 0x80`,
+ * falling back to bitwise majority voting across the 23 guard mirrors at
+ * `+0x700..+0xCBF` when the primary slot decays across reset.
  * `out->target` holds `launcher_attempts` (consecutive unconfirmed UniXNULaunchDxe
  * starts); `out->attempts` holds [0]=BOOT.BIN, [2]=macOS, [3]=Linux counts
  * (Android is never counted). Zeroes `*out` and returns 0 when absent or invalid.
  */
 static inline int stage0_guard_read(const volatile void *mailbox_base, struct stage0_record *out)
 {
-	const volatile stage0_u32 *src;
-	unsigned i;
+	const volatile void *slot;
 
 	if (!out)
 		return 0;
 	stage0_record_zero(out);
 	if (!mailbox_base)
 		return 0;
-	src = (const volatile stage0_u32 *)((const volatile stage0_u8 *)mailbox_base + STAGE0_GUARD_OFFSET);
-	for (i = 0u; i < STAGE0_RECORD_BYTES / 4u; ++i)
-		((stage0_word_a *)out)[i] = src[i];
-	if (!stage0_record_valid(out, STAGE0_GUARD_MAGIC)) {
-		stage0_record_zero(out);
-		return 0;
-	}
-	return 1;
+	slot = (const volatile void *)((const volatile stage0_u8 *)mailbox_base + STAGE0_GUARD_OFFSET);
+	stage0_record_snapshot_slot(slot, out);
+	if (stage0_record_valid(out, STAGE0_GUARD_MAGIC))
+		return 1;
+	stage0_mirror_vote(mailbox_base, STAGE0_GUARD_MIRROR_OFFSET, out);
+	if (stage0_record_valid(out, STAGE0_GUARD_MAGIC))
+		return 1;
+	stage0_record_zero(out);
+	return 0;
 }
 
 /*
  * Write and verify the cross-reboot boot-guard record at `mailbox_base + 0x80`
- * with magic written last. Returns 0 on verified write, -1 on failure.
+ * (magic written last), then write and verify the 23 guard mirrors at
+ * `+0x700..+0xCBF`. Returns 0 on verified write, -1 on failure.
  */
 static inline int stage0_guard_write(volatile void *mailbox_base, struct stage0_record *g)
 {
 	volatile void *slot = stage0_guard_slot(mailbox_base);
-	const volatile stage0_u32 *src = (const volatile stage0_u32 *)slot;
 	struct stage0_record verify;
 	unsigned i;
 
@@ -417,15 +632,18 @@ static inline int stage0_guard_write(volatile void *mailbox_base, struct stage0_
 			g->attempts[i] = STAGE0_ATTEMPT_CAP;
 	}
 	stage0_record_write_mmio(slot, g, STAGE0_GUARD_MAGIC);
-	for (i = 0u; i < STAGE0_RECORD_BYTES / 4u; ++i)
-		((stage0_word_a *)&verify)[i] = src[i];
-	if (!stage0_record_valid(&verify, STAGE0_GUARD_MAGIC))
+	stage0_record_snapshot_slot(slot, &verify);
+	if (!stage0_record_valid(&verify, STAGE0_GUARD_MAGIC) ||
+	    !stage0_record_equal_words(&verify, g))
 		return -1;
-	if (verify.target != g->target)
+	if (stage0_mirror_write(mailbox_base, STAGE0_GUARD_MIRROR_OFFSET, g) != 0) {
+		volatile stage0_u32 *gd = (volatile stage0_u32 *)slot;
+
+		(void)stage0_mirror_clear(mailbox_base, STAGE0_GUARD_MIRROR_OFFSET);
+		gd[0] = 0u;
+		gd[1] = 0u;
+		stage0_mb();
 		return -1;
-	for (i = 0u; i < 4u; ++i) {
-		if (verify.attempts[i] != g->attempts[i])
-			return -1;
 	}
 	return 0;
 }
@@ -483,9 +701,10 @@ static inline int stage0_guard_clear_launcher(volatile void *mailbox_base)
 }
 
 /*
- * Clear all boot-guard counters at `mailbox_base + 0x80` (and any unconsumed
- * handoff magic at `+0x40`, never touching `+0x00` one-shot requests) once an
- * OS reaches its login screen or desktop. Verifies magic read-back is 0.
+ * Clear all boot-guard mirrors (`+0x700..+0xCBF`) first, then clear primary
+ * `+0x80` (and any unconsumed handoff magic at `+0x40`, never touching `+0x00`
+ * or `+0x100..+0x6BF` one-shot requests) once an OS reaches its login screen
+ * or desktop. Verifies all mirror words and primary magic read back 0.
  * Returns 0 on success, -1 on invalid pointer or read-back failure.
  */
 static inline int stage0_guard_clear(volatile void *mailbox_base)
@@ -493,10 +712,12 @@ static inline int stage0_guard_clear(volatile void *mailbox_base)
 	volatile stage0_u32 *gd = (volatile stage0_u32 *)stage0_guard_slot(mailbox_base);
 	volatile stage0_u32 *ho = (volatile stage0_u32 *)stage0_handoff_slot(mailbox_base);
 	struct stage0_record check_ho;
+	int mirrors_ok;
 	unsigned i;
 
 	if (!gd || !ho)
 		return -1;
+	mirrors_ok = stage0_mirror_clear(mailbox_base, STAGE0_GUARD_MIRROR_OFFSET);
 	stage0_record_zero(&check_ho);
 	gd[0] = 0u;
 	gd[1] = 0u;
@@ -504,14 +725,19 @@ static inline int stage0_guard_clear(volatile void *mailbox_base)
 	for (i = 2u; i < STAGE0_RECORD_BYTES / 4u; ++i)
 		gd[i] = 0u;
 	stage0_mb();
-	for (i = 0u; i < STAGE0_RECORD_BYTES / 4u; ++i)
-		((stage0_word_a *)&check_ho)[i] = ho[i];
+	stage0_record_snapshot_slot(ho, &check_ho);
 	if (stage0_record_valid(&check_ho, STAGE0_HANDOFF_MAGIC)) {
 		ho[0] = 0u;
 		ho[1] = 0u;
 		stage0_mb();
 	}
-	return (gd[0] == 0u && gd[1] == 0u) ? 0 : -1;
+	if (!mirrors_ok)
+		return -1;
+	for (i = 0u; i < STAGE0_RECORD_BYTES / 4u; ++i) {
+		if (gd[i] != 0u)
+			return -1;
+	}
+	return 0;
 }
 
 /* ---- Stage 0 pure decision state machine ---- */

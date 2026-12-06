@@ -38,7 +38,13 @@ static void test_layout_invariants(void)
 	CHECK(STAGE0_REQUEST_OFFSET == 0x00u, "request at +0x00");
 	CHECK(STAGE0_HANDOFF_OFFSET == 0x40u, "handoff at +0x40");
 	CHECK(STAGE0_GUARD_OFFSET == 0x80u, "guard at +0x80");
-	CHECK(STAGE0_MAILBOX_USED == 0xC0u, "mailbox used 192 B");
+	CHECK(STAGE0_MAILBOX_USED == 0xC0u, "mailbox primary slots 192 B");
+	CHECK(STAGE0_MIRROR_COUNT == 23u, "23 cross-reset mirrors per bank");
+	CHECK(STAGE0_REQUEST_MIRROR_OFFSET == 0x100u, "request mirrors at +0x100");
+	CHECK(STAGE0_GUARD_MIRROR_OFFSET == 0x700u, "guard mirrors at +0x700");
+	CHECK(STAGE0_REQUEST_MIRROR_OFFSET + STAGE0_MIRROR_BYTES <= STAGE0_GUARD_MIRROR_OFFSET,
+	      "request and guard mirror banks do not overlap");
+	CHECK(STAGE0_MAILBOX_TOTAL_USED <= STAGE0_MAILBOX_BYTES, "mirror banks fit inside 4 KiB page");
 	CHECK(STAGE0_REQUEST_MAGIC != STAGE0_HANDOFF_MAGIC &&
 	      STAGE0_REQUEST_MAGIC != STAGE0_GUARD_MAGIC &&
 	      STAGE0_HANDOFF_MAGIC != STAGE0_GUARD_MAGIC, "distinct magics");
@@ -79,6 +85,143 @@ static void assert_invalid_request_untouched(const struct stage0_record *bad, co
 	CHECK(out.clear_request == 0, "%s: invalid request must not set clear_request", label);
 	CHECK(memcmp(mailbox + STAGE0_REQUEST_OFFSET, bad, STAGE0_RECORD_BYTES) == 0,
 	      "%s: invalid request slot must stay untouched", label);
+}
+
+static void test_request_recovery_after_reset(void)
+{
+	_Alignas(4) stage0_u8 mailbox[STAGE0_MAILBOX_BYTES] = {0};
+	stage0_u8 expected[STAGE0_RECORD_BYTES];
+	struct stage0_record encodings[STAGE0_ID_MENU];
+	unsigned id, other, byte, bit, k;
+
+	CHECK(stage0_request_read_after_reset(mailbox) == STAGE0_ID_NONE,
+	      "an empty mailbox cannot be recovered");
+	for (id = STAGE0_ID_ANDROID; id <= STAGE0_ID_MENU; ++id) {
+		CHECK(stage0_request_write(mailbox, id) == 0, "encode target %u", id);
+		memcpy(&encodings[id - 1u], mailbox, STAGE0_RECORD_BYTES);
+	}
+	for (id = STAGE0_ID_ANDROID; id <= STAGE0_ID_MENU; ++id) {
+		for (other = id + 1u; other <= STAGE0_ID_MENU; ++other) {
+			const stage0_u8 *a = (const stage0_u8 *)&encodings[id - 1u];
+			const stage0_u8 *b = (const stage0_u8 *)&encodings[other - 1u];
+			unsigned distance = 0u;
+
+			for (byte = 0; byte < STAGE0_RECORD_BYTES; ++byte)
+				for (bit = 0; bit < 8u; ++bit)
+					distance += ((a[byte] ^ b[byte]) >> bit) & 1u;
+			CHECK(distance >= 15u, "targets %u and %u must be at least 15 bits apart", id, other);
+		}
+
+		/* Legacy single-slot (+0x00 only, mirrors zeroed) recovery & rejection bounds. */
+		memset(mailbox, 0, sizeof(mailbox));
+		memcpy(mailbox, &encodings[id - 1u], STAGE0_RECORD_BYTES);
+		memcpy(expected, mailbox, sizeof(expected));
+		for (byte = 0; byte < STAGE0_RECORD_BYTES; ++byte) {
+			for (bit = 0; bit < 8u; ++bit) {
+				mailbox[byte] ^= (stage0_u8)(1u << bit);
+				CHECK(stage0_request_read_after_reset(mailbox) == id,
+				      "single-slot decode target %u with flip at %u:%u", id, byte, bit);
+				mailbox[byte] ^= (stage0_u8)(1u << bit);
+			}
+		}
+		CHECK(memcmp(expected, mailbox, sizeof(expected)) == 0,
+		      "recovery must leave the record intact");
+		mailbox[0] ^= 0x03u;
+		mailbox[1] ^= 0x04u;
+		mailbox[6] ^= 0x02u;
+		mailbox[7] ^= 0x01u;
+		mailbox[0x20] ^= 0x01u;
+		mailbox[0x26] ^= 0x02u;
+		mailbox[0x3c] ^= 0x04u;
+		mailbox[0x3d] ^= 0x10u;
+		mailbox[0x3e] ^= 0x80u;
+		mailbox[0x3f] ^= 0x20u;
+		CHECK(stage0_request_read_after_reset(mailbox) == id,
+		      "single-slot target %u recovers 5 magic + 6 body flips", id);
+		mailbox[2] ^= 0x01u;
+		CHECK(stage0_request_read_after_reset(mailbox) == STAGE0_ID_NONE,
+		      "single-slot target %u rejects 6 magic flips", id);
+		memcpy(mailbox, expected, STAGE0_RECORD_BYTES);
+		memset(mailbox, 0, sizeof(stage0_u32));
+		CHECK(stage0_request_read_after_reset(mailbox) == STAGE0_ID_NONE,
+		      "publication with the first magic word missing");
+		memcpy(mailbox, expected, STAGE0_RECORD_BYTES);
+		memset(mailbox + sizeof(stage0_u32), 0, sizeof(stage0_u32));
+		CHECK(stage0_request_read_after_reset(mailbox) == STAGE0_ID_NONE,
+		      "publication with the second magic word missing");
+		memcpy(mailbox, expected, STAGE0_RECORD_BYTES);
+		CHECK(stage0_request_clear(mailbox) == 1, "consume recovery target %u", id);
+		CHECK(stage0_request_read_after_reset(mailbox) == STAGE0_ID_NONE,
+		      "a consumed request cannot be recovered");
+
+		/* Full 23-mirror majority vote survives trashed +0x00 and heavy per-mirror flips. */
+		memset(mailbox, 0, sizeof(mailbox));
+		CHECK(stage0_request_write(mailbox, id) == 0, "write mirrored target %u", id);
+		memset(mailbox, 0xFF, STAGE0_RECORD_BYTES);
+		for (k = 0u; k < STAGE0_MIRROR_COUNT; ++k) {
+			stage0_u8 *m = mailbox + STAGE0_REQUEST_MIRROR_OFFSET + k * STAGE0_RECORD_BYTES;
+
+			for (unsigned e = 0u; e < 10u; ++e) {
+				unsigned pos = (k * 13u + e * 7u) % STAGE0_RECORD_BYTES;
+				m[pos] ^= (stage0_u8)(1u << ((k + e) & 7u));
+			}
+		}
+		CHECK(stage0_request_read_after_reset(mailbox) == id,
+		      "23-mirror majority recovers target %u with trashed +0x00 and 10 flips/mirror", id);
+		CHECK(stage0_request_clear(mailbox) == 1, "consume mirrored target %u", id);
+		CHECK(stage0_request_read_after_reset(mailbox) == STAGE0_ID_NONE,
+		      "consumed mirrored target %u cannot be recovered", id);
+
+		/* Partial mirror write (< majority, primary unwritten) must not decode. */
+		memset(mailbox, 0, sizeof(mailbox));
+		for (k = 0u; k < STAGE0_MIRROR_COUNT / 2u; ++k) {
+			memcpy(mailbox + STAGE0_REQUEST_MIRROR_OFFSET + k * STAGE0_RECORD_BYTES,
+			       &encodings[id - 1u], STAGE0_RECORD_BYTES);
+		}
+		CHECK(stage0_request_read_after_reset(mailbox) == STAGE0_ID_NONE,
+		      "partial mirror publication (< majority) rejected for target %u", id);
+	}
+
+	/* Hardware capture from OPD2413 (3 flips at +0x20, +0x3d, +0x3f) & PR #35 (4 flips). */
+	memset(mailbox, 0, sizeof(mailbox));
+	memcpy(mailbox, &encodings[STAGE0_ID_ANDROID - 1u], STAGE0_RECORD_BYTES);
+	mailbox[0x20] ^= 0x01u;
+	mailbox[0x3d] ^= 0x10u;
+	mailbox[0x3f] ^= 0x20u;
+	CHECK(stage0_request_read_after_reset(mailbox) == STAGE0_ID_ANDROID,
+	      "recover 3-flip OPD2413 hardware sample");
+	mailbox[0x26] ^= 0x02u;
+	mailbox[0x3e] ^= 0x80u;
+	CHECK(stage0_request_read_after_reset(mailbox) == STAGE0_ID_ANDROID,
+	      "recover combined 5-flip OPD2413 hardware sample");
+	{
+		struct stage0_in in = { 1, 1, 1, STAGE0_MODE_NORMAL, STAGE0_ID_NONE, 0u };
+		struct stage0_out out;
+		stage0_u32 flags;
+
+		in.request_target = stage0_request_read_after_reset(mailbox);
+		CHECK(in.request_target == STAGE0_ID_ANDROID, "recovered target decoded");
+		stage0_decide(&in, &out);
+		CHECK(out.clear_request && out.dest == STAGE0_DEST_ANDROID,
+		      "recovered Android request must still be cleared before use");
+		flags = stage0_finalize_decision(&in, &out, 0);
+		CHECK(out.dest == STAGE0_DEST_UEFI && out.target == STAGE0_ID_NONE &&
+		      (flags & STAGE0_HF_REQ_CLEAR_ERR) != 0u &&
+		      (flags & STAGE0_HF_HAVE_ANDROID) != 0u,
+		      "failed clear of recovered request alerts UEFI with STAGE0_HF_REQ_CLEAR_ERR");
+	}
+	mailbox[0x30] ^= 0x04u;
+	mailbox[0x31] ^= 0x08u; /* 7 body bits total -> outside 6-bit radius */
+	CHECK(stage0_request_read_after_reset(mailbox) == STAGE0_ID_NONE,
+	      "seven body errors stay outside the single-slot recovery radius");
+	memset(mailbox, 0, sizeof(mailbox));
+	memcpy(mailbox, &encodings[STAGE0_ID_ANDROID - 1u], STAGE0_RECORD_BYTES);
+	mailbox[0x14] ^= 0x03u;
+	mailbox[0x3c] ^= 0x88u;
+	mailbox[0x3d] ^= 0xb0u;
+	mailbox[0x3e] ^= 0x04u;
+	CHECK(stage0_request_read_after_reset(mailbox) == STAGE0_ID_NONE,
+	      "an eight-bit move toward macOS stays outside the bounded correction radius");
 }
 
 static void test_request_record(void)
@@ -579,19 +722,45 @@ static void test_guard_record_and_attempt_lifecycle(void)
 	CHECK(stage0_guard_read(mailbox, &g) == 1 && g.target == 0u && g.attempts[STAGE0_ID_LINUX] == 1u,
 	      "clear_launcher preserves OS attempts");
 
-	/* Every single-bit flip across +0x80 (512 bits) must be rejected and read as all-zero. */
+	/* Single-slot (mirrors zeroed): every single-bit flip across +0x80 (512 bits) must be rejected. */
 	for (unsigned byte = 0u; byte < STAGE0_RECORD_BYTES; ++byte) {
 		for (unsigned bit = 0u; bit < 8u; ++bit) {
 			stage0_u8 bad_mb[STAGE0_MAILBOX_BYTES];
 			struct stage0_record tmp;
 
 			memcpy(bad_mb, mailbox, sizeof(bad_mb));
+			memset(bad_mb + STAGE0_GUARD_MIRROR_OFFSET, 0, STAGE0_MIRROR_BYTES);
 			bad_mb[STAGE0_GUARD_OFFSET + byte] ^= (stage0_u8)(1u << bit);
 			CHECK(stage0_guard_read(bad_mb, &tmp) == 0,
 			      "corrupt guard byte %u bit %u accepted", byte, bit);
 			CHECK(tmp.target == 0u && tmp.attempts[STAGE0_ID_LINUX] == 0u,
 			      "corrupt guard zeroed");
 		}
+	}
+
+	/* Mirrored guard survives trashed +0x80 and heavy per-mirror bit flips. */
+	{
+		stage0_u8 decayed_mb[STAGE0_MAILBOX_BYTES];
+		struct stage0_record tmp;
+
+		memcpy(decayed_mb, mailbox, sizeof(decayed_mb));
+		memset(decayed_mb + STAGE0_GUARD_OFFSET, 0xFF, STAGE0_RECORD_BYTES);
+		for (unsigned k = 0u; k < STAGE0_MIRROR_COUNT; ++k) {
+			stage0_u8 *m = decayed_mb + STAGE0_GUARD_MIRROR_OFFSET + k * STAGE0_RECORD_BYTES;
+
+			for (unsigned e = 0u; e < 10u; ++e) {
+				unsigned pos = (k * 13u + e * 7u) % STAGE0_RECORD_BYTES;
+				m[pos] ^= (stage0_u8)(1u << ((k + e) & 7u));
+			}
+		}
+		CHECK(stage0_guard_read(decayed_mb, &tmp) == 1 &&
+		      tmp.target == 0u && tmp.attempts[STAGE0_ID_LINUX] == 1u,
+		      "23-mirror majority recovers guard with trashed +0x80 and 10 flips/mirror");
+		/* Partial guard mirror bank (< majority, primary trashed) must not decode. */
+		memset(decayed_mb + STAGE0_GUARD_MIRROR_OFFSET + (STAGE0_MIRROR_COUNT / 2u) * STAGE0_RECORD_BYTES,
+		       0, (STAGE0_MIRROR_COUNT - STAGE0_MIRROR_COUNT / 2u) * STAGE0_RECORD_BYTES);
+		CHECK(stage0_guard_read(decayed_mb, &tmp) == 0 && tmp.attempts[STAGE0_ID_LINUX] == 0u,
+		      "partial guard mirror bank (< majority) rejected");
 	}
 
 	/* Cross-reboot persistence: UEFI consumes +0x40 (zeroing +0x40 magic),
@@ -603,19 +772,30 @@ static void test_guard_record_and_attempt_lifecycle(void)
 	      "boot 1 UEFI sees Linux attempts=1 and consumes +0x40");
 	CHECK(stage0_handoff_consume(mailbox, &ho) == 0, "+0x40 consumed");
 
-	/* UEFI notes second Linux attempt, OS hangs again -> next Stage 0 run sees attempts=2! */
+	/* UEFI notes second Linux attempt, OS hangs again -> next Stage 0 run sees attempts=2 even if +0x80 decays! */
 	CHECK(stage0_guard_note_attempt(mailbox, STAGE0_ID_LINUX) == 2u, "linux attempt 2");
+	memset(mailbox + STAGE0_GUARD_OFFSET, 0xFF, STAGE0_RECORD_BYTES);
 	stage0_emit_handoff(mailbox, &in_uefi, &out_uefi, hf_flags);
 	CHECK(stage0_handoff_consume(mailbox, &ho) == 1 && ho.attempts[STAGE0_ID_LINUX] == 2u,
-	      "boot 2 UEFI sees Linux attempts=2 after +0x40 was consumed on boot 1");
+	      "boot 2 UEFI sees Linux attempts=2 via 23-mirror guard vote when +0x80 decays");
 
-	/* OS reaches login/desktop -> stage0_guard_clear zeroes +0x80 without touching +0x00 request. */
+	/* OS reaches login/desktop -> stage0_guard_clear zeroes +0x80 and +0x700..+0xCBF without touching request or its mirrors. */
 	CHECK(stage0_request_write(mailbox, STAGE0_ID_MACOS) == 0, "write +0x00 request");
 	CHECK(stage0_guard_clear(mailbox) == 0, "clear guard");
-	CHECK(stage0_guard_read(mailbox, &g) == 0, "+0x80 cleared");
+	CHECK(stage0_guard_read(mailbox, &g) == 0, "+0x80 and guard mirrors cleared");
+	for (unsigned i = 0u; i < STAGE0_MIRROR_BYTES; ++i) {
+		if (mailbox[STAGE0_GUARD_MIRROR_OFFSET + i] != 0u) {
+			CHECK(0, "guard mirror byte %u not zeroed by stage0_guard_clear", i);
+			break;
+		}
+	}
 	CHECK(stage0_request_read(mailbox, &pending_req) == 1 && pending_req == STAGE0_ID_MACOS,
 	      "+0x00 request untouched by stage0_guard_clear");
-	CHECK(stage0_request_clear(mailbox) == 1, "clear +0x00");
+	/* Trash +0x00 to confirm request mirrors at +0x100..+0x6BF also survived stage0_guard_clear. */
+	memset(mailbox + STAGE0_REQUEST_OFFSET, 0xFF, STAGE0_RECORD_BYTES);
+	CHECK(stage0_request_read_after_reset(mailbox) == STAGE0_ID_MACOS,
+	      "+0x100..+0x6BF request mirrors untouched by stage0_guard_clear");
+	CHECK(stage0_request_clear(mailbox) == 1, "clear +0x00 and request mirrors");
 	CHECK(stage0_guard_note_attempt(mailbox, STAGE0_ID_ANDROID) == 0u &&
 	      stage0_guard_read(mailbox, &g) == 0, "Android is never counted in +0x80");
 }
@@ -624,6 +804,7 @@ int main(void)
 {
 	test_layout_invariants();
 	test_request_record();
+	test_request_recovery_after_reset();
 	test_handoff_record();
 	test_named_decisions_and_mailbox_flows();
 	test_exhaustive_decisions();

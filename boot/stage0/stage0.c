@@ -289,8 +289,9 @@ static __attribute__((used, noinline)) int stage0_main(const void *fdt, const st
 	}
 	if (in.can_run && !(in.boot_mode != STAGE0_MODE_NORMAL && in.have_android)) {
 		if (m->mailbox_base) {
-			cache_clean_inval(m->mailbox_base, STAGE0_MAILBOX_USED);
-			(void)stage0_request_read((const volatile void *)m->mailbox_base, &in.request_target);
+			cache_clean_inval(m->mailbox_base, STAGE0_MAILBOX_TOTAL_USED);
+			in.request_target = stage0_request_read_after_reset(
+				(const volatile void *)m->mailbox_base);
 		}
 		if (spmi_ready(m)) {
 			int pon = spmi_find(m, m->pon_ppid);
@@ -303,6 +304,8 @@ static __attribute__((used, noinline)) int stage0_main(const void *fdt, const st
 	stage0_decide(&in, &out);
 	if (out.clear_request && m->mailbox_base) {
 		clear_ok = stage0_request_clear((volatile void *)m->mailbox_base);
+		cache_clean_inval(m->mailbox_base + STAGE0_REQUEST_MIRROR_OFFSET,
+				  STAGE0_MIRROR_BYTES);
 		cache_clean_inval(m->mailbox_base + STAGE0_REQUEST_OFFSET, STAGE0_RECORD_BYTES);
 	}
 	hf_flags = stage0_finalize_decision(&in, &out, clear_ok);

@@ -42,6 +42,12 @@ int main(int argc, char **argv)
         int has_req = stage0_request_read(buf, &req);
         struct stage0_record g;
         int has_guard = stage0_guard_read(buf, &g);
+        stage0_u8 trashed[STAGE0_MAILBOX_BYTES];
+        memcpy(trashed, buf, sizeof(trashed));
+        memset(trashed + STAGE0_REQUEST_OFFSET, 0xFF, STAGE0_RECORD_BYTES);
+        unsigned mirror_req = stage0_request_read_after_reset(trashed);
+        if (has_req && mirror_req != req) return 3;
+        if (!has_req && mirror_req != STAGE0_ID_NONE) return 4;
         printf("req=%d:%u guard=%d:%u/%u/%u/%u/%u\n",
                has_req, req, has_guard, g.target,
                g.attempts[0], g.attempts[1], g.attempts[2], g.attempts[3]);
