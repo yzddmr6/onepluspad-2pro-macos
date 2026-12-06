@@ -735,7 +735,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
      hw.note("V3 outcome first-HFI %s first-error %d stage %d teardown %d dma-held %u", firstHfi ? "PASS" : "FAIL", rc, stepNo,
              teardownRc, unsigned(dmaHeld));
      if (opt.level == 5)
-@@ -559,14 +577,20 @@
+@@ -559,19 +577,14 @@
      // The previous CLOSE ack fences arena DMA. Keep the live UC/queues
      // intact and synchronize changed arena leaves before the next OPEN.
      if (!mapArena()) return kErrSmmu;
@@ -749,17 +749,17 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
    }
    int smmuSetup()
    {
-     hw.stage(kStepSmmuPlan, "SMMU: two free groups and a free bank for 0x1940/0x1947");
+-    hw.stage(kStepSmmuPlan, "SMMU: two free groups and a free bank for 0x1940/0x1947");
 -    plan = vsmmu::plan([this](uint32_t off) { return ops.rd(kSmmu + off); });
-+    vsmmu::Plan busy;
-+    busy.error = "Apps SMMU busy";
-+    plan = withSmmuLock([&] {
-+      return vsmmu::plan([this](uint32_t off) { return ops.rd(kSmmu + off); });
-+    }, busy);
-     hw.note("smmu: idr0 %08x idr1 %08x idr2 %08x scr0 %08x: %u groups (%u free), %u banks; groups %d/%d bank %d PASize %u%s%s", plan.idr0,
-             plan.idr1, plan.idr2, plan.scr0, plan.groups, plan.freeGroups, plan.banks, int(plan.group[0]), int(plan.group[1]),
-             int(plan.bank), plan.pasize, plan.error ? ": " : "", plan.error ? plan.error : "");
-@@ -588,7 +612,7 @@
+-    hw.note("smmu: idr0 %08x idr1 %08x idr2 %08x scr0 %08x: %u groups (%u free), %u banks; groups %d/%d bank %d PASize %u%s%s", plan.idr0,
+-            plan.idr1, plan.idr2, plan.scr0, plan.groups, plan.freeGroups, plan.banks, int(plan.group[0]), int(plan.group[1]),
+-            int(plan.bank), plan.pasize, plan.error ? ": " : "", plan.error ? plan.error : "");
+-    if (plan.error) return smmuFail(kStepSmmuPlan, kErrSmmu);
+-    bankTrace("planned");
+     hw.stage(kStepSmmuTables, "the UC region's memory and our table");
+     dma.session = opt.level >= 5;
+     if (dma.session && !prepareLayout()) return smmuFail(kStepSmmuTables, kErrNoMemory);
+@@ -588,7 +601,7 @@
        return smmuFail(kStepSmmuTables, kErrSmmu);
      }
      if (dma.session && !mapArena()) return smmuFail(kStepSmmuTables, kErrSmmu);
@@ -768,7 +768,24 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
      for (unsigned i = 0; i < vsmmu::kWindowPages; ++i) {   // the self-check: every page of the window as the SMMU will walk it
        const uint64_t want = i < vsmmu::kUcPages ? dma.pages[i] : dma.scratch;
        if (vsmmu::walk(tables, kIovaBase + 4096 * i + 0x10) != want + 0x10) {
-@@ -670,7 +694,8 @@
+@@ -625,9 +638,16 @@
+     return kOk;
+   }
+ 
++  // The caller holds the Apps SMMU lock through selection, apply and partial rollback.
+   int smmuApply()
+   {
+     if (!domainPowerReady()) return smmuFail(kStepSmmuRoute, kErrSmmu);
++    hw.stage(kStepSmmuPlan, "SMMU: two free groups and a free bank for 0x1940/0x1947");
++    plan = vsmmu::plan([this](uint32_t off) { return ops.rd(kSmmu + off); });
++    hw.note("smmu: idr0 %08x idr1 %08x idr2 %08x scr0 %08x: %u groups (%u free), %u banks; groups %d/%d bank %d PASize %u%s%s", plan.idr0,
++            plan.idr1, plan.idr2, plan.scr0, plan.groups, plan.freeGroups, plan.banks, int(plan.group[0]), int(plan.group[1]),
++            int(plan.bank), plan.pasize, plan.error ? ": " : "", plan.error ? plan.error : "");
++    if (plan.error) return smmuFail(kStepSmmuPlan, kErrSmmu);
+     hw.stage(kStepSmmuRoute, "SMMU: the bank, then the two streams through it");
+     bankTrace("before-apply");
+     if (const char *why = vsmmu::apply(plan, tables.pa, ops, routed)) {
+@@ -670,7 +690,8 @@
        ++dbgChecks;
        const int rc = hfi::read(mem, hfi::kDbgq, rx, sizeof rx, &bytes, [this] { hw.barrier(); });
        if (rc == 1) return;
@@ -778,7 +795,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
        if (rc || !hfi::debugText(rx, bytes, line, sizeof line)) { ++dbgErrors; continue; }
        ++rep.debugLines;
        if (rep.debugLines <= 32 || rep.debugLines % 64 == 0) hw.note("fw: %s", line);
-@@ -879,10 +904,19 @@
+@@ -879,10 +900,20 @@
      powerTrace();
      if (rc) return v3fail(pst.failedStep, rc);
      coreTrace("after-power");
@@ -786,7 +803,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
 -    phase("S1-apply", rc);
 -    if (rc) return v3fail(rep.failedStep, rc);
 -    if ((rc = firmware.load())) return v3fail(fst.failedStep, rc);
-+    // Keep partial programming and its rollback in the same ownership interval.
++    // A bank found before DMA or power setup could already be owned by another driver.
 +    bool entered = false;
 +    rc = withSmmuLock([&] {
 +      entered = true;
@@ -794,7 +811,8 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
 +      phase("S1-apply", applyRc);
 +      return applyRc ? v3fail(rep.failedStep, applyRc, true) : kOk;
 +    }, int(kErrSmmu));
-+    if (rc) return entered ? rc : v3fail(kStepSmmuRoute, rc);
++    if (!entered) hw.note("smmu: Apps SMMU busy");
++    if (rc) return entered ? rc : v3fail(kStepSmmuPlan, rc);
 +    if ((rc = firmware.load())) {
 +      pst.pasUnloaded = true;
 +      return v3fail(fst.failedStep, rc);
@@ -1538,7 +1556,23 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
    ops.hw.note("smmu: stale FSR raw %08x fault-bits %08x format %u valid %u", fsr, fsr & kFsrFaults, (fsr >> 9) & 3,
 --- a/package/PianoVideo/tests/bringup_host.cpp
 +++ b/package/PianoVideo/tests/bringup_host.cpp
-@@ -627,7 +627,7 @@
+@@ -175,6 +175,7 @@
+   std::vector<int> stages;
+   Faults f;
+   unsigned writes = 0, reads = 0, cleans = 0;
++  unsigned smmuWrites = 0;
+   void note(const char *fmt, ...) __attribute__((format(printf, 2, 3)))
+   {
+     char b[600];
+@@ -560,6 +561,7 @@
+   }
+   void smmuWr(uint32_t o, uint32_t v)
+   {
++    ++smmuWrites;
+     if (!ctrlOn() || !codecOn() || mm1 != kBcmMm1On) violation("SMMU write/TLB without video power and NoC");
+     if (o >= 0x1000 && o < 0x1000 + 4 * 83 && ((v >> 16) & 3) != 1) violation("unsupported CBAR type restored");
+     if (o >= 0xc00 && o < 0xc00 + 4 * 100) {
+@@ -627,7 +629,7 @@
        d = phys64((d & vsmmu::kOutMask) + 8 * ((iova >> 12) & 511));
        if ((d & 3) != 3) return faultAt(1u << 1);
        if (!(d & vsmmu::kAf)) return faultAt(1u << 2);
@@ -1547,7 +1581,38 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
        *pa = (d & vsmmu::kOutMask) | (iova & 0xfff);
        return true;
      }
-@@ -1384,7 +1384,7 @@
+@@ -639,6 +641,7 @@
+   std::vector<uint8_t> uc, scratchPage, sessionArena;
+   std::vector<uint64_t> tableMem, sessionPa;
+   unsigned dmaAllocs = 0, dmaFrees = 0;
++  void (*duringDmaAlloc)(Model &) = nullptr;
+   uint8_t *physPtr(uint64_t pa)
+   {
+     auto it = phys.find(pa & ~0xfffull);
+@@ -661,6 +664,7 @@
+   {
+     if (f.dmaFail) return false;
+     ++dmaAllocs;
++    if (duringDmaAlloc) duringDmaAlloc(*this);
+     uc.assign(kUcBytes, 0);
+     scratchPage.assign(4096, 0);
+     const unsigned tablePages = d.session ? vsmmu::kSessionTablePages : vsmmu::kTablePages;
+@@ -692,9 +696,11 @@
+     if (fw.authed) violation("DMA freed before PAS quiesce");
+     if (f.tlbStuck) violation("DMA freed after unconfirmed TLB sync");
+     for (unsigned g = 0; g < 100; ++g) {
+-      const uint32_t smr = R(kSmmu + vsmmu::smrOffset(g));
+-      if ((smr & 0x80000000u) && (vsmmu::covers(smr, kStreamFirst) || vsmmu::covers(smr, kStreamSecond)))
+-        violation("DMA freed with a video stream still routed");
++      const uint32_t match = vsmmu::smrOffset(g), route = vsmmu::s2crOffset(g);
++      const uint32_t smr = R(kSmmu + match);
++      if ((smr & 0x80000000u) && (vsmmu::covers(smr, kStreamFirst) || vsmmu::covers(smr, kStreamSecond)) &&
++          (smr != groupsFound[match] || R(kSmmu + route) != groupsFound[route]))
++        violation("DMA freed with a video stream still routed by this driver");
+     }
+     event("dma free");
+     ++dmaFrees;
+@@ -1384,7 +1390,7 @@
      Run x(3);
      x.m->f.noFile = true;
      CHECK(x.go() == kErrFwFile && x.b->rep.failedStep == kStepFwFile && x.m->calls.empty() && x.m->allOff());
@@ -1556,7 +1621,51 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
    }
  }
  
-@@ -1686,6 +1686,8 @@
+@@ -1466,6 +1472,26 @@
+   CHECK(m.last("smmu global-sync") < m.last("mm1 off") && m.last("mm1 off") < m.first("dma free"));
+   CHECK(m.logged("verify SCTLR want 00001027 got 00000027 mask 00000027 mismatch 00000000 PASS"));
+   CHECK(m.logged("TBI 60 tolerated 60") && m.logged("FSR raw 00000400 fault-bits 00000000 format 2 valid 0"));
++}
++
++static void testV3BankClaimDuringDma()
++{
++  Run x(4);
++  x.o.unload = true;
++  constexpr uint32_t usbBank = 81, usbGroup = 2, usbCb = (128 + usbBank) * 4096, usbTtbr = 0x1234u << 12;
++  x.m->R(kSmmu + usbCb + vsmmu::kSctlr) = 0;
++  x.m->duringDmaAlloc = [](Model &m) {
++    m.R(kSmmu + usbCb + vsmmu::kTtbr0Lo) = usbTtbr;
++    m.R(kSmmu + usbCb + vsmmu::kSctlr) = 1;
++    m.R(kSmmu + vsmmu::s2crOffset(usbGroup)) = usbBank;
++    m.R(kSmmu + vsmmu::smrOffset(usbGroup)) = (1u << 31) | 0xa0u;
++    m.groupsFound = m.snapshotSmmu();
++  };
++  CHECK(x.go() == kOk && x.b->firstHfi && x.b->plan.bank == 80);
++  CHECK(x.m->count("scm init") == 1 && x.m->dmaFrees == 1);
++  CHECK(x.m->R(kSmmu + usbCb + vsmmu::kTtbr0Lo) == usbTtbr);
++  released(*x.m, x.b->plan);
++  quiet(*x.m, "USB bank claim during video DMA allocation");
+ }
+ 
+ static void testV3EvidenceFailures()
+@@ -1592,7 +1618,6 @@
+       for (unsigned b = 0; b < 83; ++b) x.m->R(kSmmu + (128 + b) * 4096) = 1;
+       x.m->groupsFound = x.m->snapshotSmmu();
+     }
+-    const unsigned writesBefore = x.m->writes;
+     const int rc = x.go();
+     if (rc != c.error || x.b->rep.failedStep != c.step)
+       std::printf("  case %s: rc %d (%s) step %d\n", c.name, rc, errorName(rc), x.b->rep.failedStep);
+@@ -1603,7 +1628,7 @@
+     CHECK(x.b->dmaHeld == m.f.tlbStuck);
+     if (!m.f.tlbStuck && x.b->plan.bank != ~0u && m.dmaAllocs) released(m, x.b->plan);
+     else if (!m.f.tlbStuck) CHECK(m.snapshotSmmu() == m.groupsFound);
+-    if (c.step == kStepSmmuPlan) CHECK(m.writes == writesBefore);   // refused before any write
++    if (c.step == kStepSmmuPlan) CHECK(m.smmuWrites == 0);   // refused before programming the SMMU
+     if (c.step >= kStepCtrlStatus) CHECK(m.count("scm shutdown") == 1);
+     if (c.step < kStepCtrlStatus) CHECK(m.count("scm init") == 0 || c.step == kStepPasAuth);
+     if (!m.f.tlbStuck) quiet(m, c.name);
+@@ -1686,6 +1711,8 @@
    // With SEP 0 in TCR2 (what a bank left as found could hold), the model's hypervisor family faults every IOVA with bit 31 set: the
    // firmware would never see the queue table. Ours has SEP 7 (testV3 runs through it); here a bank with SEP 0 faults, FSR says so.
    CHECK(vsmmu::tcr2For(2) == (2u | 7u << 15));
@@ -1565,6 +1674,14 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
    Model m;
    uint64_t pa = 0;
    m.R(kSmmu + vsmmu::smrOffset(10)) = 0x80001940;
+@@ -1948,6 +1975,7 @@
+   testV2Refusals();
+   testV2ScmFailures();
+   testV3();
++  testV3BankClaimDuringDma();
+   testV3EvidenceFailures();
+   testV3PlatformLifecycle();
+   testV3SteadyState();
 --- a/package/PianoVideo/tests/hevc_host.cpp
 +++ b/package/PianoVideo/tests/hevc_host.cpp
 @@ -38,31 +38,28 @@
