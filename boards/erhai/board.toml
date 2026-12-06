@@ -45,6 +45,8 @@ vmm-present = 0
 product-name = "OnePlus Pad 2 Pro"
 product-soc-name = "Snapdragon 8 Elite"
 fdr-product-type = "Mac17,11"
+# MobileGestalt_copy_productTypeDescForAnalytics_obj (apsd client-cert provisioning) and OSAnalytics modelCode read /product/sub-product-type.
+sub-product-type = "Mac17,11"
 
 [usb.repeater]
 # Linux sm8750-erhai.dts: amplitude, disconnect threshold, squelch, pre-emphasis.
