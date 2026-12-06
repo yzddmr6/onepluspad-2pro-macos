@@ -1,0 +1,293 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bigshezhang <54407867+bigshezhang@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 07:38:00 +0800
+Subject: [PATCH] arm64: arm SM8750 Hall GPIO PDC interrupt for s2idle cover-open wakeup
+
+diff --git a/osfmk/arm64/piano_pdc_wake.h b/osfmk/arm64/piano_pdc_wake.h
+new file mode 100644
+index 0000000..5cac474
+--- /dev/null
++++ b/osfmk/arm64/piano_pdc_wake.h
+@@ -0,0 +1,169 @@
++/* SPDX-License-Identifier: APSL-2.0 */
++/*
++ * SM8750 Hall-sensor PDC wakeup for s2idle (osfmk/arm64/piano_pm.c).
++ * Hardware spec (clean-room facts): Linux drivers/irqchip/qcom-pdc.c (v3.2),
++ * drivers/pinctrl/qcom/pinctrl-sm8750.c (sm8750_pdc_map), sm8750.dtsi
++ * (pdc@b220000, spi_cfg 0x164400f0, qcom,pdc-ranges, intc@16000000),
++ * drivers/input/keyboard/gpio_keys.c, and ARM GICv3 spec (IHI 0069H §12.9).
++ */
++#ifndef PIANO_PDC_WAKE_H
++#define PIANO_PDC_WAKE_H
++#include <stdbool.h>
++#include <stdint.h>
++
++#define PIANO_PDC_BASE         0x0B220000ULL
++#define PIANO_PDC_SIZE         0x10000ULL
++#define PIANO_PDC_SPI_CFG_PAGE 0x16440000ULL
++#define PIANO_GICD_BASE        0x16000000ULL
++#define PIANO_GICD_SIZE        0x10000ULL
++/* Linux drivers/input/keyboard/gpio_keys.c default debounce_interval (5 ms). */
++#define PIANO_HALL_DEBOUNCE_US 5000u
++
++enum {
++	PIANO_PDC_SPI_CFG_OFF = 0x00F0u, PIANO_PDC_SPI_CFG_SIZE = 0x64u,
++	PIANO_PDC_VERSION_REG = 0x1000u, PIANO_PDC_VERSION_3_2 = 0x00030200u,
++	PIANO_PDC_IRQ_CFG_BASE = 0x0110u, PIANO_PDC_TYPE_MASK = 0x7u,
++	PIANO_PDC_EDGE_RISING = 0x6u, PIANO_PDC_IRQ_ENABLE = (1u << 3),
++	PIANO_PDC_GPIO_MASK = (1u << 4), PIANO_PDC_GPIO_STATUS = (1u << 5),
++	PIANO_GICD_ISENABLER = 0x0100u, PIANO_GICD_ICENABLER = 0x0180u,
++	PIANO_GICD_ICPENDR = 0x0280u, PIANO_GICD_IPRIORITYR = 0x0400u,
++	PIANO_GICD_ICFGR = 0x0C00u, PIANO_GICD_IROUTER = 0x6000u, PIANO_GICD_WAKE_PRIO = 0xA0u,
++};
++
++struct piano_pdc_route { uint32_t gpio, pdc_pin, gic_spi, gic_intid; bool valid; };
++
++/* SM8750 TLMM GPIO -> PDC pin (pinctrl-sm8750.c) -> GIC SPI (sm8750.dtsi). */
++static inline bool
++piano_pdc_lookup_gpio(uint32_t gpio, struct piano_pdc_route *out)
++{
++	static const struct { uint16_t gpio, pin; } map[] = {
++		{0,72},{3,80},{4,73},{7,74},{8,75},{11,76},{12,87},{15,98},{18,110},{19,79},{23,82},{24,83},
++		{27,84},{28,85},{31,86},{32,92},{35,68},{36,93},{39,94},{43,95},{46,96},{47,121},{48,97},{51,118},
++		{54,102},{55,71},{56,103},{57,104},{59,105},{61,81},{63,91},{64,77},{65,90},{66,106},{67,99},{68,112},
++		{69,113},{75,114},{78,115},{79,116},{80,122},{81,123},{84,101},{85,124},{86,125},{87,126},{88,127},{95,128},
++		{96,129},{97,100},{98,117},{99,78},{102,130},{103,131},{104,132},{108,133},{133,134},{137,67},{148,135},{150,136},
++		{152,137},{154,138},{155,89},{156,139},{159,140},{162,109},{163,108},{166,141},{169,142},{171,143},{172,144},{174,145},
++		{176,146},{177,120},{181,147},{182,148},{185,149},{188,111},{190,88},{191,150},{192,151},{193,152},{196,153},{197,154},
++		{198,70},{199,119},{200,69},{201,155},{202,156},{203,157},{204,158},{205,107},{209,159},
++	};
++	static const struct { uint16_t pin, spi, cnt; } ranges[] = {
++		{0,745,51},{51,527,47},{98,609,32},{130,717,12},{142,251,5},{147,796,16},
++	};
++	*out = (struct piano_pdc_route){ 0 };
++	uint32_t pin = UINT32_MAX;
++	for (unsigned i = 0; i < sizeof(map) / sizeof(map[0]); i++)
++		if (map[i].gpio == gpio) { pin = map[i].pin; break; }
++	if (pin == UINT32_MAX) return false;
++	for (unsigned i = 0; i < sizeof(ranges) / sizeof(ranges[0]); i++) {
++		if (pin >= ranges[i].pin && pin < (uint32_t)ranges[i].pin + ranges[i].cnt) {
++			out->gpio = gpio; out->pdc_pin = pin;
++			out->gic_spi = ranges[i].spi + (pin - ranges[i].pin);
++			out->gic_intid = out->gic_spi + 32u; out->valid = true;
++			return true;
++		}
++	}
++	return false;
++}
++
++struct piano_pdc_io {
++	void *ctx;
++	uint32_t (*pdc_read32)(void *, uint32_t);
++	void (*pdc_write32)(void *, uint32_t, uint32_t);
++	uint32_t (*spi_cfg_read32)(void *, uint32_t);
++	void (*spi_cfg_write32)(void *, uint32_t, uint32_t);
++	uint32_t (*gicd_read32)(void *, uint32_t);
++	void (*gicd_write32)(void *, uint32_t, uint32_t);
++	uint64_t (*gicd_read64)(void *, uint32_t);
++	void (*gicd_write64)(void *, uint32_t, uint64_t);
++	uint32_t (*hall_read_io)(void *);
++	void (*delay_us)(void *, uint32_t);
++};
++
++struct piano_pdc_armed {
++	bool armed, already_open, wrote_spi_cfg;
++	struct piano_pdc_route route;
++	uint32_t saved_pdc_cfg, saved_spi_cfg, saved_icfgr, saved_iprio, glitches;
++	uint64_t saved_irouter;
++};
++
++enum piano_pdc_arm_result {
++	PIANO_PDC_ARM_OK = 0, PIANO_PDC_ARM_NO_ROUTE, PIANO_PDC_ARM_LID_OPEN,
++	PIANO_PDC_ARM_ALREADY_OPEN, PIANO_PDC_ARM_BAD_VERSION, PIANO_PDC_ARM_GIC_BUSY,
++};
++
++static inline void
++piano_pdc_hall_disarm(const struct piano_pdc_io *io, struct piano_pdc_armed *st)
++{
++	if (!st->armed) return;
++	const uint32_t id = st->route.gic_intid, spi = st->route.gic_spi;
++	const uint32_t bank = (id / 32u) * 4u, bit = 1u << (id % 32u);
++	io->gicd_write32(io->ctx, PIANO_GICD_ICENABLER + bank, bit);
++	io->pdc_write32(io->ctx, PIANO_PDC_IRQ_CFG_BASE + 4u * st->route.pdc_pin, st->saved_pdc_cfg & ~PIANO_PDC_GPIO_STATUS);
++	if (st->wrote_spi_cfg) {
++		const uint32_t soff = PIANO_PDC_SPI_CFG_OFF + (spi / 32u) * 4u, sbit = 1u << (spi % 32u);
++		io->spi_cfg_write32(io->ctx, soff, (io->spi_cfg_read32(io->ctx, soff) & ~sbit) | (st->saved_spi_cfg & sbit));
++	}
++	const uint32_t cfg_off = PIANO_GICD_ICFGR + (id / 16u) * 4u, cfg_mask = 3u << ((id % 16u) * 2u);
++	io->gicd_write32(io->ctx, cfg_off, (io->gicd_read32(io->ctx, cfg_off) & ~cfg_mask) | (st->saved_icfgr & cfg_mask));
++	const uint32_t prio_off = PIANO_GICD_IPRIORITYR + (id & ~3u), prio_mask = 0xffu << ((id & 3u) * 8u);
++	io->gicd_write32(io->ctx, prio_off, (io->gicd_read32(io->ctx, prio_off) & ~prio_mask) | (st->saved_iprio & prio_mask));
++	io->gicd_write64(io->ctx, PIANO_GICD_IROUTER + 8u * id, st->saved_irouter);
++	io->gicd_write32(io->ctx, PIANO_GICD_ICPENDR + bank, bit);
++	st->armed = false;
++}
++
++/* Arm PDC rising-edge wakeup only when cover is closed (open suspend must never arm: CX collapse false edge). */
++static inline enum piano_pdc_arm_result
++piano_pdc_hall_arm(const struct piano_pdc_io *io, const struct piano_pdc_route *route,
++    bool lid_armed, uint64_t boot_mpidr, struct piano_pdc_armed *st)
++{
++	*st = (struct piano_pdc_armed){ 0 };
++	if (!route->valid) return PIANO_PDC_ARM_NO_ROUTE;
++	if (!lid_armed) return PIANO_PDC_ARM_LID_OPEN;
++	if (io->hall_read_io(io->ctx) & 1u) { st->already_open = true; return PIANO_PDC_ARM_ALREADY_OPEN; }
++	const uint32_t ver = io->pdc_read32(io->ctx, PIANO_PDC_VERSION_REG);
++	if (ver == 0u || ver == ~0u || ver < PIANO_PDC_VERSION_3_2) return PIANO_PDC_ARM_BAD_VERSION;
++	const uint32_t id = route->gic_intid, spi = route->gic_spi;
++	const uint32_t bank = (id / 32u) * 4u, bit = 1u << (id % 32u);
++	if (io->gicd_read32(io->ctx, PIANO_GICD_ISENABLER + bank) & bit) return PIANO_PDC_ARM_GIC_BUSY;
++
++	st->route = *route;
++	const uint32_t pdc_off = PIANO_PDC_IRQ_CFG_BASE + 4u * route->pdc_pin;
++	st->saved_pdc_cfg = io->pdc_read32(io->ctx, pdc_off);
++	const uint32_t base_cfg = (st->saved_pdc_cfg & ~(PIANO_PDC_TYPE_MASK | PIANO_PDC_IRQ_ENABLE | PIANO_PDC_GPIO_MASK | PIANO_PDC_GPIO_STATUS)) | PIANO_PDC_EDGE_RISING;
++	io->pdc_write32(io->ctx, pdc_off, base_cfg);
++	const uint32_t spi_word = (spi / 32u) * 4u;
++	if (io->spi_cfg_read32 && io->spi_cfg_write32 && spi_word + 4u <= PIANO_PDC_SPI_CFG_SIZE) {
++		const uint32_t soff = PIANO_PDC_SPI_CFG_OFF + spi_word;
++		st->saved_spi_cfg = io->spi_cfg_read32(io->ctx, soff);
++		st->wrote_spi_cfg = true;
++		io->spi_cfg_write32(io->ctx, soff, st->saved_spi_cfg & ~(1u << (spi % 32u)));
++	}
++	const uint32_t cfg_off = PIANO_GICD_ICFGR + (id / 16u) * 4u, cfg_shift = (id % 16u) * 2u;
++	st->saved_icfgr = io->gicd_read32(io->ctx, cfg_off);
++	io->gicd_write32(io->ctx, cfg_off, (st->saved_icfgr & ~(3u << cfg_shift)) | (2u << cfg_shift));
++	const uint32_t prio_off = PIANO_GICD_IPRIORITYR + (id & ~3u), prio_shift = (id & 3u) * 8u;
++	st->saved_iprio = io->gicd_read32(io->ctx, prio_off);
++	io->gicd_write32(io->ctx, prio_off, (st->saved_iprio & ~(0xffu << prio_shift)) | ((uint32_t)PIANO_GICD_WAKE_PRIO << prio_shift));
++	st->saved_irouter = io->gicd_read64(io->ctx, PIANO_GICD_IROUTER + 8u * id);
++	io->gicd_write64(io->ctx, PIANO_GICD_IROUTER + 8u * id, boot_mpidr & 0x000000FF00FFFFFFULL);
++	/* Clear phantom pending after type change (drivers/irqchip/qcom-pdc.c), then enable PDC and GIC. */
++	io->gicd_write32(io->ctx, PIANO_GICD_ICPENDR + bank, bit);
++	io->pdc_write32(io->ctx, pdc_off, base_cfg | PIANO_PDC_IRQ_ENABLE);
++	io->gicd_write32(io->ctx, PIANO_GICD_ICPENDR + bank, bit);
++	io->gicd_write32(io->ctx, PIANO_GICD_ISENABLER + bank, bit);
++	st->armed = true;
++	if (io->hall_read_io(io->ctx) & 1u) { piano_pdc_hall_disarm(io, st); st->already_open = true; return PIANO_PDC_ARM_ALREADY_OPEN; }
++	return PIANO_PDC_ARM_OK;
++}
++
++static inline bool
++piano_pdc_hall_confirm_wake(const struct piano_pdc_io *io, struct piano_pdc_armed *st)
++{
++	const uint32_t off = PIANO_PDC_IRQ_CFG_BASE + 4u * st->route.pdc_pin;
++	if ((io->hall_read_io(io->ctx) & 1u) == 0u) { st->glitches++; if (st->armed) io->pdc_write32(io->ctx, off, io->pdc_read32(io->ctx, off) & ~PIANO_PDC_GPIO_STATUS); return false; }
++	if (io->delay_us) io->delay_us(io->ctx, PIANO_HALL_DEBOUNCE_US);
++	if ((io->hall_read_io(io->ctx) & 1u) == 0u) { st->glitches++; if (st->armed) io->pdc_write32(io->ctx, off, io->pdc_read32(io->ctx, off) & ~PIANO_PDC_GPIO_STATUS); return false; }
++	return true;
++}
++#endif /* PIANO_PDC_WAKE_H */
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index 8b08979..bd7a689 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -807,6 +807,7 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, piano_cpuidle_init);
+ #include <arm/cpu_internal.h>
+ #include <arm/commpage/commpage.h>
+ #include <arm64/piano_guard_policy.h>
++#include <arm64/piano_pdc_wake.h>
+ 
+ #define ICC_IAR1_EL1            "S3_0_C12_C12_0"
+ #define ICC_EOIR1_EL1           "S3_0_C12_C12_1"
+@@ -836,6 +837,9 @@ static volatile uint32_t *piano_spmi_core, *piano_spmi_cnfg, *piano_spmi_obsv;
+ static uint32_t piano_spmi_count;
+ static int piano_pon_apid = -1, piano_typec_apid = -1;
+ static volatile uint32_t *piano_hall, *piano_kbd_status;   /* TLMM pin pages: +0 CTL, +4 IO, +8 INTR_CFG, +0xc INTR_STATUS */
++static volatile uint32_t *piano_pdc, *piano_pdc_spi_cfg, *piano_gicd;
++static struct piano_pdc_route piano_hall_pdc_route;
++static struct piano_pdc_armed piano_hall_pdc_state;
+ static bool piano_sleep_hw_ready;
+ 
+ static thread_t piano_park_thread[MAX_CPUS];
+@@ -1006,6 +1010,39 @@ piano_sleep_hw_setup(void)
+ 	printf("piano-sleep: wake sources: power key and volume-down PON APID %d, cover gpio%u IO %#x, keyboard gpio%u INTR_CFG %#x, "
+ 	    "Type-C APID %d\n", piano_pon_apid, piano_gpio_hall, piano_hall ? piano_hall[1] : 0, piano_gpio_kbd_status,
+ 	    piano_kbd_status ? piano_kbd_status[2] : 0, piano_typec_apid);
++	if (piano_pdc_lookup_gpio(piano_gpio_hall, &piano_hall_pdc_route)) {
++		piano_pdc = (volatile uint32_t *)ml_io_map(PIANO_PDC_BASE, PIANO_PDC_SIZE);
++		piano_pdc_spi_cfg = (volatile uint32_t *)ml_io_map(PIANO_PDC_SPI_CFG_PAGE, 0x1000);
++		piano_gicd = (volatile uint32_t *)ml_io_map(PIANO_GICD_BASE, PIANO_GICD_SIZE);
++		printf("piano-sleep: cover gpio%u PDC wake route: pin %u -> GIC INTID %u\n", piano_gpio_hall,
++		    piano_hall_pdc_route.pdc_pin, piano_hall_pdc_route.gic_intid);
++	}
++}
++
++static uint32_t piano_pdc_rd32(void *c __unused, uint32_t o) { return piano_pdc[o >> 2]; }
++static void piano_pdc_wr32(void *c __unused, uint32_t o, uint32_t v) { piano_pdc[o >> 2] = v; __builtin_arm_dsb(DSB_SY); }
++static uint32_t piano_spicfg_rd32(void *c __unused, uint32_t o) { return piano_pdc_spi_cfg[o >> 2]; }
++static void piano_spicfg_wr32(void *c __unused, uint32_t o, uint32_t v) { piano_pdc_spi_cfg[o >> 2] = v; __builtin_arm_dsb(DSB_SY); }
++static uint32_t piano_gicd_rd32(void *c __unused, uint32_t o) { return piano_gicd[o >> 2]; }
++static void piano_gicd_wr32(void *c __unused, uint32_t o, uint32_t v) { piano_gicd[o >> 2] = v; __builtin_arm_dsb(DSB_SY); }
++static uint64_t piano_gicd_rd64(void *c __unused, uint32_t o) { return *(volatile uint64_t *)((uintptr_t)piano_gicd + o); }
++static void piano_gicd_wr64(void *c __unused, uint32_t o, uint64_t v) { *(volatile uint64_t *)((uintptr_t)piano_gicd + o) = v; __builtin_arm_dsb(DSB_SY); }
++static uint32_t piano_hall_rd(void *c __unused) { return piano_hall ? piano_hall[1] : 0u; }
++static void piano_pdc_delay_us(void *c __unused, uint32_t us)
++{
++	const uint64_t ticks = (__builtin_arm_rsr64("CNTFRQ_EL0") * (uint64_t)us) / 1000000ULL;
++	for (uint64_t until = piano_counter() + ticks; piano_counter() < until;) __builtin_arm_yield();
++}
++static struct piano_pdc_io piano_hall_pdc_io(void)
++{
++	return (struct piano_pdc_io){
++		.pdc_read32 = piano_pdc_rd32, .pdc_write32 = piano_pdc_wr32,
++		.spi_cfg_read32 = piano_pdc_spi_cfg ? piano_spicfg_rd32 : NULL,
++		.spi_cfg_write32 = piano_pdc_spi_cfg ? piano_spicfg_wr32 : NULL,
++		.gicd_read32 = piano_gicd_rd32, .gicd_write32 = piano_gicd_wr32,
++		.gicd_read64 = piano_gicd_rd64, .gicd_write64 = piano_gicd_wr64,
++		.hall_read_io = piano_hall_rd, .delay_us = piano_pdc_delay_us,
++	};
+ }
+ 
+ /* What the sources read before the suspend (thread context, interrupts on): an edge from there wakes. */
+@@ -1255,7 +1292,8 @@ static uint32_t
+ piano_take_pending(bool *ipi)
+ {
+ 	uint32_t id = (uint32_t)(__builtin_arm_rsr64(ICC_HPPIR1_EL1) & 0xffffff);
+-	if (id >= 1020 || (id != PIANO_INTID_VTIMER && !piano_intid_ipi(id))) {
++	const uint32_t hall_id = piano_hall_pdc_state.armed ? piano_hall_pdc_state.route.gic_intid : 0u;
++	if (id >= 1020 || (id != PIANO_INTID_VTIMER && !piano_intid_ipi(id) && !(hall_id != 0 && id == hall_id))) {
+ 		return id;
+ 	}
+ 	id = (uint32_t)(__builtin_arm_rsr64(ICC_IAR1_EL1) & 0xffffff);
+@@ -1265,6 +1303,9 @@ piano_take_pending(bool *ipi)
+ 	if (id == PIANO_INTID_VTIMER) {
+ 		__builtin_arm_wsr64("CNTV_CTL_EL0", CNTV_CTL_EL0_ENABLE | CNTV_CTL_EL0_IMASKED);
+ 		__builtin_arm_isb(ISB_SY);
++	} else if (hall_id != 0 && id == hall_id && piano_gicd != NULL) {
++		piano_gicd[(PIANO_GICD_ICPENDR >> 2) + (id / 32u)] = 1u << (id % 32u);
++		__builtin_arm_dsb(DSB_SY);
+ 	}
+ 	__builtin_arm_wsr64(ICC_EOIR1_EL1, id);
+ 	__builtin_arm_isb(ISB_SY);
+@@ -1310,6 +1351,12 @@ piano_s2idle_loop(struct piano_pm_wake *b, cpu_data_t *cdp, struct piano_idle_cp
+ 			piano_sleep_last_spurious++;
+ 		} else if (piano_intid_ipi(id)) {
+ 			piano_sleep_last_ipis++;
++		} else if (piano_hall_pdc_state.armed && id == piano_hall_pdc_state.route.gic_intid) {
++			struct piano_pdc_io pdc_io = piano_hall_pdc_io();
++			if (piano_pdc_hall_confirm_wake(&pdc_io, &piano_hall_pdc_state)) {
++				return PIANO_WAKE_LID;
++			}
++			piano_sleep_last_spurious++;
+ 		} else {
+ 			piano_sleep_last_irq = id;
+ 			return PIANO_WAKE_IRQ;
+@@ -1591,7 +1638,16 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 
+ 	/* 3. the loop */
+ 	bool ipi = false;
+-	int reason = piano_s2idle_loop(&base, cdp, pc, level, cnt0, &ipi);
++	struct piano_pdc_io pdc_io = piano_hall_pdc_io();
++	int reason;
++	if (piano_pdc != NULL && piano_gicd != NULL && piano_hall != NULL &&
++	    piano_pdc_hall_arm(&pdc_io, &piano_hall_pdc_route, (base.src & PIANO_SRC_LID) != 0,
++	    __builtin_arm_rsr64("MPIDR_EL1"), &piano_hall_pdc_state) == PIANO_PDC_ARM_ALREADY_OPEN) {
++		reason = PIANO_WAKE_LID;
++	} else {
++		reason = piano_s2idle_loop(&base, cdp, pc, level, cnt0, &ipi);
++	}
++	piano_pdc_hall_disarm(&pdc_io, &piano_hall_pdc_state);
+ 	const uint64_t cnt1 = piano_counter();
+ 	if (reason == PIANO_WAKE_POWER_KEY) {
+ 		piano_wait_power_release(&ipi);
