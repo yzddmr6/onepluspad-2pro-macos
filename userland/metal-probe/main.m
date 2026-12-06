@@ -201,7 +201,9 @@ static void validateInstalledCode(NSString *kind, NSString *path)
 
 static void validateInstalledBundle(void)
 {
-    NSString *path = @"/Library/GPUBundles/NativeAdrenoMetal.bundle";
+    NSString *path = @"/System/Library/Extensions/NativeAdrenoMetal.bundle";
+    if (![[NSFileManager defaultManager] fileExistsAtPath:path])
+        path = @"/Library/GPUBundles/NativeAdrenoMetal.bundle";
     fprintf(stderr, "METAL-PACKAGE begin domain=system\n");
     validateInstalledCode(@"bundle", path);
     NSString *binary = [NSBundle bundleWithPath:path].executablePath;
