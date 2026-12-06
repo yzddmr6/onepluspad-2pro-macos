@@ -1,0 +1,1133 @@
+--- a/package/PianoVideo/PianoVideo.cpp
++++ b/package/PianoVideo/PianoVideo.cpp
+@@ -1010,7 +1010,7 @@
+   const uint32_t codedWidth=format->isHevc()?(format->s.codedWidth+31)&~31u:format->s.codedWidth;
+   const uint32_t codedHeight=format->isHevc()?(format->s.codedHeight+31)&~31u:format->s.codedHeight;
+   owner->core.avcWidth=codedWidth;owner->core.avcHeight=codedHeight;
+-  owner->core.hevc=format->isHevc();owner->core.bitdepth=format->depth;
++  owner->core.hevc=format->isHevc();owner->core.av1=format->isAv1();owner->core.bitdepth=format->depth;
+   auto &core=owner->core;
+   const bool resident=core.firstHfi;
+   if (resident) {
+@@ -1039,14 +1039,21 @@
+     owner->tx.psc.profile=owner->tx.expectedProfile;
+     owner->tx.psc.level=owner->tx.expectedLevel;
+     owner->tx.psc.depth=(format->depth<<16)|format->depth;owner->tx.psc.tier=format->hfiTier();
++    if(format->isAv1()){
++      owner->tx.expectedFilmGrain=format->av1.s.filmGrain;owner->tx.expectedSuperBlock=format->av1.s.use128Sb;
++      owner->tx.psc.n=session::Av1Geometry::MaxDpb;owner->tx.psc.filmGrain=owner->tx.expectedFilmGrain;owner->tx.psc.superBlock=owner->tx.expectedSuperBlock;
++    }
+     owner->tx.activeWidth=format->s.width;owner->tx.activeHeight=format->s.height;
+     owner->tx.psc.resolution=(codedWidth<<16)|codedHeight;
+     owner->tx.psc.crop[0]=(format->s.left<<16)|format->s.top;
+     owner->tx.psc.crop[1]=((format->s.right+codedWidth-format->s.codedWidth)<<16)|(format->s.bottom+codedHeight-format->s.codedHeight);
+     owner->tx.psc.color=format->s.color;
+     owner->tx.initialPsc=owner->tx.psc;
+-    if(format->isHevc())note("V9e HEVC bounded Main/Main10 backing %u reserved %u Ncap10 active %ux%u coded %ux%u profile %u level %u tier %u depth %u scratch4",
++    if(format->isAv1())note("V10 AV1 bounded Main backing %u reserved %u DPB11 RAW6 active %ux%u coded %ux%u level %u tier %u depth %u fg %u sb %u",
+       owner->core.layout.arenaBytes(),owner->core.layout.bytes,format->s.width,format->s.height,codedWidth,codedHeight,
++      format->hfiLevel(),format->hfiTier(),format->depth,owner->tx.expectedFilmGrain,owner->tx.expectedSuperBlock);
++    else if(format->isHevc())note("V9e HEVC bounded Main/Main10 backing %u reserved %u Ncap10 active %ux%u coded %ux%u profile %u level %u tier %u depth %u scratch4",
++      owner->core.layout.arenaBytes(),owner->core.layout.bytes,format->s.width,format->s.height,codedWidth,codedHeight,
+       format->hfiProfile(),format->hfiLevel(),format->hfiTier(),format->depth);
+     else note("V8 native bounded AVC %ux%u coded %ux%u profile %u level %u aperture256 Ncap16 scratch4",format->s.width,format->s.height,
+       format->s.codedWidth,format->s.codedHeight,format->hfiProfile(),format->hfiLevel());
+@@ -1063,8 +1070,9 @@
+ extern "C" int piano_video_native_submit(uint32_t sid, const uint8_t *bytes, uint32_t size, uint64_t token,
+                                          const codec::Config *format)
+ {
++  codec::Picture picture;
+   if (!piano_video_native_ready() || !format || size > session::kInputBytes ||
+-      !codec::nativeAdmitted(*format) || !codec::normalized(bytes,size,*format)) return -22;
++      !codec::nativeAdmitted(*format) || !codec::normalized(bytes,size,*format,&picture)) return -22;
+   IOLockLock(gNativeLock);
+   const bool ours=gNativeState.owns(sid);
+   IOLockUnlock(gNativeLock);
+@@ -1080,7 +1088,7 @@
+          (unsigned long long)nowUs());
+     if(!rc){IOLockLock(gNativeLock);gNativeState.start(sid);IOLockUnlock(gNativeLock);}
+     if(rc){owner->error=rc;nativeSnapshot(*owner,false);}
+-  }else rc=owner->tx.streamSubmit(bytes,size,token);
++  }else rc=owner->tx.streamSubmit(bytes,size,token,format->isAv1()&&!picture.showFrame);
+   return rc;
+ }
+ extern "C" int piano_video_native_poll(uint32_t sid,native::Frame *frame)
+@@ -1113,10 +1121,10 @@
+   frame->memory=loan;frame->cpu=o.core.dma.arena+b->off;frame->length=b->size;
+   frame->iova=b->iova();frame->token=f.token;frame->index=f.index;
+   const auto &l=o.core.layout;const auto &psc=o.tx.psc;
+-  const uint32_t width=l.hevc?l.hevcGeometry.width:l.geometry.width;
+-  const uint32_t height=l.hevc?l.hevcGeometry.height:l.geometry.height;
+-  const uint32_t stride=l.hevc?l.hevcGeometry.stride:l.geometry.stride;
+-  const uint32_t scanlines=l.hevc?l.hevcGeometry.scanlines:l.geometry.scanlines;
++  const uint32_t width=l.av1?l.av1Geometry.width:l.hevc?l.hevcGeometry.width:l.geometry.width;
++  const uint32_t height=l.av1?l.av1Geometry.height:l.hevc?l.hevcGeometry.height:l.geometry.height;
++  const uint32_t stride=l.av1?l.av1Geometry.stride:l.hevc?l.hevcGeometry.stride:l.geometry.stride;
++  const uint32_t scanlines=l.av1?l.av1Geometry.scanlines:l.hevc?l.hevcGeometry.scanlines:l.geometry.scanlines;
+   const uint32_t pixelBytes=o.config.depth==10?2:1;
+   frame->layout.width=o.config.s.width;frame->layout.height=o.config.s.height;
+   frame->layout.codedWidth=width;frame->layout.codedHeight=height;
+--- a/package/PianoVideo/VideoBringup.h
++++ b/package/PianoVideo/VideoBringup.h
+@@ -104,6 +104,7 @@
+   Options opt;
+   uint32_t avcWidth = 0, avcHeight = 0; // selected before DMA preparation; zero preserves the legacy qualification
+   bool hevc = false;
++  bool av1 = false;
+   uint32_t bitdepth = 8;
+   unsigned doorbells = 0, txEvents = 0, rxEvents = 0, dbgChecks = 0, dbgErrors = 0, msgDrops = 0, watchdogSamples = 0;
+   uint32_t watchdogSeen = 0;
+@@ -546,7 +547,8 @@
+   }
+   bool prepareLayout()
+   {
+-    return hevc ? layout.initHevc(avcWidth, avcHeight, bitdepth) :
++    return av1 ? layout.initAv1(avcWidth, avcHeight, bitdepth) :
++           hevc ? layout.initHevc(avcWidth, avcHeight, bitdepth) :
+            avcWidth ? layout.init(avcWidth, avcHeight) : layout.init();
+   }
+   bool mapArena()
+--- a/package/PianoVideo/VideoBuffers.h
++++ b/package/PianoVideo/VideoBuffers.h
+@@ -34,24 +34,34 @@
+   uint32_t bytes = 0;
+   bool general = false;
+   bool hevc = false;
++  bool av1 = false;
+   AvcGeometry geometry;
+   HevcGeometry hevcGeometry;
+-  uint32_t arenaLimit() const { return hevc ? kArenaBytes : kAvcArenaBytes; }
++  Av1Geometry av1Geometry;
++  Av1Geometry initAv1Scratch;
++  bool is8kAv1() const { return av1 && av1Geometry.is8k(); }
++  uint32_t arenaLimit() const { return (hevc || av1) ? kArenaBytes : kAvcArenaBytes; }
+   uint32_t arenaBytes() const {
+-    if (!hevc) return kAvcArenaBytes;
++    if (!hevc && !av1) return kAvcArenaBytes;
+     // Back the complete capacity layout, including both scratch generations,
+     // Ncap DPB/RAW pairs and their guards. The 4K ceiling is not a minimum
+     // allocation for an admitted 1080p session. L3 coverage needs 2 MiB units.
+     const uint64_t span = (uint64_t(bytes) + 0x1fffff) & ~0x1fffffull;
+     return bytes && span <= kArenaBytes ? uint32_t(span) : 0;
+   }
+-  unsigned scratchCount() const { return hevc ? HevcGeometry::ScratchCount : general ? AvcGeometry::ScratchCount : 5; }
+-  unsigned maxN() const { return hevc ? HevcGeometry::MaxN : general ? AvcGeometry::MaxN : kMaxN; }
+-  uint32_t scratchSize(unsigned i, unsigned n) const { return hevc ? hevcGeometry.scratchBytes(i, n) : general ? geometry.scratchBytes(i, n) : scratchBytes(i, n); }
+-  uint32_t rawBytes() const { return hevc ? hevcGeometry.raw : general ? geometry.raw : kRawBytes; }
+-  uint32_t dpbBytes() const { return hevc ? hevcGeometry.dpb : general ? geometry.dpb : kDpbBytes; }
+-  uint32_t uvOffset() const { return hevc ? hevcGeometry.uvOffset : general ? geometry.uvOffset : kUvOffset; }
+-  uint32_t persistBytes() const { return hevc ? HevcGeometry::PersistBytes : 498176; }
++  unsigned scratchCount() const { return av1 ? Av1Geometry::ScratchCount : hevc ? HevcGeometry::ScratchCount : general ? AvcGeometry::ScratchCount : 5; }
++  uint32_t scratchKind(unsigned i) const { return av1 ? (i == 0 ? Bin : i == 1 ? Comv : i == 2 ? Line : i == 3 ? Partial : 0) : (i < 5 ? scratchType[i] : 0); }
++  unsigned maxN() const { return av1 ? Av1Geometry::MaxN : hevc ? HevcGeometry::MaxN : general ? AvcGeometry::MaxN : kMaxN; }
++  unsigned dpbCount() const { return av1 ? Av1Geometry::MaxDpb : maxN(); }
++  unsigned rawCount() const { return av1 ? av1Geometry.rawCap() : maxN(); }
++  uint32_t scratchSize(unsigned i, unsigned n, unsigned set = 1) const {
++    if (set == 0 && is8kAv1()) return initAv1Scratch.scratchBytes(i, n);
++    return av1 ? av1Geometry.scratchBytes(i, n) : hevc ? hevcGeometry.scratchBytes(i, n) : general ? geometry.scratchBytes(i, n) : scratchBytes(i, n);
++  }
++  uint32_t rawBytes() const { return av1 ? av1Geometry.raw : hevc ? hevcGeometry.raw : general ? geometry.raw : kRawBytes; }
++  uint32_t dpbBytes() const { return av1 ? av1Geometry.dpb : hevc ? hevcGeometry.dpb : general ? geometry.dpb : kDpbBytes; }
++  uint32_t uvOffset() const { return av1 ? av1Geometry.uvOffset : hevc ? hevcGeometry.uvOffset : general ? geometry.uvOffset : kUvOffset; }
++  uint32_t persistBytes() const { return av1 ? Av1Geometry::PersistBytes : hevc ? HevcGeometry::PersistBytes : 498176; }
+   bool add(uint32_t type, unsigned index, uint32_t capacity, uint32_t port)
+   {
+     const uint64_t off = (uint64_t(bytes) + 16383) & ~16383ull;
+@@ -71,16 +81,18 @@
+   }
+   bool init()
+   {
+-    general = hevc = false;
++    general = hevc = av1 = false;
+     geometry = AvcGeometry{};
+     hevcGeometry = HevcGeometry{};
++    av1Geometry = Av1Geometry{};
+     return populate();
+   }
+   bool init(uint32_t codedWidth, uint32_t codedHeight)
+   {
+     used = bytes = 0;
+-    general = hevc = false;
++    general = hevc = av1 = false;
+     hevcGeometry = HevcGeometry{};
++    av1Geometry = Av1Geometry{};
+     if (!geometry.configure(codedWidth, codedHeight)) return false;
+     general = true;
+     return populate();
+@@ -88,25 +100,42 @@
+   bool initHevc(uint32_t codedWidth, uint32_t codedHeight, uint32_t depth)
+   {
+     used = bytes = 0;
+-    general = hevc = false;
++    general = hevc = av1 = false;
+     geometry = AvcGeometry{};
++    av1Geometry = Av1Geometry{};
+     if (!hevcGeometry.configure(codedWidth, codedHeight, depth)) return false;
+     general = hevc = true;
+     return populate();
+   }
++  bool initAv1(uint32_t codedWidth, uint32_t codedHeight, uint32_t depth)
++  {
++    used = bytes = 0;
++    general = hevc = av1 = false;
++    geometry = AvcGeometry{};
++    hevcGeometry = HevcGeometry{};
++    initAv1Scratch = Av1Geometry{};
++    if ((codedWidth > 3840 || codedHeight > 2176) && kArenaBytes < (1500u << 20)) return false;
++    if (!av1Geometry.configure(codedWidth, codedHeight, depth)) return false;
++    if (av1Geometry.is8k() && !initAv1Scratch.configure(320, 240, depth)) return false;
++    general = av1 = true;
++    return populate();
++  }
+   bool populate()
+   {
+     used = bytes = 0;
+     if (!add(Bitstream, 0, kInputBytes, 1) || !add(Bitstream, 1, kInputBytes, 1) || !add(Persist, 0, persistBytes(), 0))
+       return false;
+-    for (unsigned set = 0; set < 2; ++set)
++    for (unsigned set = 0; set < 2; ++set) {
++      const unsigned n = (!set && is8kAv1()) ? 4 : maxN();
+       for (unsigned i = 0; i < scratchCount(); ++i)
+-        if (!add(scratchType[i], set, scratchSize(i, maxN()), 1))
++        if (!add(scratchKind(i), set, scratchSize(i, n, set), 1))
+           return false;
+-    for (unsigned i = 0; i < maxN(); ++i)
+-      if (!add(Dpb, i, dpbBytes(), 2) || !add(Raw, i, rawBytes(), 2))
+-        return false;
+-    return used == 3 + 2 * scratchCount() + 2 * maxN();
++    }
++    for (unsigned i = 0; i < dpbCount(); ++i) {
++      if (!add(Dpb, i, dpbBytes(), 2)) return false;
++      if (i < rawCount() && !add(Raw, i, rawBytes(), 2)) return false;
++    }
++    return used == 3 + 2 * scratchCount() + dpbCount() + rawCount();
+   }
+   Buffer *find(uint32_t type, uint32_t index)
+   {
+--- a/package/PianoVideo/VideoGeometry.h
++++ b/package/PianoVideo/VideoGeometry.h
+@@ -116,4 +116,56 @@
+     return i == 0 ? bin : i == 1 ? comvPerPicture * n + 512 : i == 2 ? nonComv : i == 3 ? line : 0;
+   }
+ };
++// Four-pipe VPU35 AV1 Main (OPB=1 split mode, DRAP=0): 11 UBWC DPBs, 6 linear
++// NV12/P010 RAWs, and 4 scratch buffers {Bin, Comv, Line, Partial} (no NonComv).
++struct Av1Geometry {
++  static constexpr unsigned MaxDpb = 11, MaxRaw = 6, Max8kRaw = 4, MaxN = 11, ScratchCount = 4;
++  static constexpr uint32_t PersistBytes = 1865728;
++  uint32_t width = 0, height = 0, bitDepth = 0, stride = 0, scanlines = 0;
++  uint32_t uvOffset = 0, raw = 0, dpb = 0, bin = 0, comvPerPicture = 0, line = 0, partial = 0;
++  static constexpr uint64_t align(uint64_t x, uint64_t n) { return (x + n - 1) / n * n; }
++  static constexpr uint64_t ceil(uint64_t x, uint64_t n) { return (x + n - 1) / n; }
++  static constexpr uint64_t mx(uint64_t a, uint64_t b) { return a > b ? a : b; }
++  bool is8k() const { return width > 3840 || height > 2176; }
++  unsigned rawCap() const { return is8k() ? Max8kRaw : MaxRaw; }
++  bool configure(uint32_t w, uint32_t h, uint32_t depth) {
++    *this = Av1Geometry{};
++    if (!w || !h || (w & 1) || (h & 1) || w > 7680 || h > 4352 || (depth != 8 && depth != 10)) return false;
++    const uint64_t sw = align(uint64_t(w) * (depth == 10 ? 2 : 1), depth == 10 ? 256 : 128);
++    const uint64_t sh = align(h, 32), hh = ceil(h, 2), y = sw * sh;
++    const uint64_t rawSize = align(y + sw * align(hh, 16), 4096);
++    const uint64_t nv12 = align(align(ceil(w, 32), 64) * align(ceil(h, 8), 16), 4096) +
++      align(align(w, 128) * align(h, 32), 4096) +
++      align(align(ceil(w / 2, 16), 64) * align(ceil(h / 2, 8), 16), 4096) +
++      align(align(w, 128) * align(h / 2, 32), 4096);
++    const uint64_t ps = align(align(w, 192) * 4 / 3, 256);
++    const uint64_t tp10 = align(align(ceil(w, 48), 64) * align(ceil(h, 4), 16), 4096) +
++      align(ps * align(h, 16), 4096) +
++      align(align(ceil(ceil(w, 2), 24), 64) * align(ceil(hh, 4), 16), 4096) +
++      align(ps * align(hh, 16), 4096);
++    const uint64_t reference = depth == 8 ? nv12 : tp10, ibc = align(mx(nv12, tp10), 256);
++    const uint64_t p = mx(align(w, 16) * align(h, 16), 1280 * 736), bins = 8 * align((p * 3 / 2) / 2, 256);
++    const uint64_t motion = 2 * align(mx(ceil(w, 64) * ceil(h, 64) * 512, ceil(w, 128) * ceil(h, 128) * 2816), 256);
++    const uint64_t w128 = align(w, 128), h128 = align(h, 128), s64 = h128 / 64;
++    const uint64_t peTop = mx(mx(ceil(w, 16) * 96, ceil(w, 32) * 192), ceil(w, 64) * 384);
++    const uint64_t vspTop = mx(ceil(w, 64) * 1280, ceil(w, 128) * 2304);
++    const uint64_t opbWr = mx(ceil(w128, 32) + 63, ceil(align(w, 256), 48) + 63) * 256;
++    const uint64_t coreLine = align(align(w128 * 32, 256) + align(ceil(w, 64) * 160, 256) +
++      4 * align(152 * h128 + 3008 * s64, 256) + 4 * align(h128 + 64 * s64, 256) +
++      4 * align(ceil(h, 16) * 16, 256) + align(ceil(w, 8) * 16, 256) + align(peTop, 256) +
++      align(vspTop, 256) + 2 * align((align(h, 8) / 2) * 64, 256) + align(ceil(w, 64) * ceil(h, 64) * 128, 256) + opbWr, 256);
++    const uint64_t vpssTop = mx(align(align(w, 32) / 32 * 256, 256) + 31 * 256, 32 * align(h, 8));
++    const uint64_t lines = align((coreLine + 2 * vpssTop + 2 * align((align(h, 8) / 2) * 64, 32)) * 2, 256);
++    if (rawSize > UINT32_MAX || reference > UINT32_MAX || bins > UINT32_MAX ||
++        motion * MaxN > UINT32_MAX || lines > UINT32_MAX || ibc > UINT32_MAX) return false;
++    width = w; height = h; bitDepth = depth; stride = uint32_t(sw); scanlines = uint32_t(sh);
++    uvOffset = uint32_t(y); raw = uint32_t(rawSize); dpb = uint32_t(reference);
++    bin = uint32_t(bins); comvPerPicture = uint32_t(motion); line = uint32_t(lines); partial = uint32_t(ibc);
++    return true;
++  }
++  uint32_t scratchBytes(unsigned i, unsigned n) const {
++    if (!width || !n || n > MaxN) return 0;
++    return i == 0 ? bin : i == 1 ? comvPerPicture * n : i == 2 ? line : i == 3 ? partial : 0;
++  }
++};
+ } }
+--- a/package/PianoVideo/VideoSession.h
++++ b/package/PianoVideo/VideoSession.h
+@@ -21,9 +21,11 @@
+ constexpr uint32_t kPscIds[10] = {0x0300015b, 0x03000103, 0x03000105, 0x0300010f, 0x03000120,
+                                   0x03000124, 0x03000128, 0x03000107, 0x03000108, 0x03000155};
+ constexpr uint32_t kHevcTier = 0x03000109;
++constexpr uint32_t hfiProp(uint32_t id) { return (3u << 24) | id; }
+ struct Psc {
+   uint32_t resolution = 0x014000f0, crop[2] = {0, 0}, depth = 0x00080008, coded = 1, n = 4, poc = 0, profile = 4, level = 18,
+            color = 0x14000003, tier = 0;
++  uint32_t filmGrain = 0, superBlock = 0;
+   uint32_t returned = 0;
+   uint32_t value(unsigned i) const
+   {
+@@ -37,7 +39,9 @@
+            : i == 8 ? level
+            : i == 9 ? color
+            : i == 10 ? tier
+-                    : 0;
++           : i == 11 ? filmGrain
++           : i == 12 ? superBlock
++                     : 0;
+   }
+   bool supported() const
+   {
+@@ -127,14 +131,16 @@
+   // Production frames use validated FBD ownership and retained binary history.
+   bool qualificationTrace() const { return !streaming || !layout.general; }
+   uint32_t expectedPoc = 2, expectedProfile = 0, expectedLevel = 4;
+-  uint32_t expectedDepth = 8, expectedTier = 0;
++  uint32_t expectedDepth = 8, expectedTier = 0, expectedFilmGrain = 0, expectedSuperBlock = 0;
+   uint32_t activeWidth = 320, activeHeight = 240;
+   Psc initialPsc;
+-  unsigned pscCount() const { return layout.hevc ? 11 : 10; }
+-  bool pscField(unsigned i) const { return !layout.hevc || (i != 4 && i != 6); }
+-  uint32_t pscId(unsigned i) const { return i == 10 ? kHevcTier : kPscIds[i]; }
+-  uint32_t rawStride() const { return layout.hevc ? layout.hevcGeometry.stride : layout.general ? layout.geometry.stride : 384; }
+-  uint32_t rawScanlines() const { return layout.hevc ? layout.hevcGeometry.scanlines : layout.general ? layout.geometry.scanlines : 256; }
++  unsigned pscCount() const { return layout.av1 ? 13 : layout.hevc ? 11 : 10; }
++  bool pscField(unsigned i) const { return layout.av1 ? (i != 0 && i != 4 && i != 6) : (!layout.hevc || (i != 4 && i != 6)); }
++  uint32_t pscId(unsigned i) const { return i == 10 ? kHevcTier : i == 11 ? hfiProp(0x180) : i == 12 ? hfiProp(0x181) : kPscIds[i]; }
++  uint32_t rawStride() const { return layout.av1 ? layout.av1Geometry.stride : layout.hevc ? layout.hevcGeometry.stride : layout.general ? layout.geometry.stride : 384; }
++  uint32_t rawScanlines() const { return layout.av1 ? layout.av1Geometry.scanlines : layout.hevc ? layout.hevcGeometry.scanlines : layout.general ? layout.geometry.scanlines : 256; }
++  unsigned dpbQueueCount() const { return layout.av1 ? layout.dpbCount() : psc.n; }
++  unsigned rawQueueCount() const { return layout.av1 ? layout.rawCount() : (psc.n < 2 ? 2 : psc.n); }
+   uint32_t rawPixelStride() const { return rawStride() / (expectedDepth == 10 ? 2 : 1); }
+   // An alternate firmware coded/crop representation is allowed only when it
+   // describes the same active picture and fits every already reserved buffer.
+@@ -145,6 +151,13 @@
+         w-left-right!=activeWidth || h-top-bottom!=activeHeight) return false;
+     if (!layout.general) return psc.resolution==0x014000f0 && !psc.crop[0] && !psc.crop[1];
+     if ((psc.returned & 0x2a) != 0x2a) return false; // coded resolution, bit depth and firmware minimum are mandatory
++    if (layout.av1) {
++      Av1Geometry g;
++      if (!g.configure(w,h,expectedDepth) || w>layout.av1Geometry.width || h>layout.av1Geometry.height ||
++          g.raw>layout.rawBytes() || g.dpb>layout.dpbBytes()) return false;
++      for(unsigned i=0;i<layout.scratchCount();++i)if(g.scratchBytes(i,psc.n)>layout.scratchSize(i,psc.n))return false;
++      return true;
++    }
+     if (layout.hevc) {
+       HevcGeometry g;
+       if (!g.configure(w,h,expectedDepth) || w>layout.hevcGeometry.width || h>layout.hevcGeometry.height ||
+@@ -160,6 +173,15 @@
+   }
+   bool adoptPscGeometry() {
+     if (!layout.general) return true;
++    if (layout.av1) {
++      Av1Geometry g;if(!g.configure(psc.resolution>>16,psc.resolution&65535,expectedDepth))return false;
++      for(unsigned i=0;i<layout.used;++i){auto &b=layout.buf[i];const uint32_t sz=b.type==Raw?g.raw:b.type==Dpb?g.dpb:b.size;if(sz>b.capacity)return false;}
++      layout.av1Geometry=g;
++      for(unsigned i=0;i<layout.used;++i){auto &b=layout.buf[i];if(b.type==Raw)b.size=g.raw;else if(b.type==Dpb)b.size=g.dpb;}
++      o.hw.note("V10 AV1 PSC active %ux%u coded %ux%u crop %08x/%08x depth %u stride %u scanlines %u RAW %u DPB %u N %u fg %u sb %u",
++        activeWidth,activeHeight,g.width,g.height,psc.crop[0],psc.crop[1],expectedDepth,g.stride,g.scanlines,g.raw,g.dpb,psc.n,psc.filmGrain,psc.superBlock);
++      return true;
++    }
+     if (layout.hevc) {
+       HevcGeometry g;if(!g.configure(psc.resolution>>16,psc.resolution&65535,expectedDepth))return false;
+       for(unsigned i=0;i<layout.used;++i) {
+@@ -208,6 +230,13 @@
+   // reported profile/level/tier/POC verbatim and write them back on port 2.
+   bool pscSupported() const {
+     if (!streaming) return psc.supported();
++    if (layout.av1) {
++      constexpr uint32_t required = (1u<<1)|(1u<<2)|(1u<<3)|(1u<<5)|(1u<<7)|(1u<<8)|(1u<<10)|(1u<<11)|(1u<<12);
++      return (psc.returned & required) == required && pscGeometry() && psc.n && psc.n <= layout.maxN() &&
++        psc.depth == ((expectedDepth<<16)|expectedDepth) && psc.profile == expectedProfile &&
++        psc.level == expectedLevel && psc.tier == expectedTier &&
++        psc.filmGrain == expectedFilmGrain && psc.superBlock == expectedSuperBlock;
++    }
+     if (layout.hevc) {
+       constexpr uint32_t required = (1u<<1)|(1u<<2)|(1u<<3)|(1u<<5);
+       return (psc.returned & required) == required && pscGeometry() && psc.n && psc.n <= layout.maxN() &&
+@@ -295,9 +324,11 @@
+     uint32_t v[12] = {properties ? 2u : 1u};
+     unsigned count = 1;
+     if (properties) {
+-      v[count++] = port == 1 ? 0x0300016a : 0x03000162;
+-      if (port == 2)
+-        v[count++] = 0x03000121;
++      v[count++] = port == 1 ? hfiProp(0x16a) : hfiProp(0x162);
++      if (port == 2) {
++        if (layout.av1) { v[count++] = hfiProp(0x174); v[count++] = hfiProp(0x175); }
++        else v[count++] = hfiProp(0x121);
++      }
+     } else
+       for (unsigned i = 0; i < pscCount(); ++i)
+         if(pscField(i))v[count++] = pscId(i);
+@@ -419,7 +450,7 @@
+         return fail(kErrHfi, Settings);
+       } else {
+         psc = streaming ? initialPsc : Psc{};
+-        if(streaming){psc.poc=expectedPoc;psc.profile=expectedProfile;psc.level=expectedLevel;psc.tier=expectedTier;}
++        if(streaming){psc.poc=expectedPoc;psc.profile=expectedProfile;psc.level=expectedLevel;psc.tier=expectedTier;psc.filmGrain=expectedFilmGrain;psc.superBlock=expectedSuperBlock;}
+       }
+     }
+     picture = 0;
+@@ -466,6 +497,8 @@
+         } else if (pass == 2) {
+           if (flags & 2)
+             continue;
++          if (type == hfiProp(0x16a) && port == 1)
++            continue;
+           if (p[0] < 36) {
+             if (!recoverCleanup) fail(kErrHfi, type);
+             continue;
+@@ -510,6 +543,12 @@
+                 case 10:
+                   psc.tier = p[8];
+                   break;
++                case 11:
++                  psc.filmGrain = p[8];
++                  break;
++                case 12:
++                  psc.superBlock = p[8];
++                  break;
+                 }
+               }
+           }
+@@ -524,8 +563,8 @@
+             // First HEVC qualification must retain the complete firmware
+             // response even when admission rejects it. RX payload0 alone
+             // cannot preserve the second crop word or the returned mask.
+-            if(layout.hevc)o.hw.note("V9 HEVC PSC observed port %u returned %08x res %08x crop %08x/%08x depth %08x N %u profile %u level %u tier %u expected %u/%u/%u/%u",
+-              port,psc.returned,psc.resolution,psc.crop[0],psc.crop[1],psc.depth,psc.n,psc.profile,psc.level,psc.tier,
++            if(layout.hevc||layout.av1)o.hw.note("V9 %s PSC observed port %u returned %08x res %08x crop %08x/%08x depth %08x N %u profile %u level %u tier %u expected %u/%u/%u/%u",
++              layout.av1?"AV1":"HEVC",port,psc.returned,psc.resolution,psc.crop[0],psc.crop[1],psc.depth,psc.n,psc.profile,psc.level,psc.tier,
+               expectedDepth,expectedProfile,expectedLevel,expectedTier);
+             if (port != 1 || r.psc || !pscSupported()) {
+               fail(kErrHfi, type, flags, port, p[5], b[2]);
+@@ -618,6 +657,14 @@
+         b->readonly = false;
+         return;
+       }
++      // AV1 firmware can autonomously return an unreferenced split-mode DPB buffer with RELEASE_DONE;
++      // recycle it back to Port 2 instead of aborting the session.
++      if (layout.av1 && streaming && !cleanup && b->type == Dpb && !(v[10] & 0x10)) {
++        b->queued = false;
++        b->readonly = false;
++        if (!(r.drainAck && r.last)) (void)buffer(*b);
++        return;
++      }
+       fail(kErrHfi, Buffers);
+       return;
+     }
+@@ -646,6 +693,15 @@
+       return;
+     }
+     if (b->type != Raw) {
++      // AV1 multi-frame Temporal Units rotate split-mode DPB slots; when firmware returns
++      // a non-readonly DPB buffer on Port 2, re-queue it per Linux iris_hfi_gen2_response.
++      if (layout.av1 && streaming && !cleanup && !recoverCleanup && b->type == Dpb) {
++        if (!b->readonly) {
++          b->queued = false;
++          if (!(r.drainAck && r.last)) (void)buffer(*b);
++        }
++        return;
++      }
+       // Running firmware must keep split DPB/internal allocations. A return is
+       // not permission to overwrite a reference; unsupported return fails closed.
+       if (streaming && !cleanup) fail(kErrHfi, Buffers, p[2], p[4], p[5], header);
+@@ -667,7 +723,28 @@
+       r.last = true;
+       o.hw.note("V4 drain LAST raw index %u empty %u", b->index, unsigned(!v[7]));
+     }
+-    const bool noShow = streaming && layout.hevc && (picture & 0x40);
++    const bool extCodec = layout.hevc || layout.av1;
++    const uint64_t returnedToken = uint64_t(v[8]) | (uint64_t(v[9]) << 32);
++    // AV1 superframes (e.g. hidden show_frame=0 AltRef sub-frames followed by a shown frame
++    // sharing one Temporal Unit token) can emit empty / NOSHOW Port-2 RAW returns before the
++    // visible frame arrives. Recycle those intermediate RAW buffers directly back to Port 2
++    // without retiring the Temporal Unit token early.
++    const bool fullRaw = v[7] >= layout.rawBytes();
++    const bool av1EmptyOrNoShow = layout.av1 && streaming && !cleanup && !fullRaw && (!v[7] || (picture & 0x40));
++    if (av1EmptyOrNoShow && !(v[10] & 0x10000000)) {
++      const auto *rec = ledger.find(returnedToken);
++      const bool expectNoShow = rec && (rec->flags & 2u);
++      if (!expectNoShow) {
++        if (!frameError && !b->readonly && !(r.drainAck && r.last)) {
++          deadline = o.hw.nowUs() + 5000000;
++          (void)buffer(*b);
++          return;
++        }
++        fail(kErrHfi, Buffers, p[2], p[4], p[5], header);
++        return;
++      }
++    }
++    const bool noShow = streaming && extCodec && !fullRaw && !(v[10] & 0x10000000) && ((picture & 0x40) || (layout.av1 && !v[7]));
+     if (!v[7] && !noShow) {
+       if (!(v[10] & 0x10000000) && !cleanup)
+         fail(kErrHfi, Buffers);
+@@ -675,11 +752,10 @@
+     }
+     if (streaming) {
+       if (cleanup) return; // cancellation never delivers a late success
+-      const uint64_t returnedToken = uint64_t(v[8]) | (uint64_t(v[9]) << 32);
+-      // HEVC adds CRA/BLA and explicit non-display pictures. They still own a
+-      // token and a RAW return; pass a NULL image disposition to the consumer.
+-      const bool kind = (picture & (layout.hevc ? 0x3fu : 15u)) || noShow;
+-      if (!rawStarted || v[6] || (!noShow && v[7] < layout.rawBytes()) || b->readonly || frameError || !kind || (!layout.hevc && (picture & 0x40)) ||
++      // HEVC/AV1 add non-display pictures that still own a token and RAW loan.
++      // AV1 also uses HFI_PICTURE_S (0x80) and show_existing_frame (may leave picture 0 on full RAW).
++      const bool kind = (picture & (layout.av1 ? 0xffu : extCodec ? 0x3fu : 15u)) || noShow || (layout.av1 && fullRaw);
++      if (!rawStarted || v[6] || (!noShow && !fullRaw) || b->readonly || frameError || !kind || (!extCodec && (picture & 0x40)) ||
+           outputCount == stream::Credits || !ledger.picture(returnedToken,b->index)) {
+         fail(kErrHfi, Buffers, p[2], p[4], p[5], header); return;
+       }
+@@ -774,7 +850,7 @@
+     if (!n || n > layout.maxN() || property(0x03000193, n, 1))
+       return r.error ? r.error : fail(kErrHfi);
+     for (unsigned i = 0; i < layout.scratchCount(); ++i) {
+-      Buffer &b = *layout.find(scratchType[i], set);
++      Buffer &b = *layout.find(layout.scratchKind(i), set);
+       b.size = layout.scratchSize(i, n);
+       if(!b.size || b.size>b.capacity)return fail(kErrHfi);
+       if (buffer(b))
+@@ -799,19 +875,20 @@
+       return r.error;
+     // // acceptance is established by PSC downstream; this is only submission/consumption
+     stage(Config);
+-    if (property(0x03000100, layout.hevc ? 3 : 1, 0, 9) || property(0x03000168, 0, 1) ||
+-        (streaming && property(0x0300015b, 1, 1)))
++    if (property(hfiProp(0x100), layout.av1 ? 7 : layout.hevc ? 3 : 1, 0, 9) || property(hfiProp(0x168), 0, 1) ||
++        (streaming && !layout.av1 && property(hfiProp(0x15b), 1, 1)))
+       return r.error;
+     for (unsigned i = 1; i < pscCount(); ++i) {
+       if(!pscField(i))continue;
+       if (i == 2) {
+         if (pair(pscId(i), psc.crop[0], psc.crop[1], 1))
+           return r.error;
+-      } else if (property(pscId(i), psc.value(i), 1, (i == 7 || i == 8 || i == 10) ? 9 : i == 9 ? 10 : 1))
++      } else if (property(pscId(i), psc.value(i), 1, (i == 7 || i == 8 || i == 10 || i == 11 || i == 12) ? 9 : i == 9 ? 10 : 1))
+         return r.error;
+     }
+-    if (property(0x03000107, streaming ? expectedProfile : 4, 2, 9) || property(0x03000108, streaming ? expectedLevel : 18, 2, 9) || property(0x03000169, 1, 1) || property(0x03000123, 64, 1) ||
+-        property(0x0300010a, 1, 0) || property(0x0300010b, 4, 0) || buffer(*layout.find(Persist, 0)) || scratch(0, 4) ||
++    if ((layout.av1 && (property(hfiProp(0x189), 0, 1) || property(hfiProp(0x182), 0, 1))) ||
++        property(hfiProp(0x107), streaming ? expectedProfile : 4, 2, 9) || property(hfiProp(0x108), streaming ? expectedLevel : 18, 2, 9) || property(hfiProp(0x169), 1, 1) || property(hfiProp(0x123), 64, 1) ||
++        property(hfiProp(0x10a), 1, 0) || property(hfiProp(0x10b), 4, 0) || buffer(*layout.find(Persist, 0)) || scratch(0, layout.av1 ? Av1Geometry::MaxDpb : 4) ||
+         subscribe(1, false) || subscribe(1, true))
+       return r.error;
+     stage(Input);
+@@ -849,7 +926,7 @@
+         pair(0x03000104, (rawPixelStride()<<16)|rawScanlines(), (rawPixelStride()<<16)|((rawScanlines()/2+15)&~15u), 2))
+       return r.error;
+     for (unsigned i = 0; i < layout.scratchCount(); ++i)
+-      if (buffer(*layout.find(scratchType[i], 0), true))
++      if (buffer(*layout.find(layout.scratchKind(i), 0), true))
+         return r.error;
+     if (scratch(1, psc.n) || property(0x0300010a, 1, 0) || property(0x0300010b, 4, 0))
+       return r.error;
+@@ -870,8 +947,8 @@
+     rawStarted = true;
+     if (tx(Start, 3, 2, 0) || consumed())
+       return r.error;
+-    const unsigned count = psc.n < 2 ? 2 : psc.n;
+-    for (unsigned i = 0; i < psc.n; ++i)
++    const unsigned count = rawQueueCount();
++    for (unsigned i = 0; i < dpbQueueCount(); ++i)
+       if (buffer(*layout.find(Dpb, i)))
+         return r.error;
+     for (unsigned i = 0; i < count; ++i) {
+@@ -906,18 +983,18 @@
+               unsigned(r.drainAck), unsigned(r.last), psc.n);
+     return 0;
+   }
+-  int streamSubmit(const uint8_t *bytes, uint32_t size, uint64_t t) {
++  int streamSubmit(const uint8_t *bytes, uint32_t size, uint64_t t, bool expectNoShow = false) {
+     if (!streaming || !rawStarted || cleanup || r.error || !bytes || !size || size > (1u<<20)) return -22;
+     if (ledger.paused) {
+       const uint32_t cause=Drain;
+       if(tx(Resume,3,1,1,&cause,1)||tx(Resume,3,2,1,&cause,1)||!ledger.resume())return fail(kErrHfi);
+       drainSent=r.drainAck=r.last=false;stage(Output);
+-      for(unsigned i=0;i<(psc.n<2?2:psc.n);++i){auto &b=*layout.find(Raw,i);if(!b.queued&&!ledger.rawHeld[i]&&buffer(b))return r.error;}
++      for(unsigned i=0;i<rawQueueCount();++i){auto &b=*layout.find(Raw,i);if(!b.queued&&!ledger.rawHeld[i]&&buffer(b))return r.error;}
+       o.hw.note("V6 resume session %08x BITSTREAM RAW cause DRAIN",sessionId);
+     }
+     const int index=ledger.freeInput();
+     if(index<0 || ledger.pending==stream::Credits)return 1; // back-pressure, no mutation
+-    if(!ledger.accept(t)||!ledger.submit(t,unsigned(index)))return fail(kErrHfi);
++    if(!ledger.accept(t, expectNoShow ? 3u : 1u)||!ledger.submit(t,unsigned(index)))return fail(kErrHfi);
+     Buffer &b=*layout.find(Bitstream,unsigned(index));
+     if(b.queued||b.readonly||b.pendingRelease)return fail(kErrHfi);
+     for(unsigned i=0;i<size;++i)o.dma.arena[b.off+i]=bytes[i];
+--- a/package/PianoVideo/vt/PianoVideoAV1.h
++++ b/package/PianoVideo/vt/PianoVideoAV1.h
+@@ -0,0 +1,179 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Copyright (c) 2026 Leo Zhang.
++// Clean-room bounded AV1 Main (av01 / av1C) OBU Sequence Header and Temporal Unit admission.
++#pragma once
++#include <stdint.h>
++#include <string.h>
++namespace pianovideo { namespace av1 {
++constexpr uint32_t MaxAu = 1u << 20, MaxParameter = 1024;
++struct Bits {
++  const uint8_t *p; uint32_t n, byte = 0, bit = 0; bool good = true;
++  uint32_t read(unsigned count) {
++    if (!good || count > 32) { good = false; return 0; }
++    uint32_t v = 0;
++    for (unsigned i = 0; i < count; ++i) {
++      if (byte >= n) { good = false; return 0; }
++      v = (v << 1) | ((p[byte] >> (7 - bit)) & 1u);
++      if (++bit == 8) { ++byte; bit = 0; }
++    }
++    return v;
++  }
++  uint32_t uvlc() {
++    unsigned z = 0;
++    while (good && !read(1)) if (++z == 32) return UINT32_MAX;
++    if (!good) return 0;
++    return z ? (((1u << z) - 1u) + read(z)) : 0u;
++  }
++  bool trailing() {
++    if (!good || !read(1)) return false;
++    while (bit) if (read(1)) return false;
++    while (byte < n) if (p[byte++]) return false;
++    return good;
++  }
++};
++inline bool leb128(const uint8_t *p, uint32_t n, uint32_t &at, uint32_t &out) {
++  uint64_t v = 0;
++  for (unsigned i = 0; i < 8; ++i) {
++    if (at >= n) return false;
++    const uint8_t b = p[at++]; v |= uint64_t(b & 0x7fu) << (7u * i);
++    if (!(b & 0x80u)) { if (v > UINT32_MAX) return false; out = uint32_t(v); return true; }
++  }
++  return false;
++}
++struct Obu { uint32_t type = 0, temporalId = 0, spatialId = 0, headerBytes = 0, payloadBytes = 0; };
++inline bool obuHeader(const uint8_t *p, uint32_t n, uint32_t at, Obu &o) {
++  if (!p || at >= n) return false;
++  const uint8_t h = p[at]; if ((h & 0x81u) || !(h & 2u)) return false;
++  o = Obu{}; o.type = (h >> 3) & 15u; uint32_t cur = at + 1;
++  if (h & 4u) {
++    if (cur >= n || (p[cur] & 7u)) return false;
++    o.temporalId = (p[cur] >> 5) & 7u; o.spatialId = (p[cur] >> 3) & 3u; ++cur;
++  }
++  if (!leb128(p, n, cur, o.payloadBytes) || o.payloadBytes > n - cur) return false;
++  o.headerBytes = cur - at; return true;
++}
++struct Seq {
++  uint32_t profile = 0, level = 0, tier = 0, depth = 8, width = 0, height = 0, color = (0x14u << 24) | 3u;
++  bool stillPicture = false, reducedStill = false, use128Sb = false, enableSuperres = false, enableOrderHint = false, filmGrain = false;
++};
++inline bool seqHeader(const uint8_t *p, uint32_t n, Seq &s) {
++  memset(&s, 0, sizeof s); s.depth = 8; s.color = (0x14u << 24) | 3u;
++  if (!p || !n || n > MaxParameter) return false;
++  Bits b{p, n}; s.profile = b.read(3); s.stillPicture = b.read(1); s.reducedStill = b.read(1);
++  if (s.profile || (s.reducedStill && !s.stillPicture)) return false;
++  if (s.reducedStill) { s.level = b.read(5); s.tier = 0; } else {
++    bool decModel = false; uint32_t delayBits = 0;
++    if (b.read(1)) {
++      if (!b.read(32) || !b.read(32)) return false;
++      if (b.read(1)) b.uvlc();
++      decModel = b.read(1);
++      if (decModel) { delayBits = b.read(5) + 1; b.read(32); b.read(5); b.read(5); }
++    }
++    const bool initDelay = b.read(1); const uint32_t ops = b.read(5) + 1;
++    for (uint32_t i = 0; i < ops; ++i) {
++      b.read(12); const uint32_t lv = b.read(5), tr = lv > 7 ? b.read(1) : 0;
++      if (!i) { s.level = lv; s.tier = tr; }
++      if (decModel && b.read(1)) { b.read(delayBits); b.read(delayBits); b.read(1); }
++      if (initDelay && b.read(1)) b.read(4);
++    }
++  }
++  if (!b.good || s.level > 17) return false;
++  const uint32_t wb = b.read(4) + 1, hb = b.read(4) + 1;
++  s.width = b.read(wb) + 1; s.height = b.read(hb) + 1;
++  if (!b.good || s.width < 96 || s.height < 96 || s.width > 7680 || s.height > 4320 || ((s.width | s.height) & 1u)) return false;
++  if (!s.reducedStill && b.read(1)) { b.read(4); b.read(3); }
++  s.use128Sb = b.read(1); b.read(2);
++  if (!s.reducedStill) {
++    b.read(4); s.enableOrderHint = b.read(1); if (s.enableOrderHint) b.read(2);
++    const uint32_t sc = b.read(1) ? 2u : b.read(1);
++    if (sc > 0 && !b.read(1)) b.read(1);
++    if (s.enableOrderHint) b.read(3);
++  }
++  s.enableSuperres = b.read(1); b.read(2);
++  s.depth = b.read(1) ? 10 : 8; if (b.read(1)) return false;
++  const bool desc = b.read(1); uint32_t cp = 2, tc = 2, mc = 2;
++  if (desc) { cp = b.read(8); tc = b.read(8); mc = b.read(8); }
++  if (cp == 1 && tc == 13 && mc == 0) return false;
++  const uint32_t range = b.read(1); b.read(2); b.read(1);
++  if (desc || range) s.color = mc | (tc << 8) | (cp << 16) | (uint32_t(desc) << 24) | (range << 25) | (5u << 26) | (1u << 29);
++  s.filmGrain = b.read(1);
++  return b.trailing();
++}
++struct Config {
++  uint8_t seqObu[MaxParameter] = {}; uint32_t seqBytes = 0; Seq s;
++  bool valid() const { return seqBytes != 0; }
++  bool same(const Config &c) const { return valid() && c.valid() && seqBytes == c.seqBytes && !memcmp(seqObu, c.seqObu, seqBytes); }
++  uint32_t parameterBytes() const { return 2 + seqBytes; }
++  uint32_t hfiProfile() const { return 0; }
++  uint32_t hfiLevel() const { return s.level; }
++  uint32_t hfiTier() const { return s.tier; }
++};
++inline bool config(const uint8_t *p, uint32_t n, Config &c) {
++  memset(&c, 0, sizeof c); c.s.depth = 8; c.s.color = (0x14u << 24) | 3u;
++  if (!p || n < 4 || n > MaxParameter || p[0] != 0x81) return false;
++  const uint32_t prof = p[1] >> 5, lvl = p[1] & 31u, tier = p[2] >> 7, hi = (p[2] >> 6) & 1u;
++  if (prof || lvl > 17 || (p[2] & 0x30u) || ((p[2] >> 2) & 3u) != 3u || (p[3] & 0xe0u) || (!(p[3] & 0x10u) && (p[3] & 15u))) return false;
++  for (uint32_t at = 4; at < n;) {
++    Obu o; if (!obuHeader(p, n, at, o)) return false;
++    const uint32_t obuBytes = o.headerBytes + o.payloadBytes;
++    if (o.type == 1) {
++      if (c.seqBytes || obuBytes > MaxParameter || !seqHeader(p + at + o.headerBytes, o.payloadBytes, c.s)) return false;
++      memcpy(c.seqObu, p + at, obuBytes); c.seqBytes = obuBytes;
++    } else if (o.type != 5 && o.type != 15) return false;
++    at += obuBytes;
++  }
++  if (!c.seqBytes || c.s.profile != prof || c.s.level != lvl || c.s.tier != tier || (c.s.depth == 10) != bool(hi)) { c.seqBytes = 0; return false; }
++  return true;
++}
++struct Picture {
++  bool idr = false, reference = true, showFrame = false, showExisting = false, hasSeq = false, hasTd = false;
++  uint32_t frameType = 0, temporalId = 0, tdBytes = 0;
++};
++inline bool frameHeaderPrefix(const uint8_t *p, uint32_t n, const Seq &s, bool &key, bool &show, bool &existing, uint32_t &ftype) {
++  if (!n) return false;
++  if (s.reducedStill) { key = true; show = true; existing = false; ftype = 0; return true; }
++  Bits b{p, n}; existing = b.read(1);
++  if (existing) { b.read(3); key = false; show = true; ftype = 1; return b.good; }
++  ftype = b.read(2); show = b.read(1); key = ftype == 0; return b.good;
++}
++inline bool walk(const uint8_t *p, uint32_t n, const Config &c, bool requireTd, Picture *out) {
++  if (!p || !c.valid() || !n || n > MaxAu || (!requireTd && n > MaxAu - c.parameterBytes())) return false;
++  uint32_t at = 0, count = 0, frames = 0, shown = 0; Picture pic;
++  while (at < n) {
++    Obu o; if (++count > 64 || !obuHeader(p, n, at, o)) return false;
++    const uint32_t obuBytes = o.headerBytes + o.payloadBytes;
++    if (o.type == 2) { if (at || o.payloadBytes) return false; pic.hasTd = true; pic.tdBytes = obuBytes; }
++    else if (o.type == 1) {
++      Seq in;
++      if (frames || !seqHeader(p + at + o.headerBytes, o.payloadBytes, in) ||
++          in.profile != c.s.profile || in.level != c.s.level || in.tier != c.s.tier ||
++          in.depth != c.s.depth || in.width != c.s.width || in.height != c.s.height ||
++          in.use128Sb != c.s.use128Sb || in.filmGrain != c.s.filmGrain) return false;
++      pic.hasSeq = true;
++    }
++    else if (o.type == 3 || o.type == 6) {
++      bool key = false, show = false, ex = false; uint32_t ft = 0;
++      if (!frameHeaderPrefix(p + at + o.headerBytes, o.payloadBytes, c.s, key, show, ex, ft)) return false;
++      ++frames;
++      if (show) { ++shown; pic.showFrame = true; pic.showExisting = ex; pic.frameType = ft; pic.temporalId = o.temporalId; if (key) pic.idr = true; }
++    } else if (o.type == 4 || o.type == 7) { if (!frames || !o.payloadBytes) return false; }
++    else if (o.type != 5 && o.type != 15) return false;
++    at += obuBytes;
++  }
++  if (!frames || shown > 1 || (requireTd && !pic.hasTd)) return false;
++  if (out) *out = pic; return true;
++}
++inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr) { return walk(p, n, c, false, picture); }
++inline bool normalized(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr) { return walk(p, n, c, true, picture); }
++inline uint32_t normalize(const uint8_t *p, uint32_t n, uint8_t *out, uint32_t cap, const Config &c, bool prepend) {
++  Picture pic; if (!out || !walk(p, n, c, false, &pic)) return 0;
++  const uint32_t tdAdd = pic.hasTd ? 0 : 2, seqAdd = (prepend && !pic.hasSeq) ? c.seqBytes : 0;
++  const uint32_t total = n + tdAdd + seqAdd;
++  if (total < n || total > cap || total > MaxAu) return 0;
++  uint32_t at = 0;
++  if (pic.hasTd) { memcpy(out, p, pic.tdBytes); at = pic.tdBytes; } else { out[0] = 0x12; out[1] = 0; at = 2; }
++  if (seqAdd) { memcpy(out + at, c.seqObu, seqAdd); at += seqAdd; }
++  memcpy(out + at, p + pic.tdBytes, n - pic.tdBytes);
++  return total;
++}
++} }
+--- a/package/PianoVideo/vt/PianoVideoCodec.h
++++ b/package/PianoVideo/vt/PianoVideoCodec.h
+@@ -4,25 +4,33 @@
+ #pragma once
+ #include "PianoVideoAVC.h"
+ #include "PianoVideoHEVC.h"
++#include "PianoVideoAV1.h"
+ namespace pianovideo { namespace codec {
++constexpr uint32_t cc4(char a, char b, char c, char d) { return (uint32_t(uint8_t(a)) << 24) | (uint32_t(uint8_t(b)) << 16) | (uint32_t(uint8_t(c)) << 8) | uint8_t(d); }
+ // Experimental native envelope. Keep the wider parser for offline analysis;
+ // unqualified 4K cold reopen must be declined before a hardware lease starts.
+ constexpr uint32_t kHevcMaxLevel = 120, kHevcMaxWidth = 1920, kHevcMaxHeight = 1080, kHevcMaxCodedHeight = 1088;
++constexpr uint32_t kAv1MaxLevel = kHevcMaxWidth > 3840 ? 16u : 13u, kAv1MaxWidth = kHevcMaxWidth > 3840 ? 7680u : 3840u;
++constexpr uint32_t kAv1MaxHeight = kHevcMaxWidth > 3840 ? 4320u : 2160u, kAv1MaxCodedHeight = kHevcMaxWidth > 3840 ? 4352u : 2176u;
+ struct Config {
+-  avc::Config avc; hevc::Config hevc; avc::Sps s; bool hevcMode = false; uint32_t depth = 8;
++  avc::Config avc; hevc::Config hevc; av1::Config av1; avc::Sps s; bool hevcMode = false, av1Mode = false; uint32_t depth = 8;
+   bool isHevc() const { return hevcMode; }
+-  bool valid() const { return hevcMode ? hevc.valid() : avc.valid(); }
+-  bool same(const Config &c) const { return hevcMode == c.hevcMode && (hevcMode ? hevc.same(c.hevc) : avc.same(c.avc)); }
+-  uint32_t parameterBytes() const { return hevcMode ? hevc.parameterBytes() : avc.parameterBytes(); }
+-  uint32_t hfiProfile() const { return hevcMode ? hevc.hfiProfile() : avc.hfiProfile(); }
+-  uint32_t hfiLevel() const { return hevcMode ? hevc.hfiLevel() : avc.hfiLevel(); }
+-  uint32_t hfiTier() const { return hevcMode ? hevc.hfiTier() : 0; }
+-  uint32_t format() const { return hevcMode ? 0x68766331u : 0x61766331u; } // hvc1 / avc1
++  bool isAv1() const { return av1Mode; }
++  bool valid() const { return av1Mode ? av1.valid() : hevcMode ? hevc.valid() : avc.valid(); }
++  bool same(const Config &c) const { return hevcMode == c.hevcMode && av1Mode == c.av1Mode && (av1Mode ? av1.same(c.av1) : hevcMode ? hevc.same(c.hevc) : avc.same(c.avc)); }
++  uint32_t parameterBytes() const { return av1Mode ? av1.parameterBytes() : hevcMode ? hevc.parameterBytes() : avc.parameterBytes(); }
++  uint32_t hfiProfile() const { return av1Mode ? av1.hfiProfile() : hevcMode ? hevc.hfiProfile() : avc.hfiProfile(); }
++  uint32_t hfiLevel() const { return av1Mode ? av1.hfiLevel() : hevcMode ? hevc.hfiLevel() : avc.hfiLevel(); }
++  uint32_t hfiTier() const { return av1Mode ? av1.hfiTier() : hevcMode ? hevc.hfiTier() : 0; }
++  uint32_t format() const { return av1Mode ? cc4('a','v','0','1') : hevcMode ? cc4('h','v','c','1') : cc4('a','v','c','1'); }
+   uint32_t pixelFormat() const { return depth == 10 ? 0x78343230u : 0x34323076u; } // x420 / 420v
+ };
+ inline bool nativeAdmitted(const Config &c) {
+-  return c.valid() && (!c.isHevc() || (c.s.width <= kHevcMaxWidth && c.s.height <= kHevcMaxHeight &&
+-    c.s.codedWidth <= kHevcMaxWidth && c.s.codedHeight <= kHevcMaxCodedHeight && c.s.level <= kHevcMaxLevel));
++  if (!c.valid()) return false;
++  if (c.isAv1()) return c.s.width <= kAv1MaxWidth && c.s.height <= kAv1MaxHeight &&
++    c.s.codedWidth <= kAv1MaxWidth && c.s.codedHeight <= kAv1MaxCodedHeight && c.s.level <= kAv1MaxLevel;
++  return !c.isHevc() || (c.s.width <= kHevcMaxWidth && c.s.height <= kHevcMaxHeight &&
++    c.s.codedWidth <= kHevcMaxWidth && c.s.codedHeight <= kHevcMaxCodedHeight && c.s.level <= kHevcMaxLevel);
+ }
+ inline bool parseAvc(const uint8_t *p, uint32_t n, Config &c) {
+   memset(&c, 0, sizeof(c)); c.depth = 8;
+@@ -37,10 +45,23 @@
+   c.s.profile = s.pt.profile; c.s.level = s.pt.level; c.s.color = s.color; c.s.maxReorder = s.maxReorder;
+   c.s.maxDpb = s.maxDpb; c.s.refs = s.maxDpb - 1; c.s.pocType = 0; c.s.pocBits = s.pocBits; return true;
+ }
+-struct Picture { bool idr = false, reference = false; uint32_t nalType = 0, temporalId = 0; };
++inline bool parseAv1(const uint8_t *p, uint32_t n, Config &c) {
++  memset(&c, 0, sizeof(c)); c.av1Mode = true; c.depth = 8;
++  if (!av1::config(p, n, c.av1)) return false;
++  const av1::Seq &s = c.av1.s; c.depth = s.depth;
++  const uint32_t sb = s.use128Sb ? 128u : 64u;
++  c.s.width = s.width; c.s.height = s.height;
++  c.s.codedWidth = (s.width + sb - 1u) & ~(sb - 1u); c.s.codedHeight = (s.height + sb - 1u) & ~(sb - 1u);
++  c.s.right = c.s.codedWidth - s.width; c.s.bottom = c.s.codedHeight - s.height;
++  c.s.profile = s.profile; c.s.level = s.level; c.s.color = s.color; c.s.maxDpb = 11; c.s.refs = 8; return true;
++}
++struct Picture { bool idr = false, reference = true, showFrame = true; uint32_t nalType = 0, temporalId = 0; };
+ inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr) {
+   Picture out;
+-  if (c.isHevc()) {
++  if (c.isAv1()) {
++    av1::Picture v; if (!av1::accessUnit(p, n, c.av1, &v)) return false;
++    out.idr = v.idr; out.reference = v.reference; out.showFrame = v.showFrame; out.nalType = v.frameType; out.temporalId = v.temporalId;
++  } else if (c.isHevc()) {
+     hevc::Picture v; if (!hevc::accessUnit(p, n, c.hevc, &v)) return false;
+     out.idr = v.idr; out.reference = v.reference; out.nalType = v.nalType; out.temporalId = v.temporalId;
+   } else {
+@@ -51,7 +72,10 @@
+ }
+ inline bool normalized(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr) {
+   Picture out;
+-  if (c.isHevc()) {
++  if (c.isAv1()) {
++    av1::Picture v; if (!av1::normalized(p, n, c.av1, &v)) return false;
++    out.idr = v.idr; out.reference = v.reference; out.showFrame = v.showFrame; out.nalType = v.frameType; out.temporalId = v.temporalId;
++  } else if (c.isHevc()) {
+     hevc::Picture v; if (!hevc::normalized(p, n, c.hevc, &v)) return false;
+     out.idr = v.idr; out.reference = v.reference; out.nalType = v.nalType; out.temporalId = v.temporalId;
+   } else {
+@@ -61,6 +85,7 @@
+   if (picture) *picture = out; return true;
+ }
+ inline uint32_t normalize(const uint8_t *p, uint32_t n, uint8_t *out, uint32_t cap, const Config &c, bool prepend) {
+-  return c.isHevc() ? hevc::normalize(p, n, out, cap, c.hevc, prepend) : avc::normalize(p, n, out, cap, c.avc, prepend);
++  return c.isAv1() ? av1::normalize(p, n, out, cap, c.av1, prepend) :
++         c.isHevc() ? hevc::normalize(p, n, out, cap, c.hevc, prepend) : avc::normalize(p, n, out, cap, c.avc, prepend);
+ }
+ } }
+--- a/package/PianoVideo/vt/PianoVideoVTContract.h
++++ b/package/PianoVideo/vt/PianoVideoVTContract.h
+@@ -34,6 +34,20 @@
+   const int values[]={p.array(&type,1),p.string(hevc?"PianoVideo native bounded HEVC Main Main10":"PianoVideo native bounded AVC High"),p.boolean(false),p.integer(400),p.string(hevc?"com.unixnu.pianovideo.decoder.hevc":"com.unixnu.pianovideo.decoder.avc"),capabilities(p,hevc)};
+   return p.dict(keys,values,6);
+ }
++inline int av1Capabilities(vtwire::Plist &p) {
++  const int p0=p.integer(0), profiles=p.array(&p0,1);
++  const int keys[]={p.string("VTIsHardwareAccelerated"),p.string("VTMaxDecodeLevel"),p.string("VTMaxPlaybackLevel")};
++  const int values[]={p.boolean(true),p.integer(codec::kAv1MaxLevel),p.integer(codec::kAv1MaxLevel)};
++  const int support=p.dict(keys,values,3), pk=p.string("0"), per=p.dict(&pk,&support,1);
++  const int rk[]={p.string("VTSupportedProfiles"),p.string("VTPerProfileSupport")}, rv[]={profiles,per};
++  return p.dict(rk,rv,2);
++}
++inline int av1InventoryEntry(vtwire::Plist &p) {
++  const int type=p.string("av01");
++  const int keys[]={p.string("VTCodecType"),p.string("CMClassImplementationName"),p.string("IsPreferredInternalPlugin"),p.string("VTRating"),p.string("CMClassImplementationID"),p.string("VTDecoderCapabilities")};
++  const int values[]={p.array(&type,1),p.string("PianoVideo native bounded AV1 Main"),p.boolean(false),p.integer(400),p.string("com.unixnu.pianovideo.decoder.av1"),av1Capabilities(p)};
++  return p.dict(keys,values,6);
++}
+ inline uint32_t completionInfo(uint32_t flags,bool image,int error) {return (flags&1)|((image&&!error)?0u:2u);}
+ inline bool atoms(const uint8_t *p, uint32_t n) {
+   const uint8_t *at = p, *end = p + n;
+@@ -132,11 +146,18 @@
+     bool match=false;
+     if (key.type==vtwire::cc("idxk")) {
+       if (key.size!=2) return false;
+-      match=(uint32_t(key.body[0])|(uint32_t(key.body[1])<<8))==index;
++      match=index!=0xffffu && (uint32_t(key.body[0])|(uint32_t(key.body[1])<<8))==index;
+     } else if (key.type==vtwire::cc("strk")) {
+       char text[128];
+-      if(vtwire::plistString(key.body,key.size,text,sizeof text))match=!strcmp(text,name);
+-    }
++      if (vtwire::plistString(key.body,key.size,text,sizeof text)) {
++        match=!strcmp(text,name);
++      } else {
++        uint32_t len=key.size;
++        if (len>1 && key.body[len-1]==0) --len;
++        if (!len || memchr(key.body,0,len)) return false;
++        if (len<sizeof text) { memcpy(text,key.body,len); text[len]=0; match=!strcmp(text,name); }
++      }
++    } else return false;
+     if (match) { if(present)*present=true;if(found)return false;found=true;out=value; }
+   }
+   return found;
+@@ -156,25 +177,84 @@
+   if(length>UINT32_MAX || length!=table-at)return false;
+   bytes=p+at;count=uint32_t(length);return true;
+ }
+-inline bool sampleFormat(const vtwire::Atom &fdsc,const codec::Config &cfg) {
++inline bool unwrapDatv(const vtwire::Atom &a,const uint8_t *&bytes,uint32_t &count) {
++  if (a.type!=vtwire::cc("datv") || !a.size) return false;
++  if (a.size>=8 && !memcmp(a.body,"bplist00",8)) return plistData(a.body,a.size,bytes,count);
++  bytes=a.body; count=a.size; return true;
++}
++inline __attribute__((noinline)) bool findIndexedAv1Config(const uint8_t *p,uint32_t n,vtwire::Atom &out,bool *anyFound=nullptr) {
++  if (!atoms(p,n)) return false;
++  const uint8_t *at=p,*end=p+n; vtwire::Atom item; unsigned matches=0;
++  while (vtwire::next(at,end,item)) {
++    if (item.type!=vtwire::cc("keyv") || !atoms(item.body,item.size)) return false;
++    const uint8_t *q=item.body,*e=q+item.size; vtwire::Atom key,value;
++    if (!vtwire::next(q,e,key) || !vtwire::next(q,e,value) || q!=e) return false;
++    if (key.type!=vtwire::cc("idxk") || key.size!=2 || value.type!=vtwire::cc("datv")) continue;
++    const uint32_t idx=uint32_t(key.body[0])|(uint32_t(key.body[1])<<8);
++    if (idx==105 || idx==109 || idx==112) continue;
++    const uint8_t *bytes=nullptr; uint32_t count=0; av1::Config probe;
++    if (unwrapDatv(value,bytes,count) && count>=4 && bytes[0]==0x81 && av1::config(bytes,count,probe)) {
++      if (anyFound) *anyFound=true;
++      if (++matches>1) return false;
++      out=value;
++    }
++  }
++  return matches==1;
++}
++struct SampleFormatDiag {
++  const char *reason = "";
++  uint32_t fdscBytes = 0, sdeaEntries = 0;
++  uint32_t sdeaKeys[4] = {};
++};
++inline bool sampleFormat(const vtwire::Atom &fdsc,const codec::Config &cfg,SampleFormatDiag *diag=nullptr) {
+   using namespace vtwire; Atom media,codec,dimensions,extensions,dictionary,description,configuration;
+   auto le32=[](const uint8_t *p){uint32_t v;memcpy(&v,p,4);return v;};
+-  if (!unique(fdsc.body,fdsc.size,cc("mdia"),media) || media.size!=4 || le32(media.body)!=cc("vide") ||
+-      !unique(fdsc.body,fdsc.size,cc("codc"),codec) || codec.size!=4 || le32(codec.body)!=cfg.format() ||
+-      !unique(fdsc.body,fdsc.size,cc("vdim"),dimensions) || dimensions.size!=8 || le32(dimensions.body)!=cfg.s.width || le32(dimensions.body+4)!=cfg.s.height ||
+-      !unique(fdsc.body,fdsc.size,cc("extn"),extensions) || !unique(extensions.body,extensions.size,cc("dict"),dictionary))return false;
++  auto fail=[&](const char *r){if(diag)diag->reason=r;return false;};
++  if(diag){*diag=SampleFormatDiag{};diag->fdscBytes=fdsc.size;}
++  if (!unique(fdsc.body,fdsc.size,cc("mdia"),media) || media.size!=4 || le32(media.body)!=cc("vide")) return fail("mdia");
++  if (!unique(fdsc.body,fdsc.size,cc("codc"),codec) || codec.size!=4 || le32(codec.body)!=cfg.format()) return fail("codc");
++  if (!unique(fdsc.body,fdsc.size,cc("vdim"),dimensions) || dimensions.size!=8 || le32(dimensions.body)!=cfg.s.width || le32(dimensions.body+4)!=cfg.s.height) return fail("vdim");
++  if (!unique(fdsc.body,fdsc.size,cc("extn"),extensions)) return fail("extn");
++  if (!unique(extensions.body,extensions.size,cc("dict"),dictionary)) dictionary=extensions;
+   Atom protection; bool protectedData=false;
+   dictionaryEntry(dictionary.body,dictionary.size,101,"CommonEncryptionProtected",protection,&protectedData);
+   dictionaryEntry(dictionary.body,dictionary.size,102,"CommonEncryptionTrackEncryptionBox",protection,&protectedData);
+   dictionaryEntry(dictionary.body,dictionary.size,103,"CommonEncryptionOriginalFormat",protection,&protectedData);
+-  if (protectedData || !dictionaryEntry(dictionary.body,dictionary.size,49,"SampleDescriptionExtensionAtoms",description) || description.type!=cc("dict") ||
+-      !dictionaryEntry(description.body,description.size,cfg.isHevc()?112:105,cfg.isHevc()?"hvcC":"avcC",configuration) || configuration.type!=cc("datv"))return false;
++  if (protectedData) return fail("protected");
++  if (!dictionaryEntry(dictionary.body,dictionary.size,49,"SampleDescriptionExtensionAtoms",description) || description.type!=cc("dict")) return fail("sdea");
++  if (diag && atoms(description.body,description.size)) {
++    const uint8_t *at=description.body,*end=at+description.size; Atom item;
++    while (next(at,end,item)) {
++      const uint32_t slot=diag->sdeaEntries++;
++      if (slot<4 && item.type==cc("keyv")) {
++        const uint8_t *q=item.body,*e=q+item.size; Atom k,v;
++        if (next(q,e,k) && next(q,e,v) && q==e) {
++          if (k.type==cc("idxk") && k.size==2) diag->sdeaKeys[slot]=uint32_t(k.body[0])|(uint32_t(k.body[1])<<8);
++          else if (k.type==cc("strk") && k.size>=4) diag->sdeaKeys[slot]=0x80000000u|(be32(k.body)&0x7fffffffu);
++          else diag->sdeaKeys[slot]=k.type;
++        }
++      }
++    }
++  }
++  bool haveCfg=dictionaryEntry(description.body,description.size,cfg.isAv1()?210:cfg.isHevc()?112:105,cfg.isAv1()?"av1C":cfg.isHevc()?"hvcC":"avcC",configuration);
++  // macOS CoreMedia FigRemote idxk table positions for newer keys like av1C can shift across OS releases;
++  // fall back to scanning SampleDescriptionExtensionAtoms for a unique valid av1C datv payload.
++  if (!haveCfg && cfg.isAv1()) haveCfg=findIndexedAv1Config(description.body,description.size,configuration);
++  if (!haveCfg) return fail("cfg-missing");
++  if (configuration.type!=cc("datv")) return fail("cfg-type");
+   dictionaryEntry(description.body,description.size,109,"sinf",protection,&protectedData);
+-  dictionaryEntry(description.body,description.size,cfg.isHevc()?105:112,cfg.isHevc()?"avcC":"hvcC",protection,&protectedData);
+-  if(protectedData)return false;
++  if(!cfg.isAv1()){
++    dictionaryEntry(description.body,description.size,0xffffu,"av1C",protection,&protectedData);
++    Atom crossAv1; findIndexedAv1Config(description.body,description.size,crossAv1,&protectedData);
++  }
++  if(!cfg.isHevc())dictionaryEntry(description.body,description.size,112,"hvcC",protection,&protectedData);
++  if(cfg.isAv1()||cfg.isHevc())dictionaryEntry(description.body,description.size,105,"avcC",protection,&protectedData);
++  if(protectedData) return fail("conflict");
+   const uint8_t *p=nullptr;uint32_t n=0;codec::Config incoming;
+-  return plistData(configuration.body,configuration.size,p,n) &&
+-    (cfg.isHevc()?codec::parseHevc(p,n,incoming):codec::parseAvc(p,n,incoming)) && cfg.same(incoming);
++  if(!unwrapDatv(configuration,p,n)) return fail("datv");
++  if(!(cfg.isAv1()?codec::parseAv1(p,n,incoming):cfg.isHevc()?codec::parseHevc(p,n,incoming):codec::parseAvc(p,n,incoming))) return fail("parse");
++  if(!cfg.same(incoming)) return fail("mismatch");
++  return true;
+ }
+ struct InputReport {
+   int64_t token = 0;
+@@ -184,6 +264,7 @@
+   uint32_t parameterType = 0, bytes = 0;
+   const uint8_t *data = nullptr;
+   const char *decision = "frame-parameter";
++  SampleFormatDiag formatDiag;
+ };
+ inline bool inputRequest(const uint8_t *m, uint32_t n, InputReport &r, const codec::Config *cfg = nullptr) {
+   r = InputReport{};
+@@ -229,7 +310,7 @@
+         vtwire::find(sbuf.body,sbuf.size,vtwire::cc("kdcr"),atom)) return false;
+     r.decision = "sample-format-change";
+     if (vtwire::find(sbuf.body,sbuf.size,vtwire::cc("fdsc"),atom) &&
+-        (!unique(sbuf.body,sbuf.size,vtwire::cc("fdsc"),atom) || !sampleFormat(atom,*cfg))) return false;
++        (!unique(sbuf.body,sbuf.size,vtwire::cc("fdsc"),atom) || !sampleFormat(atom,*cfg,&r.formatDiag))) return false;
+     r.decision = "sample-not-qualified";
+     if (!codec::accessUnit(r.data,r.bytes,*cfg,&r.picture)) return false;
+   } else if (!sample(r.data,r.bytes)) return false;
+@@ -266,23 +347,25 @@
+   r.decision = "extension-layout";
+   if (!imageExtensions(d.extensions, d.extensionsSize, r.atomBytes, r.terminalZero)) return false;
+   r.decision = "codec";
+-  const bool hevc=d.codec==cc("hvc1");
+-  if (d.codec != cc("avc1") && !hevc) return false;
++  const bool hevc=d.codec==cc("hvc1"), av1=d.codec==cc("av01");
++  if (d.codec != cc("avc1") && !hevc && !av1) return false;
+   r.decision = "dimensions";
+-  if (!d.width || !d.height || d.width > (hevc?3840u:1920u) || d.height > (hevc?2160u:1080u) || ((d.width | d.height) & 1)) return false;
+-  r.decision = hevc?"hvcC-missing-or-duplicate":"avcC-missing-or-duplicate";
++  if (!d.width || !d.height || d.width > (av1?codec::kAv1MaxWidth:hevc?3840u:1920u) || d.height > (av1?codec::kAv1MaxHeight:hevc?2160u:1080u) || ((d.width | d.height) & 1)) return false;
++  r.decision = av1?"av1C-missing-or-duplicate":hevc?"hvcC-missing-or-duplicate":"avcC-missing-or-duplicate";
+   Atom parameter;
+-  if (!unique(d.extensions, r.atomBytes, hevc?cc("hvcC"):cc("avcC"), parameter)) return false;
++  if (!unique(d.extensions, r.atomBytes, av1?cc("av1C"):hevc?cc("hvcC"):cc("avcC"), parameter)) return false;
+   r.avcBytes = parameter.size;
+-  r.decision = hevc?"hvcC-configuration":"avcC-configuration";
+-  if (!(hevc?codec::parseHevc(parameter.body,parameter.size,parsed):codec::parseAvc(parameter.body,parameter.size,parsed)) ||
++  r.decision = av1?"av1C-configuration":hevc?"hvcC-configuration":"avcC-configuration";
++  if (!(av1?codec::parseAv1(parameter.body,parameter.size,parsed):hevc?codec::parseHevc(parameter.body,parameter.size,parsed):codec::parseAvc(parameter.body,parameter.size,parsed)) ||
+       d.width != parsed.s.width || d.height != parsed.s.height) return false;
+-  r.decision = "hevc-native-envelope";
++  r.decision = av1?"av1-native-envelope":"hevc-native-envelope";
+   if (!codec::nativeAdmitted(parsed)) return false;
+   Atom protectedAtom;
+   r.decision = "protected-or-codec-mismatch";
+   if (find(d.extensions, r.atomBytes, cc("sinf"), protectedAtom) ||
+-      find(d.extensions, r.atomBytes, hevc?cc("avcC"):cc("hvcC"), protectedAtom)) return false;
++      (!av1 && find(d.extensions, r.atomBytes, cc("av1C"), protectedAtom)) ||
++      (!hevc && find(d.extensions, r.atomBytes, cc("hvcC"), protectedAtom)) ||
++      ((hevc||av1) && find(d.extensions, r.atomBytes, cc("avcC"), protectedAtom))) return false;
+   Atom colr;
+   if(find(d.extensions,r.atomBytes,cc("colr"),colr)) {
+     if(!unique(d.extensions,r.atomBytes,cc("colr"),colr)||colr.size<10)return false;
+@@ -324,12 +407,12 @@
+   return rows && width && stride >= width && offset <= size && width <= size-offset && rows-1 <= (size-offset-width)/stride;
+ }
+ inline bool layout(const native::Layout &l, uint64_t length) {
+-  const bool hevc=l.codec==vtwire::cc("hvc1"), ten=l.bitdepth==10;
+-  const uint32_t sampleBytes=ten?2:1, maxWidth=hevc?3840:1920, maxHeight=hevc?2160:1080;
++  const bool av1=l.codec==vtwire::cc("av01"), wide=l.codec==vtwire::cc("hvc1")||av1, ten=l.bitdepth==10;
++  const uint32_t sampleBytes=ten?2:1, maxWidth=av1?codec::kAv1MaxWidth:wide?3840:1920, maxHeight=av1?codec::kAv1MaxHeight:wide?2160:1080;
+   const uint32_t expectedStride=((l.codedWidth*sampleBytes+(ten?255:127))&~(ten?255u:127u));
+-  return (hevc||l.codec==vtwire::cc("avc1")) && (!ten||hevc) && (l.bitdepth==8||ten) &&
++  return (wide||l.codec==vtwire::cc("avc1")) && (!ten||wide) && (l.bitdepth==8||ten) &&
+     l.width >= 96 && l.height >= 96 && l.width <= maxWidth && l.height <= maxHeight && !((l.width|l.height)&1) &&
+-    l.codedWidth >= l.width && l.codedWidth <= maxWidth && l.codedHeight >= l.height && l.codedHeight <= (hevc?2176u:1088u) &&
++    l.codedWidth >= l.width && l.codedWidth <= maxWidth && l.codedHeight >= l.height && l.codedHeight <= (av1?codec::kAv1MaxCodedHeight:wide?2176u:1088u) &&
+     !((l.codedWidth|l.codedHeight|l.cropLeft|l.cropTop)&1) &&
+     l.cropLeft <= l.codedWidth-l.width && l.cropTop <= l.codedHeight-l.height &&
+     l.stride == expectedStride && l.scanlines == ((l.codedHeight+31)&~31u) &&
+--- a/package/PianoVideo/vt/PianoVideoVTHost.cpp
++++ b/package/PianoVideo/vt/PianoVideoVTHost.cpp
+@@ -571,7 +571,7 @@
+   const int keys[]={p->string("Width"),p->string("Height"),p->string("PixelFormatType"),p->string("BytesPerRowAlignment"),p->string("PlaneAlignment"),p->string("IOSurfaceProperties")};
+   const int values[]={p->integer(s->config.s.width),p->integer(s->config.s.height),p->array(&fmt,1),p->integer(64),p->integer(256),p->dict(nullptr,nullptr,0)};
+   const int attrs=p->dict(keys,values,6);Writer w(b,sizeof b);w.header(cc("Dpba"),0,s->uuid,0);w.plist(cc(",pba"),*p,attrs);send(s->client,w,b);delete p;
+-  if(!s->config.isHevc())IOLog("PianoVideoVT V8: Dpba active %ux%u 420v IOSurface pool\n",s->config.s.width,s->config.s.height);
++  if(!s->config.isHevc()&&!s->config.isAv1())IOLog("PianoVideoVT V8: Dpba active %ux%u 420v IOSurface pool\n",s->config.s.width,s->config.s.height);
+   else IOLog("PianoVideoVT V9: Dpba active %ux%u format %08x depth %u IOSurface pool\n",s->config.s.width,s->config.s.height,s->config.pixelFormat(),s->config.depth);
+ }
+ int start(Session *s,const Header &h,const uint8_t *m,uint32_t n) {
+@@ -584,7 +584,7 @@
+   s->started=true;s->workerRunning=true;thread_t t=nullptr;
+   if(kernel_thread_start(worker,s,&t)!=KERN_SUCCESS){s->workerRunning=false;s->stopping=true;s->closeError=piano_video_native_close(s->native);s->native=0;return kNoMemory;}
+   thread_deallocate(t);attributes(s);
+-  if(!s->config.isHevc())IOLog("PianoVideoVT V8: dsta native session %u bounded-format %ux%u profile %u level %u progressive8bit420\n",s->native,s->config.s.width,s->config.s.height,s->config.s.profile,s->config.s.level);
++  if(!s->config.isHevc()&&!s->config.isAv1())IOLog("PianoVideoVT V8: dsta native session %u bounded-format %ux%u profile %u level %u progressive8bit420\n",s->native,s->config.s.width,s->config.s.height,s->config.s.profile,s->config.s.level);
+   else IOLog("PianoVideoVT V9: dsta native session %u bounded-format %ux%u codec %08x profile %u level %u depth %u\n",s->native,s->config.s.width,s->config.s.height,s->config.format(),s->config.s.profile,s->config.s.level,s->config.depth);
+   return 0;
+ }
+@@ -611,29 +611,26 @@
+   droidvm_vthost_frames_in=droidvm_vthost_frames_in+1;return 0;
+ }
+ void inventory(Client *c,const Header &h) {
+-  Plist *p=new Plist();if(!p){status(c,h,kNoMemory);return;}uint8_t b[4096];int entries[2]={};
++  Plist *p=new Plist();if(!p){status(c,h,kNoMemory);return;}uint8_t b[4096];int entries[3]={};
+   const bool ready=piano_video_native_ready();
+-  // LT-B5 (cryptex1-qual5/6, ctl1): a WebKit client (Safari's GPU process, admitted by the grant) is offered AVC only. With our HEVC
+-  // entry VT in the GPU process picks it for every HEVC stream and has no in-process fallback when the native envelope (1080p) declines a
+-  // 4K one (Safari hevc 2160p: code 4; it plays in software through VTDecoderXPCService on the installed y12h). Without the entry, HEVC
+-  // stays on that path exactly as before the grant; AVC above 1080p already falls back (its VTMaxDecodeLevel 42).
+-  char who[32]={};proc_name(c->pid,who,sizeof who);const bool webkit=!strncmp(who,"com.apple.WebKit",16);
++  // Keep WebKit off 1080p-capped HEVC when av1-decode runs standalone; once 4K/8K HEVC is unlocked, advertise uniformly.
++  const bool webkitHevcCap=pianovideo::codec::kHevcMaxWidth<3840u&&[&]{char who[32]={};proc_name(c->pid,who,sizeof who);return !strncmp(who,"com.apple.WebKit",16);}();
+   unsigned n=0;
+-  if(h.type==cc("decs")&&ready){entries[n++]=contract::inventoryEntry(*p,false);if(!webkit)entries[n++]=contract::inventoryEntry(*p,true);}
++  if(h.type==cc("decs")&&ready){entries[n++]=contract::inventoryEntry(*p,false);if(!webkitHevcCap)entries[n++]=contract::inventoryEntry(*p,true);entries[n++]=contract::av1InventoryEntry(*p);}
+   const int list=p->array(entries,n);
+   Writer w(b,sizeof b);w.header(h.type,FlagReply,h.uuid,h.request);w.plist(h.type==cc("decs")?cc(",dec"):cc(",enc"),*p,list);w.u32(cc(",ver"),6);send(c,w,b);delete p;
+-  IOLog("PianoVideoVT V9: inventory version6 avc1%s ready %u encoders0 rating400 (pid %d)\n",webkit?"":" hvc1",unsigned(ready),c->pid);
++  IOLog("PianoVideoVT V10: inventory version6 avc1%s av01 ready %u encoders0 rating400 (pid %d)\n",webkitHevcCap?"":" hvc1",unsigned(ready),c->pid);
+ }
+ void capabilities(Client *c,const Header &h,const uint8_t *m,uint32_t n){
+   int32_t codec=0,version=0;
+-  const bool supported=paramS32(m,n,cc(",cod"),codec)&&(uint32_t(codec)==cc("avc1")||uint32_t(codec)==cc("hvc1"))&&
++  const bool supported=paramS32(m,n,cc(",cod"),codec)&&(uint32_t(codec)==cc("avc1")||uint32_t(codec)==cc("hvc1")||uint32_t(codec)==cc("av01"))&&
+     paramS32(m,n,cc(",ver"),version)&&version==6&&piano_video_native_ready()&&
+-    !(uint32_t(codec)==cc("hvc1")&&[&]{char who[32]={};proc_name(c->pid,who,sizeof who);return !strncmp(who,"com.apple.WebKit",16);}());
++    !(uint32_t(codec)==cc("hvc1")&&pianovideo::codec::kHevcMaxWidth<3840u&&[&]{char who[32]={};proc_name(c->pid,who,sizeof who);return !strncmp(who,"com.apple.WebKit",16);}());
+   if(!supported){status(c,h,kUnsupported);return;}
+   Plist *p=new Plist();if(!p){status(c,h,kNoMemory);return;}uint8_t b[2048];
+-  const int root=contract::capabilities(*p,uint32_t(codec)==cc("hvc1"));Writer w(b,sizeof b);
++  const int root=uint32_t(codec)==cc("av01")?contract::av1Capabilities(*p):contract::capabilities(*p,uint32_t(codec)==cc("hvc1"));Writer w(b,sizeof b);
+   w.header(h.type,FlagReply,h.uuid,h.request);w.s32(cc(",err"),0);w.u32(cc(",ver"),6);w.plist(cc(",dca"),*p,root);send(c,w,b);delete p;
+-  IOLog("PianoVideoVT V9d: dcap codec %08x version6 metadata-only native-owner-unchanged 1 HEVC-admission-level120 geometry1920x1080 runtime-unqualified 1\n",uint32_t(codec));
++  IOLog("PianoVideoVT V10: dcap codec %08x version6 metadata-only native-owner-unchanged 1\n",uint32_t(codec));
+ }
+ void properties(Client *c,const Header &h,bool value) {
+   Plist *p=new Plist();if(!p){status(c,h,kNoMemory);return;}uint8_t b[512];int root;
+@@ -697,17 +694,17 @@
+   else if(h.type==cc("dcap"))capabilities(c,h,m,n);
+   else if(h.type==cc("+dec")){
+     int32_t codec=0;
+-    if(c->session||!paramS32(m,n,cc(",cod"),codec)||(uint32_t(codec)!=cc("avc1")&&uint32_t(codec)!=cc("hvc1")))status(c,h,kUnsupported);
++    if(c->session||!paramS32(m,n,cc(",cod"),codec)||(uint32_t(codec)!=cc("avc1")&&uint32_t(codec)!=cc("hvc1")&&uint32_t(codec)!=cc("av01")))status(c,h,kUnsupported);
+     else{
+       s=new Session();if(s)s->lock=IOLockAlloc();
+       if(!s||!s->lock){delete s;status(c,h,kNoMemory);}
+       else{
+         s->selectedCodec=uint32_t(codec);s->client=c;memcpy(s->uuid,h.uuid,16);c->session=s;droidvm_vthost_sessions=droidvm_vthost_sessions+1;
+         Plist *p=new Plist();if(!p)status(c,h,kNoMemory);else{
+-          uint8_t b[320];const int key=p->string("VTHostBuildVersion"),value=p->string("PianoVideo native V9 bounded AVC HEVC");const int info=p->dict(&key,&value,1);
++          uint8_t b[320];const int key=p->string("VTHostBuildVersion"),value=p->string("PianoVideo native V10 bounded AVC HEVC AV1");const int info=p->dict(&key,&value,1);
+           Writer w(b,sizeof b);w.header(h.type,FlagReply,h.uuid,h.request);w.s32(cc(",err"),0);w.u32(cc(",ver"),6);w.plist(cc(",hin"),*p,info);send(c,w,b);delete p;
+         }
+-        IOLog("PianoVideoVT V9: +dec selected com.unixnu.pianovideo.decoder.%s codec %08x pid %d\n",uint32_t(codec)==cc("hvc1")?"hevc":"avc",uint32_t(codec),c->pid);
++        IOLog("PianoVideoVT V10: +dec selected com.unixnu.pianovideo.decoder.%s codec %08x pid %d\n",uint32_t(codec)==cc("av01")?"av1":uint32_t(codec)==cc("hvc1")?"hevc":"avc",uint32_t(codec),c->pid);
+         IOLog("PianoVideoVT V6p: session-client per-copy invalidate56 release1 no-address-cache\n");
+         IOLog("PianoVideoVT V7e: reply-window4 credits8 software-finish no-EOS\n");
+       }

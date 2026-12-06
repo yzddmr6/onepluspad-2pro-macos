@@ -1,0 +1,604 @@
+--- a/package/PianoVideo/tests/av1_host.cpp
++++ b/package/PianoVideo/tests/av1_host.cpp
+@@ -0,0 +1,466 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Copyright (c) 2026 Leo Zhang.
++// Host unit tests for clean-room AV1 parser, VPU35 Av1Geometry/Layout, and scripted HFI Gen2 AV1 session.
++#include <array>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++#include "VideoArena.h"
++#include "VideoSession.h"
++#include "vt/PianoVideoCodec.h"
++
++using namespace pianovideo;
++using namespace pianovideo::session;
++
++static unsigned failures;
++#define CHECK(x) do { if (!(x)) { std::printf("FAIL %s:%u: %s\n", __FILE__, __LINE__, #x); ++failures; } } while (0)
++
++struct BitWriter {
++  std::vector<uint8_t> out;
++  uint8_t cur = 0;
++  unsigned bits = 0;
++  void write(uint32_t v, unsigned n) {
++    for (unsigned i = n; i-- > 0;) {
++      cur = uint8_t((cur << 1) | ((v >> i) & 1u));
++      if (++bits == 8) { out.push_back(cur); cur = 0; bits = 0; }
++    }
++  }
++  void finishTrailing() {
++    write(1, 1);
++    while (bits) write(0, 1);
++  }
++};
++
++static std::vector<uint8_t> makeObu(uint32_t type, const std::vector<uint8_t> &payload, bool ext = false, uint32_t tid = 0, uint32_t sid = 0) {
++  std::vector<uint8_t> r;
++  r.push_back(uint8_t(((type & 15u) << 3) | (ext ? 4u : 0u) | 2u));
++  if (ext) r.push_back(uint8_t(((tid & 7u) << 5) | ((sid & 3u) << 3)));
++  uint32_t sz = uint32_t(payload.size());
++  do {
++    uint8_t b = uint8_t(sz & 0x7fu);
++    sz >>= 7;
++    if (sz) b |= 0x80u;
++    r.push_back(b);
++  } while (sz);
++  r.insert(r.end(), payload.begin(), payload.end());
++  return r;
++}
++
++static std::vector<uint8_t> makeSeqPayload(uint32_t w, uint32_t h, uint32_t depth, uint32_t level, uint32_t tier,
++                                           bool sb128, bool filmGrain, bool reducedStill = false,
++                                           bool colorDesc = false, uint32_t cp = 2, uint32_t tc = 2, uint32_t mc = 2,
++                                           bool fullRange = false) {
++  BitWriter bw;
++  bw.write(0, 3); // seq_profile = Main (0)
++  bw.write(reducedStill ? 1 : 0, 1); // still_picture
++  bw.write(reducedStill ? 1 : 0, 1); // reduced_still_picture_header
++  if (reducedStill) {
++    bw.write(level, 5);
++  } else {
++    bw.write(0, 1); // timing_info_present_flag
++    bw.write(0, 1); // initial_display_delay_present_flag
++    bw.write(0, 5); // operating_points_cnt_minus_1 = 0
++    bw.write(0, 12); // operating_point_idc[0]
++    bw.write(level, 5);
++    if (level > 7) bw.write(tier, 1);
++  }
++  bw.write(15, 4); // frame_width_bits_minus_1 = 15 (16 bits)
++  bw.write(15, 4); // frame_height_bits_minus_1 = 15 (16 bits)
++  bw.write(w - 1, 16);
++  bw.write(h - 1, 16);
++  if (!reducedStill) bw.write(0, 1); // frame_id_numbers_present_flag
++  bw.write(sb128 ? 1 : 0, 1);
++  bw.write(1, 1); // enable_filter_intra
++  bw.write(1, 1); // enable_intra_edge_filter
++  if (!reducedStill) {
++    bw.write(0, 4); // compound/warped/dual
++    bw.write(1, 1); // enable_order_hint
++    bw.write(0, 2); // jnt/ref_mvs
++    bw.write(1, 1); // seq_choose_screen_content_tools
++    bw.write(1, 1); // seq_choose_integer_mv
++    bw.write(6, 3); // order_hint_bits_minus_1
++  }
++  bw.write(0, 1); // enable_superres
++  bw.write(1, 1); // enable_cdef
++  bw.write(1, 1); // enable_restoration
++  // color_config
++  bw.write(depth == 10 ? 1 : 0, 1); // high_bitdepth
++  bw.write(0, 1); // mono_chrome
++  bw.write(colorDesc ? 1 : 0, 1);
++  if (colorDesc) { bw.write(cp, 8); bw.write(tc, 8); bw.write(mc, 8); }
++  bw.write(fullRange ? 1 : 0, 1);
++  bw.write(0, 2); // chroma_sample_position
++  bw.write(0, 1); // separate_uv_delta_q
++  bw.write(filmGrain ? 1 : 0, 1);
++  bw.finishTrailing();
++  return bw.out;
++}
++
++static std::vector<uint8_t> makeAv1C(uint32_t w, uint32_t h, uint32_t depth, uint32_t level, uint32_t tier,
++                                     bool sb128, bool filmGrain, bool reducedStill = false,
++                                     bool colorDesc = false, uint32_t cp = 2, uint32_t tc = 2, uint32_t mc = 2) {
++  auto seq = makeObu(1, makeSeqPayload(w, h, depth, level, tier, sb128, filmGrain, reducedStill, colorDesc, cp, tc, mc));
++  std::vector<uint8_t> c = {
++    0x81,
++    uint8_t(level & 31u),
++    uint8_t(((tier & 1u) << 7) | ((depth == 10 ? 1u : 0u) << 6) | 0x0cu),
++    0x00,
++  };
++  c.insert(c.end(), seq.begin(), seq.end());
++  return c;
++}
++
++static void parserTests() {
++  struct Case { uint32_t w, h, d, lvl, tier, cw, ch; bool sb128, fg, admitted; };
++  const Case cases[] = {
++    {1920, 1080, 8,  8,  0, 1920, 1088, false, false, true},
++    {1920, 1080, 10, 9,  0, 1920, 1152, true,  true,  true},
++    {3840, 2160, 8,  13, 0, 3840, 2176, false, false, true},
++    {3840, 2160, 10, 13, 1, 3840, 2176, true,  true,  true},
++    {3840, 2160, 10, 17, 0, 3840, 2176, true,  false, false}, // L6.1 parsed, declined by kAv1MaxLevel=13
++  };
++  for (const auto &tc : cases) {
++    auto av1c = makeAv1C(tc.w, tc.h, tc.d, tc.lvl, tc.tier, tc.sb128, tc.fg);
++    codec::Config cfg;
++    CHECK(codec::parseAv1(av1c.data(), uint32_t(av1c.size()), cfg));
++    CHECK(cfg.valid() && cfg.isAv1() && !cfg.isHevc() && cfg.depth == tc.d);
++    CHECK(cfg.format() == 0x61763031u && cfg.pixelFormat() == (tc.d == 10 ? 0x78343230u : 0x34323076u));
++    CHECK(cfg.s.width == tc.w && cfg.s.height == tc.h && cfg.s.codedWidth == tc.cw && cfg.s.codedHeight == tc.ch);
++    CHECK(cfg.hfiProfile() == 0 && cfg.hfiLevel() == tc.lvl && cfg.hfiTier() == tc.tier);
++    CHECK(cfg.av1.s.use128Sb == tc.sb128 && cfg.av1.s.filmGrain == tc.fg);
++    CHECK(codec::nativeAdmitted(cfg) == tc.admitted);
++
++    // Keyframe TU without TD -> normalize prepends TD + seqObu
++    auto keyFrame = makeObu(6, {0x10, 0xaa, 0xbb}); // show_existing=0, frame_type=0 (KEY), show_frame=1
++    codec::Picture pic;
++    CHECK(codec::accessUnit(keyFrame.data(), uint32_t(keyFrame.size()), cfg, &pic) && pic.idr);
++    std::vector<uint8_t> norm(keyFrame.size() + cfg.parameterBytes());
++    const uint32_t n1 = codec::normalize(keyFrame.data(), uint32_t(keyFrame.size()), norm.data(), uint32_t(norm.size()), cfg, true);
++    CHECK(n1 == 2 + cfg.av1.seqBytes + keyFrame.size() && norm[0] == 0x12 && norm[1] == 0x00);
++    codec::Picture npic;
++    CHECK(codec::normalized(norm.data(), n1, cfg, &npic) && npic.idr);
++
++    // Keyframe TU WITH TD -> normalize keeps TD first, inserts seqObu right after TD
++    std::vector<uint8_t> withTd = {0x12, 0x00};
++    withTd.insert(withTd.end(), keyFrame.begin(), keyFrame.end());
++    norm.assign(withTd.size() + cfg.parameterBytes(), 0);
++    const uint32_t n2 = codec::normalize(withTd.data(), uint32_t(withTd.size()), norm.data(), uint32_t(norm.size()), cfg, true);
++    CHECK(n2 == withTd.size() + cfg.av1.seqBytes && norm[0] == 0x12 && norm[1] == 0x00);
++    CHECK(!memcmp(norm.data() + 2, cfg.av1.seqObu, cfg.av1.seqBytes));
++    CHECK(codec::normalized(norm.data(), n2, cfg, &npic) && npic.idr);
++
++    // Keyframe TU WITH embedded seqObu -> no duplicate seqObu
++    std::vector<uint8_t> withSeq(cfg.av1.seqObu, cfg.av1.seqObu + cfg.av1.seqBytes);
++    withSeq.insert(withSeq.end(), keyFrame.begin(), keyFrame.end());
++    norm.assign(withSeq.size() + cfg.parameterBytes(), 0);
++    const uint32_t n3 = codec::normalize(withSeq.data(), uint32_t(withSeq.size()), norm.data(), uint32_t(norm.size()), cfg, true);
++    CHECK(n3 == withSeq.size() + 2 && codec::normalized(norm.data(), n3, cfg, &npic) && npic.idr);
++
++    // Alt-ref (show_frame=0) + show_existing_frame=1 multi-frame TU
++    auto altRef = makeObu(6, {0x20, 0x11}); // show_existing=0, INTER=1, show=0
++    auto overlay = makeObu(3, {0x80});      // show_existing=1, idx=0
++    std::vector<uint8_t> multi = altRef;
++    multi.insert(multi.end(), overlay.begin(), overlay.end());
++    CHECK(codec::accessUnit(multi.data(), uint32_t(multi.size()), cfg, &pic) && !pic.idr);
++    const uint32_t n4 = codec::normalize(multi.data(), uint32_t(multi.size()), norm.data(), uint32_t(norm.size()), cfg, false);
++    CHECK(n4 == multi.size() + 2 && codec::normalized(norm.data(), n4, cfg, &npic) && !npic.idr);
++
++    // Reject two shown frames in one TU
++    std::vector<uint8_t> twoShown = keyFrame;
++    twoShown.insert(twoShown.end(), overlay.begin(), overlay.end());
++    CHECK(!codec::accessUnit(twoShown.data(), uint32_t(twoShown.size()), cfg, &pic));
++
++    // Reject in-band DRC sequence header
++    auto drcSeq = makeObu(1, makeSeqPayload(1280, 720, tc.d, tc.lvl, tc.tier, tc.sb128, tc.fg));
++    drcSeq.insert(drcSeq.end(), keyFrame.begin(), keyFrame.end());
++    CHECK(!codec::accessUnit(drcSeq.data(), uint32_t(drcSeq.size()), cfg, &pic));
++
++    // Reject TD not at start, TD with non-zero size, OBU_TILE_LIST (8), reserved type (0), no size field
++    std::vector<uint8_t> badTd = keyFrame; badTd.push_back(0x12); badTd.push_back(0x00);
++    CHECK(!codec::accessUnit(badTd.data(), uint32_t(badTd.size()), cfg));
++    std::vector<uint8_t> badTdSz = {0x12, 0x01, 0x00};
++    badTdSz.insert(badTdSz.end(), keyFrame.begin(), keyFrame.end());
++    CHECK(!codec::accessUnit(badTdSz.data(), uint32_t(badTdSz.size()), cfg));
++    auto badList = makeObu(8, {0x00});
++    CHECK(!codec::accessUnit(badList.data(), uint32_t(badList.size()), cfg));
++    auto badNoSize = keyFrame; badNoSize[0] &= ~2u;
++    CHECK(!codec::accessUnit(badNoSize.data(), uint32_t(badNoSize.size()), cfg));
++    CHECK(!codec::normalized(keyFrame.data(), uint32_t(keyFrame.size()), cfg)); // lacks leading TD
++  }
++
++  // Color info packing (BT.2020/PQ/BT.2020-NCL) and sRGB rejection
++  auto hdrAv1c = makeAv1C(3840, 2160, 10, 13, 0, true, false, false, true, 9, 16, 9);
++  codec::Config hdr;
++  CHECK(codec::parseAv1(hdrAv1c.data(), uint32_t(hdrAv1c.size()), hdr));
++  CHECK(hdr.s.color == (9u | (16u << 8) | (9u << 16) | (1u << 24) | (5u << 26) | (1u << 29)));
++  auto srgbAv1c = makeAv1C(1920, 1080, 8, 8, 0, false, false, false, true, 1, 13, 0);
++  codec::Config bad;
++  CHECK(!codec::parseAv1(srgbAv1c.data(), uint32_t(srgbAv1c.size()), bad));
++
++  // Reduced still picture header
++  auto stillAv1c = makeAv1C(1920, 1080, 8, 8, 0, false, false, true);
++  codec::Config still;
++  CHECK(codec::parseAv1(stillAv1c.data(), uint32_t(stillAv1c.size()), still) && still.av1.s.reducedStill);
++  auto stillFrame = makeObu(6, {0xff});
++  codec::Picture spic;
++  CHECK(codec::accessUnit(stillFrame.data(), uint32_t(stillFrame.size()), still, &spic) && spic.idr);
++
++  // Malformed av1C checks
++  auto good = makeAv1C(1920, 1080, 8, 8, 0, false, false);
++  for (uint32_t len = 0; len < good.size(); ++len) CHECK(!codec::parseAv1(good.data(), len, bad) && !bad.valid());
++  auto m = good; m[0] = 0x82; CHECK(!codec::parseAv1(m.data(), uint32_t(m.size()), bad)); // bad version
++  m = good; m[1] |= 0x20; CHECK(!codec::parseAv1(m.data(), uint32_t(m.size()), bad)); // profile 1
++  m = good; m[2] |= 0x20; CHECK(!codec::parseAv1(m.data(), uint32_t(m.size()), bad)); // 12-bit
++  m = good; m[2] |= 0x10; CHECK(!codec::parseAv1(m.data(), uint32_t(m.size()), bad)); // monochrome
++  m = good; m[2] &= ~0x04; CHECK(!codec::parseAv1(m.data(), uint32_t(m.size()), bad)); // not 4:2:0
++  m = good; m[3] = 0x01; CHECK(!codec::parseAv1(m.data(), uint32_t(m.size()), bad)); // reserved bits nonzero
++  m = good; m[2] |= 0x40; CHECK(!codec::parseAv1(m.data(), uint32_t(m.size()), bad)); // high_bitdepth mismatch
++}
++
++static void verifyArena(const Layout &l) {
++  const unsigned pageCount = l.arenaBytes() / 4096;
++  const unsigned tableCount = vsmmu::sessionTablePages(l.arenaBytes());
++  CHECK(tableCount == 4 + (l.bytes + 2097151) / 2097152);
++  std::vector<uint64_t> words(tableCount * 512), pages(pageCount), uc(vsmmu::kUcPages);
++  for (unsigned i = 0; i < pages.size(); ++i) pages[i] = kXnuDramBase + 0x100000000ull + uint64_t(i) * 4096;
++  for (unsigned i = 0; i < uc.size(); ++i) uc[i] = kXnuDramBase + 0x1000000 + uint64_t(i) * 4096;
++  vsmmu::Tables t{words.data(), kXnuDramBase + 0x2000000, tableCount};
++  CHECK(vsmmu::build(t, uc.data(), unsigned(uc.size()), kXnuDramBase + 0x3000000));
++  CHECK(buildArena(t, l, pages.data()));
++  for (unsigned i = 0; i < pageCount; ++i)
++    CHECK(vsmmu::walk(t, kArenaBase + i * 4096) == (l.mapped(i) ? pages[i] : 0));
++  CHECK(!vsmmu::walk(t, kArenaBase + l.arenaBytes()));
++}
++
++static void geometryTests() {
++  struct Vec { uint32_t w, h, d, maxArenaMiB; };
++  const Vec vecs[] = {
++    {1920, 1088, 8,  170},
++    {1920, 1088, 10, 170},
++    {1920, 1152, 10, 170},
++    {3840, 2160, 8,  430},
++    {3840, 2176, 8,  430},
++    {3840, 2160, 10, 560},
++    {3840, 2176, 10, 560},
++  };
++  for (const auto &v : vecs) {
++    Layout l;
++    CHECK(l.initAv1(v.w, v.h, v.d));
++    CHECK(l.general && l.av1 && !l.hevc && l.arenaLimit() == kArenaBytes);
++    CHECK(l.dpbCount() == 11 && l.rawCount() == 6 && l.maxN() == 11 && l.scratchCount() == 4);
++    CHECK(l.used == 3 + 2 * 4 + 11 + 6);
++    CHECK(l.find(Persist, 0) && l.find(Persist, 0)->capacity == 1865728);
++    CHECK(l.find(Dpb, 10) && !l.find(Dpb, 11) && l.find(Raw, 5) && !l.find(Raw, 6));
++    CHECK(!l.find(NonComv, 0) && l.find(Partial, 0) && l.find(Partial, 1));
++    CHECK(l.scratchSize(1, 11) == l.av1Geometry.comvPerPicture * 11); // no +512 for AV1
++    CHECK(l.arenaBytes() <= v.maxArenaMiB * 1024u * 1024u && l.arenaBytes() <= kArenaBytes);
++    CHECK(!(l.arenaBytes() & 2097151));
++    verifyArena(l);
++  }
++  const uint32_t invalid[][3] = {{0, 96, 8}, {161, 96, 8}, {3842, 2176, 8}, {3840, 2178, 10}, {1920, 1088, 12}};
++  for (const auto &v : invalid) {
++    Layout l;
++    CHECK(l.initAv1(1920, 1088, 8));
++    CHECK(!l.initAv1(v[0], v[1], v[2]) && !l.av1 && !l.general && !l.used && !l.bytes);
++  }
++}
++
++struct Av1Peer {
++  struct {
++    uint64_t clock = 0;
++    void barrier() {}
++    void stage(int, const char *) {}
++    void sleepMs(unsigned n) { clock += uint64_t(n) * 1000; }
++    uint64_t nowUs() const { return clock; }
++    void note(const char *, ...) {}
++    void cleanToPoc(const void *, uint64_t) {}
++    void invalidateFromPoc(const void *, uint64_t) {}
++    void hashActive(const volatile uint8_t *, char t[65]) { memset(t, '0', 64); t[64] = 0; }
++  } hw;
++  struct { uint32_t rd(uint64_t) { return 0; } } ops;
++  vsmmu::Plan plan; hfi::Mem mem; hfi::Ids ids;
++  uint32_t tx[hfi::kBufferWords] = {}, rx[hfi::kBufferWords] = {};
++  struct { volatile uint8_t *arena = nullptr; } dma;
++  struct { uint32_t fsr = 0; } rep;
++  unsigned watchdogSamples = 0, watchdogSeen = 0, rxEvents = 0;
++  std::vector<uint32_t> uc; std::vector<uint8_t> arena;
++  using Words = std::vector<uint32_t>;
++  std::array<Words, 2> inputs; std::array<Words, 16> raws, dpbBufs;
++  std::vector<Words> releasePending;
++  uint32_t sid = 0, codecProp = 0, drapVal = 99, opPointVal = 99;
++  unsigned decOrderSent = 0, dpbs = 0, rawQueued = 0, partialQueued = 0, nonComvQueued = 0;
++  unsigned pscSubCount = 0, outPropSubCount = 0;
++  bool seenOut174 = false, seenOut175 = false, seenCabac121 = false, seenFgProp = false, seenSbProp = false;
++  uint32_t rawBytes = 0;
++
++  Av1Peer() : uc(kUcBytes / 4), arena(160 * 1024 * 1024) {
++    mem.uc = uc.data(); dma.arena = arena.data(); hfi::initQueues(mem); plan.bank = 3; plan.pages = 128;
++  }
++  static Words pkt(uint32_t type, uint32_t flags, uint32_t port, uint32_t payload, const Words &d = {}) {
++    Words p = {uint32_t(32 + 4 * d.size()), type, flags, payload, port, 0x100, 0, 0};
++    p.insert(p.end(), d.begin(), d.end()); return p;
++  }
++  void reply(const std::vector<Words> &parts) {
++    Words b = {32, sid, 1, 0, 0, 0, 0, uint32_t(parts.size())};
++    for (const auto &p : parts) b.insert(b.end(), p.begin(), p.end());
++    b[0] = uint32_t(4 * b.size());
++    CHECK(hfi::write(mem, hfi::kMsgq, b.data(), b[0], [] {}) == 0);
++  }
++  void packetTrace(const char *, unsigned, const uint32_t *, unsigned) {}
++  void drainDebug() {}
++  int send(unsigned bytes, const char *) {
++    CHECK(hfi::write(mem, hfi::kCmdq, tx, bytes, [] {}) == 0);
++    uint32_t data[hfi::kBufferWords], got = 0;
++    CHECK(hfi::read(mem, hfi::kCmdq, data, sizeof data, &got, [] {}) == 0);
++    const auto *p = data + 8; const uint32_t type = p[1], port = p[4];
++    if (type == Open) { sid = p[8]; return 0; }
++    if (type == 0x03000100) codecProp = p[8];
++    if (type == 0x0300015b) ++decOrderSent;
++    if (type == 0x03000180) seenFgProp = true;
++    if (type == 0x03000181) seenSbProp = true;
++    if (type == 0x03000182) opPointVal = p[8];
++    if (type == 0x03000189) drapVal = p[8];
++    if (type == Subscribe) {
++      const unsigned n = (p[0] - 32) / 4;
++      if (p[8] == 1 && port == 1) pscSubCount = n - 1;
++      if (p[8] == 2 && port == 2) {
++        outPropSubCount = n - 1;
++        for (unsigned i = 1; i < n; ++i) {
++          if (p[8 + i] == 0x03000174) seenOut174 = true;
++          if (p[8 + i] == 0x03000175) seenOut175 = true;
++          if (p[8 + i] == 0x03000121) seenCabac121 = true;
++        }
++      }
++      return 0;
++    }
++    if (type == Resume && p[8] == Settings) {
++      for (auto b : releasePending) { b[10] = 1; reply({pkt(Buffers, 0, 1, 5, b)}); }
++      releasePending.clear(); return 0;
++    }
++    if (type == Buffers) {
++      Words b(p + 8, p + 24);
++      if (b[10] & 1) { releasePending.push_back(b); return 0; }
++      if (b[0] == Bitstream) {
++        inputs[b[1]] = b;
++        auto ebd = b; ebd[7] = ebd[8] = ebd[9] = 0; ebd[10] = 0;
++        reply({pkt(Buffers, 0, 1, 5, ebd)});
++        if (b[1] == 0 && dpbs == 0) {
++          reply({
++            pkt(Settings, 0, 1, 0),
++            pkt(0x03000103, 0, 1, 1, {(1920u << 16) | 1088u}),
++            pkt(0x03000105, 0, 1, 13, {0, 8}),
++            pkt(0x0300010f, 0, 1, 1, {0x000a000au}),
++            pkt(0x03000124, 0, 1, 1, {11}),
++            pkt(0x03000107, 0, 1, 1, {0}),
++            pkt(0x03000108, 0, 1, 1, {9}),
++            pkt(0x03000109, 0, 1, 1, {0}),
++            pkt(0x03000180, 0, 1, 1, {1}),
++            pkt(0x03000181, 0, 1, 1, {1}),
++            pkt(0x03000155, 0, 1, 1, {0x14000003u}),
++          });
++        }
++      } else if (b[0] == Dpb) { dpbBufs[b[1]] = b; ++dpbs; }
++      else if (b[0] == Raw) { raws[b[1]] = b; ++rawQueued; }
++      else if (b[0] == Partial) { ++partialQueued; }
++      else if (b[0] == NonComv) { ++nonComvQueued; }
++      return 0;
++    }
++    if (type == Drain) {
++      reply({pkt(Drain, 1, 1, 0)});
++      auto b = raws[2]; b[7] = b[8] = b[9] = 0; b[10] = 0x10000000u;
++      reply({pkt(Buffers, 0, 2, 5, b)});
++      return 0;
++    }
++    if (type == Stop) { reply({pkt(Stop, 1, port, 0)}); return 0; }
++    if (type == Close) { reply({pkt(Close, 1, 0, 0)}); return 0; }
++    return 0;
++  }
++  void emitFrame(unsigned rawIdx, uint64_t tok, uint32_t picture, bool noShow = false) {
++    auto b = raws[rawIdx]; b[7] = noShow ? 0 : rawBytes; b[8] = uint32_t(tok); b[9] = uint32_t(tok >> 32); b[10] = 0;
++    reply({pkt(Buffers, 0, 2, 5, b), pkt(0x03000162, 0, 2, 1, {picture})});
++  }
++  void emitDpb(unsigned dpbIdx, uint32_t flags = 0) {
++    auto b = dpbBufs[dpbIdx]; b[7] = 0; b[8] = 0; b[9] = 0; b[10] = flags;
++    reply({pkt(Buffers, 0, 2, 5, b)});
++  }
++};
++
++static void sessionTests() {
++  Av1Peer peer; Layout layout;
++  CHECK(layout.initAv1(1920, 1152, 10)); // SB128 pre-allocated, PSC returns 1920x1088
++  peer.rawBytes = layout.rawBytes();
++  SelfTest<Av1Peer> tx(peer, layout);
++  tx.streaming = true; tx.checkGolden = false; tx.sessionId = 0x5636000a;
++  tx.expectedProfile = 0; tx.expectedLevel = 9; tx.expectedDepth = 10; tx.expectedTier = 0;
++  tx.expectedFilmGrain = 1; tx.expectedSuperBlock = 1;
++  tx.activeWidth = 1920; tx.activeHeight = 1080;
++  tx.psc.resolution = (1920u << 16) | 1152u; tx.psc.crop[0] = 0; tx.psc.crop[1] = 72;
++  tx.psc.depth = 0x000a000au; tx.psc.n = 11; tx.psc.profile = 0; tx.psc.level = 9; tx.psc.tier = 0;
++  tx.psc.filmGrain = 1; tx.psc.superBlock = 1; tx.initialPsc = tx.psc;
++
++  const uint8_t sample[8] = {0x12, 0x00, 0x32, 0x04, 0x10, 0x01, 0x02, 0x03};
++  CHECK(tx.prepareInput() == 0);
++  CHECK(peer.codecProp == 7 && peer.decOrderSent == 0 && peer.drapVal == 0 && peer.opPointVal == 0);
++  CHECK(peer.seenFgProp && peer.seenSbProp && peer.pscSubCount == 10);
++  CHECK(peer.partialQueued == 1 && peer.nonComvQueued == 0);
++
++  CHECK(tx.nativeInput(tx.sessionId, sample, sizeof sample, 1001));
++  CHECK(tx.transaction() == 0);
++  CHECK(peer.dpbs == 11 && peer.rawQueued == 6 && peer.partialQueued == 2 && peer.nonComvQueued == 0);
++  CHECK(peer.outPropSubCount == 3 && peer.seenOut174 && peer.seenOut175 && !peer.seenCabac121);
++  CHECK(layout.av1Geometry.height == 1088); // shrunk from 1152 to PSC 1088
++  peer.rawBytes = layout.rawBytes();
++
++  // Visible keyframe FBD
++  peer.emitFrame(0, 1001, 1);
++  CHECK(tx.pump() == 0);
++  SelfTest<Av1Peer>::OutputFrame out;
++  CHECK(tx.popOutput(out) && out.token == 1001 && out.bytes == layout.rawBytes());
++  CHECK(tx.releaseOutput(out.index, out.token) == 0);
++
++  // Submit 2nd frame (standalone hidden-only TU, expectNoShow=true) -> firmware sends NOSHOW (0x40) + payload-0 HFI_PROP_NO_OUTPUT
++  CHECK(tx.streamSubmit(sample, sizeof sample, 1002, true) == 0);
++  peer.reply({Av1Peer::pkt(0x0300016a, 0, 1, 0)}); // NO_OUTPUT with payload 0 must not error
++  peer.emitFrame(1, 1002, 0x40, true);
++  CHECK(tx.pump() == 0);
++  CHECK(tx.popOutput(out) && out.token == 1002 && out.bytes == 0);
++  CHECK(tx.releaseOutput(out.index, out.token) == 0);
++
++  // Submit 3rd frame (multi-frame superframe: hidden show=0 + shown show=1, expectNoShow=false)
++  // Firmware returns intermediate NOSHOW/empty RAWs + DPB slot rotation before the final shown RAW!
++  CHECK(tx.streamSubmit(sample, sizeof sample, 1003, false) == 0);
++  const unsigned rawBefore = peer.rawQueued, dpbBefore = peer.dpbs;
++  peer.emitDpb(0, 0);          // non-readonly DPB return -> must re-queue cleanly
++  peer.emitDpb(1, 0x10);       // readonly DPB return -> stays owned by FW
++  peer.emitDpb(1, 1);          // autonomous DPB RELEASE_DONE -> must re-queue cleanly
++  peer.emitFrame(2, 1003, 0x40, true); // intermediate NOSHOW RAW for hidden AltRef #1 -> recycle, do NOT retire token 1003
++  peer.emitFrame(3, 1003, 0, true);    // intermediate empty RAW for hidden AltRef #2 -> recycle, do NOT retire token 1003
++  CHECK(tx.pump() == 0 && tx.r.error == 0 && !tx.popOutput(out));
++  CHECK(peer.rawQueued == rawBefore + 2 && peer.dpbs == dpbBefore + 2);
++  peer.emitFrame(4, 1003, 2, false);   // final displayed P-frame for token 1003 -> delivered once!
++  CHECK(tx.pump() == 0 && tx.r.error == 0);
++  CHECK(tx.popOutput(out) && out.token == 1003 && out.bytes == layout.rawBytes());
++  CHECK(tx.releaseOutput(out.index, out.token) == 0);
++
++  // Submit 4th & 5th frames: show_existing_frame (picture=0 on full RAW) and HFI_PICTURE_S (0x80)
++  CHECK(tx.streamSubmit(sample, sizeof sample, 1004, false) == 0);
++  peer.emitFrame(5, 1004, 0, false);
++  CHECK(tx.pump() == 0 && tx.popOutput(out) && out.token == 1004 && out.bytes == layout.rawBytes());
++  CHECK(tx.releaseOutput(out.index, out.token) == 0);
++  CHECK(tx.streamSubmit(sample, sizeof sample, 1005, false) == 0);
++  peer.emitFrame(0, 1005, 0x80, false);
++  CHECK(tx.pump() == 0 && tx.popOutput(out) && out.token == 1005 && out.bytes == layout.rawBytes());
++  CHECK(tx.releaseOutput(out.index, out.token) == 0);
++
++  CHECK(tx.beginDrain() == 0 && tx.pump() == 0 && tx.drainStatus() == 1);
++  CHECK(tx.shutdown(true) == 0 && tx.r.closed);
++}
++
++int main() {
++  parserTests();
++  geometryTests();
++  sessionTests();
++  std::printf("av1_host: %s (%u failures)\n", failures ? "FAIL" : "PASS", failures);
++  return failures ? EXIT_FAILURE : EXIT_SUCCESS;
++}
+--- a/package/PianoVideo/tests/vt_contract_host.cpp
++++ b/package/PianoVideo/tests/vt_contract_host.cpp
+@@ -68,7 +68,7 @@
+   using namespace vtwire;uint8_t plist[1024];Plist pl;int top=pl.data(conf.data(),uint32_t(conf.size()));unsigned n=pl.write(top,plist,sizeof plist);
+   auto e=entry(codecType==cc("hvc1")?112:105,cc("datv"),{plist,plist+n});
+   if(stringKey){
+-    Plist key;uint8_t name[128];const unsigned bytes=key.write(key.string(codecType==cc("hvc1")?"hvcC":"avcC"),name,sizeof name);
++    Plist key;uint8_t name[128];const unsigned bytes=key.write(key.string(codecType==cc("av01")?"av1C":codecType==cc("hvc1")?"hvcC":"avcC"),name,sizeof name);
+     std::vector<uint8_t> body;appendAtom(body,cc("strk"),name,bytes);appendAtom(body,cc("datv"),plist,n);
+     e.clear();appendAtom(e,cc("keyv"),body.data(),uint32_t(body.size()));
+   }
+@@ -357,8 +357,122 @@
+     CHECK(!vtcontract::inputRequest(req.data(), uint32_t(req.size()), r, &avcCfg) && !strcmp(r.decision, "protected-sample"));
+   }
+ }
++static void av1ContractTests(){
++  using namespace vtwire;
++  // Capabilities & inventory plist verification for av01
++  uint8_t bytes[4096]; Plist p;
++  const int items[]={vtcontract::inventoryEntry(p,false),vtcontract::inventoryEntry(p,true),vtcontract::av1InventoryEntry(p)};
++  const int top=p.array(items,3); const uint32_t size=p.write(top,bytes,sizeof bytes); CHECK(size);
++  PlistView view(bytes,size); uint64_t count; const auto *entries=view.body(view.top,10,count); CHECK(count==3);
++  const auto id=entries[2];
++  CHECK(view.string(view.key(id,"CMClassImplementationID"),"com.unixnu.pianovideo.decoder.av1"));
++  CHECK(view.string(view.key(id,"CMClassImplementationName"),"PianoVideo native bounded AV1 Main"));
++  CHECK(view.integer(view.key(id,"VTRating"))==400&&bytes[view.offset(view.key(id,"IsPreferredInternalPlugin"))]==8);
++  uint64_t codecs; const auto *types=view.body(view.key(id,"VTCodecType"),10,codecs); CHECK(codecs==1&&view.string(types[0],"av01"));
++  const auto cap=view.key(id,"VTDecoderCapabilities"),profiles=view.key(cap,"VTSupportedProfiles");
++  uint64_t number; const auto *values=view.body(profiles,10,number); CHECK(number==1&&view.integer(values[0])==0);
++  const auto support=view.key(view.key(cap,"VTPerProfileSupport"),"0");
++  CHECK(bytes[view.offset(view.key(support,"VTIsHardwareAccelerated"))]==9);
++  CHECK(view.integer(view.key(support,"VTMaxDecodeLevel"))==13&&view.integer(view.key(support,"VTMaxPlaybackLevel"))==13);
++
++  // Real SVT-AV1 1080p8, 1080p10, 4K8, 4K10 av1C records
++  const uint8_t av1c1080_8[]={0x81,0x08,0x0c,0x00,0x0a,0x0b,0x00,0x00,0x00,0x42,0xab,0xbf,0xc3,0x70,0x0b,0xe0,0x01};
++  const uint8_t av1c4k_10[]={0x81,0x0c,0x4c,0x00,0x0a,0x0c,0x00,0x00,0x00,0x62,0xef,0xbf,0xe1,0xbc,0x02,0xf8,0x40,0x40};
++  const uint8_t av1c4k_8[]={0x81,0x0c,0x0c,0x00,0x0a,0x0c,0x00,0x00,0x00,0x62,0xef,0xbf,0xe1,0xbc,0x02,0xf8,0x00,0x40};
++  const struct { const uint8_t *d; uint32_t n; uint32_t w, h, depth; } cases[] = {
++    {av1c1080_8,sizeof av1c1080_8,1920,1080,8},
++    {av1c4k_8,sizeof av1c4k_8,3840,2160,8},
++    {av1c4k_10,sizeof av1c4k_10,3840,2160,10},
++  };
++  for(const auto &tc:cases){
++    std::vector<uint8_t> ext; appendAtom(ext,cc("av1C"),tc.d,tc.n); ext.resize(ext.size()+4);
++    ImageDescription d; d.codec=cc("av01"); d.width=tc.w; d.height=tc.h; d.extensions=ext.data(); d.extensionsSize=uint32_t(ext.size());
++    codec::Config parsed; vtcontract::FormatReport report;
++    CHECK(vtcontract::format(d,&report,&parsed)&&parsed.isAv1()&&parsed.depth==tc.depth&&report.terminalZero);
++    // Reject sinf/avcC/hvcC alongside av1C
++    for(auto bad:{cc("sinf"),cc("avcC"),cc("hvcC")}){
++      auto e2=ext; e2.resize(e2.size()-4); appendAtom(e2,bad,nullptr,0);
++      d.extensions=e2.data(); d.extensionsSize=uint32_t(e2.size());
++      CHECK(!vtcontract::format(d,&report,&parsed));
++    }
++    // Verify dfrm fdsc sampleFormat with idxk=210, bplist strk("av1C"), plain strk("btrt") sibling, raw datv, and direct-keyv extn
++    std::vector<uint8_t> confVec(tc.d,tc.d+tc.n);
++    auto fdscBody=sampleFormatBody(confVec,false,false,cc("av01"),tc.w,tc.h,true);
++    Atom fdscAtom{cc("fdsc"),fdscBody.data(),uint32_t(fdscBody.size())};
++    CHECK(vtcontract::sampleFormat(fdscAtom,parsed));
++    auto badFdsc=sampleFormatBody(confVec,true,false,cc("av01"),tc.w,tc.h,true);
++    Atom badAtom{cc("fdsc"),badFdsc.data(),uint32_t(badFdsc.size())};
++    CHECK(!vtcontract::sampleFormat(badAtom,parsed));
++    // Real macOS FigRemote layouts: idxk=210 (macOS 15) and shifted idxk (e.g. 211/237 on newer macOS) + strk("btrt") sibling
++    auto makeFigRemote=[&](uint16_t cfgIdx,const char *sibKey,bool rawDatv,bool directExtn,bool dupCfg=false,const std::vector<uint8_t> *altCfg=nullptr){
++      const auto &src=altCfg?*altCfg:confVec;
++      std::vector<uint8_t> datvBytes=src;
++      if(!rawDatv){uint8_t plBuf[1024];Plist pl;unsigned pn=pl.write(pl.data(src.data(),uint32_t(src.size())),plBuf,sizeof plBuf);datvBytes.assign(plBuf,plBuf+pn);}
++      auto desc=entry(cfgIdx,cc("datv"),datvBytes);
++      if(dupCfg){auto d2=entry(uint16_t(cfgIdx+1),cc("datv"),datvBytes); desc.insert(desc.end(),d2.begin(),d2.end());}
++      if(sibKey){
++        std::vector<uint8_t> sb,sk; uint8_t btrt[12]={};
++        appendAtom(sb,cc("strk"),sibKey,uint32_t(strlen(sibKey))); appendAtom(sb,cc("datv"),btrt,sizeof btrt);
++        appendAtom(sk,cc("keyv"),sb.data(),uint32_t(sb.size()));
++        desc.insert(desc.end(),sk.begin(),sk.end());
++      }
++      auto topDict=entry(49,cc("dict"),desc);
++      std::vector<uint8_t> extn;
++      if(directExtn) extn=topDict; else appendAtom(extn,cc("dict"),topDict.data(),uint32_t(topDict.size()));
++      std::vector<uint8_t> fdsc; uint32_t media=cc("vide"),codec=cc("av01"),dims[2]={tc.w,tc.h};
++      appendAtom(fdsc,cc("mdia"),&media,4); appendAtom(fdsc,cc("codc"),&codec,4);
++      appendAtom(fdsc,cc("vdim"),dims,8); appendAtom(fdsc,cc("extn"),extn.data(),uint32_t(extn.size()));
++      return fdsc;
++    };
++    for(uint16_t idx:{uint16_t(210),uint16_t(211),uint16_t(237)})
++      for(bool rawDatv:{false,true}) for(bool directExtn:{false,true}){
++        vtcontract::SampleFormatDiag diag;
++        auto okFig=makeFigRemote(idx,"btrt",rawDatv,directExtn);
++        Atom okAtom{cc("fdsc"),okFig.data(),uint32_t(okFig.size())};
++        CHECK(vtcontract::sampleFormat(okAtom,parsed,&diag));
++        auto badSinf=makeFigRemote(idx,"sinf",rawDatv,directExtn);
++        Atom badSinfAtom{cc("fdsc"),badSinf.data(),uint32_t(badSinf.size())};
++        CHECK(!vtcontract::sampleFormat(badSinfAtom,parsed,&diag)&&!strcmp(diag.reason,"conflict"));
++      }
++    // Reject duplicate indexed av1C and mismatched av1C on shifted idxk
++    {
++      vtcontract::SampleFormatDiag diag;
++      auto dupFig=makeFigRemote(237,"btrt",true,true,true);
++      Atom dupAtom{cc("fdsc"),dupFig.data(),uint32_t(dupFig.size())};
++      CHECK(!vtcontract::sampleFormat(dupAtom,parsed,&diag)&&!strcmp(diag.reason,"cfg-missing"));
++      std::vector<uint8_t> other(tc.w==1920?av1c4k_8:av1c1080_8,tc.w==1920?(av1c4k_8+sizeof av1c4k_8):(av1c1080_8+sizeof av1c1080_8));
++      auto misFig=makeFigRemote(237,"btrt",false,false,false,&other);
++      Atom misAtom{cc("fdsc"),misFig.data(),uint32_t(misFig.size())};
++      CHECK(!vtcontract::sampleFormat(misAtom,parsed,&diag)&&!strcmp(diag.reason,"mismatch"));
++    }
++    // Verify real 17-byte 1080p60 av1C payload across shifted idxk + NUL-terminated strk sibling
++    if(tc.w==1920 && tc.h==1080 && tc.depth==8){
++      static const uint8_t real1080[17]={0x81,0x09,0x0c,0x00,0x0a,0x0b,0x00,0x00,0x00,0x4a,0xab,0xbf,0xc3,0x70,0x0b,0xe0,0x01};
++      codec::Config realCfg; CHECK(codec::parseAv1(real1080,sizeof real1080,realCfg));
++      std::vector<uint8_t> rvec(real1080,real1080+sizeof real1080);
++      auto rdesc=entry(241,cc("datv"),rvec);
++      {std::vector<uint8_t> sb,sk; uint8_t btrt[12]={}; const char nulKey[5]={'b','t','r','t',0};
++       appendAtom(sb,cc("strk"),nulKey,5); appendAtom(sb,cc("datv"),btrt,sizeof btrt);
++       appendAtom(sk,cc("keyv"),sb.data(),uint32_t(sb.size())); rdesc.insert(rdesc.end(),sk.begin(),sk.end());}
++      auto topDict=entry(49,cc("dict"),rdesc);
++      std::vector<uint8_t> fdsc; uint32_t media=cc("vide"),codec=cc("av01"),dims[2]={1920,1080};
++      appendAtom(fdsc,cc("mdia"),&media,4); appendAtom(fdsc,cc("codc"),&codec,4);
++      appendAtom(fdsc,cc("vdim"),dims,8); appendAtom(fdsc,cc("extn"),topDict.data(),uint32_t(topDict.size()));
++      Atom realAtom{cc("fdsc"),fdsc.data(),uint32_t(fdsc.size())};
++      CHECK(vtcontract::sampleFormat(realAtom,realCfg));
++    }
++    // Verify av01 layout (8-bit NV12 and 10-bit P010, including SB128 1920x1152 and 4K 3840x2176)
++    native::Layout l; l.codec=cc("av01"); l.bitdepth=tc.depth; l.format=cc(tc.depth==10?"x420":"420v");
++    l.width=tc.w; l.height=tc.h; l.codedWidth=tc.w; l.codedHeight=tc.h==1080?1152:2176;
++    const uint32_t sb=tc.depth==10?2:1;
++    l.stride=(l.codedWidth*sb+(tc.depth==10?255:127))&~(tc.depth==10?255u:127u);
++    l.scanlines=(l.codedHeight+31)&~31u; l.yOffset=0; l.uvOffset=l.stride*l.scanlines;
++    l.bytes=(l.uvOffset+l.stride*((l.codedHeight/2+15)&~15u)+4095)&~4095u;
++    CHECK(vtcontract::layout(l,l.bytes));
++  }
++}
+ int main() {
+-  streamTests();hevcContractTests();chromiumAndSafariSampleTests();capabilitiesTests();
++  streamTests();hevcContractTests();chromiumAndSafariSampleTests();capabilitiesTests();av1ContractTests();
+   uint8_t sample[252], au[287];
+   vtwire::put32(sample,248); memcpy(sample+4,session::kAccessUnit+38,248);
+   CHECK(vtcontract::sample(sample,sizeof sample));
