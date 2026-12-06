@@ -246,6 +246,11 @@ paths = ["drivers/soc/torch/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/torch drivers/soc/torch/tests/torch_host.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "ufs-sleep-clocks"
+paths = ["drivers/soc/ufs/"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/ufs drivers/soc/ufs/tests/sleep_clocks.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "usb-acm-rx"
 paths = ["drivers/soc/usb/patches/", "pins/kernel.lock.toml"]
 needs = ["BUILD"]

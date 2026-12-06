@@ -51,6 +51,8 @@ struct UfsPowerStatus {
   bool entered = false;              // the last suspend sent DME_HIBERNATE_ENTER (false: auto-hibernate had the link there)
   const char *lastStep = "", *lastWhy = "";
   uint64_t drainUs = 0, syncUs = 0, enterUs = 0, exitUs = 0, held = 0;
+  uint32_t clocksGated = 0;
+  uint32_t hceSaved = 0, utrlbaSaved = 0, utrlbauSaved = 0, utrlrsrSaved = 0;
 };
 static UfsPowerStatus gPower;
 // A power child's refusal (NativeRamBlock: its store did not sync): the next suspend leaves the link up and logs it.
@@ -206,10 +208,12 @@ static bool hostLinkRestore (unsigned number, const char *what)
 static void hostLinkLost (unsigned number, const char *what)
 {
   gPower.state = UfsPower::Failed;
+  const bool hcReadable = hostPowerClocksUp ();
   static char text[300];
   snprintf (text, sizeof (text), "the UFS link did not come back (%s %u): %s: %s; IS %08x HCS %08x doorbell %08x; %u commands waited "
             "for it. Every write acknowledged before the sleep is on the medium.", what, number, gPower.lastStep, gPower.lastWhy,
-            read32 (gHost.hc, 0x20), read32 (gHost.hc, 0x30), read32 (gHost.hc, 0x58), unsigned (gHoldWaits - gPower.held));
+            hcReadable ? read32 (gHost.hc, 0x20) : 0, hcReadable ? read32 (gHost.hc, 0x30) : 0,
+            hcReadable ? read32 (gHost.hc, 0x58) : 0, unsigned (gHoldWaits - gPower.held));
   hostPowerPanic (text);
 }
 
@@ -276,6 +280,14 @@ static bool hostSuspend (void)
   }
   gPower.txAfter = tx;
   IOLockUnlock (gHost.lock);
+  gPower.hceSaved = read32 (gHost.hc, 0x34); gPower.utrlbaSaved = read32 (gHost.hc, 0x50);
+  gPower.utrlbauSaved = read32 (gHost.hc, 0x54); gPower.utrlrsrSaved = read32 (gHost.hc, 0x60);
+  step = "clock gate";
+  if (!hostPowerGateClocks (&why, &gPower.clocksGated)) {
+    if (!hostPowerClocksUp ()) { gPower.lastStep = step; gPower.lastWhy = why; hostLinkLost (number, "suspend clock rollback"); return false; }
+    linkTouched = true;
+    goto relink;
+  }
   gPower.state = UfsPower::Suspended;
   hostPowerLog ("suspend %u: queue held and drained in %u ms, auto-hibernate %s, link %s (TX lane 0 %x -> %x) in %llu us; "
                 "%llu us in all", number, drained,
@@ -313,12 +325,32 @@ aborted:
   return false;
 }
 
-// The wake: nothing to do unless the suspend left the link in Hibern8; else the link back (attempts logged), then the queue.
+// The wake: nothing to do unless the suspend left the link in Hibern8; else restore clocks/GDSCs first (before any HC MMIO),
+// then bring the link back (attempts logged) and release the queue.
 static bool hostResume (void)
 {
   if (gPower.state != UfsPower::Suspended) return gPower.state == UfsPower::On;
   const unsigned number = gPower.suspends;
   const uint64_t t0 = mach_absolute_time ();
+  const char *clockWhy = "";
+  bool clocksBack = false;
+  for (unsigned attempt = 0; attempt < kResumeAttempts && !clocksBack; ++attempt) {
+    if (kResumeBackoffMs[attempt]) IOSleep (kResumeBackoffMs[attempt]);
+    clocksBack = hostPowerRestoreClocks (&clockWhy);
+  }
+  if (!clocksBack) {
+    gPower.lastStep = "clock restore"; gPower.lastWhy = clockWhy;
+    hostLinkLost (number, "resume");
+    return false;
+  }
+  gPower.clocksGated = 0;
+  const uint32_t hce = read32 (gHost.hc, 0x34), utrlba = read32 (gHost.hc, 0x50),
+                 utrlbau = read32 (gHost.hc, 0x54), utrlrsr = read32 (gHost.hc, 0x60);
+  const bool retained = hce == gPower.hceSaved && utrlba == gPower.utrlbaSaved &&
+                        utrlbau == gPower.utrlbauSaved && utrlrsr == gPower.utrlrsrSaved;
+  hostPowerLog ("resume %u: HC sentinel %s (HCE %08x->%08x UTRLBA %08x/%08x->%08x/%08x UTRLRSR %08x->%08x)", number,
+                retained ? "retained" : "CHANGED", gPower.hceSaved, hce, gPower.utrlbauSaved, gPower.utrlbaSaved,
+                utrlbau, utrlba, gPower.utrlrsrSaved, utrlrsr);
   if (!hostLinkRestore (number, "resume")) {
     hostLinkLost (number, "resume");
     return false;

@@ -46,6 +46,7 @@ extern const uint8_t verified_root_key[];
 #include <stdarg.h>
 #include <PianoPowerContract.h>   // UniXNU-piano: native-ufs-suspend=1 (RootPower.h)
 #include "Erhai.h"
+#include "UfsSleepClocks.h"
 #include "RootDiagnostics.h"
 #include "RootUnmap.h"
 #include "TransferPoll.h"
@@ -438,6 +439,9 @@ static void hostPowerPanic (const char *text)
   IOSleep (200);
   panic ("NativeUfs: %s", text);
 }
+static bool hostPowerGateClocks (const char **why, uint32_t *gatedCount);
+static bool hostPowerRestoreClocks (const char **why);
+static bool hostPowerClocksUp (void);
 #include "RootPower.h"
 #endif
 
@@ -2071,6 +2075,9 @@ static void ioLogThread (void *argument, wait_result_t)
 // to off before a system sleep and back on after; the Data disk (NativeRamBlock) joins as its power child, so it is held and synced
 // before the link goes down and released after the link is back. 0 (the default): not in the power tree at all, as before.
 static uint32_t gPowerArg = 0;
+// native-ufs-gdsc-sleep=1 (default 0): after gating the 9 GCC UFS branch clocks in Hibern8, also gate tcsr_ufs_clkref_en
+// and collapse gcc_ufs_mem_phy_gdsc / gcc_ufs_phy_gdsc (with RETAIN_FF_ENABLE preserved) so VDD_CX can collapse.
+static uint32_t gGdscSleepArg = 0;
 // native-ufs-suspend-cancel=1 (2026-11-12, default 0; docs/power.md §3.7): a suspend NativeUfs had to abort for a state the system
 // must not sleep in (RootPower.h ufsCancelWanted: the Data store not synced, I/O in flight, the cache not synced, a link that cannot
 // enter Hibern8) asks the kernel to cancel the whole sleep (pianopower::cancelSystemSleep; honoured by k27 0064 with
@@ -2083,16 +2090,61 @@ static uint32_t gAbortTest = 0;
 static volatile int gPowerJoin = 0;   // 0 root start still running, 1 joined, -1 not taking part
 static NativeUfs *gPowerOwner = nullptr;
 // UEFI's UFS clocks and power domains, read only, for the log: NativeUfs holds none of them and never writes GCC (GccUfs.h).
-static OSSharedPtr<IOMemoryMap> gPowerGccMap, gPowerPhyGdscMap;
-static uintptr_t gPowerGcc = 0, gPowerPhyGdsc = 0;
+static OSSharedPtr<IOMemoryMap> gPowerGccMap, gPowerPhyGdscMap, gPowerTcsrMap;
+static uintptr_t gPowerGcc = 0, gPowerPhyGdsc = 0, gPowerTcsr = 0;
+static ufs_sleep_clocks::State gPowerClockState;
+
+#if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
+namespace {
+static void ufsMmioWrite (uintptr_t base, uint32_t off, uint32_t v)
+{
+  __asm__ volatile ("dsb sy" ::: "memory");
+  write32 (base, off, v);
+  __asm__ volatile ("dsb sy" ::: "memory");
+}
+static ufs_sleep_clocks::Io hostPowerClockIo (void)
+{
+  return {
+    nullptr, gPowerGcc != 0, gPowerPhyGdsc != 0, gPowerTcsr != 0,
+    [] (void *, uint32_t off) { return read32 (gPowerGcc, off); },
+    [] (void *, uint32_t off, uint32_t v) { ufsMmioWrite (gPowerGcc, off, v); },
+    [] (void *, uint32_t off) { return read32 (gPowerPhyGdsc, off); },
+    [] (void *, uint32_t off, uint32_t v) { ufsMmioWrite (gPowerPhyGdsc, off, v); },
+    [] (void *) { return read32 (gPowerTcsr, TCSR_UFS_CLKREF_OFF); },
+    [] (void *, uint32_t v) { ufsMmioWrite (gPowerTcsr, TCSR_UFS_CLKREF_OFF, v); },
+    [] (void *, uint32_t us) { IODelay (us); },
+  };
+}
+static bool hostPowerGateClocks (const char **why, uint32_t *gatedCount)
+{
+  const bool ok = ufs_sleep_clocks::gate (hostPowerClockIo (), gPowerClockState, gGdscSleepArg == 1, why);
+  *gatedCount = ok ? ufs_sleep_clocks::gatedCount (gPowerClockState) : 0;
+  if (!ok) IOLog ("NativeUfs: clock gate failed on %s (reg=%08x): %s\n", gPowerClockState.failedName, gPowerClockState.failedReg, why && *why ? *why : "error");
+  return ok;
+}
+static bool hostPowerRestoreClocks (const char **why)
+{
+  const bool ok = ufs_sleep_clocks::ungate (hostPowerClockIo (), gPowerClockState, why);
+  if (!ok) IOLog ("NativeUfs: clock restore failed on %s (reg=%08x): %s\n", gPowerClockState.failedName, gPowerClockState.failedReg, why && *why ? *why : "error");
+  return ok;
+}
+static bool hostPowerClocksUp (void)
+{
+  return !gPowerClockState.active && !gPowerClockState.gatedMask && !gPowerClockState.memPhyCollapsed && !gPowerClockState.phyGdscCollapsed;
+}
+}
+#endif
 
 static void powerClockLine (const char *when)
 {
   if (!gPowerGcc) return;
   const auto r = [] (unsigned offset) { return read32 (gPowerGcc, offset - 0x77000); };
-  IOLog ("NativeUfs: %s: UFS clocks and GDSCs as UEFI left them (NativeUfs holds no vote to drop): GDSC %08x, PHY GDSC %08x, AXI %08x, "
+  IOLog ("NativeUfs: %s: UFS clocks/GDSCs (gated %u, gdsc-sleep=%u): GDSC %08x/%08x, PHY GDSC %08x/%08x, AXI %08x, "
          "AHB %08x, UniPro %08x, ICE %08x, TX symbol 0 %08x, RX symbol 0/1 %08x/%08x, PHY aux %08x, aggre AXI %08x\n", when,
-         r (GCC_UFS_PHY_GDSCR), gPowerPhyGdsc ? read32 (gPowerPhyGdsc, 0) : 0, r (GCC_UFS_PHY_AXI_ENABLE), r (GCC_UFS_PHY_AHB_ENABLE),
+         ufs_sleep_clocks::gatedCount (gPowerClockState), gGdscSleepArg == 1 ? 1u : 0u,
+         r (GCC_UFS_PHY_GDSCR), r (GCC_UFS_PHY_GDSCR + 4),
+         gPowerPhyGdsc ? read32 (gPowerPhyGdsc, 0) : 0, gPowerPhyGdsc ? read32 (gPowerPhyGdsc, 4) : 0,
+         r (GCC_UFS_PHY_AXI_ENABLE), r (GCC_UFS_PHY_AHB_ENABLE),
          r (GCC_UFS_PHY_UNIPRO_CORE_ENABLE), r (GCC_UFS_PHY_ICE_CORE_ENABLE), r (GCC_UFS_PHY_TX_SYMBOL0_ENABLE),
          r (GCC_UFS_PHY_RX_SYMBOL0_ENABLE), r (GCC_UFS_PHY_RX_SYMBOL1_ENABLE), r (GCC_UFS_PHY_PHY_AUX_ENABLE),
          r (GCC_AGGRE_UFS_PHY_AXI_ENABLE));
@@ -2103,6 +2155,7 @@ void NativeUfs::joinPower (void)
 #if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
   gPowerGcc = mapPhys (GCC_BASE + 0x77000, 0x1000, gPowerGccMap);
   gPowerPhyGdsc = mapPhys (GCC_BASE + GCC_UFS_MEM_PHY_GDSCR, 0x1000, gPowerPhyGdscMap);
+  if (gGdscSleepArg == 1) gPowerTcsr = mapPhys (TCSR_UFS_CLKREF_PAGE, 0x1000, gPowerTcsrMap);
   const IOReturn r = pianopower::join (this);
   if (r != kIOReturnSuccess) {
     IOLog ("NativeUfs: power: native-ufs-suspend=1 but registerPowerDriver failed (%#x): no part in a system sleep\n", r);
@@ -2197,6 +2250,7 @@ bool NativeUfs::start (IOService *provider)
   unsigned rootMode = 0;
   PE_parse_boot_argn ("native-ufs-root", &rootMode, sizeof (rootMode));
   if (!PE_parse_boot_argn ("native-ufs-suspend", &gPowerArg, sizeof (gPowerArg)) || gPowerArg != 1) gPowerArg = 0;
+  if (!PE_parse_boot_argn ("native-ufs-gdsc-sleep", &gGdscSleepArg, sizeof (gGdscSleepArg)) || gGdscSleepArg != 1) gGdscSleepArg = 0;
   if (!PE_parse_boot_argn ("native-ufs-suspend-cancel", &gCancelArg, sizeof (gCancelArg)) || gCancelArg != 1) gCancelArg = 0;
   if (!PE_parse_boot_argn ("native-ufs-suspend-abort-test", &gAbortTest, sizeof (gAbortTest))) gAbortTest = 0;
   if (!gPowerArg) gPowerJoin = -1;
