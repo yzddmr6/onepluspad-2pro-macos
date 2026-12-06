@@ -1,0 +1,14 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
+
+--- a/package/PianoA830/board/PianoA830.cpp	2026-12-06 12:09:26.729184419 +0800
++++ b/package/PianoA830/board/PianoA830.cpp	2026-12-06 12:09:26.752410238 +0800
+@@ -1961,7 +1961,8 @@
+   c.enabled = level >= 2 && bootArg("piano-gpu-suspend", 0) == 1;
+   const uint32_t idle = bootArg("piano-gpu-suspend-idle-ms", 500);
+   c.idleWaitMs = idle < 50 ? 50 : idle > 2000 ? 2000 : idle;
+-  c.railVlvl = bootArg("piano-gpu-suspend-rails", 0x140);
++  // Default 0 when scanout is verified stopped (A830SuspendRailVlvl still enforces NOM_L1 0x140 while scanout runs/unknown).
++  c.railVlvl = bootArg("piano-gpu-suspend-rails", 0);
+   c.eagerWake = bootArg("piano-gpu-suspend-wake", 1) != 0;
+   const uint32_t bound = bootArg("piano-gpu-suspend-wake-ms", 100);
+   c.wakeBoundMs = bound < 1 ? 1 : bound > 10000 ? 10000 : bound;

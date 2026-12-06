@@ -1,0 +1,150 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+--- a/package/PianoDpu/DpuSlices.cpp	2026-12-06 12:10:16.974346544 +0800
++++ b/package/PianoDpu/DpuSlices.cpp	2026-12-06 12:10:16.991962791 +0800
+@@ -41,6 +41,7 @@
+ #include <IOKit/IODeviceMemory.h>
+ #include <IOKit/IOLocks.h>
+ #include <libkern/libkern.h>
++#include <libkern/c++/OSBoolean.h>
+ #include <libkern/c++/OSData.h>
+ #include <libkern/c++/OSString.h>
+ #include <libkern/c++/OSSymbol.h>
+@@ -57,6 +58,7 @@
+ #include "DpuPanel.h"
+ #include "DpuModeSwitch.h"
+ #include "DpuFlipKernel.h"
++#include "SleepScanout.h"
+ 
+ using namespace pianodpu;
+ using namespace pianodpu::slices;
+@@ -997,8 +999,120 @@
+   return gA.wanted();
+ }
+ 
++namespace {
++IOService *gSleepSvc;
++IOMemoryMap *gSleepGcc, *gSleepDispcc, *gSleepIntf;
++bool gSleepOn;
++sleep_scanout::State gSleepState;
++
++IOMemoryMap *sleepMap(uint64_t phys, uint32_t size, bool ro)
++{
++  IODeviceMemory *m = IODeviceMemory::withRange(phys, size);
++  IOMemoryMap *map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache | (ro ? kIOMapReadOnly : 0)) : nullptr;
++  if (m) m->release();
++  return map;
++}
++
++bool propBool(IOService *svc, const char *key, bool *known = nullptr)
++{
++  OSObject *o = svc ? svc->copyProperty(key) : nullptr;
++  const OSBoolean *b = OSDynamicCast(OSBoolean, o);
++  if (known) *known = b != nullptr;
++  const bool v = b ? b->isTrue() : false;
++  OSSafeReleaseNULL(o);
++  return v;
++}
++
++sleep_scanout::DisplayPolicy readDisplayPolicy()
++{
++  sleep_scanout::DisplayPolicy pol{};
++  pol.panelAlreadyStopped = gAsleep && gEnginesStopped;
++  if (OSDictionary *m = IOService::serviceMatching("NativeGopDisplay")) {
++    if (OSIterator *it = IOService::getMatchingServices(m)) {
++      while (IOService *d = OSDynamicCast(IOService, it->getNextObject())) {
++        bool known = false;
++        const bool on = propBool(d, "piano-display-power", &known);
++        if (propBool(d, "piano-display-power-messages")) { pol.internalKnown = known; pol.internalOff = known && !on; }
++        else if (known && on) pol.externalActive = true;
++      }
++      it->release();
++    }
++    m->release();
++  }
++  if (OSDictionary *m = IOService::serviceMatching("PianoDp")) {
++    if (IOService *dp = IOService::copyMatchingService(m)) {
++      if (propBool(dp, "HPD") && propBool(dp, "AltMode")) pol.externalActive = true;
++      dp->release();
++    }
++    m->release();
++  }
++  return pol;
++}
++
++void sleepScanoutInit(IOService *dpu)
++{
++  if (!dpu || gSleepSvc || gA.level < 2) return;
++  uint32_t en = 1;
++  PE_parse_boot_argn("piano-dpu-sleep-scanout", &en, sizeof en);
++  gSleepOn = en != 0;
++  gSleepSvc = dpu;
++  if (!gSleepOn) return;
++  gSleepGcc = sleepMap(sleep_scanout::kGccDispPage, sleep_scanout::kGccDispPageSize, true);
++  gSleepDispcc = sleepMap(sleep_scanout::kDispccPage, sleep_scanout::kDispccPageSize, true);
++  gSleepIntf = sleepMap(sleep_scanout::kIntfPage, sleep_scanout::kIntfPageSize, false);
++  dpu->setProperty("IOPlatformSleepAction", sleep_scanout::kPlatformActionPriority, 32);
++  dpu->setProperty("IOPlatformWakeAction", sleep_scanout::kPlatformActionPriority, 32);
++}
++
++void sleepScanoutPreSleep()
++{
++  if (!gSleepOn || !gSleepSvc) return;
++  const auto pol = readDisplayPolicy();
++  const auto act = sleep_scanout::evaluatePolicy(pol);
++  if (act != sleep_scanout::PolicyAction::StopEngines) {
++    gSleepSvc->setProperty("piano-display-scanout", act == sleep_scanout::PolicyAction::AlreadyStopped ? kOSBooleanFalse : kOSBooleanTrue);
++    note("sleep scanout: %s (int=%u/%u ext=%u)", act == sleep_scanout::PolicyAction::AlreadyStopped ? "panel-asleep" : "kept-running",
++         unsigned(pol.internalKnown), unsigned(pol.internalOff), unsigned(pol.externalActive));
++    return;
++  }
++  if (!gSleepGcc || !gSleepDispcc || !gSleepIntf) { gSleepSvc->setProperty("piano-display-scanout", kOSBooleanTrue); return; }
++  const auto *gcc = reinterpret_cast<const volatile uint32_t *>(gSleepGcc->getVirtualAddress());
++  const auto *cc = reinterpret_cast<const volatile uint32_t *>(gSleepDispcc->getVirtualAddress());
++  auto *intf = reinterpret_cast<volatile uint32_t *>(gSleepIntf->getVirtualAddress());
++  const sleep_scanout::GateRegs gate{gcc[sleep_scanout::kGccDispAhbOff >> 2], cc[sleep_scanout::kDispccGdscOff >> 2],
++                                     cc[sleep_scanout::kDispccAhbOff >> 2], cc[sleep_scanout::kDispccMdpOff >> 2]};
++  const char *why = "closed";
++  const bool open = sleep_scanout::clockGateOpen(gate, &why);
++  flipPanelBegin();
++  const auto rd = [intf](uint32_t o) -> uint32_t { return intf[o >> 2]; };
++  const auto wr = [intf](uint32_t o, uint32_t v) { intf[o >> 2] = v; __asm__ volatile("dsb sy" ::: "memory"); };
++  const auto out = sleep_scanout::stop(rd, wr, [](uint32_t us) { IODelay(us); }, open, why, gSleepState);
++  if (!out.ok) { flipPanelEnd(false); gSleepSvc->setProperty("piano-display-scanout", kOSBooleanTrue); }
++  else gSleepSvc->setProperty("piano-display-scanout", kOSBooleanFalse);
++  note("sleep scanout: %s (wrote=%#x st=%#x/%#x f=%u/%u)", out.why, out.wroteMask, out.after.st[0], out.after.st[1], out.after.f[0], out.after.f[1]);
++}
++
++void sleepScanoutPostResume()
++{
++  if (!gSleepOn || !gSleepSvc) return;
++  if (gSleepState.stopped) {
++    if (auto *intf = gSleepIntf ? reinterpret_cast<volatile uint32_t *>(gSleepIntf->getVirtualAddress()) : nullptr) {
++      const auto rd = [intf](uint32_t o) -> uint32_t { return intf[o >> 2]; };
++      const auto wr = [intf](uint32_t o, uint32_t v) { intf[o >> 2] = v; __asm__ volatile("dsb sy" ::: "memory"); };
++      const auto out = sleep_scanout::start(rd, wr, [](uint32_t us) { IODelay(us); }, gSleepState);
++      note("sleep scanout: resume %s (wrote=%#x st=%#x/%#x f=%u/%u)", out.why, out.wroteMask, out.after.st[0], out.after.st[1], out.after.f[0], out.after.f[1]);
++    } else { gSleepState.stoppedMask = 0; gSleepState.stopped = false; }
++    flipPanelEnd(false);
++    gSleepSvc->setProperty("piano-display-scanout", kOSBooleanTrue);
++  } else if (!(gAsleep && gEnginesStopped)) {
++    gSleepSvc->setProperty("piano-display-scanout", kOSBooleanTrue);
++  }
++}
++}  // namespace
++
+ void dpuSlicesStart(IOService *dpu)
+ {
++  sleepScanoutInit(dpu);
+   if (!dpuSlicesWanted() || gLock) return;
+   note("slices: piano-dpu-refresh=%s pcc=%u panel=%u (B1c/B1d/B1e: these write; the survey above stays read only)%s",
+        gA.refresh == kRefreshAuto ? "auto" : gA.refresh == kRefreshPlan ? "plan" : gA.refresh == 60 ? "60" : gA.refresh == 120 ? "120" : "0", gA.pcc,
+@@ -1018,6 +1132,8 @@
+ 
+ bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p3, IOReturn *result)
+ {
++  if (name && name->isEqualTo("IOPlatformSleepAction")) { sleepScanoutPreSleep(); *result = kIOReturnSuccess; return true; }
++  if (name && name->isEqualTo("IOPlatformWakeAction")) { sleepScanoutPostResume(); *result = kIOReturnSuccess; return true; }
+   if (name && name->isEqualTo("PianoDpuMode")) {
+     const uintptr_t hz = uintptr_t(p1);
+     if (!gA.modesEnabled() || hz != gA.modeHz) *result = kIOReturnUnsupported;

@@ -30,7 +30,8 @@ for p in \
   hidpi-board-limits.patch \
   hidpi-cpu-fallback.patch \
   hidpi-gop-shot.patch \
-  frame-trace.patch
+  frame-trace.patch \
+  dpu-sleep-scanout.patch
 do
   if [ -f "drivers/soc/display/$p" ]; then
     patch -s --batch --forward --fuzz=0 -p1 -d "$OUT/src" -i "$PWD/drivers/soc/display/$p"
@@ -54,6 +55,12 @@ $CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT" -I"$OUT/src/package/PianoDpu" \
 $CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT" -I"$OUT/src/package/PianoDpu" \
   drivers/soc/display/tests/scanout-state.cpp -o "$OUT/scanout-state"
 "$OUT/scanout-state"
+
+if [ -f "drivers/soc/display/tests/sleep-scanout.cpp" ]; then
+  $CXX_BIN -std=c++20 -O1 $FLAGS -Idrivers/soc/display/dpu \
+    drivers/soc/display/tests/sleep-scanout.cpp -o "$OUT/sleep-scanout"
+  "$OUT/sleep-scanout"
+fi
 
 if [ -f "drivers/soc/display/tests/scale-policy.cpp" ]; then
   $CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT/src/package/NativeGopDisplay" \

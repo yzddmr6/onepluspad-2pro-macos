@@ -201,7 +201,8 @@ def graphics():
             'package/PianoA830', 'package/include')
         with tarfile.open(archive) as files:
             files.extractall(stage, filter='data')
-        for name in ('a830-board', 'smoothness', 'irq-platform', 'fault-report', 'diagnostics-sysctl', 'frame-trace'):
+        for name in ('a830-board', 'smoothness', 'irq-platform', 'fault-report', 'diagnostics-sysctl', 'frame-trace',
+                     'sleep-drop-display-floor'):
             run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
                 '-i', PROJECT / 'drivers/soc/gpu' / (name + '.patch'))
         compile_graphics(stage / 'package/PianoA830')
@@ -257,12 +258,13 @@ def backlight():
             'hidpi-cpu-fallback.patch',
             'hidpi-gop-shot.patch',
             'frame-trace.patch',
+            'dpu-sleep-scanout.patch',
         ):
             run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
                 '-i', DRIVERS / 'soc/display' / name)
         dpu = stage / 'package/PianoDpu'
         compile_driver('PianoDpu', [dpu / n for n in ('PianoDpu.cpp', 'DpuFlip.cpp', 'DpuSlices.cpp')],
-                       [INCLUDE], ['PIANO_DPU_IOSURFACE_CACHE_MODE=1'], descriptor=adapter / 'PianoDpu.json')
+                       [INCLUDE, adapter], ['PIANO_DPU_IOSURFACE_CACHE_MODE=1'], descriptor=adapter / 'PianoDpu.json')
         compile_driver('NativeGopDisplay', [stage / 'package/NativeGopDisplay/NativeGopDisplay.cpp'],
                        [INCLUDE], ['NATIVE_GOP_IOMFB_ABI=2'])
 
