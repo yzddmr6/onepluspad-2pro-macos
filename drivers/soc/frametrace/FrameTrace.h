@@ -37,6 +37,7 @@ enum {
   kErhaiTraceSwapStart = 22,    // a: swap id, b: return code, c: kLastCompletedSwap
   kErhaiTraceSwapWait = 23,     // a: swap id, b: (familyRet & 0xffff) | ((ourRet & 0xffff) << 16), c: packed kLastCompletedSwap & options
   kErhaiTraceVsync = 24,        // a: hw vsync seq, b: delta us since previous vsync, c: bit0 erhai_vsync_lock, bit1 hw active
+  kErhaiTraceUnfinished = 25,   // a: content, b: fence, c: bit0 refresh | bit1 bootBack | bit2 preserved | (total << 8)
 };
 
 typedef struct ErhaiTraceEntry {

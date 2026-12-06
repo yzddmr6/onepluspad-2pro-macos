@@ -30,7 +30,8 @@ for p in \
   hidpi-board-limits.patch \
   hidpi-cpu-fallback.patch \
   hidpi-gop-shot.patch \
-  frame-trace.patch
+  frame-trace.patch \
+  flip-no-black-flash.patch
 do
   if [ -f "drivers/soc/display/$p" ]; then
     patch -s --batch --forward --fuzz=0 -p1 -d "$OUT/src" -i "$PWD/drivers/soc/display/$p"
@@ -59,6 +60,12 @@ if [ -f "drivers/soc/display/tests/scale-policy.cpp" ]; then
   $CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT/src/package/NativeGopDisplay" \
     drivers/soc/display/tests/scale-policy.cpp -o "$OUT/scale-policy"
   "$OUT/scale-policy"
+fi
+
+if [ -f "drivers/soc/display/tests/flip-boot-back.cpp" ]; then
+  $CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT/src/package/NativeGopDisplay" \
+    drivers/soc/display/tests/flip-boot-back.cpp -o "$OUT/flip-boot-back"
+  "$OUT/flip-boot-back"
 fi
 
 $CXX_BIN -std=c++20 -O2 $FLAGS -I"$OUT" -I"$OUT/src/package/PianoDpu" \

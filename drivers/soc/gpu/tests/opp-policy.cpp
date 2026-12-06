@@ -179,6 +179,49 @@ static void testIdleExitWindow()
     CHECK(dcvs.level()>1);
 }
 
+static void testHangcheckAlignment()
+{
+    constexpr uint64_t Ms=1000000ull;
+    A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
+    A830DcvsConfig c;
+    c.acd=true;c.sustainKhz=0;c.initialLevel=2;c.initialBus=2;c.wakeBoostKhz=0;
+    c.annibaleHotDeci=ERHAI_GPU_PASSIVE_MC/100;
+    c.annibaleCoolDeci=(ERHAI_GPU_PASSIVE_MC-ERHAI_GPU_HYSTERESIS_MC)/100;
+    initBin2(power,recovery,dcvs,c);
+    CHECK(recovery.config().watchdogPeriodMs==250);
+    CHECK(recovery.config().watchdogLimitMs==500);
+
+    // 1. Stuck CP without progress fires at 500 ms after first arming (strictly < display 2000 ms).
+    gOps.lastSubmitted=10;gOps.retired=9;
+    gHw.at(A830PowerWinGpu,G(A8XX_CP_RB_RPTR))=100;
+    gPipeRegs[A8XX_CP_IB1_BASE]=0x1000;
+    gPipeRegs[A8XX_CP_IB1_REM_SIZE]=16;
+    CHECK(!recovery.watchdogTick(gEnv.now));
+    gEnv.now+=250*Ms;
+    CHECK(!recovery.watchdogTick(gEnv.now));
+    gEnv.now+=250*Ms;
+    CHECK(recovery.watchdogTick(gEnv.now));
+    CHECK(recovery.pending() && recovery.stats().reports==1);
+
+    // 2. Advancing CP without fence retirement allows at most 3 progress retries, then declares hang.
+    initBin2(power,recovery,dcvs,c);
+    gOps.lastSubmitted=20;gOps.retired=19;
+    gHw.at(A830PowerWinGpu,G(A8XX_CP_RB_RPTR))=200;
+    CHECK(!recovery.watchdogTick(gEnv.now));
+    for(unsigned retry=0;retry<3;++retry) {
+        gEnv.now+=250*Ms;
+        gHw.at(A830PowerWinGpu,G(A8XX_CP_RB_RPTR))=201+retry;
+        CHECK(!recovery.watchdogTick(gEnv.now));
+    }
+    gEnv.now+=250*Ms;
+    gHw.at(A830PowerWinGpu,G(A8XX_CP_RB_RPTR))=204;
+    CHECK(!recovery.watchdogTick(gEnv.now));
+    gEnv.now+=250*Ms;
+    gHw.at(A830PowerWinGpu,G(A8XX_CP_RB_RPTR))=205;
+    CHECK(recovery.watchdogTick(gEnv.now));
+    CHECK(recovery.pending() && recovery.stats().reports==1);
+}
+
 int main()
 {
     for (unsigned bin=0; bin<6; ++bin) {
@@ -219,5 +262,6 @@ int main()
     }
     testDeadlineBoost();
     testIdleExitWindow();
-    std::printf("PASS: all six board OPP maxima, ACD dependency fallback, 105/100 C protection, deadline boost, idle-exit window\n");
+    testHangcheckAlignment();
+    std::printf("PASS: all six board OPP maxima, ACD dependency fallback, 105/100 C protection, deadline boost, idle-exit window, hangcheck\n");
 }
