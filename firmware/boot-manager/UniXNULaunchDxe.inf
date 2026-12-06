@@ -13,6 +13,7 @@
 
 [Packages]
   ArmPkg/ArmPkg.dec
+  MdeModulePkg/MdeModulePkg.dec
   MdePkg/MdePkg.dec
   SiliciumPkg/SiliciumPkg.dec
 
@@ -24,6 +25,7 @@
   DxeServicesLib
   HobLib
   MemoryAllocationLib
+  PcdLib
   PrintLib
   UefiBootServicesTableLib
   UefiDriverEntryPoint
@@ -35,6 +37,9 @@
 [Protocols]
   gEfiGraphicsOutputProtocolGuid
   gEfiPartitionInfoProtocolGuid
+
+[Pcd]
+  gEfiMdeModulePkgTokenSpaceGuid.PcdFirmwareVendor
 
 [Depex]
   gEfiCpuArchProtocolGuid AND gEfiTimerArchProtocolGuid AND gEfiRuntimeArchProtocolGuid
