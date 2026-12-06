@@ -1,0 +1,115 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+--- a/package/NativeGopDisplay/GopCompose.h
++++ b/package/NativeGopDisplay/GopCompose.h
+@@ -737,6 +737,34 @@
+   }
+   if (job.fenced && !retired) return Verdict::Unfinished;
+   return Verdict::Draw;
++}
++
++// Flip mode returning to the boot framebuffer on Verdict::Unfinished: pure flip mode never composes into the boot framebuffer, so
++// switching the DPU directly back to it exposes the cleared black boot screen (or a stale copy) until the GPU finishes. Before
++// releasing the currently scanned surface and flipping the DPU to nullptr, compose that last completed surface (whole panel, no
++// cursor) into the boot framebuffer when available.
++struct UnfinishedBootBack {
++  bool bootBack = false;  // flip mode was scanning a WindowServer surface: switch DPU back to the boot framebuffer
++  bool preserve = false;  // compose flippedSurface into the boot framebuffer before switching back
++  Plan plan;              // whole-panel plan (no damage, no cursor) when preserve is true
++  Job job;                // full-frame job carrying flippedSurface and its flippedGeometry when preserve is true
++};
++inline UnfinishedBootBack unfinishedBootBack(const PanelState &panel, bool refresh, const void *flippedSurface,
++                                             const BaseGeometry &flippedGeometry, const Rect &whole)
++{
++  UnfinishedBootBack out;
++  if (refresh || !panel.flipped) return out;
++  out.bootBack = true;
++  if (!flippedSurface || whole.empty()) return out;
++  out.preserve = true;
++  out.plan.rect[0] = whole;
++  out.plan.count = 1;
++  out.plan.full = true;
++  out.plan.bootBack = true;
++  out.job.kind = Job::kFull;
++  out.job.geometry = flippedGeometry;
++  out.job.base = flippedSurface;
++  return out;
+ }
+ 
+ // ------------------------------------------------------------------------------------------------------- the work loop's side
+--- a/package/NativeGopDisplay/NativeGopDisplay.cpp
++++ b/package/NativeGopDisplay/NativeGopDisplay.cpp
+@@ -599,6 +599,9 @@
+     // The switch is also machdep.native_gop_flip_lossless (root writes 0/1, flip mode only): one boot compares copied and flipped frames.
+     bool fLosslessLayoutLogged;
+     uint64_t fLosslessFlips;
++    IOSurface *fFlippedSurface = nullptr;         // copy thread: last flipped base surface (retained while DPU scans it)
++    gopcompose::BaseGeometry fFlippedGeometry{};  // copy thread: geometry used when fFlippedSurface was flipped
++    void setFlippedSurface(IOSurface *surface, const gopcompose::BaseGeometry &geometry);
+     bool dpuFlip(IOSurface *surface, PianoDpuFlipRequest *request, bool producerComplete = false, const gopcompose::BaseGeometry *geometry = nullptr);
+     // The PianoDpu callouts (docs/drivers/dpu.md §4.3-4.5), each off without its boot argument (and then nothing of this runs):
+     //   piano-dpu-pcc=1|2       swap_set_color_matrix / set_gamma_table: logged (their raw bytes, B1d-0) and handed to PianoDpu's
+@@ -1987,6 +1990,16 @@
+         return;
+     }
+     swap_complete_gated();
++}
++
++void NativeGopDisplay::setFlippedSurface(IOSurface *surface, const gopcompose::BaseGeometry &geometry)
++{
++    if (surface)
++        reinterpret_cast<OSObject *>(surface)->retain();
++    if (fFlippedSurface)
++        reinterpret_cast<OSObject *>(fFlippedSurface)->release();
++    fFlippedSurface = surface;
++    fFlippedGeometry = surface ? geometry : gopcompose::BaseGeometry{};
+ }
+ 
+ // PianoDpu's "PianoDpuFlip" (the copy thread only): surface on the panel, or with nullptr the boot framebuffer back. True once the
+@@ -2232,12 +2245,20 @@
+         if (!job.refresh) {
+             fPanel.current = false;   // the next job composes the whole panel
+             fUnfinishedJobs++;
+-            if (fPanel.flipped) {     // flip mode: the swap completes, so the surface the DPU scans must not stay on the panel
++            const Rect whole = gopcompose::panelRect(uint32_t(fVideo.v_width), uint32_t(fVideo.v_height));
++            const gopcompose::UnfinishedBootBack fallback =
++                gopcompose::unfinishedBootBack(fPanel, job.refresh, fFlippedSurface, fFlippedGeometry, whole);
++            if (fallback.bootBack) {  // flip mode: the swap completes, so the surface the DPU scans must not stay on the panel
++                bool preserved = false;
++                if (fallback.preserve)
++                    compose(fallback.plan, fallback.job, fFlippedSurface, nullptr, gopcompose::Overlay{}, Rect{}, &preserved);
++                setFlippedSurface(nullptr, {});
+                 PianoDpuFlipRequest request;
+                 dpuFlip(nullptr, &request);
+                 fPanel.flipped = false;
+                 fPanel.cursor = Rect();
+-                GOPLOG("flip mode: the boot framebuffer (an older frame) is back until the GPU finishes the frame\n");
++                GOPLOG("flip mode: the boot framebuffer (%s) is back until the GPU finishes the frame\n",
++                       preserved ? "last flipped frame copied" : "an older frame");
+             }
+             static unsigned undrawn;
+             if (++undrawn <= 8 || undrawn % 100 == 0)
+@@ -2283,6 +2304,7 @@
+             *flipped = true;
+             latched = request.latched != 0;
+             fFlips++;
++            setFlippedSurface(base, geometry);
+             if (scaled)
+                 setProperty("frames-dpu-scaled", ++fHardwareScaledFrames, 64);
+         } else if (scaled) {
+@@ -2315,6 +2337,7 @@
+     if (!*flipped && plan.count) {
+         if (plan.bootBack && (fDpu || fPanel.flipped)) { // Count the copy only after the boot target is back on the panel.
+             if (!dpuFlip(nullptr, &request)) return;
++            setFlippedSurface(nullptr, {});
+         }
+         if (job.flip && (plan.full || plan.damage) && !job.refresh) {
+             fFlipCopies++;
+@@ -2757,6 +2780,7 @@
+     IOLockUnlock(fCopyLock);
+     if (left)
+         releaseJob(job);
++    setFlippedSurface(nullptr, {});
+     IOLockFree(fCopyLock);
+     fCopyLock = nullptr;
+ }
