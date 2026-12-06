@@ -89,6 +89,10 @@ def native(work):
     subprocess.run(['clang', '--target=aarch64-linux-gnu', '-nostdlib', '-static', '-fuse-ld=lld', '-Wl,-s',
                     '-Wl,--build-id=none', REPO / 'boot/installer/reboot-bootloader.S', '-o', root / 'bin/reboot-bootloader'],
                    check=True)
+    subprocess.run(['clang', '--target=aarch64-linux-gnu', '-O2', '-Wall', '-Wextra', '-Werror',
+                    '-ffreestanding', '-nostdlib', '-static', '-fuse-ld=lld', '-Wl,-s', '-Wl,--build-id=none',
+                    REPO / 'boot/installer/mailbox-mem.c', '-o', root / 'bin/mailbox-mem'],
+                   check=True)
     board = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())
     config = board['installer']
     mailbox = board['boot']['stage0']['mailbox_base']
