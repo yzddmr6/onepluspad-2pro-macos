@@ -1,0 +1,115 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+--- a/package/NativeGopDisplay/GopCompose.h	2026-12-06 09:20:35.998086955 +0800
++++ b/package/NativeGopDisplay/GopCompose.h	2026-12-06 09:20:36.023163717 +0800
+@@ -505,6 +505,7 @@
+   uint64_t serial = 0;   // 0: none
+   const void *base = nullptr, *overlay = nullptr;
+   bool refresh = false;  // a refresh copy: it may stop at the next row (abortBusy)
++  bool flip = false;     // flip mode: this job may latch base onto DPU scanout
+ };
+ // Whether completing the swap now would hand a surface back to WindowServer that the copy thread is reading.
+ inline bool readsReleased(const Busy &busy, const LayerChange &change)
+@@ -514,6 +515,23 @@
+     if (change.released[i] && (change.released[i] == busy.base || change.released[i] == busy.overlay)) return true;
+   return false;
+ }
++// Whether completing the swap now would hand a base surface back to WindowServer while the DPU still scans it (shownBase) or while
++// an in-flight flip job may latch it onto the DPU before this swap's replacement job runs.
++inline bool scansReleased(const Busy &busy, const void *shownBase, const LayerChange &change)
++{
++  const void *releasedBase = change.released[0];
++  if (!releasedBase) return false;
++  if (shownBase && releasedBase == shownBase) return true;
++  if (busy.serial && busy.flip && releasedBase == busy.base) return true;
++  return false;
++}
++// The base surface the DPU scans after a job finishes (copy thread, stored under the caller's lock): a successful flip latches
++// jobBase; returning to the boot framebuffer (!panelFlipped) clears it; a skipped refresh or no-op keeps the scanned surface.
++inline const void *nextShownBase(const void *shownBase, const void *jobBase, bool flipped, bool panelFlipped)
++{
++  if (flipped) return jobBase;
++  return panelFlipped ? shownBase : nullptr;
++}
+ // native-gop-display-defer: when a swap completes.
+ enum DeferMode : uint32_t {
+   kDeferNever = 0,    // at once (before 2026-11-12): the copy thread may still read a surface WindowServer is drawing again
+@@ -531,7 +549,8 @@
+ // A swap's job into the slot and its completion rule in one step under the caller's lock, so the copy thread cannot take a waiting
+ // job (that may read a surface this swap releases) between the check and the offer: the offer merges it into this swap's job, whose
+ // snapshot holds only the surfaces on screen after the swap.
+-inline Admission admitSwap(Slot &slot, const Busy &busy, const Job &job, const LayerChange &change, uint32_t defer)
++inline Admission admitSwap(Slot &slot, const Busy &busy, const Job &job, const LayerChange &change, uint32_t defer,
++                           const void *shownBase = nullptr)
+ {
+   Admission a;
+   if (job.kind != Job::kNone) {
+@@ -540,6 +559,10 @@
+   }
+   if (defer == kDeferNever) return a;
+   if (defer == kDeferAlways && a.hadJob) a.waitSerial = job.serial;
++  if (scansReleased(busy, shownBase, change)) {
++    const uint64_t need = a.hadJob ? job.serial : busy.serial;
++    if (need > a.waitSerial) a.waitSerial = need;
++  }
+   if (readsReleased(busy, change) && busy.serial > a.waitSerial) a.waitSerial = busy.serial;
+   a.abortBusy = busy.refresh && a.waitSerial && a.waitSerial >= busy.serial;
+   return a;
+@@ -555,6 +578,7 @@
+   busy.base = job->base;
+   busy.overlay = job->overlay;
+   busy.refresh = job->refresh;
++  busy.flip = job->flip && !job->refresh && job->kind == Job::kFull && job->base != nullptr;
+   return true;
+ }
+ // The job is done (under the lock): *done is its serial; true when a swap waits for it (or for an earlier one).
+--- a/package/NativeGopDisplay/NativeGopDisplay.cpp	2026-12-06 09:20:36.005102069 +0800
++++ b/package/NativeGopDisplay/NativeGopDisplay.cpp	2026-12-06 09:20:36.024062511 +0800
+@@ -487,6 +487,7 @@
+     IOLock *fCopyLock;
+     gopcompose::Slot fSlot;           // fCopyLock: the waiting job (its base and overlay retained)
+     gopcompose::Busy fBusy;           // fCopyLock: the job the thread draws
++    const void *fShownBase = nullptr; // fCopyLock: base surface currently scanned by PianoDpu (nullptr: boot framebuffer)
+     uint64_t fDoneSerial;             // fCopyLock: the last job done
+     uint64_t fWaitSerial;             // fCopyLock: the job the waiting swap needs done (0: none waits)
+     bool fCopyStop, fCopyThreadDone;
+@@ -1026,9 +1027,12 @@
+     if (fFlipMode) {
+         fDpuFlipSymbol = OSSymbol::withCString(kPianoDpuFlipFunction);
+         fFlipMode = fDpuFlipSymbol != nullptr;
+-        fDefer = gopcompose::kDeferAlways;
++        if (fFlipMode && fDefer == gopcompose::kDeferNever)
++            fDefer = gopcompose::kDeferAlways;
+         GOPLOG("flip mode (native-gop-display-flip): each swap's surface to PianoDpu's flip (piano-dpu=2 "
+-              "piano-dpu-flip=4), copied when refused or while a cursor is on the panel; a swap completes once on the panel\n");
++              "piano-dpu-flip=4), copied when refused or while a cursor is on the panel; a swap completes %s\n",
++              fDefer == gopcompose::kDeferWhenRead ? "at once unless its replaced surface is read or scanned (native-gop-display-defer=1)"
++                                                   : "once on the panel");
+         unsigned lossless = 0;
+         PE_parse_boot_argn("native-gop-display-flip-lossless", &lossless, sizeof(lossless));
+         __atomic_store_n(&gFlipLossless, lossless ? 1u : 0u, __ATOMIC_RELEASE);
+@@ -1959,7 +1963,7 @@
+     // releases between the check and the offer (the offer merges such a job into this one, which reads only what stays on screen).
+     retainJob(job);
+     IOLockLock(fCopyLock);
+-    const gopcompose::Admission admission = gopcompose::admitSwap(fSlot, fBusy, job, change, fDefer);
++    const gopcompose::Admission admission = gopcompose::admitSwap(fSlot, fBusy, job, change, fDefer, fShownBase);
+     const bool wait = admission.waitSerial && fDoneSerial < admission.waitSerial;
+     if (wait)
+         fWaitSerial = admission.waitSerial;
+@@ -2498,6 +2502,7 @@
+             __atomic_add_fetch(&fShotEpoch, 1, __ATOMIC_RELEASE);
+         __atomic_store_n(&fLastFlipped, flipped, __ATOMIC_RELEASE);
+         IOLockLock(fCopyLock);
++        fShownBase = gopcompose::nextShownBase(fShownBase, job.base, flipped, fPanel.flipped);
+         uint64_t done = 0;
+         const bool signal = gopcompose::finishJob(fBusy, &done, fWaitSerial);
+         fDoneSerial = done;
+@@ -2753,6 +2758,7 @@
+         IOLockSleep(fCopyLock, &fCopyThreadDone, THREAD_UNINT);
+     const bool left = fSlot.busy;
+     const Job job = fSlot.job;
++    fShownBase = nullptr;
+     fSlot = gopcompose::Slot();
+     IOLockUnlock(fCopyLock);
+     if (left)

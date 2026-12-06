@@ -257,6 +257,7 @@ def backlight():
             'hidpi-cpu-fallback.patch',
             'hidpi-gop-shot.patch',
             'frame-trace.patch',
+            'display-defer-flip.patch',
         ):
             run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
                 '-i', DRIVERS / 'soc/display' / name)
