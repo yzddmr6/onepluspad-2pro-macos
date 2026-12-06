@@ -1,0 +1,746 @@
+--- a/package/PianoVideo/PianoVideo.cpp
++++ b/package/PianoVideo/PianoVideo.cpp
+@@ -640,11 +640,12 @@
+     const bool traceArena = d.session && d.arenaBytes == session::kAvcArenaBytes;
+     const uint64_t arenaTid = traceArena ? thread_tid(current_thread()) : 0;
+     const uint64_t bytes = (uint64_t(kUcBytes) + 4096 + 0x3fff) & ~0x3fffull;
+-    const unsigned arenaPages = d.session ? d.arenaBytes/4096 : 0;
+-    const uint64_t tableBytes = ((d.session ? vsmmu::sessionTablePages(d.arenaBytes) : vsmmu::kTablePages) * 4096ull + 16383) & ~16383ull;
+-    // CPU-only metadata follows the same owner lifetime. Keeping 384 KiB in static __DATA exceeds the KC insertion gap.
+-    uniqueCapacity = d.session ? (d.arenaBytes > session::kAvcArenaBytes ? 524288 : 131072) : 2048;
+-    const uint64_t ledgerBytes = uint64_t(uniqueCapacity + arenaPages) * sizeof(uint64_t);
++    const unsigned arenaPages = d.session ? d.arenaBytes / 4096 : 0;
++    const unsigned arenaCap = d.session ? session::kArenaPages : 0;
++    const uint64_t tableBytes = ((d.session ? vsmmu::kMaxSessionTablePages : vsmmu::kTablePages) * 4096ull + 16383) & ~16383ull;
++    // Pre-size page tables (3 MiB) and ledger (11 MiB) for 1532 MiB so 4K/8K sessions grow arenaMem with TTBR0 fixed.
++    uniqueCapacity = d.session ? 1048576 : 2048;
++    const uint64_t ledgerBytes = uint64_t(uniqueCapacity + arenaCap) * sizeof(uint64_t);
+     ledgerMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, IOOptionBits(kIODirectionInOut), ledgerBytes,
+                                                                0x0000000ffffff000ull);
+     ucMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, IOOptionBits(kIODirectionInOut), bytes, 0x0000000ffffff000ull);
+@@ -696,8 +697,9 @@
+       dmaFree(d); return false;
+     }
+     bzero(ledger, ledgerBytes);
++    if (d.tables) { bzero(d.tables, tableBytes); ::cleanToPoc(d.tables, tableBytes); }
+     d.arenaPages = d.session ? ledger : nullptr;
+-    uniquePages = ledger + arenaPages;
++    uniquePages = ledger + arenaCap;
+     for (unsigned i = 0; ok && i < vsmmu::kUcPages; ++i) {
+       IOByteCount segment = 0;
+       d.pages[i] = ucMem->getPhysicalSegment(4096ull * i, &segment, kIOMemoryMapperNone);
+@@ -736,6 +738,58 @@
+       d.arenaBytes,arenaPages,uniqueCapacity,(unsigned long long)(tableBytes/4096),(unsigned long long)ledgerBytes);
+     return true;
+   }
++  void dmaReleaseArena(Dma &d)
++  {
++    if (arenaMem) { if (arenaPrepared) arenaMem->complete(); arenaMem->release(); }
++    arenaMem = nullptr; arenaPrepared = false;
++    d.arena = nullptr; d.arenaBytes = 0;
++  }
++  bool dmaGrowArena(Dma &d, uint32_t neededBytes)
++  {
++    if (!d.session || !ledgerMem || !tableMem || !ucMem || neededBytes <= d.arenaBytes ||
++        neededBytes > session::kArenaBytes || !vsmmu::sessionTablePages(neededBytes))
++      return false;
++    // Arena PTEs and SMMU TLBs were already cleared before grow; release prior
++    // backing first so peak wired RAM stays single-arena rather than 2x.
++    dmaReleaseArena(d);
++    const uint64_t physMask = 0x0000000ffffff000ull;
++    const unsigned newPages = neededBytes / 4096;
++    IOBufferMemoryDescriptor *newMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
++        kernel_task, IOOptionBits(kIODirectionInOut), neededBytes, physMask);
++    if (!newMem || newMem->prepare() != kIOReturnSuccess) {
++      if (newMem) newMem->release();
++      return false;
++    }
++    uint8_t *cached = static_cast<uint8_t *>(newMem->getBytesNoCopy());
++    bool ok = cached != nullptr;
++    if (ok) bzero(cached, neededBytes);
++    for (unsigned i = 0; ok && i < newPages; ++i) {
++      IOByteCount seg = 0;
++      const uint64_t pa = newMem->getPhysicalSegment(4096ull * i, &seg, kIOMemoryMapperNone);
++      ok = seg >= 4096 && !(pa & 4095) && managedPage(pa);
++    }
++    if (!ok) {
++      newMem->complete(); newMem->release();
++      return false;
++    }
++    arenaMem = newMem; arenaPrepared = true;
++    d.arena = reinterpret_cast<volatile uint8_t *>(cached);
++    d.arenaBytes = neededBytes;
++    bzero(uniquePages, uint64_t(uniqueCapacity) * sizeof(uint64_t));
++    const unsigned tPages = unsigned((((uint64_t(vsmmu::kMaxSessionTablePages) * 4096) + 16383) & ~16383ull) / 4096);
++    for (unsigned i = 0; ok && i < vsmmu::kUcPages; ++i) ok = rememberPage(d.pages[i]);
++    ok = ok && rememberPage(d.scratch);
++    for (unsigned i = 0; ok && i < tPages; ++i) ok = rememberPage(d.tablesPa + 4096ull * i);
++    for (unsigned i = 0; ok && i < newPages; ++i) {
++      IOByteCount seg = 0;
++      d.arenaPages[i] = arenaMem->getPhysicalSegment(4096ull * i, &seg, kIOMemoryMapperNone);
++      ok = seg >= 4096 && rememberPage(d.arenaPages[i]);
++    }
++    dsb();
++    if (!ok) dmaReleaseArena(d);
++    ::note("V9h arena grown to %u bytes (%u pages) ok %u", neededBytes, newPages, unsigned(ok));
++    return ok;
++  }
+   void hashActive(const volatile uint8_t *base, char text[65])
+   {
+     SHA256_CTX ctx; SHA256_Init(&ctx);
+@@ -1063,13 +1117,13 @@
+ extern "C" int piano_video_native_submit(uint32_t sid, const uint8_t *bytes, uint32_t size, uint64_t token,
+                                          const codec::Config *format)
+ {
+-  if (!piano_video_native_ready() || !format || size > session::kInputBytes ||
++  if (!piano_video_native_ready() || !format || size > session::k8kInputBytes ||
+       !codec::nativeAdmitted(*format) || !codec::normalized(bytes,size,*format)) return -22;
+   IOLockLock(gNativeLock);
+   const bool ours=gNativeState.owns(sid);
+   IOLockUnlock(gNativeLock);
+   NativeOwner *owner=gNativeOwner;
+-  if(!ours || !owner || !owner->prepared || owner->error || !owner->config.same(*format))return -22;
++  if(!ours || !owner || !owner->prepared || owner->error || size > owner->core.layout.inputBytes() || !owner->config.same(*format))return -22;
+   int rc=0;
+   if(!owner->tx.r.etb){
+     if(!owner->tx.nativeInput(sid,bytes,size,token))return -22;
+@@ -1211,6 +1265,7 @@
+     } else {
+       rc = coreRc ? coreRc : sessionRc;
+     }
++    if (!rc && !loans) rc = owner->core.releaseOversizedArena();
+     if (rc) {
+       nativeSnapshot(*owner,false);
+       // A failed cold bring-up may already have entered quarantine.
+@@ -1233,7 +1288,8 @@
+   } else note("V5 native close session %08x result 0 no-input 1 firmware-open %u DMA 0", sid,unsigned(gBringup.firstHfi));
+   IOLockLock(gNativeLock);
+   // Boot backing stays wired in both cases. Only quarantine poisons the lease.
+-  gNativeState.closed(rc && held,rc);
++  const bool poison = rc && held;
++  gNativeState.closed(poison, poison ? rc : 0);
+   IOLockUnlock(gNativeLock);
+   return rc;
+ }
+--- a/package/PianoVideo/VideoArena.h
++++ b/package/PianoVideo/VideoArena.h
+@@ -16,26 +16,32 @@
+   if (!t.cpu || !pages || (t.pa & 4095) || !tablePages || t.pageCount != tablePages ||
+       !arenaBytes || layout.bytes > arenaBytes || arenaBytes > backingBytes)
+     return false;
+-  const unsigned arenaTables = t.pageCount - vsmmu::kTablePages;
++  const unsigned arenaTables = backingBytes / (2u << 20);
+   const unsigned arenaPages = arenaTables * 512;
+-  uint64_t *l2 = t.cpu + 512;
+-  static_assert(((kArenaBase >> 21) & 511u) + kArenaBytes / (2 * 1024 * 1024) <= 512, "arena fits one L2");
+-  static_assert(vsmmu::kSessionTablePages == 4 + kAvcArenaBytes / (2 * 1024 * 1024), "AVC arena L3 table coverage");
+-  static_assert(vsmmu::kMaxSessionTablePages == 4 + kArenaBytes / (2 * 1024 * 1024), "HEVC arena L3 table coverage");
++  uint64_t *l1 = t.cpu, *l2 = t.cpu + 512;
++  static_assert(uint64_t(kArenaBase) + kArenaBytes == kIovaLimit, "arena ends at SM8750 IOVA limit");
++  static_assert(vsmmu::kSessionTablePages == vsmmu::sessionTablePages(kAvcArenaBytes), "AVC arena L3 table coverage");
++  static_assert(vsmmu::kMaxSessionTablePages == vsmmu::sessionTablePages(kArenaBytes), "8K arena L3 table coverage");
+   for (unsigned i = 0; i < arenaPages; ++i)
+     if (layout.mapped(i) && ((pages[i] & 4095) || !managedPage(pages[i])))
+       return false;
+-  // A resident core keeps the UC mappings and L2 links. Each changed leaf
+-  // either becomes invalid or maps the same reserved PA for that slot.
++  // A resident core keeps the UC mappings and L2_0 links. Above 1020 MiB, L1[3]
++  // links a second L2 table at kL2SecondPage covering the upper 512 MiB below kIovaLimit.
++  const uint64_t wantL1Hi = arenaTables > vsmmu::kL2FirstArenaTables ? vsmmu::tableDesc(t.pa + uint64_t(vsmmu::kL2SecondPage) * 4096) : 0;
++  if (l1[(kIovaBase >> 30) + 1] != wantL1Hi) l1[(kIovaBase >> 30) + 1] = wantL1Hi;
++  uint64_t *l2Hi = arenaTables > vsmmu::kL2FirstArenaTables ? t.cpu + vsmmu::kL2SecondPage * 512 : nullptr;
+   for (unsigned i = 0; i < arenaTables; ++i) {
+-    auto &link = l2[((kArenaBase >> 21) & 511u) + i];
+-    const uint64_t want = vsmmu::tableDesc(t.pa + (vsmmu::kTablePages + i) * 4096);
++    auto &link = i < vsmmu::kL2FirstArenaTables ? l2[((kArenaBase >> 21) & 511u) + i] : l2Hi[i - vsmmu::kL2FirstArenaTables];
++    const uint64_t want = vsmmu::tableDesc(t.pa + uint64_t(vsmmu::arenaL3Page(i)) * 4096);
+     if (link != want) link = want;
+   }
+-  for (unsigned i = 0; i < arenaPages; ++i) {
+-    auto &leaf = t.cpu[vsmmu::kTablePages * 512 + i];
+-    const uint64_t want = layout.mapped(i) ? vsmmu::pageDesc(pages[i]) : 0;
+-    if (leaf != want) leaf = want;
++  for (unsigned i = 0; i < arenaTables; ++i) {
++    uint64_t *l3 = t.cpu + vsmmu::arenaL3Page(i) * 512;
++    for (unsigned j = 0; j < 512; ++j) {
++      const unsigned p = i * 512 + j;
++      const uint64_t want = layout.mapped(p) ? vsmmu::pageDesc(pages[p]) : 0;
++      if (l3[j] != want) l3[j] = want;
++    }
+   }
+   for (unsigned i = 0; i < arenaPages; ++i)
+     if (vsmmu::walk(t, kArenaBase + 4096 * i) != (layout.mapped(i) ? pages[i] : 0))
+--- a/package/PianoVideo/VideoBringup.h
++++ b/package/PianoVideo/VideoBringup.h
+@@ -566,6 +566,27 @@
+     }
+     return true;
+   }
++  int clearArenaTables()
++  {
++    const unsigned oldPages = tables.pageCount > vsmmu::kTablePages ? tables.pageCount - vsmmu::kTablePages : 0;
++    if (oldPages) {
++      tables.cpu[(kIovaBase >> 30) + 1] = 0;
++      const unsigned l2First = oldPages > vsmmu::kL2FirstArenaTables ? vsmmu::kL2FirstArenaTables : oldPages;
++      for (unsigned i = 0; i < l2First; ++i) tables.cpu[512 + 2 + i] = 0;
++      for (unsigned i = 0; i < oldPages * 512; ++i) tables.cpu[vsmmu::kTablePages * 512 + i] = 0;
++      hw.cleanToPoc(tables.cpu, tables.pageCount * 4096);
++      if (!withSmmuLock([&] { return vsmmu::tlbSync(ops, plan.cb()) && vsmmu::globalSync(ops); }, false)) return kErrSmmu;
++      tables.pageCount = vsmmu::kTablePages;
++    }
++    return kOk;
++  }
++  int releaseOversizedArena()
++  {
++    if (opt.level != 6 || !firstHfi || !dmaHeld || dma.arenaBytes <= session::k4kArenaBytes) return kOk;
++    if (const int rc = clearArenaTables()) return rc;
++    hw.dmaReleaseArena(dma);
++    return kOk;
++  }
+   int prepareResidentSession()
+   {
+     if (opt.level != 6 || !firstHfi || !fst.loaded || !dmaHeld || !domainPowerReady()) return kErrHfi;
+@@ -573,7 +594,12 @@
+     ++watchdogSamples;
+     if (watchdogSeen) return kErrWatchdog;
+     if (const int rc = checkFault()) return rc;
+-    if (!prepareLayout() || !layout.arenaBytes() || layout.arenaBytes() > dma.arenaBytes) return kErrNoMemory;
++    if (!prepareLayout() || !layout.arenaBytes()) return kErrNoMemory;
++    if (layout.arenaBytes() > dma.arenaBytes) {
++      if (const int rc = clearArenaTables()) return rc;
++      if (!hw.dmaGrowArena(dma, layout.arenaBytes())) return kErrNoMemory;
++      tables.pageCount = vsmmu::sessionTablePages(dma.arenaBytes);
++    }
+     // The previous CLOSE ack fences arena DMA. Keep the live UC/queues
+     // intact and synchronize changed arena leaves before the next OPEN.
+     if (!mapArena()) return kErrSmmu;
+@@ -603,6 +629,8 @@
+       dma.arenaBytes = layout.arenaBytes();
+       if (!hw.dmaAlloc(dma)) return smmuFail(kStepSmmuTables, kErrNoMemory);
+       dmaHeld = true;
++    } else if (dma.session && layout.arenaBytes() > dma.arenaBytes) {
++      if (!hw.dmaGrowArena(dma, layout.arenaBytes())) return smmuFail(kStepSmmuTables, kErrNoMemory);
+     }
+     tables.cpu = dma.tables;
+     tables.pa = dma.tablesPa;
+--- a/package/PianoVideo/VideoBuffers.h
++++ b/package/PianoVideo/VideoBuffers.h
+@@ -13,9 +13,9 @@
+ namespace session
+ {
+ constexpr uint32_t kArenaBase = kIovaBase + kUcRegionBytes;
+-constexpr uint32_t kAvcArenaBytes = 256 * 1024 * 1024, kArenaBytes = 768 * 1024 * 1024;
++constexpr uint32_t kAvcArenaBytes = 256u << 20, k4kArenaBytes = 768u << 20, kArenaBytes = 1532u << 20;
+ constexpr unsigned kArenaPages = kArenaBytes / 4096, kMaxN = 64, kSlots = 141;
+-constexpr uint32_t kInputBytes = 7077888, kRawBytes = 147456, kDpbBytes = 155648, kUvOffset = 98304;
++constexpr uint32_t kInputBytes = 7077888, k8kInputBytes = 8u << 20, kRawBytes = 147456, kDpbBytes = 155648, kUvOffset = 98304;
+ constexpr uint32_t comvBytes(unsigned n) { return 43008 * n + 512; }
+ enum BufferType : uint32_t { Bitstream = 1, Raw = 2, Partial = 5, Dpb = 6, Bin = 7, Line = 8, Comv = 10, NonComv = 11, Persist = 12 };
+ constexpr uint32_t scratchType[5] = {Bin, Comv, NonComv, Line, Partial};
+@@ -36,18 +36,24 @@
+   bool hevc = false;
+   AvcGeometry geometry;
+   HevcGeometry hevcGeometry;
+-  uint32_t arenaLimit() const { return hevc ? kArenaBytes : kAvcArenaBytes; }
++  HevcGeometry initScratch;
++  bool is8k() const { return hevc && hevcGeometry.is8k(); }
++  uint32_t arenaLimit() const { return general ? kArenaBytes : kAvcArenaBytes; }
+   uint32_t arenaBytes() const {
+-    if (!hevc) return kAvcArenaBytes;
+-    // Back the complete capacity layout, including both scratch generations,
+-    // Ncap DPB/RAW pairs and their guards. The 4K ceiling is not a minimum
+-    // allocation for an admitted 1080p session. L3 coverage needs 2 MiB units.
+-    const uint64_t span = (uint64_t(bytes) + 0x1fffff) & ~0x1fffffull;
++    if (!general) return kAvcArenaBytes;
++    const uint64_t mask = (2u << 20) - 1;
++    const uint64_t span = (uint64_t(bytes) + mask) & ~mask;
+     return bytes && span <= kArenaBytes ? uint32_t(span) : 0;
+   }
+   unsigned scratchCount() const { return hevc ? HevcGeometry::ScratchCount : general ? AvcGeometry::ScratchCount : 5; }
+-  unsigned maxN() const { return hevc ? HevcGeometry::MaxN : general ? AvcGeometry::MaxN : kMaxN; }
+-  uint32_t scratchSize(unsigned i, unsigned n) const { return hevc ? hevcGeometry.scratchBytes(i, n) : general ? geometry.scratchBytes(i, n) : scratchBytes(i, n); }
++  unsigned dpbCount() const { return hevc ? hevcGeometry.dpbCap() : general ? AvcGeometry::MaxN : kMaxN; }
++  unsigned rawCount() const { return hevc ? hevcGeometry.rawCap() : general ? AvcGeometry::MaxN : kMaxN; }
++  unsigned maxN() const { return dpbCount(); }
++  uint32_t scratchSize(unsigned i, unsigned n, unsigned set = 1) const {
++    if (set == 0 && is8k()) return initScratch.scratchBytes(i, n);
++    return hevc ? hevcGeometry.scratchBytes(i, n) : general ? geometry.scratchBytes(i, n) : scratchBytes(i, n);
++  }
++  uint32_t inputBytes() const { return is8k() ? k8kInputBytes : kInputBytes; }
+   uint32_t rawBytes() const { return hevc ? hevcGeometry.raw : general ? geometry.raw : kRawBytes; }
+   uint32_t dpbBytes() const { return hevc ? hevcGeometry.dpb : general ? geometry.dpb : kDpbBytes; }
+   uint32_t uvOffset() const { return hevc ? hevcGeometry.uvOffset : general ? geometry.uvOffset : kUvOffset; }
+@@ -74,6 +80,7 @@
+     general = hevc = false;
+     geometry = AvcGeometry{};
+     hevcGeometry = HevcGeometry{};
++    initScratch = HevcGeometry{};
+     return populate();
+   }
+   bool init(uint32_t codedWidth, uint32_t codedHeight)
+@@ -81,6 +88,7 @@
+     used = bytes = 0;
+     general = hevc = false;
+     hevcGeometry = HevcGeometry{};
++    initScratch = HevcGeometry{};
+     if (!geometry.configure(codedWidth, codedHeight)) return false;
+     general = true;
+     return populate();
+@@ -90,23 +98,30 @@
+     used = bytes = 0;
+     general = hevc = false;
+     geometry = AvcGeometry{};
++    initScratch = HevcGeometry{};
+     if (!hevcGeometry.configure(codedWidth, codedHeight, depth)) return false;
++    if (hevcGeometry.is8k() && !initScratch.configure(320, 240, depth)) return false;
+     general = hevc = true;
+     return populate();
+   }
+   bool populate()
+   {
+     used = bytes = 0;
+-    if (!add(Bitstream, 0, kInputBytes, 1) || !add(Bitstream, 1, kInputBytes, 1) || !add(Persist, 0, persistBytes(), 0))
++    if (!add(Bitstream, 0, inputBytes(), 1) || !add(Bitstream, 1, inputBytes(), 1) || !add(Persist, 0, persistBytes(), 0))
+       return false;
+-    for (unsigned set = 0; set < 2; ++set)
++    for (unsigned set = 0; set < 2; ++set) {
++      const unsigned n = (!set && is8k()) ? 4 : maxN();
+       for (unsigned i = 0; i < scratchCount(); ++i)
+-        if (!add(scratchType[i], set, scratchSize(i, maxN()), 1))
++        if (!add(scratchType[i], set, scratchSize(i, n, set), 1))
+           return false;
+-    for (unsigned i = 0; i < maxN(); ++i)
+-      if (!add(Dpb, i, dpbBytes(), 2) || !add(Raw, i, rawBytes(), 2))
++    }
++    for (unsigned i = 0; i < dpbCount(); ++i) {
++      if (!add(Dpb, i, dpbBytes(), 2))
+         return false;
+-    return used == 3 + 2 * scratchCount() + 2 * maxN();
++      if (i < rawCount() && !add(Raw, i, rawBytes(), 2))
++        return false;
++    }
++    return used == 3 + 2 * scratchCount() + dpbCount() + rawCount();
+   }
+   Buffer *find(uint32_t type, uint32_t index)
+   {
+--- a/package/PianoVideo/VideoGeometry.h
++++ b/package/PianoVideo/VideoGeometry.h
+@@ -15,7 +15,7 @@
+   static constexpr uint64_t ceil(uint64_t x, uint64_t n) { return (x + n - 1) / n; }
+   bool configure(uint32_t w, uint32_t h) {
+     *this = AvcGeometry{};
+-    if (!w || !h || (w & 1) || (h & 1) || w > 1920 || h > 1088) return false;
++    if (!w || !h || (w & 1) || (h & 1) || w > 3840 || h > 2176) return false;
+     const uint64_t sw = align(w, 128), sh = align(h, 32), mbw = ceil(w, 16), mbh = ceil(h, 16);
+     const uint64_t y = sw * sh, uv = sw * align(ceil(sh, 2), 16);
+     // UBWC reference pictures have separate 4 KiB-aligned metadata and planes.
+@@ -57,7 +57,7 @@
+ // output is linear NV12/P010. Stride is always bytes, including P010's two
+ // bytes per sample; the HFI pixel-stride property must convert it separately.
+ struct HevcGeometry {
+-  static constexpr unsigned MaxN = 10, ScratchCount = 4;
++  static constexpr unsigned MaxN = 10, Max8kDpb = 8, Max8kRaw = 4, ScratchCount = 4;
+   // Includes the reference port's bounded three-dimensional SEI userdata.
+   static constexpr uint32_t PersistBytes = 422144;
+   uint32_t width = 0, height = 0, bitDepth = 0, stride = 0, scanlines = 0;
+@@ -65,9 +65,12 @@
+   uint32_t bin = 0, comvPerPicture = 0, nonComv = 0, line = 0;
+   static constexpr uint64_t align(uint64_t x, uint64_t n) { return (x + n - 1) / n * n; }
+   static constexpr uint64_t ceil(uint64_t x, uint64_t n) { return (x + n - 1) / n; }
++  bool is8k() const { return width > 3840 || height > 2176; }
++  unsigned dpbCap() const { return is8k() ? Max8kDpb : MaxN; }
++  unsigned rawCap() const { return is8k() ? Max8kRaw : MaxN; }
+   bool configure(uint32_t w, uint32_t h, uint32_t depth) {
+     *this = HevcGeometry{};
+-    if (!w || !h || (w & 1) || (h & 1) || w > 3840 || h > 2176 || (depth != 8 && depth != 10)) return false;
++    if (!w || !h || (w & 1) || (h & 1) || w > 7680 || h > 4352 || (depth != 8 && depth != 10)) return false;
+     const uint64_t sw = align(uint64_t(w) * (depth == 10 ? 2 : 1), depth == 10 ? 256 : 128);
+     const uint64_t sh = align(h, 32), halfHeight = ceil(h, 2), y = sw * sh;
+     const uint64_t rawSize = align(y + sw * align(halfHeight, 16), 4096);
+@@ -104,15 +107,16 @@
+       4 * align(left, 256) + align(128 * ceil(w, 16), 256) + align(384 * align(w, 16) / 16, 256) +
+       align(ceil(w, 64) * 128, 256) + 4 * align(ceil(h, 64) * 128, 256) +
+       4 * align(align(h, 16) * 32, 256) + align(ceil(w, 64) * ceil(h, 64) * 128, 256) + opb;
++    const unsigned cap = (w > 3840 || h > 2176) ? Max8kDpb : MaxN;
+     if (rawSize > UINT32_MAX || reference > UINT32_MAX || bins > UINT32_MAX ||
+-        motion * MaxN + 512 > UINT32_MAX || non > UINT32_MAX || lines > UINT32_MAX) return false;
++        motion * cap + 512 > UINT32_MAX || non > UINT32_MAX || lines > UINT32_MAX) return false;
+     width = w; height = h; bitDepth = depth; stride = uint32_t(sw); scanlines = uint32_t(sh);
+     uvOffset = uint32_t(y); raw = uint32_t(rawSize); dpb = uint32_t(reference);
+     bin = uint32_t(bins); comvPerPicture = uint32_t(motion); nonComv = uint32_t(non); line = uint32_t(lines);
+     return true;
+   }
+   uint32_t scratchBytes(unsigned i, unsigned n) const {
+-    if (!width || !n || n > MaxN) return 0;
++    if (!width || !n || n > dpbCap()) return 0;
+     return i == 0 ? bin : i == 1 ? comvPerPicture * n + 512 : i == 2 ? nonComv : i == 3 ? line : 0;
+   }
+ };
+--- a/package/PianoVideo/VideoSession.h
++++ b/package/PianoVideo/VideoSession.h
+@@ -224,7 +224,7 @@
+   // change an opened session's identity or replace already submitted input.
+   bool nativeInput(uint32_t sid, const uint8_t *bytes, uint32_t size, uint64_t callerToken)
+   {
+-    if (r.error || cleanup || r.etb || !sid || !bytes || !size || size > kInputBytes ||
++    if (r.error || cleanup || r.etb || !sid || !bytes || !size || size > layout.inputBytes() ||
+         (openSent && (sid != sessionId || !inputStarted || r.stage != Input))) return false;
+     sessionId = sid; token = callerToken; accessUnit = bytes; accessUnitBytes = size; checkGolden = false;
+     return true;
+@@ -775,12 +775,12 @@
+       return r.error ? r.error : fail(kErrHfi);
+     for (unsigned i = 0; i < layout.scratchCount(); ++i) {
+       Buffer &b = *layout.find(scratchType[i], set);
+-      b.size = layout.scratchSize(i, n);
++      b.size = layout.scratchSize(i, n, set);
+       if(!b.size || b.size>b.capacity)return fail(kErrHfi);
+       if (buffer(b))
+         return r.error;
+     }
+-    o.hw.note("V8 scratch set %u N %u COMV %u count %u general %u",set,n,layout.scratchSize(1,n),layout.scratchCount(),unsigned(layout.general));
++    o.hw.note("V8 scratch set %u N %u COMV %u count %u general %u",set,n,layout.scratchSize(1,n,set),layout.scratchCount(),unsigned(layout.general));
+     return 0;
+   }
+   // Format/layout-only control path. No AU, frame credit or output port is
+@@ -804,9 +804,12 @@
+       return r.error;
+     for (unsigned i = 1; i < pscCount(); ++i) {
+       if(!pscField(i))continue;
+-      if (i == 2) {
+-        if (pair(pscId(i), psc.crop[0], psc.crop[1], 1))
++      if (i == 1 && layout.is8k()) {
++        if (property(pscId(i), (320u << 16) | 240u, 1))
+           return r.error;
++      } else if (i == 2) {
++        if (pair(pscId(i), layout.is8k() ? 0u : psc.crop[0], layout.is8k() ? 0u : psc.crop[1], 1))
++          return r.error;
+       } else if (property(pscId(i), psc.value(i), 1, (i == 7 || i == 8 || i == 10) ? 9 : i == 9 ? 10 : 1))
+         return r.error;
+     }
+@@ -870,7 +873,8 @@
+     rawStarted = true;
+     if (tx(Start, 3, 2, 0) || consumed())
+       return r.error;
+-    const unsigned count = psc.n < 2 ? 2 : psc.n;
++    const unsigned rawCap = layout.rawCount();
++    const unsigned count = psc.n < 2 ? 2 : (psc.n < rawCap ? psc.n : rawCap);
+     for (unsigned i = 0; i < psc.n; ++i)
+       if (buffer(*layout.find(Dpb, i)))
+         return r.error;
+@@ -907,12 +911,13 @@
+     return 0;
+   }
+   int streamSubmit(const uint8_t *bytes, uint32_t size, uint64_t t) {
+-    if (!streaming || !rawStarted || cleanup || r.error || !bytes || !size || size > (1u<<20)) return -22;
++    if (!streaming || !rawStarted || cleanup || r.error || !bytes || !size || size > layout.inputBytes()) return -22;
+     if (ledger.paused) {
+       const uint32_t cause=Drain;
+       if(tx(Resume,3,1,1,&cause,1)||tx(Resume,3,2,1,&cause,1)||!ledger.resume())return fail(kErrHfi);
+       drainSent=r.drainAck=r.last=false;stage(Output);
+-      for(unsigned i=0;i<(psc.n<2?2:psc.n);++i){auto &b=*layout.find(Raw,i);if(!b.queued&&!ledger.rawHeld[i]&&buffer(b))return r.error;}
++      const unsigned rawCap=layout.rawCount(), rawN=psc.n<2?2:(psc.n<rawCap?psc.n:rawCap);
++      for(unsigned i=0;i<rawN;++i){auto &b=*layout.find(Raw,i);if(!b.queued&&!ledger.rawHeld[i]&&buffer(b))return r.error;}
+       o.hw.note("V6 resume session %08x BITSTREAM RAW cause DRAIN",sessionId);
+     }
+     const int index=ledger.freeInput();
+--- a/package/PianoVideo/VideoSmmu.h
++++ b/package/PianoVideo/VideoSmmu.h
+@@ -153,17 +153,23 @@
+ }
+ 
+ // --------------------------------------------------------------------------------------------------------------- the table
+-// Four 4 KiB pages, physically contiguous: L1, L2, then two L3 tables covering [kIovaBase, kIovaBase + 4 MiB).
++// Four base 4 KiB pages (L1, L2_0, two UC L3 tables covering [kIovaBase, kIovaBase + 4 MiB)),
++// up to 510 arena L3 tables in L2_0 (1020 MiB from kArenaBase), plus an optional L2_1 at
++// page 514 and up to 256 arena L3 tables (512 MiB) ending cleanly at kIovaLimit.
+ constexpr unsigned kTablePages = 4, kWindowPages = kUcRegionBytes / 4096, kUcPages = kUcBytes / 4096;
++constexpr unsigned kL2FirstArenaTables = 510, kMaxArenaTables = 766;
++constexpr unsigned kL2SecondPage = kTablePages + kL2FirstArenaTables;
+ constexpr unsigned kSessionTablePages = 132;
+-constexpr unsigned kMaxSessionTablePages = 388;
+-// The session aperture starts after the two UC L3 tables and must stay in
+-// their L2. Zero rejects unsupported sizes before any table is allocated.
++constexpr unsigned kMaxSessionTablePages = kTablePages + kMaxArenaTables + 1;
++constexpr unsigned arenaL3Page(unsigned i)
++{
++  return i < kL2FirstArenaTables ? kTablePages + i : kL2SecondPage + 1 + (i - kL2FirstArenaTables);
++}
+ constexpr unsigned sessionTablePages(uint32_t arenaBytes)
+ {
+-  return !arenaBytes || (arenaBytes & ((2 * 1024 * 1024) - 1)) ||
+-    arenaBytes > (kMaxSessionTablePages - kTablePages) * (2 * 1024 * 1024) ? 0 :
+-    kTablePages + arenaBytes / (2 * 1024 * 1024);
++  return !arenaBytes || (arenaBytes & ((2u << 20) - 1)) || arenaBytes > kMaxArenaTables * (2u << 20) ? 0 :
++    (arenaBytes / (2u << 20) <= kL2FirstArenaTables ? kTablePages + arenaBytes / (2u << 20) :
++                                                      kTablePages + arenaBytes / (2u << 20) + 1);
+ }
+ static_assert(kWindowPages == 2 * 512, "two level-3 tables");
+ constexpr uint64_t kOutMask = 0x0000fffffffff000ull;
+--- a/package/PianoVideo/vt/PianoVideoAVC.h
++++ b/package/PianoVideo/vt/PianoVideoAVC.h
+@@ -7,7 +7,7 @@
+ #include <stdint.h>
+ #include <string.h>
+ namespace pianovideo { namespace avc {
+-constexpr uint32_t MaxAu = 1u << 20, MaxParameter = 256;
++constexpr uint32_t MaxAu = 8u << 20, MaxParameter = 256;
+ struct Bits {
+   const uint8_t *p; uint32_t n, byte = 0, bit = 0, zeros = 0; bool good = true;
+   uint32_t read(unsigned count) {
+@@ -79,7 +79,7 @@
+   if (n > MaxParameter || !ebsp(p, n) || (p[0] & 31) != 7) return false;
+   Bits b{p + 1, n - 1}; s = Sps{};
+   s.profile = b.read(8); s.constraints = b.read(8); s.level = b.read(8); s.id = b.ue();
+-  if ((s.profile != 66 && s.profile != 77 && s.profile != 100) || (s.constraints & 3) || !s.level || s.level > 42 || s.id > 31) return false;
++  if ((s.profile != 66 && s.profile != 77 && s.profile != 100) || (s.constraints & 3) || !s.level || s.level > 52 || s.id > 31) return false;
+   if (s.profile == 100) {
+     if (b.ue() != 1 || b.ue() != 0 || b.ue() != 0 || b.read(1)) return false; // 8-bit 420, no transform bypass
+     if (b.read(1)) for (unsigned i = 0; i < 8; ++i) if (b.read(1) && !scaling(b, i < 6 ? 16 : 64)) return false;
+@@ -88,15 +88,15 @@
+   if (s.frameBits > 16 || (s.pocType != 0 && s.pocType != 2)) return false;
+   if (!s.pocType) { s.pocBits = b.ue() + 4; if (s.pocBits > 16) return false; }
+   s.refs = b.ue();
+-  if (s.refs > 4 || b.read(1)) return false; // no frame_num gaps
++  if (s.refs > 16 || b.read(1)) return false; // no frame_num gaps
+   const uint32_t mbw = b.ue() + 1, mbh = b.ue() + 1;
+-  if (!b.good || !mbw || !mbh || mbw > 120 || mbh > 68 || !b.read(1)) return false; // progressive only
++  if (!b.good || !mbw || !mbh || mbw > 240 || mbh > 136 || !b.read(1)) return false; // progressive only
+   s.codedWidth = mbw * 16; s.codedHeight = mbh * 16;
+   b.read(1); // direct_8x8_inference_flag
+   if (b.read(1)) { s.left = b.ue()*2; s.right = b.ue()*2; s.top = b.ue()*2; s.bottom = b.ue()*2; }
+   if (!b.good || s.left + s.right >= s.codedWidth || s.top + s.bottom >= s.codedHeight) return false;
+   s.width = s.codedWidth - s.left - s.right; s.height = s.codedHeight - s.top - s.bottom;
+-  if (s.width < 96 || s.height < 96 || s.width > 1920 || s.height > 1080) return false;
++  if (s.width < 96 || s.height < 96 || s.width > 3840 || s.height > 2160) return false;
+   s.maxReorder = s.pocType ? 0 : s.refs; s.maxDpb = s.refs;
+   if (b.read(1)) {
+     if (b.read(1)) { const uint32_t aspect = b.read(8); if (aspect == 255) { if (!b.read(16) || !b.read(16)) return false; } else if (!aspect || aspect > 16) return false; }
+@@ -119,14 +119,14 @@
+       s.maxReorder = b.ue(); s.maxDpb = b.ue();
+     }
+   }
+-  return b.end() && s.maxReorder <= 4 && s.maxDpb >= s.refs && s.maxDpb <= 8 && s.maxReorder <= s.maxDpb;
++  return b.end() && s.maxReorder <= 16 && s.maxDpb >= s.refs && s.maxDpb <= 16 && s.maxReorder <= s.maxDpb;
+ }
+ inline bool pps(const uint8_t *p, uint32_t n, const Sps &s, Pps &v) {
+   if (n > MaxParameter || !ebsp(p, n) || (p[0] & 31) != 8) return false;
+   Bits b{p + 1, n - 1}; v = Pps{};
+   v.id = b.ue(); v.spsId = b.ue(); v.entropy = b.read(1); v.bottomPoc = b.read(1);
+   if (v.id > 255 || v.spsId != s.id || (s.profile == 66 && v.entropy) || b.ue() != 0) return false; // no FMO
+-  if (b.ue() > 3 || b.ue() > 3) return false;
++  if (b.ue() > 15 || b.ue() > 15) return false;
+   const bool weighted = b.read(1); const uint32_t bipred = b.read(2);
+   if (bipred > 2 || (s.profile == 66 && (weighted || bipred))) return false;
+   const int qp = b.se(), qs = b.se(), chroma = b.se();
+@@ -151,7 +151,7 @@
+   uint32_t hfiProfile() const { return s.profile == 100 ? 4 : s.profile == 77 ? 2 : 0; }
+   uint32_t hfiLevel() const {
+     switch (s.level) { case 10: return 0; case 11: return (s.constraints & 0x10) ? 1 : 2; case 12: return 3; case 13: return 4;
+-      case 20: return 5; case 21: return 6; case 22: return 7; case 30: return 8; case 31: return 9; case 32: return 10; case 40: return 11; case 41: return 12; case 42: return 13; default: return UINT32_MAX; }
++      case 20: return 5; case 21: return 6; case 22: return 7; case 30: return 8; case 31: return 9; case 32: return 10; case 40: return 11; case 41: return 12; case 42: return 13; case 50: return 14; case 51: return 15; case 52: return 16; default: return UINT32_MAX; }
+   }
+   bool valid() const { return spsBytes && ppsBytes; }
+   bool same(const Config &v) const { return valid() && v.valid() && spsBytes == v.spsBytes && ppsBytes == v.ppsBytes &&
+--- a/package/PianoVideo/vt/PianoVideoCodec.h
++++ b/package/PianoVideo/vt/PianoVideoCodec.h
+@@ -7,7 +7,7 @@
+ namespace pianovideo { namespace codec {
+ // Experimental native envelope. Keep the wider parser for offline analysis;
+ // unqualified 4K cold reopen must be declined before a hardware lease starts.
+-constexpr uint32_t kHevcMaxLevel = 120, kHevcMaxWidth = 1920, kHevcMaxHeight = 1080, kHevcMaxCodedHeight = 1088;
++constexpr uint32_t kHevcMaxLevel = 180, kHevcMaxWidth = 7680, kHevcMaxHeight = 4320, kHevcMaxCodedHeight = 4352;
+ struct Config {
+   avc::Config avc; hevc::Config hevc; avc::Sps s; bool hevcMode = false; uint32_t depth = 8;
+   bool isHevc() const { return hevcMode; }
+@@ -21,8 +21,10 @@
+   uint32_t pixelFormat() const { return depth == 10 ? 0x78343230u : 0x34323076u; } // x420 / 420v
+ };
+ inline bool nativeAdmitted(const Config &c) {
++  const bool hevc8k = c.isHevc() && (c.s.codedWidth > 3840 || c.s.codedHeight > 2176);
+   return c.valid() && (!c.isHevc() || (c.s.width <= kHevcMaxWidth && c.s.height <= kHevcMaxHeight &&
+-    c.s.codedWidth <= kHevcMaxWidth && c.s.codedHeight <= kHevcMaxCodedHeight && c.s.level <= kHevcMaxLevel));
++    c.s.codedWidth <= kHevcMaxWidth && c.s.codedHeight <= kHevcMaxCodedHeight && c.s.level <= kHevcMaxLevel &&
++    (!hevc8k || c.s.maxDpb <= 8)));
+ }
+ inline bool parseAvc(const uint8_t *p, uint32_t n, Config &c) {
+   memset(&c, 0, sizeof(c)); c.depth = 8;
+--- a/package/PianoVideo/vt/PianoVideoHEVC.h
++++ b/package/PianoVideo/vt/PianoVideoHEVC.h
+@@ -7,7 +7,7 @@
+ #include <stdint.h>
+ #include <string.h>
+ namespace pianovideo { namespace hevc {
+-constexpr uint32_t MaxAu = 1u << 20, MaxParameter = 1024, MaxDpb = 10;
++constexpr uint32_t MaxAu = 8u << 20, MaxParameter = 1024, MaxDpb = 10;
+ struct Bits {
+   const uint8_t *p; uint32_t n, byte = 0, bit = 0, zeros = 0; bool good = true;
+   uint32_t read(unsigned count) {
+@@ -227,7 +227,7 @@
+   b.read(1); if (b.read(1)) return false; // no field sequence
+   b.read(1);
+   if (b.read(1)) { // default display window is additional presentation metadata
+-    const uint32_t l = b.ue(1920), r = b.ue(1920), t = b.ue(1088), d = b.ue(1088);
++    const uint32_t l = b.ue(3840), r = b.ue(3840), t = b.ue(2176), d = b.ue(2176);
+     if (!b.good || (l + r) * 2 >= s.width || (t + d) * 2 >= s.height) return false;
+     // A distinct display crop needs a separate output contract.
+     if (l || r || t || d) return false;
+@@ -246,11 +246,11 @@
+   s.vpsId = b.read(4); s.subLayers = b.read(3) + 1; s.nested = b.read(1);
+   if (s.vpsId != v.id || s.subLayers != v.subLayers || s.nested != v.nested || !ptl(b, s.subLayers, s.pt) || !s.pt.same(v.pt)) return false;
+   s.id = b.ue(15); if (b.ue() != 1) return false; // 4:2:0, no separate color plane
+-  s.codedWidth = b.ue(3840); s.codedHeight = b.ue(2176);
+-  if (b.read(1)) { s.left = b.ue(1920) * 2; s.right = b.ue(1920) * 2; s.top = b.ue(1088) * 2; s.bottom = b.ue(1088) * 2; }
++  s.codedWidth = b.ue(7680); s.codedHeight = b.ue(4352);
++  if (b.read(1)) { s.left = b.ue(3840) * 2; s.right = b.ue(3840) * 2; s.top = b.ue(2176) * 2; s.bottom = b.ue(2176) * 2; }
+   if (!b.good || s.left + s.right >= s.codedWidth || s.top + s.bottom >= s.codedHeight) return false;
+   s.width = s.codedWidth - s.left - s.right; s.height = s.codedHeight - s.top - s.bottom;
+-  if (s.width < 96 || s.height < 96 || s.width > 3840 || s.height > 2160) return false;
++  if (s.width < 96 || s.height < 96 || s.width > 7680 || s.height > 4320) return false;
+   s.depth = b.ue(2) + 8; if ((s.depth != 8 && s.depth != 10) || b.ue() + 8 != s.depth || (s.pt.profile == 1 && s.depth != 8)) return false;
+   s.pocBits = b.ue(12) + 4;
+   if (!ordering(b, s.subLayers, s.maxDpb, s.maxReorder) || s.maxDpb > v.maxDpb || s.maxReorder > v.maxReorder) return false;
+--- a/package/PianoVideo/vt/PianoVideoVTContract.h
++++ b/package/PianoVideo/vt/PianoVideoVTContract.h
+@@ -7,11 +7,11 @@
+ #include "../VideoFixture.h"
+ #include "PianoVideoCodec.h"
+ namespace pianovideo { namespace vtcontract {
+-constexpr uint32_t kMaxAuBytes = 1u << 20;
++constexpr uint32_t kMaxAuBytes = 8u << 20;
+ // Bound snapshots independently of the native AU limit. Rejected frames still
+ // need completion; a dfrm error reply alone does not retire a VT frame.
+-constexpr uint32_t kMaxMessageBytes = 4u << 20;
+-constexpr uint32_t kMaxSurfaceBytes = 64u << 20; // bounded NV12/P010 task wiring
++constexpr uint32_t kMaxMessageBytes = 10u << 20;
++constexpr uint32_t kMaxSurfaceBytes = 128u << 20; // bounded NV12/P010 task wiring (up to 8K 10-bit)
+ constexpr uint32_t kParameterBytes = 35; // start4+SPS22+start4+PPS5
+ // Same metadata for inventory registration and the global dcap query. Apple
+ // profile/level numbers are deliberately separate from the HFI enums. The
+@@ -20,7 +20,7 @@
+   const int profileValues[]={p.integer(hevc?1:66),p.integer(hevc?2:77),hevc?-1:p.integer(100)};
+   const int profiles=p.array(profileValues,hevc?2:3);
+   const int keys[]={p.string("VTIsHardwareAccelerated"),p.string("VTMaxDecodeLevel"),p.string("VTMaxPlaybackLevel")};
+-  const int values[]={p.boolean(true),p.integer(hevc?codec::kHevcMaxLevel:42),p.integer(hevc?codec::kHevcMaxLevel:42)};
++  const int values[]={p.boolean(true),p.integer(hevc?codec::kHevcMaxLevel:52),p.integer(hevc?codec::kHevcMaxLevel:52)};
+   const int support=p.dict(keys,values,3);
+   const int perKeys[]={p.string(hevc?"1":"66"),p.string(hevc?"2":"77"),hevc?-1:p.string("100")};
+   const int perValues[]={support,support,support};
+@@ -269,7 +269,9 @@
+   const bool hevc=d.codec==cc("hvc1");
+   if (d.codec != cc("avc1") && !hevc) return false;
+   r.decision = "dimensions";
+-  if (!d.width || !d.height || d.width > (hevc?3840u:1920u) || d.height > (hevc?2160u:1080u) || ((d.width | d.height) & 1)) return false;
++  const uint32_t maxW = hevc ? codec::kHevcMaxWidth : 3840u;
++  const uint32_t maxH = hevc ? codec::kHevcMaxHeight : 2160u;
++  if (!d.width || !d.height || d.width > maxW || d.height > maxH || ((d.width | d.height) & 1)) return false;
+   r.decision = hevc?"hvcC-missing-or-duplicate":"avcC-missing-or-duplicate";
+   Atom parameter;
+   if (!unique(d.extensions, r.atomBytes, hevc?cc("hvcC"):cc("avcC"), parameter)) return false;
+@@ -325,11 +327,12 @@
+ }
+ inline bool layout(const native::Layout &l, uint64_t length) {
+   const bool hevc=l.codec==vtwire::cc("hvc1"), ten=l.bitdepth==10;
+-  const uint32_t sampleBytes=ten?2:1, maxWidth=hevc?3840:1920, maxHeight=hevc?2160:1080;
++  const uint32_t sampleBytes=ten?2:1, maxWidth=hevc?codec::kHevcMaxWidth:3840, maxHeight=hevc?codec::kHevcMaxHeight:2160;
++  const uint32_t maxCodedH=hevc?codec::kHevcMaxCodedHeight:2176u;
+   const uint32_t expectedStride=((l.codedWidth*sampleBytes+(ten?255:127))&~(ten?255u:127u));
+   return (hevc||l.codec==vtwire::cc("avc1")) && (!ten||hevc) && (l.bitdepth==8||ten) &&
+     l.width >= 96 && l.height >= 96 && l.width <= maxWidth && l.height <= maxHeight && !((l.width|l.height)&1) &&
+-    l.codedWidth >= l.width && l.codedWidth <= maxWidth && l.codedHeight >= l.height && l.codedHeight <= (hevc?2176u:1088u) &&
++    l.codedWidth >= l.width && l.codedWidth <= maxWidth && l.codedHeight >= l.height && l.codedHeight <= maxCodedH &&
+     !((l.codedWidth|l.codedHeight|l.cropLeft|l.cropTop)&1) &&
+     l.cropLeft <= l.codedWidth-l.width && l.cropTop <= l.codedHeight-l.height &&
+     l.stride == expectedStride && l.scanlines == ((l.codedHeight+31)&~31u) &&
+@@ -347,7 +350,7 @@
+ };
+ inline bool surface(const Surface &s, uint32_t width = 320, uint32_t height = 240, uint32_t format = vtwire::cc("420v")) {
+   const bool ten=format==vtwire::cc("x420");const uint64_t rowBytes=uint64_t(width)*(ten?2:1);
+-  return (ten||format==vtwire::cc("420v")) && width >= 96 && height >= 96 && width <= 3840 && height <= 2160 && !((width|height)&1) &&
++  return (ten||format==vtwire::cc("420v")) && width >= 96 && height >= 96 && width <= codec::kHevcMaxWidth && height <= codec::kHevcMaxHeight && !((width|height)&1) &&
+     s.base && s.size && s.size <= kMaxSurfaceBytes && s.base <= UINT64_MAX-s.size && s.format == format && s.planes == 2 &&
+     s.plane[0].width == width && s.plane[0].height == height && s.plane[1].width == width/2 && s.plane[1].height == height/2 &&
+     !s.plane[0].nonlinear && !s.plane[1].nonlinear &&
+--- a/package/PianoVideo/vt/PianoVideoVTHost.cpp
++++ b/package/PianoVideo/vt/PianoVideoVTHost.cpp
+@@ -38,7 +38,7 @@
+   bool started=false, stopping=false, invalidating=false, workerRunning=false;
+   pianovideo::codec::Config config;
+   pianovideo::stream::Ledger frames;
+-  struct Input { uint8_t *bytes=nullptr; uint32_t size=0; uint64_t reply=0, deadline=0; } inputs[pianovideo::stream::Credits];
++  struct Input { uint8_t *bytes=nullptr; uint32_t size=0, cap=0; uint64_t reply=0, deadline=0; } inputs[pianovideo::stream::Credits];
+   contract::RejectedFrames rejected;
+   bool finishWanted=false;
+   uint64_t finishRequest=0;
+@@ -437,7 +437,7 @@
+       if(rc<0){failure(s,70,rc);break;}
+       if(!rc){
+         progress=true;
+-        IOFree(in.bytes,contract::kMaxAuBytes);in={};
++        IOFree(in.bytes,in.cap);in={};
+         IOLockLock(s->lock);if(!s->stopping)record.phase=pianovideo::stream::Phase::Submitted;IOLockUnlock(s->lock);
+       }
+     }
+@@ -534,7 +534,7 @@
+   IOLog("PianoVideoVT V6p: surface final lookup %u invalidate %u release %u held %u maps %u open %u close %u\n",
+     s->surfaceLookups,s->surfaceInvalidates,s->surfaceReleases,unsigned(s->surfaceLease.held()),s->maps,s->surfaceOpens,s->surfaceCloses);
+   if(s->frame.memory)piano_video_native_frame_release(s->native,&s->frame);
+-  for(auto &in:s->inputs)if(in.bytes){IOFree(in.bytes,contract::kMaxAuBytes);in={};}
++  for(auto &in:s->inputs)if(in.bytes){IOFree(in.bytes,in.cap);in={};}
+   if(finish){Header h;h.type=cc("dfin");h.request=finishID;memcpy(h.uuid,s->uuid,16);status(s->client,h,kDecodeError);}
+   s->closeError=piano_video_native_close(s->native);
+   IOLog("PianoVideoVT V6: worker close session %u status %d pending0 cancelled %u surface-open %u surface-close %u maps %u high-water %u worker-joined-next 1\n",
+@@ -596,15 +596,17 @@
+   }
+   // Reserve under the session lock before allocating. Even a rejected ninth
+   // request cannot transiently allocate a ninth MiB of SW AU storage.
+-  uint8_t *input=static_cast<uint8_t *>(IOMalloc(contract::kMaxAuBytes));
++  const uint32_t cap=r.bytes+s->config.parameterBytes();
++  if(!cap||cap>contract::kMaxAuBytes){IOLockUnlock(s->lock);r.decision="au-capacity";return kBadData;}
++  uint8_t *input=static_cast<uint8_t *>(IOMalloc(cap));
+   if(!input){IOLockUnlock(s->lock);r.decision="no-memory";return kNoMemory;}
+   const bool first=s->frames.accepted==0;
+-  const uint32_t normalized=contract::normalize(r.data,r.bytes,input,contract::kMaxAuBytes,s->config,first);
+-  if(!normalized){IOLockUnlock(s->lock);IOFree(input,contract::kMaxAuBytes);r.decision="normalize-failed";return kBadData;}
++  const uint32_t normalized=contract::normalize(r.data,r.bytes,input,cap,s->config,first);
++  if(!normalized){IOLockUnlock(s->lock);IOFree(input,cap);r.decision="normalize-failed";return kBadData;}
+   auto *record=s->frames.accept(uint64_t(r.token),r.flags,false);
+-  if(!record){IOLockUnlock(s->lock);IOFree(input,contract::kMaxAuBytes);r.decision="credit-or-duplicate";return kBadState;}
++  if(!record){IOLockUnlock(s->lock);IOFree(input,cap);r.decision="credit-or-duplicate";return kBadState;}
+   record->completion.begin(r.flags,request,nowMs());
+-  const unsigned index=unsigned(record-s->frames.frames);s->inputs[index]={input,normalized};
++  const unsigned index=unsigned(record-s->frames.frames);s->inputs[index]={input,normalized,cap};
+   // Successful admission returns with the session lock held through reply
+   // enqueue/publication. Error paths unlock themselves. This also prevents an
+   // unrelated worker failure from settling an unpublished frame too early.
+@@ -613,27 +615,21 @@
+ void inventory(Client *c,const Header &h) {
+   Plist *p=new Plist();if(!p){status(c,h,kNoMemory);return;}uint8_t b[4096];int entries[2]={};
+   const bool ready=piano_video_native_ready();
+-  // LT-B5 (cryptex1-qual5/6, ctl1): a WebKit client (Safari's GPU process, admitted by the grant) is offered AVC only. With our HEVC
+-  // entry VT in the GPU process picks it for every HEVC stream and has no in-process fallback when the native envelope (1080p) declines a
+-  // 4K one (Safari hevc 2160p: code 4; it plays in software through VTDecoderXPCService on the installed y12h). Without the entry, HEVC
+-  // stays on that path exactly as before the grant; AVC above 1080p already falls back (its VTMaxDecodeLevel 42).
+-  char who[32]={};proc_name(c->pid,who,sizeof who);const bool webkit=!strncmp(who,"com.apple.WebKit",16);
+   unsigned n=0;
+-  if(h.type==cc("decs")&&ready){entries[n++]=contract::inventoryEntry(*p,false);if(!webkit)entries[n++]=contract::inventoryEntry(*p,true);}
++  if(h.type==cc("decs")&&ready){entries[n++]=contract::inventoryEntry(*p,false);entries[n++]=contract::inventoryEntry(*p,true);}
+   const int list=p->array(entries,n);
+   Writer w(b,sizeof b);w.header(h.type,FlagReply,h.uuid,h.request);w.plist(h.type==cc("decs")?cc(",dec"):cc(",enc"),*p,list);w.u32(cc(",ver"),6);send(c,w,b);delete p;
+-  IOLog("PianoVideoVT V9: inventory version6 avc1%s ready %u encoders0 rating400 (pid %d)\n",webkit?"":" hvc1",unsigned(ready),c->pid);
++  IOLog("PianoVideoVT V9: inventory version6 avc1 hvc1 ready %u encoders0 rating400 (pid %d)\n",unsigned(ready),c->pid);
+ }
+ void capabilities(Client *c,const Header &h,const uint8_t *m,uint32_t n){
+   int32_t codec=0,version=0;
+   const bool supported=paramS32(m,n,cc(",cod"),codec)&&(uint32_t(codec)==cc("avc1")||uint32_t(codec)==cc("hvc1"))&&
+-    paramS32(m,n,cc(",ver"),version)&&version==6&&piano_video_native_ready()&&
+-    !(uint32_t(codec)==cc("hvc1")&&[&]{char who[32]={};proc_name(c->pid,who,sizeof who);return !strncmp(who,"com.apple.WebKit",16);}());
++    paramS32(m,n,cc(",ver"),version)&&version==6&&piano_video_native_ready();
+   if(!supported){status(c,h,kUnsupported);return;}
+   Plist *p=new Plist();if(!p){status(c,h,kNoMemory);return;}uint8_t b[2048];
+   const int root=contract::capabilities(*p,uint32_t(codec)==cc("hvc1"));Writer w(b,sizeof b);
+   w.header(h.type,FlagReply,h.uuid,h.request);w.s32(cc(",err"),0);w.u32(cc(",ver"),6);w.plist(cc(",dca"),*p,root);send(c,w,b);delete p;
+-  IOLog("PianoVideoVT V9d: dcap codec %08x version6 metadata-only native-owner-unchanged 1 HEVC-admission-level120 geometry1920x1080 runtime-unqualified 1\n",uint32_t(codec));
++  IOLog("PianoVideoVT V9d: dcap codec %08x version6 metadata-only native-owner-unchanged 1 4K60\n",uint32_t(codec));
+ }
+ void properties(Client *c,const Header &h,bool value) {
+   Plist *p=new Plist();if(!p){status(c,h,kNoMemory);return;}uint8_t b[512];int root;

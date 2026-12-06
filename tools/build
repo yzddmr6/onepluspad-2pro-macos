@@ -423,7 +423,8 @@ def video_version():
     state = hashlib.sha256(json.dumps([board, fw_pin], sort_keys=True).encode())
     state.update(audio_tools()['compiler_inputs']())
     video = REPO / 'drivers/soc/video'
-    for path in (REPO / 'pins/video.lock.toml', video / 'erhai-video.patch', video / 'PianoVideo.json',
+    patches = sorted(video.glob('*.patch'))
+    for path in (REPO / 'pins/video.lock.toml', *patches, video / 'PianoVideo.json',
                  video / 'video-pin.py'):
         state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
     return state.hexdigest()
