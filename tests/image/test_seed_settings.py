@@ -38,6 +38,17 @@ class NativeDefaults(unittest.TestCase):
             self.assertFalse([p for p in entries if 'com.apple.wallpaper' in p or p.startswith('private/var/db/Wallpapers')])
             self.assertFalse([p for p in entries if p.endswith('com.apple.screensaver.plist')])
 
+    def test_apsd_stays_enabled_while_cryptexd_stays_disabled(self):
+        self.assertNotIn('com.apple.apsd', seed.OFFLINE_SERVICES)
+        self.assertNotIn('com.apple.apsd', seed.DESKTOP_DISABLED)
+        entries = seeded(auto_login=True)
+        disabled, *_ = entries[seed.DISABLED]
+        self.assertNotIn('com.apple.apsd', disabled)
+        self.assertTrue(disabled['com.apple.security.cryptexd'])
+        job, *_ = entries['Library/LaunchDaemons/org.erhai.offline-services.plist']
+        self.assertNotIn('com.apple.apsd', job['ProgramArguments'])
+        self.assertIn('com.apple.security.cryptexd', job['ProgramArguments'])
+
 
 class ScreenLock(unittest.TestCase):
     def assertForcesMigrationOff(self, record):

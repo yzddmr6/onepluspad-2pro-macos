@@ -33,8 +33,8 @@ SKIP_PANES = (
     'TouchIDPrompt UnlockWithWatch Wallpaper Welcome'
 ).split()
 
-# The static cryptex union and offline local login do not use these services.
-OFFLINE_SERVICES = ('com.apple.security.cryptexd', 'com.apple.apsd')
+# The static cryptex union does not use this service.
+OFFLINE_SERVICES = ('com.apple.security.cryptexd',)
 
 # System-domain jobs with no hardware or network behind them on this tablet. The same Data seed
 # becomes the installed system, so Spotlight indexing (mds.index, mds.scan) stays on.
