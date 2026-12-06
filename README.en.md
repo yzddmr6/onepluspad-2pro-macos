@@ -72,7 +72,7 @@ Demos and development updates are published on Xiaohongshu (RED) as [yzddmr6](ht
 **Requirements**
 
 - A OnePlus Pad 2 Pro (OPD2413), 512 GB (12 GB or 16 GB of RAM), with an unlocked bootloader
-- An x86_64 Linux host (at least 8 CPUs) with Docker and about 70 GiB of free disk space; full requirements in [Build](docs/BUILD.en.md)
+- An x86_64 Linux host or Apple Silicon Mac with Docker and 75 GiB of free disk space; full requirements in [Build](docs/BUILD.en.md)
 - An Apple Account (a free one suffices) to download the Xcode SDKs and the Kernel Debug Kit (KDK) from Apple's developer site; where to place them is described in [Build](docs/BUILD.en.md)
 - A USB-C data cable
 

@@ -32,8 +32,7 @@ def version():
         'container': pin['container'],
         'mac_sdk': pin['mac_sdk'],
         'signer': pin['signer'],
-        'cltools': pin['cltools'],
-        'darling': pin['darling'],
+        'linker': runpy.run_path(str(PROJECT / 'tools/build-support/darling.py'))['linker_identity']().hex(),
     }
     state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
     paths = [

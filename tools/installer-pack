@@ -155,7 +155,7 @@ def main():
     if not args.native:
         build = runpy.run_path(str(REPO / 'tools/build'))
         container = build['container_image'](args.inputs.resolve(), out)
-        cpus = str(max(1, min(int(os.environ.get('ERHAI_BUILD_JOBS') or 8), os.cpu_count() or 1)))
+        cpus = build['build_jobs'](max(1, min(int(os.environ.get('ERHAI_BUILD_JOBS') or 8), os.cpu_count() or 1)))
         command = ['docker', 'run', '--rm', '--network=none', '--platform=linux/amd64',
                    '--memory=14g', '--memory-swap=20g', '--cpus', cpus, '--user', f'{os.getuid()}:{os.getgid()}',
                    '-v', f'{REPO}:/project:ro', '-v', f'{out}:/output', '-e', 'PYTHONDONTWRITEBYTECODE=1']

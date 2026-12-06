@@ -331,6 +331,11 @@ python3 userland/usb-shell/test_relay.py --sanitize "$OUT/tooling/native/pianous
 '''
 
 [[test]]
+name = "image-macos-host"
+paths = ["tests/image/test_macos_host.py", "image/", "tools/build-support/darling_macos.py", "tools/build-support/deb_extract.py", "tools/build-support/darwin-ld", "tools/apple_aea.py"]
+run = "python3 tests/image/test_macos_host.py"
+
+[[test]]
 name = "image-root-inputs"
 paths = ["tests/image/test_root_inputs.py", "image/", "tools/build-support/desktop.py", "tools/installer-pack"]
 run = "python3 tests/image/test_root_inputs.py"

@@ -72,7 +72,7 @@
 **准备**
 
 - 一加平板 2 Pro（OPD2413）512 GB 版本（内存 12 GB 或 16 GB），已解锁 Bootloader
-- x86_64 Linux 主机（至少 8 核 CPU），已安装 Docker，约 70 GiB 可用磁盘空间，完整要求见[构建](docs/BUILD.md)
+- x86_64 Linux 主机或 Apple Silicon Mac，已安装 Docker，75 GiB 可用磁盘空间，完整要求见[构建](docs/BUILD.md)
 - Apple 账户（免费账户即可），用于从 Apple 开发者网站下载 Xcode SDK 与内核调试套件（KDK），存放位置见[构建](docs/BUILD.md)
 - USB-C 数据线
 

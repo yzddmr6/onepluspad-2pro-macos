@@ -233,15 +233,18 @@ def _inventory_tools_key():
     }
     state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
     files = ['image/macho_inventory.c', 'image/trust_gate.py', 'image/apfs_vm.py']
+    if sys.platform == 'darwin':
+        files.extend(('image/apfs_macos.py', 'image/system-macos.toml'))
     files += ['image/' + p for p in tools['linux-apfs-rw'].get('patches', [])]
     for rel in files:
         state.update(rel.encode() + b'\0' + (PROJECT / rel).read_bytes() + b'\0')
     return state.hexdigest()
 
 
-def _write_root_inventory_from(records, stat, dest):
-    root_records = [r for r in records if not r['path'].startswith(('/image/Data/', '/image/Project/'))]
-    dest.write_text(json.dumps(dict(root_stat=stat, records=root_records), indent=2) + '\n')
+def _write_root_inventory_from(inventory, dest):
+    root_records = [r for r in inventory['records'] if not r['path'].startswith(('/image/Data/', '/image/Project/'))]
+    dest.write_text(json.dumps(dict(root_stat=inventory['root_stat'], root_platform=inventory.get('root_platform', 'linux'),
+                                    root_sha256=inventory.get('root_sha256'), records=root_records), indent=2) + '\n')
 
 
 def final_trustcache(work, inputs):
@@ -255,12 +258,12 @@ def final_trustcache(work, inputs):
     seed_sha = trust_gate.file_sha256(data)
     proj_sha = trust_gate.file_sha256(project)
     previous = json.loads((work / 'inventory.json').read_text()) if (work / 'inventory.json').is_file() else {}
-    if (previous.get('root_stat') == stat and previous.get('seed_sha256') == seed_sha
+    if (previous and trust_gate.root_matches(previous, root) and previous.get('seed_sha256') == seed_sha
             and previous.get('project_sha256') == proj_sha):
         inventory = previous
         system_path = work / 'root-inventory.json'
-        if not system_path.is_file() or json.loads(system_path.read_text()).get('root_stat') != stat:
-            _write_root_inventory_from(inventory['records'], stat, system_path)
+        if not system_path.is_file() or not trust_gate.root_matches(json.loads(system_path.read_text()), root):
+            _write_root_inventory_from(inventory, system_path)
     else:
         pc = runpy.run_path(str(SUPPORT / 'product_cache.py'))
         cache_root = pc['resolve'](inputs)
@@ -281,13 +284,13 @@ def final_trustcache(work, inputs):
             if cached.get('seed_sha256') == seed_sha and cached.get('project_sha256') == proj_sha:
                 cached['root_stat'] = stat
                 (work / 'inventory.json').write_text(json.dumps(cached, indent=2) + '\n')
-                _write_root_inventory_from(cached['records'], stat, work / 'root-inventory.json')
+                _write_root_inventory_from(cached, work / 'root-inventory.json')
                 inventory = cached
             else:
                 pc['evict'](cache_root, 'desktop-inventory', desk_key)
         if inventory is None:
             system_path = work / 'root-inventory.json'
-            system = system_path if system_path.is_file() and json.loads(system_path.read_text())['root_stat'] == stat else None
+            system = system_path if system_path.is_file() and trust_gate.root_matches(json.loads(system_path.read_text()), root) else None
             if system is None and root_inv_key and pc['restore_tree'](
                 cache_root, 'root-inventory', root_inv_key,
                 [('root-inventory.json', system_path)], private=True,
@@ -298,7 +301,7 @@ def final_trustcache(work, inputs):
                 system = system_path
             prev_env = dict(os.environ)
             try:
-                if inputs is not None:
+                if inputs is not None and sys.platform != 'darwin':
                     tools_lock = tomllib.loads((PROJECT / 'pins/image-tools.lock.toml').read_text())
                     volumes_mod = runpy.run_path(str(SUPPORT / 'volumes.py'))
                     os.environ['APFS_GUEST_ROOT'] = str(volumes_mod['prepare_guest'](work, inputs, tools_lock['guest']))
@@ -329,6 +332,9 @@ def _recipe_volume_digests(profile_path):
     hashes = {}
     for vol in ('Data', 'SystemOS', 'Project'):
         h = hashlib.sha256()
+        if sys.platform == 'darwin' and vol != 'SystemOS':
+            h.update((PROJECT / 'image/apfs_macos.py').read_bytes())
+            h.update((PROJECT / 'image/system-macos.toml').read_bytes())
         if vol == 'Project':
             h.update(json.dumps(cfg.get('project_mounts', [])).encode() + b'\0')
         if vol == 'Data':

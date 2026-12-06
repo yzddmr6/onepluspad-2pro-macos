@@ -11,6 +11,7 @@ import re
 import runpy
 import shutil
 import subprocess
+import sys
 import tomllib
 
 REPO = Path(__file__).resolve().parents[1]
@@ -53,14 +54,18 @@ def runnable(root):
                 raise ValueError(f'{path.name}: library {needed} missing')
 
 
-def native(work):
+def extract_sysroot(work):
     lock = tomllib.loads((REPO / 'pins/installer.lock.toml').read_text())
+    extract = runpy.run_path(str(REPO / 'tools/build-support/deb_extract.py'))['extract']
+    for deb in lock['deb']:
+        extract(work / 'inputs' / deb['filename'], work / 'sysroot')
+
+
+def native(work):
     sysroot = work / 'sysroot'
     root = work / 'root'
     for directory in ('bin', 'lib/aarch64-linux-gnu', 'proc', 'sys', 'dev', 'run', 'etc', 'usr/share/doc'):
         (root / directory).mkdir(parents=True, exist_ok=True)
-    for deb in lock['deb']:
-        subprocess.run(['dpkg-deb', '-x', work / 'inputs' / deb['filename'], sysroot], check=True)
     shutil.copy2(sysroot / 'usr/bin/busybox', root / 'bin/busybox')
     shutil.copy2(sysroot / 'sbin/sgdisk', root / 'bin/sgdisk')
     applets = 'sh mount umount mkdir ln cat sed head tr awk sleep sync stty watchdog blockdev dd base64 gzip gunzip sha256sum stat cp mv rm printf reboot insmod tar'.split()
@@ -141,12 +146,19 @@ def main():
                                                        addresses=linux['addresses'],
                                                        boot_bytes=build['boot_board']()['boot_bytes'])))
     image = build['container_image'](args.inputs.resolve(), work)
-    cpus = str(max(1, min(int(os.environ.get('ERHAI_BUILD_JOBS') or 8), os.cpu_count() or 1)))
+    cpus = build['build_jobs'](max(1, min(int(os.environ.get('ERHAI_BUILD_JOBS') or 8), os.cpu_count() or 1)))
+    # GNU tar under amd64 emulation on Docker Desktop cannot create nested package directories.
+    script = ('import runpy; from pathlib import Path; work = Path("/work"); '
+              'build = runpy.run_path("/project/tools/installer-build"); ')
+    if sys.platform == 'darwin':
+        extract_sysroot(work)
+    else:
+        script += 'build["extract_sysroot"](work); '
     subprocess.run(['docker', 'run', '--rm', '--network=none', '--platform=linux/amd64',
                     '--memory=14g', '--memory-swap=20g', '--cpus', cpus, '--user', f'{os.getuid()}:{os.getgid()}',
                     '-v', f'{REPO}:/project:ro', '-v', f'{work}:/work', '-e', 'PYTHONDONTWRITEBYTECODE=1',
                     '-e', 'PATH=/usr/lib/llvm-21/bin:/usr/bin:/bin', image, 'python3', '-c',
-                    'import runpy; from pathlib import Path; runpy.run_path("/project/tools/installer-build")["native"](Path("/work"))'],
+                    script + 'build["native"](work)'],
                    check=True)
     print(work / 'installer.img')
 

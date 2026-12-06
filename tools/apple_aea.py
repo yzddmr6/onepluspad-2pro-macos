@@ -19,6 +19,7 @@ import hmac
 import json
 import os
 import struct
+import sys
 import threading
 import urllib.parse
 import urllib.request
@@ -113,26 +114,43 @@ def _mac(key, data, salt=b""):
 
 
 class _Lzfse:
+    COMPRESSION_LZFSE = 0x801
+
     def __init__(self):
-        name = ctypes.util.find_library("lzfse") or "liblzfse.so.1"
+        self.local = threading.local()
+        name = ctypes.util.find_library("lzfse") or ("liblzfse.dylib" if sys.platform == "darwin" else "liblzfse.so.1")
         try:
             lib = ctypes.CDLL(name)
+            self._decode_lzfse = lib.lzfse_decode_buffer
+            self._decode_lzfse.restype = ctypes.c_size_t
+            self._decode_lzfse.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p,
+                                           ctypes.c_size_t, ctypes.c_void_p]
+            self.scratch_size = lib.lzfse_decode_scratch_size
+            self.scratch_size.restype = ctypes.c_size_t
+            self._apple_compression = None
         except OSError as exc:
-            raise Invalid("liblzfse is not installed (Debian/Ubuntu: liblzfse1)") from exc
-        self.decode = lib.lzfse_decode_buffer
-        self.decode.restype = ctypes.c_size_t
-        self.decode.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p,
-                                ctypes.c_size_t, ctypes.c_void_p]
-        self.scratch_size = lib.lzfse_decode_scratch_size
-        self.scratch_size.restype = ctypes.c_size_t
-        self.local = threading.local()
+            if sys.platform != "darwin":
+                raise Invalid("liblzfse is not installed (Debian/Ubuntu: liblzfse1)") from exc
+            try:
+                lib = ctypes.CDLL("/usr/lib/libcompression.dylib")
+            except OSError as mac_exc:
+                raise Invalid("neither liblzfse nor /usr/lib/libcompression.dylib is available") from mac_exc
+            self._apple_compression = lib.compression_decode_buffer
+            self._apple_compression.restype = ctypes.c_size_t
+            self._apple_compression.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p,
+                                                ctypes.c_size_t, ctypes.c_void_p, ctypes.c_int]
+            self._decode_lzfse = None
+            self.scratch_size = None
 
     def __call__(self, data, size):
         local = self.local
         if getattr(local, "out", None) is None or len(local.out) < size + 1:
             local.out = ctypes.create_string_buffer(size + 1)
-            local.scratch = ctypes.create_string_buffer(self.scratch_size())
-        n = self.decode(local.out, size + 1, data, len(data), local.scratch)
+            local.scratch = ctypes.create_string_buffer(self.scratch_size()) if self.scratch_size else None
+        if self._apple_compression is not None:
+            n = self._apple_compression(local.out, size + 1, data, len(data), None, self.COMPRESSION_LZFSE)
+        else:
+            n = self._decode_lzfse(local.out, size + 1, data, len(data), local.scratch)
         if n != size:
             raise Invalid(f"LZFSE segment decoded to {n} bytes, expected {size}")
         return local.out.raw[:size]

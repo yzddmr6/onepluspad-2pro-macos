@@ -47,6 +47,21 @@ CAP_SYS_PTRACE = 19
 CAP_SYS_ADMIN = 21
 
 
+DARWIN_PROGRAMS = [
+    ('git', 'Xcode Command Line Tools', 'pinned source checkouts'),
+    ('patch', 'Xcode Command Line Tools', 'source patch series'),
+    ('tar', 'macOS system', 'source archives and APFS volume staging'),
+    ('cpio', 'macOS system', 'Apple SDK extraction'),
+    ('cc', 'Xcode Command Line Tools', 'native Mach-O trust-gate scanner'),
+    ('hdiutil', 'macOS system', 'raw APFS image attachment'),
+    ('newfs_apfs', 'macOS system', 'APFS volume formatting'),
+    ('mount_apfs', 'macOS system', 'native APFS volume mounting'),
+    ('fsck_apfs', 'macOS system', 'APFS volume verification'),
+    ('diskutil', 'macOS system', 'APFS volume UUID verification'),
+]
+DOCKER_MIN_MEM_GIB = 14
+
+
 def library(name):
     try:
         ctypes.CDLL(ctypes.util.find_library(name) or f'lib{name}.so.1')
@@ -125,50 +140,62 @@ def apple_members(output, inputs, pin):
 
 def check(output, inputs, memory_map, serial, pin, digest):
     problems = []
-    if platform.machine() != 'x86_64':
-        problems.append(f'host: x86_64 Linux is required (the build containers and the KVM helper are amd64); '
-                        f'this is {platform.machine()}')
+    macos = sys.platform == 'darwin'
+    if not macos and platform.machine() != 'x86_64':
+        problems.append(f'host: x86_64 Linux or macOS is required; this is {sys.platform} {platform.machine()}')
     if sys.version_info < (3, 12):
         problems.append(f'host: Python 3.12 or newer is required; this is {platform.python_version()}')
     absent = {}
-    for name, package, use in PROGRAMS:
+    for name, package, use in (DARWIN_PROGRAMS if macos else PROGRAMS):
         if not shutil.which(name):
             absent.setdefault((package, use), []).append(name)
     for (package, use), names in absent.items():
-        problems.append(f'host: {", ".join(names)} not found ({use}; Debian/Ubuntu package {package})')
-    if shutil.which('tar') and 'GNU tar' not in subprocess.run(['tar', '--version'], capture_output=True,
-                                                               text=True).stdout:
-        problems.append('host: tar is not GNU tar (the APFS helper VM copies it to keep owners and hard links)')
-    busybox = static_busybox()
-    if not busybox:
-        problems.append('host: a statically linked busybox is needed (APFS helper VM; Debian/Ubuntu package '
-                        'busybox-static)')
-    if not library('elf'):
-        problems.append('host: libelf.so.1 not found (objtool of the pinned helper kernel headers; '
-                        'Debian/Ubuntu package libelf1t64 or libelf1)')
-    if not os.access('/dev/kvm', os.R_OK | os.W_OK):
-        problems.append('host: /dev/kvm is missing or not readable and writable by this user (APFS helper VM; '
-                        'enable virtualization and add the user to the kvm group)')
-    if (os.cpu_count() or 0) < 8:
-        problems.append(f'host: the RAM installer and bundle containers request 8 CPUs '
-                        f'(docker run --cpus 8) and Docker refuses more than this host has ({os.cpu_count()})')
+        source_hint = package if macos else f'Debian/Ubuntu package {package}'
+        problems.append(f'host: {", ".join(names)} not found ({use}; {source_hint})')
+    busybox = None
+    if macos:
+        darling_macos = runpy.run_path(str(REPO / 'tools/build-support/darling_macos.py'))
+        if darling_macos['find_ld_classic']() is None:
+            problems.append('host: Apple ld-classic not found (links Turnip and Metal userland; '
+                            'install Xcode Command Line Tools with xcode-select --install)')
+        if os.geteuid() != 0 and not shutil.which('sudo'):
+            problems.append('host: sudo not found (needed to preserve root:wheel ownership when staging APFS volumes)')
+    else:
+        if shutil.which('tar') and 'GNU tar' not in subprocess.run(['tar', '--version'], capture_output=True,
+                                                                   text=True).stdout:
+            problems.append('host: tar is not GNU tar (the APFS helper VM copies it to keep owners and hard links)')
+        busybox = static_busybox()
+        if not busybox:
+            problems.append('host: a statically linked busybox is needed (APFS helper VM; Debian/Ubuntu package '
+                            'busybox-static)')
+        if not library('elf'):
+            problems.append('host: libelf.so.1 not found (objtool of the pinned helper kernel headers; '
+                            'Debian/Ubuntu package libelf1t64 or libelf1)')
+        if not os.access('/dev/kvm', os.R_OK | os.W_OK):
+            problems.append('host: /dev/kvm is missing or not readable and writable by this user (APFS helper VM; '
+                            'enable virtualization and add the user to the kvm group)')
+        if (os.cpu_count() or 0) < 8:
+            problems.append(f'host: the RAM installer and bundle containers request 8 CPUs '
+                            f'(docker run --cpus 8) and Docker refuses more than this host has ({os.cpu_count()})')
     if not memory_map.is_file():
         if not serial:
             problems.append(f'input: no memory map at {memory_map}: put the tablet in bootloader fastboot and '
                             'add --serial SERIAL, or read it from Ubuntu on the tablet (docs/BUILD.md)')
         elif not shutil.which('fastboot'):
-            problems.append('host: fastboot not found (reads the memory map from the tablet; Debian/Ubuntu '
-                            'package fastboot)')
+            pkg = 'brew install android-platform-tools' if macos else 'Debian/Ubuntu package fastboot'
+            problems.append(f'host: fastboot not found (reads the memory map from the tablet; {pkg})')
 
     downloads = apple_members(output, inputs, pin)
     if downloads:
         try:
             import cryptography  # noqa: F401  tools/fetch-inputs.py imports it before any Apple download
         except ImportError:
+            pkg = 'pip install cryptography' if macos else 'Debian/Ubuntu package python3-cryptography'
             problems.append(f'host: Python package cryptography not found (downloads {len(downloads)} Apple '
-                            'members such as ' + downloads[0][0] + '; Debian/Ubuntu package python3-cryptography)')
+                            f'members such as {downloads[0][0]}; {pkg})')
         encrypted = [name for name, aea in downloads if aea]
-        if encrypted and not library('lzfse'):
+        has_lzfse = library('lzfse') or (macos and library('compression'))
+        if encrypted and not has_lzfse:
             problems.append('host: liblzfse not found (decrypts ' + ', '.join(encrypted) +
                             '; Debian/Ubuntu package liblzfse1)')
 
@@ -200,13 +227,22 @@ def check(output, inputs, memory_map, serial, pin, digest):
     if not docker:
         problems.append('host: docker not found (every compiler runs in a pinned local container)')
     else:
-        info = subprocess.run(['docker', 'info', '--format', '{{.DockerRootDir}}'], capture_output=True, text=True)
+        info = subprocess.run(['docker', 'info', '--format', '{{.DockerRootDir}}\n{{.NCPU}}\n{{.MemTotal}}'],
+                              capture_output=True, text=True)
         if info.returncode:
             reason = (info.stderr.strip().splitlines() or ['no answer'])[-1]
-            problems.append(f'host: the Docker daemon is not usable by this user: {reason} (start it, or add the '
-                            'user to the docker group and log in again)')
+            hint = 'start Docker Desktop or OrbStack' if macos else 'start it, or add the user to the docker group and log in again'
+            problems.append(f'host: the Docker daemon is not usable by this user: {reason} ({hint})')
         else:
-            root = Path(info.stdout.strip())
+            lines = info.stdout.strip().splitlines()
+            root = Path(lines[0]) if lines else Path('/')
+            vm_cpus = int(lines[1]) if len(lines) > 1 and lines[1].isdigit() else 0
+            vm_mem = int(lines[2]) if len(lines) > 2 and lines[2].isdigit() else 0
+            if macos:
+                if vm_cpus and vm_cpus < 8:
+                    problems.append(f'host: Docker VM has {vm_cpus} CPUs; raise it to at least 8 CPUs in Docker Desktop / OrbStack settings')
+                if vm_mem and vm_mem < DOCKER_MIN_MEM_GIB * GIB:
+                    problems.append(f'host: Docker VM has {vm_mem / GIB:.1f} GiB RAM; raise it to at least {DOCKER_MIN_MEM_GIB} GiB in Docker Desktop / OrbStack settings')
             images = subprocess.run(['docker', 'image', 'inspect', pin['container']['image']],
                                     capture_output=True).returncode == 0
             if not images and root.is_dir():
@@ -214,7 +250,7 @@ def check(output, inputs, memory_map, serial, pin, digest):
                 if space < DOCKER_GIB:
                     problems.append(f'disk: {where} (Docker) has {space:.0f} GiB free; the build images need '
                                     f'about {DOCKER_GIB} GiB')
-            if busybox:
+            if not macos and busybox:
                 failure = linker_container(busybox)
                 if failure:
                     problems.append('host: Docker cannot run the Apple linker container with SYS_ADMIN, '
