@@ -21,6 +21,8 @@ if channels != 2:
     + str(channels) + '; }\n')
 shutil.copyfile(source / 'PianoAudioDevice.cpp', stage / 'PianoAudioDevice.cpp')
 subprocess.run(['patch', '--batch', '-p1', '-d', str(stage), '-i', str(local / 'devices.patch')], check=True)
+subprocess.run(['patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', str(stage),
+                '-i', str(local / 'serialize-audio-control.patch')], check=True)
 drivers = runpy.run_path(str(repo / 'tools/build-support/drivers.py'))
 drivers['compile_driver']('ErhaiAudioOutput',
     [local / 'ErhaiAudioOutput.cpp', stage / 'PianoAudioDevice.cpp'],

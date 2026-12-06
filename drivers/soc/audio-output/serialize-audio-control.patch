@@ -1,0 +1,180 @@
+--- a/PianoAudioDevice.cpp
++++ b/PianoAudioDevice.cpp
+@@ -151,6 +151,9 @@
+     const char *uid;
+     IOBufferMemoryDescriptor *statusMemory, *ring;
+     IOLock *lock;
++    // Serializes control transactions, registry publication, and Mach notification port lifecycle.
++    // Lock order: controlLock -> gTransport->control() (ErhaiAudio::lock); never acquires engine lock.
++    IOLock *controlLock;
+     thread_t engine;
+     bool running, stopping, powerParked, reanchor;
+     uint64_t startTime;
+@@ -169,9 +172,11 @@
+     IOReturn startIO();
+     IOReturn stopIO();
+     void publish(IORegistryEntry *entry);
+-    OSArray *controls() const;
++    void publishLocked(IORegistryEntry *entry);
++    OSArray *controlsLocked() const;
+     IOReturn setProperties(OSObject *properties) override;
+     IOReturn apply(OSObject *properties, IORegistryEntry *client);
++    IOReturn applyLocked(OSObject *properties, IORegistryEntry *client);
+     static void engineMain(void *, wait_result_t);
+     void run();
+ };
+@@ -332,10 +337,11 @@
+     isInput = input;
+     uid = deviceUID;
+     lock = IOLockAlloc();
++    controlLock = IOLockAlloc();
+     statusMemory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, Shared, page_size, page_size);
+     /* Both batching modes share this fixed ring and the same HAL contract. */
+     ring = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, Shared, PIANO_AUDIO_RING_FRAMES * 2 * channels(), page_size);
+-    if (!lock || !statusMemory || !ring) return false;
++    if (!lock || !controlLock || !statusMemory || !ring) return false;
+     bzero(statusMemory->getBytesNoCopy(), page_size);
+     bzero(ring->getBytesNoCopy(), ring->getLength());
+     return true;
+@@ -344,20 +350,29 @@
+ void PianoAudioDevice::free() {
+     OSSafeReleaseNULL(statusMemory); OSSafeReleaseNULL(ring);
+     if (lock) IOLockFree(lock);
+-    lock = nullptr;
++    if (controlLock) IOLockFree(controlLock);
++    lock = controlLock = nullptr;
+     super::free();
+ }
+ 
+ // The description the HAL caches (HALB_UCObject::CacheProperties) and VirtualAudio classifies the device by. Published on the device
+ // and copied onto each user client, since the HAL reads some keys through the service and some through the connection.
+ void PianoAudioDevice::publish(IORegistryEntry *e) {
++    IOLockLock(controlLock);
++    publishLocked(e);
++    IOLockUnlock(controlLock);
++}
++
++void PianoAudioDevice::publishLocked(IORegistryEntry *e) {
++    const uint32_t activeTimingMode = __atomic_load_n(&timingMode, __ATOMIC_RELAXED);
++    const bool active = __atomic_load_n(&running, __ATOMIC_RELAXED);
+     e->setProperty("device UID", uid);
+     e->setProperty("device name", uid);
+     e->setProperty("device manufacturer", "OnePlus");
+     e->setProperty("model UID", uid);
+     setNumber(e, "transport type", TransportBuiltIn);
+     setNumber(e, "clock domain", 1);   // the HAL warns that a built-in device in clock domain 0 is unusual
+-    const TimingProfile &tp = timingProfile(timingMode);
++    const TimingProfile &tp = timingProfile(activeTimingMode);
+     const uint32_t outLatency = tp.latency + (gTransport ? gTransport->output_latency : 0);
+     const uint32_t inLatency = tp.latency + (gTransport ? gTransport->input_latency : 0);
+     setNumber(e, "output latency", outLatency);
+@@ -368,7 +383,7 @@
+     setNumber(e, "io buffer frame size", tp.ioBufferFrames);
+     setNumber(e, "sample rate", uint64_t(fixed64(Rate)), 64);
+     setNumber(e, "exclusive access owner", uint32_t(hogOwner));
+-    e->setProperty("is running", running ? kOSBooleanTrue : kOSBooleanFalse);
++    e->setProperty("is running", active ? kOSBooleanTrue : kOSBooleanFalse);
+     e->setProperty("is private", kOSBooleanFalse);
+     e->setProperty("supports prewarming", kOSBooleanFalse);
+     e->setProperty("supports client description", kOSBooleanFalse);
+@@ -382,7 +397,7 @@
+     // One direction each: the speaker device has an output stream, the mic device an input stream.
+     const char *key = isInput ? "input streams" : "output streams";
+     if (OSArray *a = streams(StreamID, channels(), isInput ? TerminalMicrophone : TerminalSpeaker)) { e->setProperty(key, a); a->release(); }
+-    if (OSArray *a = controls()) { e->setProperty("controls", a); a->release(); }
++    if (OSArray *a = controlsLocked()) { e->setProperty("controls", a); a->release(); }
+     e->setProperty("piano-audio-transport", gTransport->name);
+     e->setProperty("piano-audio-control-contract", "levl/vlme");
+     e->setProperty("piano-audio-level-map-contract", "range-array:raw0-100:db-fixed32.32:-36-0");
+@@ -398,7 +413,7 @@
+     }
+ }
+ 
+-OSArray *PianoAudioDevice::controls() const {
++OSArray *PianoAudioDevice::controlsLocked() const {
+     OSArray *a = OSArray::withCapacity(2);
+     if (!a) return a;
+     OSDictionary *level = makeControl(ControlVolume, LevelBaseClass, LevelClass, volumePercent, false, isInput);
+@@ -423,6 +438,13 @@
+ // IORegistryEntrySetCFProperties on the device): "piano-audio-volume" (0..100) and "piano-audio-mute" (a boolean). Other keys are
+ // accepted and ignored.
+ IOReturn PianoAudioDevice::apply(OSObject *properties, IORegistryEntry *client) {
++    IOLockLock(controlLock);
++    const IOReturn result = applyLocked(properties, client);
++    IOLockUnlock(controlLock);
++    return result;
++}
++
++IOReturn PianoAudioDevice::applyLocked(OSObject *properties, IORegistryEntry *client) {
+     OSDictionary *d = OSDynamicCast(OSDictionary, properties);
+     if (!d) return kIOReturnBadArgument;
+     bool controlsChanged = false;
+@@ -439,9 +461,7 @@
+         }
+     }
+     if (OSNumber *owner = OSDynamicCast(OSNumber, d->getObject("exclusive access owner"))) {
+-        IOLockLock(lock);
+         hogOwner = int32_t(owner->unsigned32BitValue());
+-        IOLockUnlock(lock);
+         setNumber(this, "exclusive access owner", uint32_t(hogOwner));
+         if (client) setNumber(client, "exclusive access owner", uint32_t(hogOwner));
+         piano_audio_dev_hog_owner = hogOwner;
+@@ -449,8 +469,8 @@
+     if (controlsChanged) {
+         /* setProperty emits the IORegistry change; rebuilding the dictionary
+          * makes the new scalar/mute values visible to HAL property reads. */
+-        publish(this);
+-        if (client) publish(client);
++        publishLocked(this);
++        if (client) publishLocked(client);
+     }
+     return kIOReturnSuccess;
+ }
+@@ -653,11 +673,18 @@
+         } else {
+             result = kIOReturnBadArgument;
+         }
+-        if (result == kIOReturnSuccess) result = device->apply(d, this);
++        if (result != kIOReturnSuccess) { d->release(); return result; }
++        uint32_t applied = 0;
++        mach_msg_return_t sent = MACH_MSG_SUCCESS;
++        IOLockLock(device->controlLock);
++        result = device->applyLocked(d, this);
++        if (!result) {
++            applied = id == ControlMute ? (device->masterMute ? 1U : 0U) : device->volumePercent;
++            sent = sendControlNotification(id, applied);
++        }
++        IOLockUnlock(device->controlLock);
+         d->release();
+         if (!result) {
+-            const uint32_t applied = id == ControlMute ? (device->masterMute ? 1U : 0U) : device->volumePercent;
+-            const mach_msg_return_t sent = sendControlNotification(id, applied);
+             // Bounded receipt/apply/send witness; no changes to transport timing.
+             if (__sync_fetch_and_add(&controlLogCount, 1) < 32)
+                 IOLog("PianoAudio: counted-cval64:raw-integer UCID %u input %llu applied %u count 1 bytes 64 send 0x%x\n",
+@@ -715,18 +742,13 @@
+ 
+ IOReturn PianoAudioUserClient::registerNotificationPort(mach_port_t port, UInt32 type, io_user_reference_t refCon) {
+     if (type != 0) return kIOReturnBadArgument;
+-    if (port != MACH_PORT_NULL) {
+-        if (notificationPort != MACH_PORT_NULL) IOUserClient::releaseNotificationPort(notificationPort);
+-        notificationRefCon = refCon;
+-        __sync_synchronize();
+-        notificationPort = port;
+-    } else {
+-        mach_port_t old = notificationPort;
+-        notificationRefCon = 0;
+-        __sync_synchronize();
+-        notificationPort = MACH_PORT_NULL;
+-        if (old != MACH_PORT_NULL) IOUserClient::releaseNotificationPort(old);
+-    }
++    if (!device) return kIOReturnNotReady;
++    IOLockLock(device->controlLock);
++    const mach_port_t old = notificationPort;
++    notificationPort = port;
++    notificationRefCon = port != MACH_PORT_NULL ? refCon : 0;
++    IOLockUnlock(device->controlLock);
++    if (old != MACH_PORT_NULL) IOUserClient::releaseNotificationPort(old);
+     return kIOReturnSuccess;
+ }
+ 
