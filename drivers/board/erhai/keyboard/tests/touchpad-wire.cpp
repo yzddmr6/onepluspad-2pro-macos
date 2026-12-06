@@ -39,7 +39,10 @@ int main() {
     feed(wire({0,0}));assert(!contacts.buttons && contacts.slots[0].down());
     // ID 15 is ignored, and the second update to ID 0 wins.
     feed(wire({0xf2,0,0,0,0, 0x02,0x26,2,0xf4,1, 0x03,0x58,2,0x08,2,3,1}));
-    assert(contacts.buttons==1 && contacts.slots[0].x==600 && contacts.slots[0].flags==3);
+    assert(contacts.buttons==1 && contacts.slots[0].x==600 && contacts.slots[0].flags==3 && !contacts.slots[0].palm());
+    // Bit 1 set with bit 0 cleared is a hardware-classified palm (MT_TOOL_PALM).
+    feed(wire({0x02,0x58,2,0x08,2,1,0}));
+    assert(contacts.slots[0].down() && contacts.slots[0].palm());
     auto broken=moved;broken[broken.size()-7]^=1;
     for(auto b:broken)assert(!parser.push(b));
     assert(parser.touchCrcErrors==1);

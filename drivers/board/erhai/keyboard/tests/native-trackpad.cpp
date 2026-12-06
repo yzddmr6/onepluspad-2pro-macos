@@ -226,7 +226,7 @@ static void lifecycle() {
     bool success = false;
     auto send = [&](const Contacts &, const Contacts &) { ++calls; return success; };
     Contacts contact{};
-    contact.slots[0] = {20,40,2};
+    contact.slots[0] = {20,40,3};
     contact.buttons = 1;
     input.publish(contact,send);  // Initial down failed. No path needs a stop.
     assert(calls == 1 && input.resync && !input.delivered.occupied());
@@ -311,6 +311,78 @@ static void clockAndHeartbeat() {
     assert(!shouldReleaseOnHeartbeat(active, true, 2000, 1500));      // clock behind lastTouchMs: no release
 }
 
+static void palmRejection() {
+    // 1. Resting palm on an empty pad emits no HID report.
+    {
+        Trackpad pad{};
+        unsigned sends = 0;
+        auto send = [&](const Contacts &, const Contacts &) { ++sends; return true; };
+        Contacts palmOnly{};
+        palmOnly.slots[0] = {500, 500, 2};
+        pad.publish(palmOnly, send);
+        pad.publish(palmOnly.released(), send);
+        assert(sends == 0 && !pad.delivered.occupied() && !pad.palmBlocked);
+    }
+    // 2. Resting palm beside a dragging finger is stripped without cancelling the finger.
+    {
+        Trackpad pad{};
+        std::vector<Contacts> sent;
+        auto send = [&](const Contacts &, const Contacts &now) { sent.push_back(now); return true; };
+        Contacts f{};
+        f.slots[0] = {300, 400, 3};
+        f.slots[1] = {900, 700, 2};  // resting palm (down=1, finger=0)
+        pad.publish(f, send);
+        assert(sent.size() == 1 && sent.back().slots[0].down() && !sent.back().slots[1].down());
+        assert(!pad.palmBlocked);
+        f.slots[0] = {350, 420, 3};
+        pad.publish(f, send);
+        assert(sent.size() == 2 && sent.back().slots[0].x == 350 && !sent.back().slots[1].down());
+        pad.publish(f.released(), send);
+        assert(sent.size() == 3 && !pad.delivered.occupied());
+    }
+    // 3. A followed finger turning into a palm cancels every active touch and blocks until all lift.
+    {
+        Trackpad pad{};
+        std::vector<Contacts> sent;
+        auto send = [&](const Contacts &, const Contacts &now) { sent.push_back(now); return true; };
+        Contacts two{};
+        two.slots[0] = {300, 400, 3};
+        two.slots[1] = {600, 400, 3};
+        pad.publish(two, send);
+        assert(sent.size() == 1 && pad.delivered.slots[0].down() && pad.delivered.slots[1].down());
+        // Slot 1 turns palm: cancels both slot 0 and slot 1 and blocks further frames.
+        two.slots[1].flags = 2;
+        pad.publish(two, send);
+        assert(sent.size() == 2 && !sent.back().occupied() && !pad.delivered.occupied() && pad.palmBlocked);
+        // Moving while still touching stays blocked.
+        two.slots[0].x = 320;
+        pad.publish(two, send);
+        two.slots[1].flags = 0;  // slot 1 lifted, slot 0 still down -> still blocked
+        pad.publish(two, send);
+        assert(sent.size() == 2 && pad.palmBlocked);
+        // Once all contacts lift, block clears and a fresh finger tracks normally.
+        pad.publish(Contacts{}, send);
+        assert(sent.size() == 2 && !pad.palmBlocked);
+        Contacts fresh{};
+        fresh.slots[0] = {500, 500, 3};
+        pad.publish(fresh, send);
+        assert(sent.size() == 3 && pad.delivered.slots[0].down());
+    }
+    // 4. release() clears palmBlocked cleanly.
+    {
+        Trackpad pad{};
+        auto send = [](const Contacts &, const Contacts &) { return true; };
+        Contacts c{};
+        c.slots[0] = {400, 400, 3};
+        pad.publish(c, send);
+        c.slots[0].flags = 2;
+        pad.publish(c, send);
+        assert(pad.palmBlocked);
+        pad.release(send);
+        assert(!pad.palmBlocked && !pad.delivered.occupied());
+    }
+}
+
 int main() {
     static_assert(Surface::hundredthsOfMillimetre(1,3) == 33);
     static_assert(Surface::hundredthsOfMillimetre(2,3) == 67);
@@ -320,5 +392,6 @@ int main() {
     surfaceCorners();
     descriptor();
     clockAndHeartbeat();
+    palmRejection();
     puts("MT2 five-slot input, USB descriptor, feature handshake and bounds PASS");
 }
