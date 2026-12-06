@@ -544,6 +544,8 @@ def software_aes():
             actual = hashlib.sha256((stage / rel).read_bytes()).hexdigest()
             if actual != expected:
                 raise ValueError(f'SoftwareAES {rel}: digest {actual} != pinned {expected}')
+        run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
+            '-i', DRIVERS / 'common/crypto/fairplay-uid-selectors.patch')
         compile_driver('SoftwareAES', [stage / 'NativeAES.cpp'], [stage],
                        defines=['NATIVE_AES_DARWIN26=1'],
                        descriptor=DRIVERS / 'common/crypto/SoftwareAES.json')

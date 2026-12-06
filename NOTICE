@@ -594,6 +594,8 @@ Native peripheral and display integration:
   the build fetches NativeAES.cpp and OriginalAESABI.h directly from upstream
   and verifies their SHA-256 digests against the lockfile, replacing the older
   copy from UniXNU-xiaomipad8pro.
+  drivers/common/crypto/fairplay-uid-selectors.patch adds local UID1-derived
+  FairPlay selectors 0x89c and 0x89d on top of that revision.
 
 Stock redistribution status
   pins/stock-license-status.lock.toml enumerates every bundled OTA member,

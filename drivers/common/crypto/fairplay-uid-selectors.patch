@@ -1,0 +1,75 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+Local supplement on top of UniXNU/SoftwareAES e060206f9128b40569edf12b46991828fa4633d3:
+add UID1-derived FairPlayIOKit local selectors 0x89c and 0x89d via a selector table.
+
+--- a/NativeAES.cpp
++++ b/NativeAES.cpp
+@@ -26,14 +26,29 @@
+ volatile uint64_t native_aes_bytes = 0, native_aes_ticks = 0;
+ }
+ 
+-// Per-device UID-parented selectors (0x8a4: AppleImage4 boot nonce entangling in _darwin_el2_entangle_nonce; 0x899: FairPlayIOKit
+-// local state wrapping for /private/var/db/adi and /private/var/db/fpsd). On Apple hardware both descend from per-device UID1 (parent
+-// 2000), unknown to Apple servers; this board has no hardware UID key, so domain-separated SHA-256 keys are derived from
+-// /chosen/unique-chip-id (NativeAESSoftwareKeysOnly = true). Shared GID selectors (such as 0x8a1, parent 1001) and raw hardware keys
+-// stay unsupported and record native_aes_last_unsupported_selector.
+-enum : uint32_t { kFairPlayLocalKeySelector = 0x899, kNonceEntangleSelector = 0x8a4 };
+-static const char kFairPlayKeyLabel[] = "UniXNU software AES key 0x899";
+-static const char kNonceKeyLabel[] = "UniXNU software AES key 0x8a4";
++// Per-device UID-parented selectors (0x8a4: AppleImage4 boot nonce entangling in _darwin_el2_entangle_nonce; 0x899, 0x89c, 0x89d:
++// FairPlayIOKit local UID1-derived state wrapping). On Apple hardware all four descend from per-device UID1 (parent 2000), unknown
++// to Apple servers; this board has no hardware UID key, so domain-separated SHA-256 keys are derived from /chosen/unique-chip-id
++// (NativeAESSoftwareKeysOnly = true). Shared GID selectors (0x8a1, parent 1001), DKEY (0xbb8), wrapped-key bit 0x80000000,
++// extended selectors (0xc1c/0xc1e) and operation != encrypt/decrypt stay unsupported and record native_aes_last_unsupported_selector.
++struct DerivedSelector {
++  uint32_t selector;
++  const char *label;
++  size_t labelBytes;
++  volatile uint32_t *counter;
++};
++static const DerivedSelector kDerivedSelectors[] = {
++  {0x899, "UniXNU software AES key 0x899", sizeof("UniXNU software AES key 0x899"), &native_aes_fairplay_key_uses},
++  {0x89c, "UniXNU software AES key 0x89c", sizeof("UniXNU software AES key 0x89c"), &native_aes_fairplay_key_uses},
++  {0x89d, "UniXNU software AES key 0x89d", sizeof("UniXNU software AES key 0x89d"), &native_aes_fairplay_key_uses},
++  {0x8a4, "UniXNU software AES key 0x8a4", sizeof("UniXNU software AES key 0x8a4"), &native_aes_nonce_key_uses},
++};
++static const DerivedSelector *findDerivedSelector(uint32_t selector)
++{
++  for (const DerivedSelector &entry : kDerivedSelectors)
++    if (entry.selector == selector) return &entry;
++  return nullptr;
++}
+ static bool readUniqueChipId(uint64_t *chipOut)
+ {
+   uint64_t chip = 0;
+@@ -76,7 +91,7 @@
+   const char *getAlgorithmName() override { return "AES-CBC"; }
+   bool isKeySupported(unsigned selector) override {
+     if (selector == 0) return true;
+-    if (selector == kFairPlayLocalKeySelector || selector == kNonceEntangleSelector)
++    if (findDerivedSelector(selector))
+       return readUniqueChipId(nullptr);
+     return false;
+   }
+@@ -210,14 +225,13 @@
+     IOAESKeyData *data;
+     ~DerivedKeyScrubber() { cc_clear(sizeof(*data), data); }
+   } derivedScrubber{&derived};
+-  if (key->selector == kNonceEntangleSelector && key->bits == 128 &&
+-      derivedDeviceKey(kNonceKeyLabel, sizeof(kNonceKeyLabel), &derived)) {
+-    __atomic_fetch_add(&native_aes_nonce_key_uses, 1, __ATOMIC_RELAXED);
+-    key = &derived;
+-  } else if (key->selector == kFairPlayLocalKeySelector && key->bits == 128 &&
+-             derivedDeviceKey(kFairPlayKeyLabel, sizeof(kFairPlayKeyLabel), &derived)) {
+-    __atomic_fetch_add(&native_aes_fairplay_key_uses, 1, __ATOMIC_RELAXED);
+-    key = &derived;
++  if ((operation == IOAESEncrypt || operation == IOAESDecrypt) && key->bits == 128) {
++    if (const DerivedSelector *entry = findDerivedSelector(key->selector)) {
++      if (derivedDeviceKey(entry->label, entry->labelBytes, &derived)) {
++        __atomic_fetch_add(entry->counter, 1, __ATOMIC_RELAXED);
++        key = &derived;
++      }
++    }
+   }
+   if (key->selector || (operation != IOAESEncrypt && operation != IOAESDecrypt)) {
+     if (key->selector) __atomic_store_n(&native_aes_last_unsupported_selector, key->selector, __ATOMIC_RELAXED);
