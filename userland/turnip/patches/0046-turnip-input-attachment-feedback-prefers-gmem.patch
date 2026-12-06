@@ -1,0 +1,90 @@
+SPDX-License-Identifier: MIT
+Against Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811 with the patches before it in this series.
+
+On Adreno 7xx/8xx (has_coherent_ubwc_flag_caches = true), Turnip skips
+tu6_emit_prim_mode_sysmem() and reuses TU_DRAW_STATE_PRIM_MODE_GMEM
+(FLUSH_PER_OVERLAP when rasterization-order attachment access is enabled) for
+both GMEM and SYSMEM, so rp_state->sysmem_single_prim_mode stays false.
+
+As a result, tu_autotune does not steer render passes whose draws actually read
+their own attachments through input attachments (Metal framebuffer fetch
+lowered by metal2vulkan for Core Animation Liquid Glass, backdrop, vibrancy,
+and RenderBox layers) into GMEM: small passes (< 5 draws) hit ignore_small_rp
+and fall back to SYSMEM, and larger passes can pick SYSMEM before bandwidth
+history accounts for input-attachment reads or patch 0029's per-draw SYSMEM
+pipeline drain (CCU_CLEAN + CACHE_INVALIDATE + WFI + CP_WAIT_FOR_ME). In GMEM
+those input attachments are served directly from on-chip tile memory,
+FLUSH_PER_OVERLAP runs per tile, and patch 0029's CP_COND_REG_EXEC_0_SYSMEM
+drain is skipped.
+
+Record rp->reads_own_attachments in tu6_draw_common() whenever
+tu_draw_reads_own_attachments() matches a draw (and merge it across secondary /
+suspended render passes), and prefer GMEM in tu_autotune::get_optimal_mode()
+alongside rp_state->sysmem_single_prim_mode. Passes that cannot use GMEM
+(including VK_EXT_attachment_feedback_loop_layout sampled-texture feedback
+loops with disable_gmem = true, or TU_DEBUG=sysmem) still fall back to SYSMEM
+in use_sysmem_rendering() before autotune runs, and non-fetching passes are
+unaffected.
+
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -1837,6 +1837,15 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+    if (rp_state->sysmem_single_prim_mode)
+       return forced("Uses SINGLE_PRIM_MODE, which is expensive in sysmem", render_mode::GMEM);
+ 
++   /* On a7xx/a8xx (has_coherent_ubwc_flag_caches), tu6_emit_prim_mode_sysmem() is skipped so
++    * sysmem_single_prim_mode stays false even when a draw reads the pass's attachments through
++    * input attachments (Metal framebuffer fetch). In SYSMEM those draws stream attachments over
++    * DDR and trigger patch 0029's full-pipe feedback flush, whereas GMEM serves input attachments
++    * from on-chip tile memory and skips the SYSMEM flush.
++    */
++   if (rp_state->reads_own_attachments)
++      return forced("Reads pass attachments via input attachments, which is expensive in sysmem", render_mode::GMEM);
++
+    /* If the user is using a fragment density map, then this will cause less FS invocations with GMEM, which has a
+     * hard-to-measure impact on performance because it depends on how heavy the FS is in addition to how many
+     * invocations there were and the density. Let's assume the user knows what they're doing when they added the map,
+@@ -1991,7 +2000,8 @@ tu_autotune::get_tile_size_divisor(struct tu_cmd_buffer *cmd_buffer)
+    const struct tu_framebuffer *framebuffer = cmd_state->framebuffer;
+    const struct tu_render_pass_state *rp_state = &cmd_state->rp;
+ 
+-   if (!enabled || !active_config.load().test(mod_flag::PREEMPT_OPTIMIZE) || rp_state->sysmem_single_prim_mode ||
++   if (!enabled || !active_config.load().test(mod_flag::PREEMPT_OPTIMIZE) ||
++       rp_state->sysmem_single_prim_mode || rp_state->reads_own_attachments ||
+        pass->has_fdm || cmd_buffer->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
+       return 1;
+ 
+
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -6363,6 +6363,7 @@ tu_render_pass_state_merge(struct tu_cmd_buffer *cmd, const struct tu_render_pas
+    dst->has_zpass_done_sample_count_write_in_rp |= src->has_zpass_done_sample_count_write_in_rp;
+    dst->disable_gmem |= src->disable_gmem;
+    dst->sysmem_single_prim_mode |= src->sysmem_single_prim_mode;
++   dst->reads_own_attachments |= src->reads_own_attachments;
+    dst->lrz_disable_for_next_rp |= src->lrz_disable_for_next_rp;
+    dst->lrz_write_disabled |= src->lrz_write_disabled;
+    dst->draw_cs_writes_to_cond_pred |= src->draw_cs_writes_to_cond_pred;
+@@ -8768,8 +8769,9 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+ 
+    tu_emit_cache_flush_renderpass<CHIP>(cmd);
+ 
+-   if (!TU_DEBUG(NO_FB_FLUSH)) {
+-      if (const char *why = tu_draw_reads_own_attachments(cmd))
++   if (const char *why = tu_draw_reads_own_attachments(cmd)) {
++      rp->reads_own_attachments = true;
++      if (!TU_DEBUG(NO_FB_FLUSH))
+          tu_sysmem_feedback_flush<CHIP>(cmd, cs, why);
+    }
+ 
+
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -325,6 +325,7 @@ struct tu_render_pass_state
+    bool has_zpass_done_sample_count_write_in_rp;
+    bool disable_gmem;
+    bool sysmem_single_prim_mode;
++   bool reads_own_attachments;
+    bool lrz_disable_for_next_rp;
+    /* Sticky for the RP duration */
+    bool lrz_write_disabled;
