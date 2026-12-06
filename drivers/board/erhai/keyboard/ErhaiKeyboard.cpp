@@ -440,7 +440,8 @@ void drainInject() {
     }
 }
 void releaseInput() {
-    session.keys={};sendKeys();
+    session.keys.release();sendKeys();
+    if (devices[1]) devices[1]->pad.palm.resetAll();
     releaseTouch();
 }
 void removeHids() {
@@ -557,12 +558,19 @@ void frame(const uint8_t *f) {
         return;
     }
     if(!session.online){if(cmd==3)++session.touchOffline;return;}
-    if(cmd==1 && n>=8){++session.keyPackets;session.keys.keyboard(d);sendKeys();}
-    else if(cmd==2 && n>=4){++session.keyPackets;session.keys.consumer(d);sendKeys();}
-    else if(cmd==3){
+    if(cmd==1 && n>=8) {
+        if (!session.keys.applyKeyboard(d, session.hallClosed)) return;
+        ++session.keyPackets;
+        sendKeys();
+        if (devices[1]) devices[1]->pad.noteKeyboard(d, erhaiuart::milliseconds());
+    } else if(cmd==2 && n>=4) {
+        if (!session.keys.applyConsumer(d, session.hallClosed)) return;
+        ++session.keyPackets;
+        sendKeys();
+    } else if(cmd==3) {
         if (!touchEnabled()) {++session.touchOffline; return;}
         auto publish = [](const erhaiwire::Contacts &next) {
-            devices[1]->pad.publish(next, deliverTouch);
+            devices[1]->pad.publishFiltered(next, surface, erhaiuart::milliseconds(), deliverTouch);
         };
         if (devices[1]->pad.raw.update(d, n, publish)) ++session.touchPackets;
         else {
@@ -826,7 +834,7 @@ void worker(void *,wait_result_t) {
         if(hall>=0 && hall!=lastHall){
             lastHall=hall;
             session.hallClosed = !hall;
-            if (!hall) releaseTouch();
+            if (!hall) releaseInput();
             count("piano-keyboard-hall",unsigned(hall));
             session.owner->messageClients(kIOMessageServicePropertyChange,const_cast<char *>("piano-keyboard-hall"));
             IOLog("ErhaiKeyboard: hall %s\n",hall?"open":"closed");

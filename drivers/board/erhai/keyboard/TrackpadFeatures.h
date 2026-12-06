@@ -4,6 +4,7 @@
 // Report 01 is the five-byte report-info header consumed by 26C5035r.
 #pragma once
 #include "TrackpadMT.h"
+#include "TrackpadPalm.h"
 
 namespace erhaimt {
 // Trackpad collection layout adapted from report_descriptor in
@@ -143,8 +144,13 @@ struct Features {
 // host negotiation; only the UART worker accesses the contact snapshots.
 struct Trackpad {
     Features features{0, true};
+    PalmFilter palm{};
     erhaiwire::Contacts raw, delivered;
     bool resync;
+
+    void noteKeyboard(const uint8_t report[8], uint64_t nowMs) {
+        palm.noteKeyboard(report, nowMs);
+    }
 
     template<class Send>
     bool deliver(const erhaiwire::Contacts &next, Send send) {
@@ -156,6 +162,7 @@ struct Trackpad {
     template<class Send>
     void release(Send send) {
         raw = {};
+        palm.resetContacts();
         if (delivered.occupied()) deliver(delivered.released(), send);
         else resync = false;
     }
@@ -164,6 +171,13 @@ struct Trackpad {
     void publish(const erhaiwire::Contacts &next, Send send) {
         if (resync && delivered.occupied() && !deliver(delivered.released(), send)) return;
         deliver(next, send);
+    }
+
+    template<class Send>
+    void publishFiltered(const erhaiwire::Contacts &next, Surface s, uint64_t nowMs, Send send) {
+        const erhaiwire::Contacts filtered = palm.filter(next, s, nowMs);
+        if (!filtered.occupied() && !delivered.occupied()) return;
+        publish(filtered, send);
     }
 };
 }

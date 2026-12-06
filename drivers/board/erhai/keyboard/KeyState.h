@@ -55,6 +55,17 @@ struct KeyState {
             mediaAsConsumer[i]=k || v==0x1d0 || usage>0x3ff ? 0 : usage;
         }
     }
+    void release() { *this = {}; }
+    bool applyKeyboard(const uint8_t *d, bool hallClosed) {
+        if (hallClosed) return false;
+        keyboard(d);
+        return true;
+    }
+    bool applyConsumer(const uint8_t *d, bool hallClosed) {
+        if (hallClosed) return false;
+        consumer(d);
+        return true;
+    }
     void reports(uint8_t (&keys)[9],uint8_t (&usage)[5]) const {
         keys[0]=5; keys[1]=modifiers(boot[0]); keys[2]=0;
         unsigned n=3;

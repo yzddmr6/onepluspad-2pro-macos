@@ -265,6 +265,104 @@ static void lifecycle() {
     assert(input.delivered.occupied() && !input.resync);
 }
 
+static void palmSuppression() {
+    Trackpad pad{};
+    unsigned sent = 0;
+    Contacts lastDelivered{};
+    auto send = [&](const Contacts &, const Contacts &now) {
+        ++sent;
+        lastDelivered = now;
+        return true;
+    };
+
+    // Pure modifiers and Fn key never trigger DWT (Cmd+Click / Shift+Drag stay immediate).
+    const uint8_t modOnly[8] = {0x06, 0, 0, 0, 0, 0, 0, 0};
+    const uint8_t fnOnly[8] = {0, 0, erhaiboard::fn_key, 0, 0, 0, 0, 0};
+    pad.noteKeyboard(modOnly, 1000);
+    assert(!pad.palm.typingActive(1000));
+    pad.noteKeyboard(fnOnly, 1010);
+    assert(!pad.palm.typingActive(1010));
+
+    Contacts center{};
+    center.slots[0] = {1380, 800, 2};
+    pad.publishFiltered(center, cover, 1020, send);
+    assert(sent == 1 && lastDelivered.slots[0].down());
+
+    // An active contact already down is never interrupted by subsequent typing.
+    const uint8_t keyA[8] = {0, 0, 0x04, 0, 0, 0, 0, 0};
+    const uint8_t keyUp[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    pad.noteKeyboard(keyA, 1030);
+    assert(pad.palm.typingActive(1030));
+    center.slots[0] = {1400, 800, 2};
+    pad.publishFiltered(center, cover, 1040, send);
+    assert(sent == 2 && lastDelivered.slots[0].down());
+    pad.publishFiltered(center.released(), cover, 1050, send);
+    assert(sent == 3 && !lastDelivered.occupied());
+
+    // New touch landing within 150 ms of typing is suppressed until lifted (no ghost lift frame).
+    pad.noteKeyboard(keyUp, 1060);
+    pad.noteKeyboard(keyA, 1100);
+    Contacts palm{};
+    palm.slots[0] = {1380, 900, 2};
+    pad.publishFiltered(palm, cover, 1150, send);
+    assert(sent == 3 && !pad.delivered.occupied());
+    // Still suppressed even after 150 ms expires until finger lifts.
+    pad.publishFiltered(palm, cover, 1400, send);
+    assert(sent == 3 && !pad.delivered.occupied());
+    pad.publishFiltered(palm.released(), cover, 1450, send);
+    assert(sent == 3 && !pad.delivered.occupied());
+
+    // After DWT expires and finger re-lands, normal contact passes through.
+    pad.publishFiltered(palm, cover, 1460, send);
+    assert(sent == 4 && lastDelivered.slots[0].down());
+    pad.publishFiltered(palm.released(), cover, 1480, send);
+    assert(sent == 5 && !lastDelivered.occupied());
+
+    // Mechanical click overrides DWT immediately.
+    pad.noteKeyboard(keyUp, 1490);
+    pad.noteKeyboard(keyA, 1500);
+    Contacts clickTouch{};
+    clickTouch.slots[0] = {1380, 900, 2};
+    clickTouch.buttons = 1;
+    pad.publishFiltered(clickTouch, cover, 1520, send);
+    assert(sent == 6 && lastDelivered.slots[0].down() && lastDelivered.buttons == 1);
+    pad.publishFiltered(clickTouch.released(), cover, 1550, send);
+    assert(sent == 7 && !lastDelivered.occupied());
+
+    // Side 8% edge zone (left/right, y >= 25%): stationary hold >= 200 ms classifies as palm.
+    Contacts leftEdge{};
+    leftEdge.slots[0] = {100, 1000, 2};
+    pad.publishFiltered(leftEdge, cover, 2000, send);
+    assert(sent == 7);
+    pad.publishFiltered(leftEdge, cover, 2200, send);
+    assert(sent == 7);
+    // Simultaneous central finger works while edge palm stays suppressed.
+    leftEdge.slots[1] = {1380, 800, 2};
+    pad.publishFiltered(leftEdge, cover, 2250, send);
+    assert(sent == 8 && !lastDelivered.slots[0].down() && lastDelivered.slots[1].down());
+    pad.publishFiltered(leftEdge.released(), cover, 2300, send);
+    assert(sent == 9 && !lastDelivered.occupied());
+
+    // Intentional inward swipe from right edge (>= 4 mm or leaving edge) promotes to active.
+    Contacts rightSwipe{};
+    rightSwipe.slots[0] = {2700, 1000, 2};
+    pad.publishFiltered(rightSwipe, cover, 3000, send);
+    assert(sent == 9);
+    rightSwipe.slots[0] = {2500, 1000, 2};
+    pad.publishFiltered(rightSwipe, cover, 3040, send);
+    assert(sent == 10 && lastDelivered.slots[0].down());
+    pad.publishFiltered(rightSwipe.released(), cover, 3080, send);
+    assert(sent == 11 && !lastDelivered.occupied());
+
+    // Top 25% of pad is exempt from side palm edge zones.
+    Contacts topCorner{};
+    topCorner.slots[0] = {100, 100, 2};
+    pad.publishFiltered(topCorner, cover, 3500, send);
+    assert(sent == 12 && lastDelivered.slots[0].down());
+    pad.release(send);
+    assert(sent == 13 && !lastDelivered.occupied());
+}
+
 int main() {
     static_assert(Surface::hundredthsOfMillimetre(1,3) == 33);
     static_assert(Surface::hundredthsOfMillimetre(2,3) == 67);
@@ -273,5 +371,6 @@ int main() {
     features();
     surfaceCorners();
     descriptor();
-    puts("MT2 five-slot input, USB descriptor, feature handshake and bounds PASS");
+    palmSuppression();
+    puts("MT2 five-slot input, USB descriptor, feature handshake, bounds and palm suppression PASS");
 }
