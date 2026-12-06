@@ -1,0 +1,1581 @@
+--- a/package/PianoVideo/PianoVideo.cpp
++++ b/package/PianoVideo/PianoVideo.cpp
+@@ -53,6 +53,9 @@
+ // free, else the holder's tag. PianoA830 is listed before PianoVideo in configs/k27-native-kexts.txt and named as a library in
+ // PianoVideo.json, so the KC linker resolves it (and sm8750_scm_owner, PianoScmLock.h) to A830's single copy.
+ extern volatile uint32_t sm8750_rpmh_drv2_owner;
++int arm_aperture_contains_pa(unsigned long long pa);
++boolean_t pmap_valid_address(uint64_t pa);
++vm_offset_t phystokv_range(uint64_t pa, vm_size_t *length);
+ // The shared multimedia votes (package/include/PianoMmVotes.h): MXC, MMCX and MM1 reference-counted with PianoCamera; the words are
+ // PianoA830's too (board/PianoA830.cpp).
+ extern volatile uint32_t piano_mm_votes_owner;
+@@ -610,8 +613,8 @@
+   }
+ 
+   // Prepared XNU owners; coherent SMMU bank shares cacheable Normal WB-RWA ISH views directly.
+-  IOBufferMemoryDescriptor *ucMem = nullptr, *tableMem = nullptr, *arenaMem = nullptr, *ledgerMem = nullptr;
+-  bool ucPrepared = false, tablePrepared = false, arenaPrepared = false, ledgerPrepared = false;
++  IOBufferMemoryDescriptor *ucMem = nullptr, *tableMem = nullptr, *arenaMem = nullptr, *ledgerMem = nullptr, *zcTableMem = nullptr;
++  bool ucPrepared = false, tablePrepared = false, arenaPrepared = false, ledgerPrepared = false, zcTablePrepared = false;
+   uint64_t *uniquePages = nullptr;
+   unsigned uniqueCapacity = 0;
+   void dmaOwners(const char *stage)
+@@ -742,14 +745,43 @@
+     session::activeRows(base, [&](const uint8_t *p, unsigned n) { SHA256_Update(&ctx, p, n); });
+     uint8_t hash[32]; SHA256_Final(hash, &ctx); session::hexDigest(hash, text);
+   }
++  bool dmaAllocZeroCopy(vsmmu::Tables &t)
++  {
++    if (zcTableMem) return t.zcCpu != nullptr && t.zcPa != 0 && t.zcPageCount == vsmmu::kZeroCopyTablePages;
++    const uint64_t tableBytes = ((uint64_t(vsmmu::kZeroCopyTablePages) * 4096ull) + 16383ull) & ~16383ull;
++    const uint64_t mask = (1ull << 36) - 16384ull;
++    zcTableMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
++        kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous), tableBytes, mask);
++    if (!zcTableMem || zcTableMem->prepare() != kIOReturnSuccess) {
++      if (zcTableMem) { zcTableMem->release(); zcTableMem = nullptr; }
++      return false;
++    }
++    zcTablePrepared = true;
++    t.zcCpu = static_cast<uint64_t *>(zcTableMem->getBytesNoCopy());
++    IOByteCount seg = 0;
++    t.zcPa = zcTableMem->getPhysicalSegment(0, &seg, kIOMemoryMapperNone);
++    if (!t.zcCpu || !t.zcPa || (t.zcPa & 4095) || seg < tableBytes || !managedPage(t.zcPa)) {
++      dmaFreeZeroCopy(t);
++      return false;
++    }
++    t.zcPageCount = vsmmu::kZeroCopyTablePages;
++    return true;
++  }
++  void dmaFreeZeroCopy(vsmmu::Tables &t)
++  {
++    if (zcTableMem) { if (zcTablePrepared) zcTableMem->complete(); zcTableMem->release(); }
++    zcTableMem = nullptr; zcTablePrepared = false;
++    t.zcCpu = nullptr; t.zcPa = 0; t.zcPageCount = 0;
++  }
+   void dmaFree(Dma &d)
+   {
+     if (arenaMem) { if (arenaPrepared) arenaMem->complete(); arenaMem->release(); }
+     if (ucMem) { if (ucPrepared) ucMem->complete(); ucMem->release(); }
+     if (tableMem) { if (tablePrepared) tableMem->complete(); tableMem->release(); }
+     if (ledgerMem) { if (ledgerPrepared) ledgerMem->complete(); ledgerMem->release(); }
+-    arenaMem = ucMem = tableMem = ledgerMem = nullptr;
+-    arenaPrepared = ucPrepared = tablePrepared = ledgerPrepared = false;
++    if (zcTableMem) { if (zcTablePrepared) zcTableMem->complete(); zcTableMem->release(); }
++    arenaMem = ucMem = tableMem = ledgerMem = zcTableMem = nullptr;
++    arenaPrepared = ucPrepared = tablePrepared = ledgerPrepared = zcTablePrepared = false;
+     uniquePages = nullptr; uniqueCapacity = 0;
+     d.arenaPages = nullptr; d.arena = nullptr; d.uc = nullptr; d.tables = nullptr;
+   }
+@@ -1112,6 +1144,7 @@
+   o.loans[f.index]=loan;
+   frame->memory=loan;frame->cpu=o.core.dma.arena+b->off;frame->length=b->size;
+   frame->iova=b->iova();frame->token=f.token;frame->index=f.index;
++  frame->zeroCopySurfaceId=f.zeroCopySurfaceId;frame->zeroCopySlot=f.zeroCopySlot;
+   const auto &l=o.core.layout;const auto &psc=o.tx.psc;
+   const uint32_t width=l.hevc?l.hevcGeometry.width:l.geometry.width;
+   const uint32_t height=l.hevc?l.hevcGeometry.height:l.geometry.height;
+@@ -1128,15 +1161,155 @@
+   frame->noOutput=!f.bytes;
+   return 0;
+ }
+-extern "C" int piano_video_native_frame_release(uint32_t sid,native::Frame *frame)
++// Zero-copy IOSurface pin: retains prepared IOMemoryDescriptor across L1[1] cache hits
++// without consuming kernel_task VA. PoC clean+invalidate walks XNU's physical aperture
++// (matching PianoVideoVTHost's copyToDescriptor), so 1080p/4K/8K10 all run with zero vm_map.
++struct ZeroCopyPin {
++  IOMemoryDescriptor *md = nullptr;
++  uint64_t offset = 0;
++  uint32_t bytes = 0;
++};
++static bool cleanInvalidateMd(IOMemoryDescriptor *md, uint64_t offset, uint32_t bytes)
+ {
++  if (!md || !bytes || offset > md->getLength() || bytes > md->getLength() - offset) return false;
++  uint64_t ctr; __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
++  const uintptr_t line = uintptr_t(4) << ((ctr >> 16) & 15);
++  for (uint32_t done = 0; done < bytes;) {
++    IOByteCount segLen = 0;
++    const addr64_t pa = md->getPhysicalSegment(IOByteCount(offset + done), &segLen, kIOMemoryMapperNone);
++    if (!pa || !segLen || !arm_aperture_contains_pa(pa) || !pmap_valid_address(pa)) return false;
++    const uint32_t remain = bytes - done;
++    vm_size_t run = segLen < remain ? vm_size_t(segLen) : vm_size_t(remain);
++    const vm_offset_t va = phystokv_range(pa, &run);
++    if (!va || !run || run > remain || run > UINTPTR_MAX - va) return false;
++    const uintptr_t end = uintptr_t(va) + uintptr_t(run);
++    for (uintptr_t a = uintptr_t(va) & ~(line - 1);; a += line) {
++      __asm__ volatile("dc civac, %0" ::"r"(a) : "memory");
++      if (end - a <= line) break;
++    }
++    done += uint32_t(run);
++  }
++  dsb();
++  return true;
++}
++static void freeZeroCopyPin(void *h)
++{
++  auto *pin = static_cast<ZeroCopyPin *>(h);
++  if (!pin) return;
++  if (pin->md) { pin->md->complete(); pin->md->release(); }
++  delete pin;
++}
++extern "C" bool piano_video_native_layout(uint32_t sid, native::Layout *out)
++{
++  if (!out || !gNativeOwner || !gNativeState.owns(sid) || !gNativeOwner->tx.rawStarted) return false;
++  NativeOwner &o = *gNativeOwner;
++  const auto &l = o.core.layout; const auto &psc = o.tx.psc;
++  const uint32_t width = l.codedWidth(), height = l.codedHeight();
++  const uint32_t stride = l.rawStride(), scanlines = l.rawScanlines();
++  const uint32_t pixelBytes = o.config.depth == 10 ? 2 : 1;
++  out->width = o.config.s.width; out->height = o.config.s.height;
++  out->codedWidth = width; out->codedHeight = height;
++  out->cropLeft = psc.crop[0] >> 16; out->cropTop = psc.crop[0] & 65535;
++  out->stride = stride; out->scanlines = scanlines;
++  out->yOffset = out->cropTop * stride + out->cropLeft * pixelBytes;
++  out->uvOffset = l.uvOffset() + (out->cropTop / 2) * stride + out->cropLeft * pixelBytes;
++  out->bytes = l.rawBytes(); out->codec = o.config.format();
++  out->bitdepth = o.config.depth; out->format = o.config.pixelFormat();
++  out->rawCount = o.tx.rawQueueCount();
++  return true;
++}
++extern "C" int piano_video_native_zerocopy_bind(uint32_t sid, uint32_t surfaceId, IOMemoryDescriptor *md,
++                                                uint64_t allocOffset, uint32_t bytes, uint32_t *outIova, int *outSlot)
++{
++  if (!gNativeOwner || !gNativeState.owns(sid) || !surfaceId || !md || !bytes || (bytes & 4095) ||
++      (allocOffset & 4095) || bytes > vsmmu::kZeroCopySlotMapBytes || !outIova || !outSlot)
++    return -22;
++  NativeOwner &o = *gNativeOwner;
++  void *hitHandle = nullptr;
++  if (o.core.tryZeroCopyHit(surfaceId, bytes, outIova, outSlot, &hitHandle)) {
++    // Cache hit skips SMMU PTE/TLB work, but VPU writes NC DMA straight to PoC DRAM:
++    // clean+invalidate CPU caches via XNU's physical aperture before VPU writes.
++    auto *pin = static_cast<ZeroCopyPin *>(hitHandle);
++    const bool cleaned = pin && pin->md && pin->bytes >= bytes && cleanInvalidateMd(pin->md, pin->offset, bytes);
++    if (!cleaned) {
++      (void)o.core.releaseZeroCopyInFlight(*outSlot);
++      return kErrSmmu;
++    }
++    return 0;
++  }
++  if (allocOffset > md->getLength() || bytes > md->getLength() - allocOffset) return -22;
++  if (md->prepare() != kIOReturnSuccess) return kErrNoMemory;
++  const unsigned pageCount = bytes / 4096;
++  uint64_t *pages = static_cast<uint64_t *>(IOMalloc(uint64_t(pageCount) * sizeof(uint64_t)));
++  if (!pages) { md->complete(); return kErrNoMemory; }
++  bool ok = true;
++  for (unsigned i = 0; ok && i < pageCount;) {
++    IOByteCount seg = 0;
++    const uint64_t pa = md->getPhysicalSegment(allocOffset + 4096ull * i, &seg, kIOMemoryMapperNone);
++    if (seg < 4096 || (pa & 4095)) { ok = false; break; }
++    unsigned run = uint32_t(seg / 4096);
++    if (run > pageCount - i) run = pageCount - i;
++    for (unsigned k = 0; k < run; ++k) {
++      const uint64_t p = pa + 4096ull * k;
++      if (!managedPage(p)) { ok = false; break; }
++      pages[i + k] = p;
++    }
++    i += run;
++  }
++  if (ok) ok = cleanInvalidateMd(md, allocOffset, bytes);
++  ZeroCopyPin *pin = ok ? new ZeroCopyPin{} : nullptr;
++  if (ok && !pin) ok = false;
++  void *evicted = nullptr;
++  int rc = ok ? 0 : kErrNoMemory;
++  if (ok) {
++    md->retain();
++    pin->md = md; pin->offset = allocOffset; pin->bytes = bytes;
++    rc = o.core.bindZeroCopySurface(surfaceId, bytes, pages, pageCount, pin, outIova, outSlot, &evicted);
++    if (rc) {
++      // pin->md was retained+prepared; transfer cleanup back below so complete() runs once.
++      pin->md->release();
++      delete pin;
++      pin = nullptr;
++    }
++  }
++  IOFree(pages, uint64_t(pageCount) * sizeof(uint64_t));
++  // bindZeroCopySurface only returns `evicted` AFTER unmap+cleanToPoc+tlbSync succeeded.
++  if (evicted) freeZeroCopyPin(evicted);
++  if (rc) md->complete();
++  return rc;
++}
++extern "C" bool piano_video_native_zerocopy_prepare_reuse(uint32_t sid, int slot)
++{
++  if (!gNativeOwner || !gNativeState.owns(sid) || slot < 0) return false;
++  auto *pin = static_cast<ZeroCopyPin *>(gNativeOwner->core.zeroCopyHandle(slot));
++  return pin && pin->md && pin->bytes && cleanInvalidateMd(pin->md, pin->offset, pin->bytes);
++}
++extern "C" void piano_video_native_zerocopy_release_inflight(uint32_t sid, int slot)
++{
++  if (gNativeOwner && gNativeState.owns(sid)) (void)gNativeOwner->core.releaseZeroCopyInFlight(slot);
++}
++extern "C" int piano_video_native_frame_release_ext(uint32_t sid, native::Frame *frame,
++                                                    uint32_t nextExtIova, uint32_t nextSurfaceId, int nextSlot, bool requeue)
++{
+   if(!frame||!frame->memory||!gNativeOwner||!gNativeState.owns(sid)||frame->index>=stream::Raws)return -22;
+   NativeOwner &o=*gNativeOwner;
+   if(o.loans[frame->index]!=frame->memory)return -22;
+-  const auto index=frame->index;const auto token=frame->token;
++  const auto index=frame->index;const auto token=frame->token;const int oldSlot=frame->zeroCopySlot;
+   o.loans[index]->release();o.loans[index]=nullptr;*frame=native::Frame{};
+-  return o.tx.releaseOutput(index,token);
++  // Keep inFlight intact when recycling the same zero-copy slot in place (e.g. noOutput reuse).
++  if (oldSlot >= 0 && (!requeue || oldSlot != nextSlot)) (void)o.core.releaseZeroCopyInFlight(oldSlot);
++  return o.tx.releaseOutput(index,token,nextExtIova,nextSurfaceId,nextSlot,requeue);
+ }
++extern "C" int piano_video_native_raw_requeue(uint32_t sid, uint32_t index,
++                                              uint32_t extIova, uint32_t extSurfaceId, int extSlot)
++{
++  if(!gNativeOwner||!gNativeState.owns(sid)||index>=stream::Raws)return -22;
++  return gNativeOwner->tx.requeueRaw(index,extIova,extSurfaceId,extSlot);
++}
++extern "C" int piano_video_native_frame_release(uint32_t sid,native::Frame *frame)
++{
++  return piano_video_native_frame_release_ext(sid, frame, 0, 0, -1, true);
++}
+ extern "C" void piano_video_native_cancel(uint32_t sid)
+ {
+   if(gNativeOwner&&gNativeState.owns(sid))gNativeOwner->tx.cleanup=true;
+@@ -1190,16 +1363,18 @@
+     } else if (!coreRc && !sessionRc && owner->attempted) {
+       owner->tx.ledger.cancel();
+       rc = owner->tx.shutdown(true);
+-      note("V6 ownership session %08x input-reuse %u raw-reuse %u high-water %u cancelled %u loans %u",sid,
+-           owner->tx.ledger.inputReuse,owner->tx.ledger.rawReuse,owner->tx.ledger.highWater,owner->tx.ledger.cancelled,unsigned(loans));
++      note("V6 ownership session %08x input-reuse %u raw-reuse %u high-water %u cancelled %u loans %u zc-hits %llu zc-misses %llu",sid,
++           owner->tx.ledger.inputReuse,owner->tx.ledger.rawReuse,owner->tx.ledger.highWater,owner->tx.ledger.cancelled,unsigned(loans),
++           (unsigned long long)owner->core.zeroCopy.hits,(unsigned long long)owner->core.zeroCopy.misses);
+     } else if (!coreRc && sessionRc && owner->prepared && owner->attempted && owner->tx.sessionRecoverable()) {
+       // Session-scoped failure on a healthy resident core (e.g. rejected PSC or
+       // firmware HFI_ERROR_*): run bounded STOP/CLOSE to fence arena DMA so only
+       // this session fails while keeping the VPU resident (Linux iris_common.c).
+       owner->tx.ledger.cancel();
+       const int closeRc = owner->tx.shutdown(true, true);
+-      note("V6 ownership session %08x input-reuse %u raw-reuse %u high-water %u cancelled %u loans %u",sid,
+-           owner->tx.ledger.inputReuse,owner->tx.ledger.rawReuse,owner->tx.ledger.highWater,owner->tx.ledger.cancelled,unsigned(loans));
++      note("V6 ownership session %08x input-reuse %u raw-reuse %u high-water %u cancelled %u loans %u zc-hits %llu zc-misses %llu",sid,
++           owner->tx.ledger.inputReuse,owner->tx.ledger.rawReuse,owner->tx.ledger.highWater,owner->tx.ledger.cancelled,unsigned(loans),
++           (unsigned long long)owner->core.zeroCopy.hits,(unsigned long long)owner->core.zeroCopy.misses);
+       if (!closeRc && (!owner->tx.openSent || owner->tx.r.closed) && !owner->tx.coreFatal &&
+           !owner->core.watchdogSeen && !owner->core.rep.fsr) {
+         rc = 0;
+@@ -1218,6 +1393,10 @@
+       irisIrqDisable(owner->core);
+       if (!owner->core.teardownRc) (void)owner->core.teardown();
+     }
++    // Always detach L1[1] and release pinned IOSurface descriptors on both clean
++    // and error/cancel paths once VPU DMA is stopped or powered down.
++    const int zcRc = owner->core.teardownZeroCopy(freeZeroCopyPin);
++    if (!rc && zcRc) rc = zcRc;
+     if (owner->prepared && !recovered)
+       note("V9c cycle end reason %s session %08x status %d",rc?"native-failure":"healthy-session-close",sid,rc);
+     held = owner->core.dmaHeld;
+--- a/package/PianoVideo/VideoBringup.h
++++ b/package/PianoVideo/VideoBringup.h
+@@ -27,6 +27,7 @@
+ #include "VideoSmmu.h"
+ #include "VideoArena.h"
+ #include "VideoSession.h"
++#include "VideoZeroCopy.h"
+ 
+ namespace pianovideo {
+ 
+@@ -94,6 +95,8 @@
+   vsmmu::Plan plan;
+   vsmmu::Routed routed;
+   vsmmu::Tables tables;
++  zerocopy::Cache zeroCopy;
++  bool zeroCopyReady = false;
+   Dma dma;
+   bool dmaHeld = false;
+   hfi::Mem mem;
+@@ -565,6 +568,103 @@
+               (unsigned long long)dma.arenaPages[(b.off+b.capacity-1)/4096]);
+     }
+     return true;
++  }
++  bool tryZeroCopyHit(uint32_t surfaceId, uint32_t bytes, uint32_t *outIova, int *outSlot, void **outHandle = nullptr)
++  {
++    if (outHandle) *outHandle = nullptr;
++    if (!zeroCopyReady || !outIova || !outSlot) return false;
++    const int slot = zeroCopy.tryHit(surfaceId, bytes, outHandle);
++    if (slot < 0) return false;
++    *outIova = vsmmu::zeroCopySlotIova(unsigned(slot));
++    *outSlot = slot;
++    return true;
++  }
++  void *zeroCopyHandle(int slot) const
++  {
++    return zeroCopyReady ? zeroCopy.handleAt(slot) : nullptr;
++  }
++  int bindZeroCopySurface(uint32_t surfaceId, uint32_t bytes, const uint64_t *pages, unsigned pageCount,
++                          void *handle, uint32_t *outIova, int *outSlot, void **outEvicted)
++  {
++    if (outEvicted) *outEvicted = nullptr;
++    if (opt.level != 6 || !firstHfi || !dmaHeld || !domainPowerReady() || !outIova || !outSlot ||
++        !surfaceId || !bytes || !pages || !pageCount || uint64_t(pageCount) * 4096 < bytes)
++      return kErrArgument;
++    if (!zeroCopyReady) {
++      if (!hw.dmaAllocZeroCopy(tables) || !vsmmu::initZeroCopy(tables)) return kErrNoMemory;
++      hw.cleanToPoc(tables.zcCpu, uint64_t(tables.zcPageCount) * 4096);
++      hw.cleanToPoc(tables.cpu, 4096);
++      if (!withSmmuLock([&] { return vsmmu::tlbSync(ops, plan.cb()) && vsmmu::globalSync(ops); }, false)) {
++        vsmmu::teardownZeroCopy(tables);
++        hw.cleanToPoc(tables.cpu, 4096);
++        hw.dmaFreeZeroCopy(tables);
++        return kErrSmmu;
++      }
++      zeroCopyReady = true;
++    }
++    const auto acq = zeroCopy.acquire(surfaceId, bytes);
++    if (acq.slot < 0) return kErrNoMemory;
++    if (acq.hit) {
++      *outIova = vsmmu::zeroCopySlotIova(unsigned(acq.slot));
++      *outSlot = acq.slot;
++      return kOk;
++    }
++    uint64_t *slotL3 = tables.zcCpu + (1 + unsigned(acq.slot) * vsmmu::kZeroCopySlotL3) * 512;
++    if (acq.evicted) {
++      // Flush the evicted slot's L3 PTEs out of the SMMU TLB BEFORE returning
++      // evictedHandle to the caller so old physical pages are never freed while
++      // any stale TLB translation can still reach them (even if mapZeroCopySlot fails).
++      vsmmu::unmapZeroCopySlot(tables, unsigned(acq.slot));
++      hw.cleanToPoc(slotL3, uint64_t(vsmmu::kZeroCopySlotMapL3) * 4096);
++      if (!withSmmuLock([&] { return vsmmu::tlbSync(ops, plan.cb()) && vsmmu::globalSync(ops); }, false)) {
++        zeroCopy.quarantineSlot(unsigned(acq.slot), acq.evictedHandle);
++        return kErrSmmu;
++      }
++      if (outEvicted) *outEvicted = acq.evictedHandle;
++    }
++    if (!vsmmu::mapZeroCopySlot(tables, unsigned(acq.slot), pages, pageCount)) {
++      vsmmu::unmapZeroCopySlot(tables, unsigned(acq.slot));
++      hw.cleanToPoc(slotL3, uint64_t(vsmmu::kZeroCopySlotMapL3) * 4096);
++      zeroCopy.abort(unsigned(acq.slot));
++      return kErrSmmu;
++    }
++    hw.cleanToPoc(slotL3, uint64_t(vsmmu::kZeroCopySlotMapL3) * 4096);
++    if (!withSmmuLock([&] { return vsmmu::tlbSync(ops, plan.cb()) && vsmmu::globalSync(ops); }, false)) {
++      vsmmu::unmapZeroCopySlot(tables, unsigned(acq.slot));
++      hw.cleanToPoc(slotL3, uint64_t(vsmmu::kZeroCopySlotMapL3) * 4096);
++      zeroCopy.abort(unsigned(acq.slot));
++      return kErrSmmu;
++    }
++    zeroCopy.commit(unsigned(acq.slot), surfaceId, bytes, pageCount, handle);
++    *outIova = vsmmu::zeroCopySlotIova(unsigned(acq.slot));
++    *outSlot = acq.slot;
++    return kOk;
++  }
++  bool releaseZeroCopyInFlight(int slot)
++  {
++    return slot >= 0 && zeroCopy.releaseInFlight(unsigned(slot));
++  }
++  template <class ReleaseFn>
++  int teardownZeroCopy(ReleaseFn &&releaseHandle)
++  {
++    int rc = kOk;
++    bool safeToFree = true;
++    if (zeroCopyReady) {
++      vsmmu::teardownZeroCopy(tables);
++      hw.cleanToPoc(tables.cpu, 4096);
++      if (domainPowerReady() && !withSmmuLock([&] { return vsmmu::tlbSync(ops, plan.cb()) && vsmmu::globalSync(ops); }, false)) {
++        rc = kErrSmmu;
++        safeToFree = false;
++      }
++      zeroCopyReady = false;
++    }
++    if (safeToFree) {
++      // If domain power is already off or TLB sync succeeded after detaching L1[1],
++      // no VPU DMA can translate any L1[1] entry, including previously quarantined slots.
++      zeroCopy.clearAll([&](unsigned, void *handle) { if (handle) releaseHandle(handle); }, true);
++      if (tables.zcCpu) hw.dmaFreeZeroCopy(tables);
++    }
++    return rc;
+   }
+   int prepareResidentSession()
+   {
+--- a/package/PianoVideo/VideoBuffers.h
++++ b/package/PianoVideo/VideoBuffers.h
+@@ -25,8 +25,10 @@
+ }
+ struct Buffer {
+   uint32_t type = 0, index = 0, off = 0, capacity = 0, size = 0, port = 0;
++  uint32_t extIova = 0, extSurfaceId = 0;
++  int extSlot = -1;
+   bool queued = false, pendingRelease = false, readonly = false, released = false;
+-  uint32_t iova() const { return kArenaBase + off; }
++  uint32_t iova() const { return extIova ? extIova : kArenaBase + off; }
+ };
+ struct Layout {
+   Buffer buf[kSlots] = {};
+@@ -51,6 +53,10 @@
+   uint32_t rawBytes() const { return hevc ? hevcGeometry.raw : general ? geometry.raw : kRawBytes; }
+   uint32_t dpbBytes() const { return hevc ? hevcGeometry.dpb : general ? geometry.dpb : kDpbBytes; }
+   uint32_t uvOffset() const { return hevc ? hevcGeometry.uvOffset : general ? geometry.uvOffset : kUvOffset; }
++  uint32_t codedWidth() const { return hevc ? hevcGeometry.width : geometry.width; }
++  uint32_t codedHeight() const { return hevc ? hevcGeometry.height : geometry.height; }
++  uint32_t rawStride() const { return hevc ? hevcGeometry.stride : geometry.stride; }
++  uint32_t rawScanlines() const { return hevc ? hevcGeometry.scanlines : geometry.scanlines; }
+   uint32_t persistBytes() const { return hevc ? HevcGeometry::PersistBytes : 498176; }
+   bool add(uint32_t type, unsigned index, uint32_t capacity, uint32_t port)
+   {
+--- a/package/PianoVideo/VideoSession.h
++++ b/package/PianoVideo/VideoSession.h
+@@ -189,7 +189,7 @@
+     return true;
+   }
+   stream::Ledger ledger;
+-  struct OutputFrame { uint64_t token = 0; unsigned index = 0; uint32_t bytes = 0; };
++  struct OutputFrame { uint64_t token = 0; unsigned index = 0; uint32_t bytes = 0, zeroCopySurfaceId = 0; int zeroCopySlot = -1; };
+   OutputFrame outputs[stream::Credits] = {};
+   unsigned outputHead = 0, outputCount = 0;
+   diagnostic::History *history = nullptr; // storage belongs to the native owner, never the kernel stack
+@@ -305,8 +305,13 @@
+   }
+   int buffer(Buffer &b, bool release = false, uint32_t dataSize = 0)
+   {
+-    if (!b.size || b.size > b.capacity || b.capacity > layout.arenaBytes() || b.off > layout.arenaBytes() - b.capacity || dataSize > b.size ||
+-        (release ? (!b.queued || b.pendingRelease || b.readonly) : (b.queued || b.pendingRelease || b.readonly)))
++    const bool ext = b.extIova != 0;
++    const bool boundsOk = ext
++      ? (b.type == Raw && b.extIova >= vsmmu::kZeroCopyBase && b.extIova < kIovaBase &&
++         b.size && b.size <= vsmmu::kZeroCopySlotMapBytes && !dataSize)
++      : (b.size && b.size <= b.capacity && b.capacity <= layout.arenaBytes() &&
++         b.off <= layout.arenaBytes() - b.capacity && dataSize <= b.size);
++    if (!boundsOk || (release ? (!b.queued || b.pendingRelease || b.readonly) : (b.queued || b.pendingRelease || b.readonly)))
+       return fail(kErrHfi);
+     uint32_t v[16] = {b.type, b.index, b.iova(), 0, 0, b.size, 0, dataSize, dataSize ? uint32_t(token) : 0, dataSize ? uint32_t(token >> 32) : 0, release ? 0x201u : 0x200u,
+                       0,      0,       0,        0, 0};
+@@ -683,7 +688,7 @@
+           outputCount == stream::Credits || !ledger.picture(returnedToken,b->index)) {
+         fail(kErrHfi, Buffers, p[2], p[4], p[5], header); return;
+       }
+-      outputs[(outputHead+outputCount)%stream::Credits]={returnedToken,b->index,noShow?0:v[7]};++outputCount;++r.decoded;
++      outputs[(outputHead+outputCount)%stream::Credits]={returnedToken,b->index,noShow?0:v[7],b->extSurfaceId,b->extSlot};++outputCount;++r.decoded;
+       deadline = o.hw.nowUs()+5000000;
+       return;
+     }
+@@ -927,11 +932,23 @@
+   bool popOutput(OutputFrame &f) {
+     if(!outputCount)return false;f=outputs[outputHead];outputHead=(outputHead+1)%stream::Credits;--outputCount;return true;
+   }
+-  int releaseOutput(unsigned index,uint64_t t) {
++  unsigned rawQueueCount() const { return psc.n < 2 ? 2 : psc.n; }
++  int releaseOutput(unsigned index,uint64_t t,uint32_t extIova = 0,uint32_t extSurfaceId = 0,int extSlot = -1,bool requeue = true) {
+     if(!streaming||!ledger.release(index,t)||!ledger.retire(t))return fail(kErrHfi);
+     Buffer *b=layout.find(Raw,index);
+     if(!b||b->queued||b->readonly||b->pendingRelease)return fail(kErrHfi);
+-    if(!cleanup && !r.error && !(r.drainAck&&r.last))return buffer(*b);
++    b->extIova=requeue?extIova:0; b->extSurfaceId=(requeue&&extIova)?extSurfaceId:0; b->extSlot=(requeue&&extIova)?extSlot:-1;
++    b->size=layout.rawBytes();
++    if(requeue && !cleanup && !r.error && !(r.drainAck&&r.last))return buffer(*b);
++    return 0;
++  }
++  int requeueRaw(unsigned index,uint32_t extIova = 0,uint32_t extSurfaceId = 0,int extSlot = -1) {
++    if(!streaming||cleanup||r.error)return 0;
++    Buffer *b=layout.find(Raw,index);
++    if(!b||b->queued||b->readonly||b->pendingRelease||ledger.rawHeld[index])return fail(kErrHfi);
++    b->extIova=extIova; b->extSurfaceId=extIova?extSurfaceId:0; b->extSlot=extIova?extSlot:-1;
++    b->size=layout.rawBytes();
++    if(!(r.drainAck&&r.last))return buffer(*b);
+     return 0;
+   }
+   int beginDrain() {
+--- a/package/PianoVideo/VideoSmmu.h
++++ b/package/PianoVideo/VideoSmmu.h
+@@ -167,14 +167,34 @@
+ }
+ static_assert(kWindowPages == 2 * 512, "two level-3 tables");
+ constexpr uint64_t kOutMask = 0x0000fffffffff000ull;
+-constexpr uint64_t kDescTable = 3, kDescPage = 3, kAf = 1ull << 10, kShInner = 3ull << 8, kApRw = 1ull << 6, kAttrCache = 1ull << 2;
++constexpr uint64_t kDescTable = 3, kDescPage = 3, kAf = 1ull << 10, kShOuter = 2ull << 8, kShInner = 3ull << 8, kApRw = 1ull << 6, kAttrCache = 1ull << 2;
+ constexpr uint64_t tableDesc(uint64_t pa) { return (pa & kOutMask) | kDescTable; }
+ // Linux arm_lpae_prot_to_pte for IOMMU_CACHE: AttrIndx 1 (MAIR0 0xff WB-RWA), SH_IS (3).
+ constexpr uint64_t pageDesc(uint64_t pa) { return (pa & kOutMask) | kAf | kShInner | kApRw | kAttrCache | kDescPage; }
++// Normal NC (MAIR0 idx 0 = 0x44), SH_OS (2): VPU zero-copy writes land straight at PoC DRAM for non-coherent GPU/display consumers.
++constexpr uint64_t pageDescNc(uint64_t pa) { return (pa & kOutMask) | kAf | kShOuter | kApRw | kDescPage; }
++// Dedicated zero-copy IOSurface SMMU window in L1[1] ([1 GiB, 2 GiB) = 1024 MiB):
++// strictly above TZ CP (kCpSize) and below kIovaBase / kIovaLimit, zero overlap with UC or 4K/8K arenas.
++constexpr uint32_t kZeroCopyBase = 1u << 30;
++constexpr unsigned kZeroCopySlots = 8;
++constexpr uint32_t kZeroCopySlotStride = 128u << 20;
++constexpr uint32_t kZeroCopySlotMapBytes = 126u << 20; // 2 MiB permanent invalid guard after every slot
++constexpr unsigned kZeroCopySlotL3 = kZeroCopySlotStride / (2u << 20);
++constexpr unsigned kZeroCopySlotMapL3 = kZeroCopySlotMapBytes / (2u << 20);
++constexpr unsigned kZeroCopyTablePages = 1 + kZeroCopySlots * kZeroCopySlotL3; // 1 L2 + 512 L3 (2 MiB)
++constexpr uint32_t zeroCopySlotIova(unsigned slot) { return kZeroCopyBase + slot * kZeroCopySlotStride; }
++static_assert(kZeroCopyBase > kCpStart + kCpSize, "zero-copy window must lie above TZ CP");
++static_assert(uint64_t(kZeroCopyBase) + uint64_t(kZeroCopySlots) * kZeroCopySlotStride == kIovaBase,
++              "zero-copy window must end cleanly at kIovaBase");
++static_assert(uint64_t(kZeroCopyBase) + uint64_t(kZeroCopySlots) * kZeroCopySlotStride < kIovaLimit,
++              "zero-copy window must stay below SM8750 dma_mask");
+ struct Tables {
+   uint64_t *cpu = nullptr;   // pageCount x 512 descriptors, ordered with dsb before coherent SMMU walks
+   uint64_t pa = 0;           // of page 0; 4 KiB aligned, all table pages contiguous
+   unsigned pageCount = kTablePages;
++  uint64_t *zcCpu = nullptr; // optional kZeroCopyTablePages x 512 descriptors for L1[1]
++  uint64_t zcPa = 0;         // physical base of zcCpu (page 0 = L2, pages 1..512 = L3)
++  unsigned zcPageCount = 0;
+ };
+ // pages: the UC region's kUcPages physical 4 KiB pages; scratch: a zeroed 4 KiB page for the rest of the window. False when a page
+ // is not a 4 KiB-aligned page of XNU's RAM.
+@@ -198,8 +218,10 @@
+ inline uint64_t walk(const Tables &t, uint32_t iova)
+ {
+   auto at = [&](uint64_t pa) -> uint64_t {
+-    if (pa < t.pa || pa >= t.pa + t.pageCount * 4096) return 0;
+-    return t.cpu[(pa - t.pa) / 8];
++    if (pa >= t.pa && pa < t.pa + uint64_t(t.pageCount) * 4096) return t.cpu[(pa - t.pa) / 8];
++    if (t.zcCpu && t.zcPageCount && pa >= t.zcPa && pa < t.zcPa + uint64_t(t.zcPageCount) * 4096)
++      return t.zcCpu[(pa - t.zcPa) / 8];
++    return 0;
+   };
+   uint64_t d = at(t.pa + 8 * (iova >> 30));
+   if ((d & 3) != kDescTable) return 0;
+@@ -208,6 +230,44 @@
+   d = at((d & kOutMask) + 8 * ((iova >> 12) & 511u));
+   if ((d & 3) != kDescPage || !(d & kAf)) return 0;
+   return (d & kOutMask) | (iova & 0xfff);
++}
++// Link L1[1] to the dedicated zero-copy L2 + L3 pool; the final 2 MiB of every slot stays permanently unmapped.
++inline bool initZeroCopy(Tables &t)
++{
++  if (!t.cpu || (t.pa & 4095) || !t.zcCpu || (t.zcPa & 4095) || t.zcPageCount != kZeroCopyTablePages || !managedPage(t.zcPa))
++    return false;
++  for (unsigned i = 0; i < kZeroCopyTablePages * 512; ++i) t.zcCpu[i] = 0;
++  for (unsigned s = 0; s < kZeroCopySlots; ++s)
++    for (unsigned j = 0; j < kZeroCopySlotMapL3; ++j)
++      t.zcCpu[s * kZeroCopySlotL3 + j] = tableDesc(t.zcPa + uint64_t(1 + s * kZeroCopySlotL3 + j) * 4096);
++  t.cpu[kZeroCopyBase >> 30] = tableDesc(t.zcPa);
++  return true;
++}
++inline bool mapZeroCopySlot(Tables &t, unsigned slot, const uint64_t *pages, unsigned pageCount)
++{
++  if (!t.cpu || !t.zcCpu || t.zcPageCount != kZeroCopyTablePages || slot >= kZeroCopySlots ||
++      !pages || !pageCount || pageCount > kZeroCopySlotMapBytes / 4096)
++    return false;
++  for (unsigned i = 0; i < pageCount; ++i)
++    if ((pages[i] & 4095) || !managedPage(pages[i])) return false;
++  uint64_t *l3 = t.zcCpu + (1 + slot * kZeroCopySlotL3) * 512;
++  const unsigned capPages = kZeroCopySlotMapL3 * 512;
++  for (unsigned i = 0; i < capPages; ++i) l3[i] = i < pageCount ? pageDescNc(pages[i]) : 0;
++  const uint32_t base = zeroCopySlotIova(slot);
++  return walk(t, base) == pages[0] && walk(t, base + (pageCount - 1) * 4096) == pages[pageCount - 1] &&
++         walk(t, base + kZeroCopySlotMapBytes) == 0;
++}
++inline void unmapZeroCopySlot(Tables &t, unsigned slot)
++{
++  if (!t.zcCpu || t.zcPageCount != kZeroCopyTablePages || slot >= kZeroCopySlots) return;
++  uint64_t *l3 = t.zcCpu + (1 + slot * kZeroCopySlotL3) * 512;
++  for (unsigned i = 0; i < kZeroCopySlotMapL3 * 512; ++i) l3[i] = 0;
++}
++inline void teardownZeroCopy(Tables &t)
++{
++  if (t.cpu) t.cpu[kZeroCopyBase >> 30] = 0;
++  if (t.zcCpu && t.zcPageCount == kZeroCopyTablePages)
++    for (unsigned i = 0; i < kZeroCopyTablePages * 512; ++i) t.zcCpu[i] = 0;
+ }
+ 
+ // ------------------------------------------------------------------------------------------------------- the bank and routes
+--- a/package/PianoVideo/VideoZeroCopy.h
++++ b/package/PianoVideo/VideoZeroCopy.h
+@@ -0,0 +1,572 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Copyright (c) 2026 Leo Zhang.
++// Persistent IOSurfaceID -> SMMU IOVA zero-copy slot cache with LRU eviction,
++// strict in-flight ownership fencing, and per-RAW-buffer VTPV pipeline state
++// machine. Portable (tested in zerocopy_host.cpp and bringup_host.cpp).
++#pragma once
++#include <stdint.h>
++#include <string.h>
++#include "VideoSmmu.h"
++#include "VideoStreamState.h"
++
++namespace pianovideo {
++namespace zerocopy {
++
++struct Entry {
++  uint32_t surfaceId = 0, iova = 0, mappedBytes = 0;
++  unsigned pageCount = 0;
++  uint64_t lastUse = 0;
++  uint32_t refCount = 0;
++  bool active = false, inFlight = false, quarantined = false;
++  void *handle = nullptr;
++};
++
++struct AcquireResult {
++  int slot = -1;
++  bool hit = false, evicted = false;
++  uint32_t evictedSurfaceId = 0;
++  void *handle = nullptr;
++  void *evictedHandle = nullptr;
++};
++
++struct Cache {
++  Entry entries[vsmmu::kZeroCopySlots] = {};
++  uint64_t clock = 0;
++  uint64_t hits = 0, misses = 0, evictions = 0, fallbacks = 0;
++
++  // Fast O(1) steady-state hit check (avoids walking physical pages on pool reuse).
++  // Caller MUST still clean+invalidate the CPU D-Cache view of the returned handle
++  // before handing the slot to VPU NC DMA.
++  int tryHit(uint32_t surfaceId, uint32_t bytes, void **outHandle = nullptr)
++  {
++    if (outHandle) *outHandle = nullptr;
++    if (!surfaceId || !bytes || (bytes & 4095) || bytes > vsmmu::kZeroCopySlotMapBytes) return -1;
++    for (unsigned i = 0; i < vsmmu::kZeroCopySlots; ++i) {
++      auto &e = entries[i];
++      if (e.active && !e.quarantined && e.surfaceId == surfaceId && e.mappedBytes == bytes && !e.inFlight) {
++        e.inFlight = true;
++        e.lastUse = ++clock;
++        ++e.refCount;
++        ++hits;
++        if (outHandle) *outHandle = e.handle;
++        return int(i);
++      }
++    }
++    return -1;
++  }
++
++  void *handleAt(int slot) const
++  {
++    if (slot < 0 || unsigned(slot) >= vsmmu::kZeroCopySlots) return nullptr;
++    const auto &e = entries[slot];
++    return (e.active && !e.quarantined) ? e.handle : nullptr;
++  }
++
++  // Lookup or reserve a slot for surfaceId/bytes. Never evicts an in-flight or
++  // quarantined slot; returns slot < 0 so callers fall back to Stage A.
++  AcquireResult acquire(uint32_t surfaceId, uint32_t bytes)
++  {
++    AcquireResult r;
++    if (!surfaceId || !bytes || (bytes & 4095) || bytes > vsmmu::kZeroCopySlotMapBytes) {
++      ++fallbacks;
++      return r;
++    }
++    for (unsigned i = 0; i < vsmmu::kZeroCopySlots; ++i) {
++      auto &e = entries[i];
++      if (!e.active || e.quarantined || e.surfaceId != surfaceId) continue;
++      if (e.inFlight) { ++fallbacks; return r; }
++      if (e.mappedBytes == bytes) {
++        e.inFlight = true;
++        e.lastUse = ++clock;
++        ++e.refCount;
++        ++hits;
++        r.slot = int(i);
++        r.hit = true;
++        r.handle = e.handle;
++        return r;
++      }
++      // Same IOSurfaceID with changed backing size: evict and remap in place.
++      r.slot = int(i);
++      r.evicted = true;
++      r.evictedSurfaceId = e.surfaceId;
++      r.evictedHandle = e.handle;
++      e = Entry{};
++      ++evictions;
++      return r;
++    }
++    for (unsigned i = 0; i < vsmmu::kZeroCopySlots; ++i) {
++      if (!entries[i].active && !entries[i].quarantined) { r.slot = int(i); return r; }
++    }
++    int victim = -1;
++    uint64_t oldest = UINT64_MAX;
++    for (unsigned i = 0; i < vsmmu::kZeroCopySlots; ++i) {
++      if (!entries[i].inFlight && !entries[i].quarantined && entries[i].lastUse < oldest) {
++        oldest = entries[i].lastUse;
++        victim = int(i);
++      }
++    }
++    if (victim < 0) { ++fallbacks; return r; }
++    auto &v = entries[victim];
++    r.slot = victim;
++    r.evicted = true;
++    r.evictedSurfaceId = v.surfaceId;
++    r.evictedHandle = v.handle;
++    v = Entry{};
++    ++evictions;
++    return r;
++  }
++
++  void commit(unsigned slot, uint32_t surfaceId, uint32_t bytes, unsigned pageCount, void *handle)
++  {
++    if (slot >= vsmmu::kZeroCopySlots) return;
++    auto &e = entries[slot];
++    e.surfaceId = surfaceId;
++    e.iova = vsmmu::zeroCopySlotIova(slot);
++    e.mappedBytes = bytes;
++    e.pageCount = pageCount;
++    e.lastUse = ++clock;
++    e.refCount = 1;
++    e.active = true;
++    e.inFlight = true;
++    e.quarantined = false;
++    e.handle = handle;
++    ++misses;
++  }
++
++  void abort(unsigned slot)
++  {
++    if (slot < vsmmu::kZeroCopySlots) entries[slot] = Entry{};
++    ++fallbacks;
++  }
++
++  // Used if SMMU TLB sync fails during eviction: keeps the slot permanently
++  // unusable and preserves the old handle pinned so its physical pages are never
++  // returned to XNU while stale TLB entries could still point at them.
++  void quarantineSlot(unsigned slot, void *evictedHandle)
++  {
++    if (slot >= vsmmu::kZeroCopySlots) return;
++    auto &e = entries[slot];
++    e = Entry{};
++    e.quarantined = true;
++    e.handle = evictedHandle;
++    ++fallbacks;
++  }
++
++  bool releaseInFlight(unsigned slot)
++  {
++    if (slot >= vsmmu::kZeroCopySlots || !entries[slot].active || entries[slot].quarantined || !entries[slot].inFlight)
++      return false;
++    entries[slot].inFlight = false;
++    return true;
++  }
++
++  unsigned inFlightCount() const
++  {
++    unsigned n = 0;
++    for (const auto &e : entries) n += (e.active && !e.quarantined && e.inFlight) ? 1u : 0u;
++    return n;
++  }
++
++  unsigned activeCount() const
++  {
++    unsigned n = 0;
++    for (const auto &e : entries) n += (e.active && !e.quarantined) ? 1u : 0u;
++    return n;
++  }
++
++  template <class OnEvict>
++  void clearAll(OnEvict &&onEvict, bool includeQuarantined = false)
++  {
++    for (unsigned i = 0; i < vsmmu::kZeroCopySlots; ++i) {
++      if (entries[i].active && !entries[i].quarantined) {
++        onEvict(i, entries[i].handle);
++        entries[i] = Entry{};
++      } else if (entries[i].quarantined && includeQuarantined) {
++        onEvict(i, entries[i].handle);
++        entries[i] = Entry{};
++      }
++    }
++  }
++};
++
++// -----------------------------------------------------------------------------
++// Per-RAW-buffer VTPV zero-copy pipeline controller.
++//
++// Design invariants (tested end-to-end under ASan/UBSan in zerocopy_host.cpp):
++// 1. VPU Port-2 RAW buffers are decoupled from input bitstream tokens (B-frame
++//    reordering means RAW buffer `index` receives whichever future picture VPU
++//    writes into it). Bindings are therefore indexed strictly by RAW buffer
++//    `index` (`raw[index]`), NEVER by a single scalar token.
++// 2. Dbuf uniqueness: `dbufTokens[]` guarantees NO live token EVER triggers a
++//    second Dbuf request.
++// 3. Conservation law: prefetching a new zero-copy IOSurface is permitted ONLY
++//    when `unusedLiveDisplayable > arenaInVpu`, guaranteeing by induction that
++//    every Arena warmup frame always has an unused token (or fallback/ready
++//    surface) available without ever duplicating a Dbuf or deadlocking at EOF.
++// 4. Zero UUID leaks on bind failure: a guest Dbuf surface whose geometry or
++//    SMMU bind fails moves into `fallback` and is consumed by the very next
++//    Stage A Arena frame with zero extra Dbuf.
++// -----------------------------------------------------------------------------
++struct BoundSurface {
++  bool active = false;
++  uint32_t surfaceId = 0, iova = 0;
++  int slot = -1;
++  uint8_t uuid[16] = {};
++};
++
++struct FallbackSurface {
++  bool active = false;
++  uint32_t surfaceId = 0;
++  uint8_t uuid[16] = {};
++};
++
++enum class DeliveryAction : uint8_t {
++  EmitNoOutput,       // non-displayable picture (reuses ZC buffer in-place if ZC)
++  ZeroCopyRefillDbuf, // out-of-order ZC frame with unused Dbuf credit refills pool before retiring
++  ZeroCopyDeliver,    // VPU wrote directly into raw[index]; emit uuid with 0 copy / 0 Dbuf
++  StageAUseFallback,  // Arena frame consumes previously-acquired fallback (surfaceId, uuid)
++  StageAUseReady,     // Arena frame consumes oldest ready surface (0 duplicate Dbuf)
++  StageASendDbuf,     // Arena frame sends Dbuf for a guaranteed-unique live token
++  Error,              // invariant violation -> fail closed, never copy Arena garbage
++};
++
++struct Pipeline {
++  static constexpr unsigned kReadyCap = 4;
++  static constexpr unsigned kDbufCap = 16;
++
++  BoundSurface raw[stream::Raws] = {};
++  BoundSurface ready[kReadyCap] = {};
++  bool parked[stream::Raws] = {};
++  unsigned readyHead = 0, readyCount = 0, parkedCount = 0;
++  FallbackSurface fallback = {};
++
++  uint64_t dbufTokens[kDbufCap] = {};
++  bool dbufActive[kDbufCap] = {};
++
++  unsigned arenaInVpu = 0;
++  bool initialized = false, preAcquireInFlight = false, zcConfirmed = false, fallbackOnly = false;
++  bool prefetchedThisTurn = false;
++  unsigned zcFrames = 0, stageACopies = 0, zcFallbacks = 0, zcNoOutputReuses = 0;
++
++  void initRawCount(unsigned count)
++  {
++    if (initialized) return;
++    initialized = true;
++    arenaInVpu = count;
++  }
++
++  unsigned activeRawCount() const
++  {
++    unsigned n = 0;
++    for (const auto &r : raw) n += r.active ? 1u : 0u;
++    return n;
++  }
++
++  bool hasDbufToken(uint64_t token) const
++  {
++    for (unsigned i = 0; i < kDbufCap; ++i)
++      if (dbufActive[i] && dbufTokens[i] == token) return true;
++    return false;
++  }
++
++  bool recordDbufToken(uint64_t token)
++  {
++    if (hasDbufToken(token)) return false;
++    for (unsigned i = 0; i < kDbufCap; ++i) {
++      if (!dbufActive[i]) {
++        dbufActive[i] = true;
++        dbufTokens[i] = token;
++        return true;
++      }
++    }
++    return false;
++  }
++
++  void retireToken(uint64_t token)
++  {
++    for (unsigned i = 0; i < kDbufCap; ++i)
++      if (dbufActive[i] && dbufTokens[i] == token) { dbufActive[i] = false; dbufTokens[i] = 0; }
++    prefetchedThisTurn = false;
++  }
++
++  bool pushReady(const BoundSurface &b)
++  {
++    if (!b.active || readyCount >= kReadyCap) return false;
++    ready[(readyHead + readyCount) % kReadyCap] = b;
++    ++readyCount;
++    return true;
++  }
++
++  bool popReady(BoundSurface &out)
++  {
++    if (!readyCount) { out = BoundSurface{}; return false; }
++    out = ready[readyHead];
++    ready[readyHead] = BoundSurface{};
++    readyHead = (readyHead + 1) % kReadyCap;
++    --readyCount;
++    return true;
++  }
++
++  unsigned unusedLiveCount(const stream::Ledger &frames) const
++  {
++    unsigned n = 0;
++    for (const auto &f : frames.frames) {
++      if (f.phase == stream::Phase::Free || f.phase == stream::Phase::Emitted || (f.flags & 2)) continue;
++      if (!hasDbufToken(f.token)) ++n;
++    }
++    return n;
++  }
++
++  // Pick the newest unused live displayable frame to sponsor a prefetch Dbuf
++  // only when the conservation law `unusedLiveDisplayable > arenaInVpu` holds.
++  bool pickPrefetchToken(const stream::Ledger &frames, uint64_t *outToken) const
++  {
++    if (!outToken || !initialized || fallbackOnly || preAcquireInFlight || fallback.active) return false;
++    if (readyCount >= 2 || activeRawCount() + readyCount >= vsmmu::kZeroCopySlots - 1) return false;
++    unsigned unused = 0;
++    const stream::Record *newest = nullptr;
++    for (const auto &f : frames.frames) {
++      if (f.phase == stream::Phase::Free || f.phase == stream::Phase::Emitted || (f.flags & 2)) continue;
++      if (hasDbufToken(f.token)) continue;
++      ++unused;
++      if (!newest || f.serial > newest->serial) newest = &f;
++    }
++    if (!newest || unused <= arenaInVpu) return false;
++    *outToken = newest->token;
++    return true;
++  }
++
++  // Pace heavy (> 32 MiB, e.g. 8K10 ~100 MiB) cold prefetches to at most 1 per
++  // delivered frame when a decoded frame is already waiting, preventing 3 back-to-back
++  // 100 MiB binds from starving frame delivery and breaching the admission deadline.
++  bool allowPrefetch(bool largeSurface, bool frameReady) const
++  {
++    return !largeSurface || !frameReady || !prefetchedThisTurn;
++  }
++
++  bool beginPrefetch(uint64_t token)
++  {
++    if (preAcquireInFlight || !recordDbufToken(token)) return false;
++    preAcquireInFlight = true;
++    prefetchedThisTurn = true;
++    return true;
++  }
++
++  void abortPrefetch() { preAcquireInFlight = false; }
++
++  bool onPrefetchBound(uint32_t surfaceId, uint32_t iova, int slot, const uint8_t uuid[16])
++  {
++    preAcquireInFlight = false;
++    zcConfirmed = true;
++    BoundSurface b;
++    b.active = true;
++    b.surfaceId = surfaceId;
++    b.iova = iova;
++    b.slot = slot;
++    memcpy(b.uuid, uuid, 16);
++    return pushReady(b);
++  }
++
++  void onPrefetchFallback(bool hasSurface, uint32_t surfaceId, const uint8_t uuid[16], bool disableFuture)
++  {
++    preAcquireInFlight = false;
++    ++zcFallbacks;
++    if (disableFuture) fallbackOnly = true;
++    if (hasSurface && surfaceId && !fallback.active) {
++      fallback.active = true;
++      fallback.surfaceId = surfaceId;
++      memcpy(fallback.uuid, uuid, 16);
++    }
++  }
++
++  // Decide delivery strategy for a completed VPU frame.
++  DeliveryAction planDelivery(uint32_t rawIndex, uint32_t zeroCopySurfaceId, int zeroCopySlot,
++                              uint64_t token, bool noOutput, const stream::Ledger &frames,
++                              uint64_t *outDbufToken, uint32_t *outSurfaceId, uint8_t outUuid[16],
++                              int *outReleaseReadySlot)
++  {
++    if (outDbufToken) *outDbufToken = 0;
++    if (outSurfaceId) *outSurfaceId = 0;
++    if (outReleaseReadySlot) *outReleaseReadySlot = -1;
++    if (rawIndex >= stream::Raws) return DeliveryAction::Error;
++
++    if (noOutput) {
++      if (zeroCopySurfaceId) {
++        const auto &b = raw[rawIndex];
++        if (!b.active || b.surfaceId != zeroCopySurfaceId || b.slot != zeroCopySlot) return DeliveryAction::Error;
++        ++zcNoOutputReuses;
++      } else if (arenaInVpu > 0) {
++        --arenaInVpu;
++      }
++      return DeliveryAction::EmitNoOutput;
++    }
++
++    if (zeroCopySurfaceId) {
++      const auto &b = raw[rawIndex];
++      if (!b.active || b.surfaceId != zeroCopySurfaceId || b.slot != zeroCopySlot) return DeliveryAction::Error;
++      // Conservation guard under arbitrary B-frame reordering: if this frame still
++      // owns an unused Dbuf credit and retiring it would drop the pool below the
++      // number of live frames whose credits were already spent, convert its credit
++      // into a fresh prefetched surface BEFORE retiring this token (still <= 1 Dbuf/token).
++      if (!hasDbufToken(token) && !preAcquireInFlight && !fallbackOnly) {
++        unsigned liveSpent = 0;
++        for (const auto &f : frames.frames) {
++          if (f.phase == stream::Phase::Free || f.phase == stream::Phase::Emitted || (f.flags & 2)) continue;
++          if (hasDbufToken(f.token)) ++liveSpent;
++        }
++        const unsigned surfacesAfterDeliver = (activeRawCount() - 1u) + readyCount + (fallback.active ? 1u : 0u);
++        if (liveSpent > surfacesAfterDeliver && readyCount < kReadyCap) {
++          if (outDbufToken) *outDbufToken = token;
++          return DeliveryAction::ZeroCopyRefillDbuf;
++        }
++      }
++      if (outUuid) memcpy(outUuid, b.uuid, 16);
++      raw[rawIndex] = BoundSurface{};
++      ++zcFrames;
++      return DeliveryAction::ZeroCopyDeliver;
++    }
++
++    // Arena frame: rawIndex was filled by VPU inside the internal Arena.
++    if (arenaInVpu > 0) --arenaInVpu;
++    if (!hasDbufToken(token)) {
++      // Only consume a prefetched fallback surface for an unspent token when no live
++      // frame currently owns a spent Dbuf credit (surplus fallback). Otherwise, let
++      // this unspent token pay for itself so the sponsor token consumes fallback upon
++      // arrival, preserving exact 1:1 token-to-surface balance through the final frame.
++      if (fallback.active) {
++        unsigned liveSpent = 0;
++        for (const auto &f : frames.frames) {
++          if (f.phase == stream::Phase::Free || f.phase == stream::Phase::Emitted || (f.flags & 2)) continue;
++          if (hasDbufToken(f.token)) ++liveSpent;
++        }
++        if (liveSpent == 0) {
++          if (outSurfaceId) *outSurfaceId = fallback.surfaceId;
++          if (outUuid) memcpy(outUuid, fallback.uuid, 16);
++          fallback = FallbackSurface{};
++          return DeliveryAction::StageAUseFallback;
++        }
++      }
++      if (!recordDbufToken(token)) return DeliveryAction::Error;
++      if (outDbufToken) *outDbufToken = token;
++      return DeliveryAction::StageASendDbuf;
++    }
++    if (fallback.active) {
++      if (outSurfaceId) *outSurfaceId = fallback.surfaceId;
++      if (outUuid) memcpy(outUuid, fallback.uuid, 16);
++      fallback = FallbackSurface{};
++      return DeliveryAction::StageAUseFallback;
++    }
++    BoundSurface readySurf;
++    if (popReady(readySurf)) {
++      if (outSurfaceId) *outSurfaceId = readySurf.surfaceId;
++      if (outUuid) memcpy(outUuid, readySurf.uuid, 16);
++      if (outReleaseReadySlot) *outReleaseReadySlot = readySurf.slot;
++      return DeliveryAction::StageAUseReady;
++    }
++    // Conservation law guarantees at least one unused live displayable token remains.
++    const stream::Record *oldest = nullptr;
++    for (const auto &f : frames.frames) {
++      if (f.phase == stream::Phase::Free || f.phase == stream::Phase::Emitted || (f.flags & 2)) continue;
++      if (hasDbufToken(f.token)) continue;
++      if (!oldest || f.serial < oldest->serial) oldest = &f;
++    }
++    if (!oldest || !recordDbufToken(oldest->token)) return DeliveryAction::Error;
++    if (outDbufToken) *outDbufToken = oldest->token;
++    return DeliveryAction::StageASendDbuf;
++  }
++
++  // Choose the next binding when recycling RAW buffer `rawIndex` back to VPU Port-2.
++  // When `outRequeue` is provided and no ready zero-copy surface is queued yet, park
++  // excess Arena RAW buffers (while >= minInVpu remain queued in VPU Port-2) so
++  // `arenaInVpu` drains below VideoToolbox's PublishedWindow (3-4 live frames) and
++  // `unused > arenaInVpu` triggers zero-copy automatically without breaking conservation.
++  // When `arenaInVpu > 0`, never drain `ready[]` below `arenaInVpu - unusedLive` so an
++  // out-of-order Arena buffer (e.g. AV1 hidden-frame RAW recycled behind a ZC buffer)
++  // always retains a ready surface or unused token when it completes.
++  BoundSurface takeRecycleBinding(uint32_t rawIndex, bool keepInPlaceNoOutput, bool *outRequeue = nullptr,
++                                  unsigned unusedLive = ~0u)
++  {
++    if (outRequeue) *outRequeue = true;
++    if (rawIndex >= stream::Raws) return BoundSurface{};
++    if (keepInPlaceNoOutput && raw[rawIndex].active) return raw[rawIndex];
++    const bool canPromoteReady = readyCount > 0 &&
++                                 (arenaInVpu == 0 || unusedLive == ~0u || readyCount + unusedLive > arenaInVpu);
++    BoundSurface next;
++    if (canPromoteReady && popReady(next)) {
++      raw[rawIndex] = next;
++      return next;
++    }
++    raw[rawIndex] = BoundSurface{};
++    // Before zero-copy is confirmed compatible on this stream, keep >= 2 RAW buffers
++    // queued in VPU Port-2 so Stage A stays pipelined (never serializing VPU + copy).
++    const unsigned minInVpu = zcConfirmed ? 1u : 2u;
++    if (outRequeue && !fallbackOnly && (arenaInVpu + activeRawCount() >= minInVpu)) {
++      if (!parked[rawIndex]) {
++        parked[rawIndex] = true;
++        ++parkedCount;
++      }
++      *outRequeue = false;
++      return BoundSurface{};
++    }
++    ++arenaInVpu;
++    return BoundSurface{};
++  }
++
++  // Promote a parked RAW slot to a ready zero-copy surface, or return it to Arena if
++  // zero-copy is disabled or VPU Port-2 would otherwise run dry.
++  bool takeUnparkBinding(bool allowArenaFallback, uint32_t *outRawIndex, BoundSurface *outNext,
++                         unsigned unusedLive = ~0u)
++  {
++    if (!parkedCount || !outRawIndex || !outNext) return false;
++    const bool promoteZc = readyCount > 0 &&
++                           (arenaInVpu == 0 || unusedLive == ~0u || readyCount + unusedLive > arenaInVpu);
++    const bool restoreArena = fallbackOnly || (allowArenaFallback && arenaInVpu == 0 && activeRawCount() == 0);
++    if (!promoteZc && !restoreArena) return false;
++    for (uint32_t i = 0; i < stream::Raws; ++i) {
++      if (!parked[i]) continue;
++      parked[i] = false;
++      --parkedCount;
++      *outRawIndex = i;
++      if (promoteZc) {
++        BoundSurface next;
++        (void)popReady(next);
++        raw[i] = next;
++        *outNext = next;
++      } else {
++        raw[i] = BoundSurface{};
++        ++arenaInVpu;
++        *outNext = BoundSurface{};
++      }
++      return true;
++    }
++    parkedCount = 0;
++    return false;
++  }
++
++  template <class ReleaseSlotFn>
++  void cancelAll(ReleaseSlotFn &&releaseSlot)
++  {
++    for (auto &r : raw) {
++      if (r.active) {
++        if (r.slot >= 0) releaseSlot(r.slot);
++        r = BoundSurface{};
++      }
++    }
++    for (bool &p : parked) p = false;
++    parkedCount = 0;
++    BoundSurface b;
++    while (popReady(b)) {
++      if (b.slot >= 0) releaseSlot(b.slot);
++    }
++    fallback = FallbackSurface{};
++    for (unsigned i = 0; i < kDbufCap; ++i) { dbufActive[i] = false; dbufTokens[i] = 0; }
++    preAcquireInFlight = false;
++    zcConfirmed = false;
++    prefetchedThisTurn = false;
++    arenaInVpu = 0;
++    initialized = false;
++  }
++};
++
++} // namespace zerocopy
++} // namespace pianovideo
+--- a/package/PianoVideo/vt/PianoVideoNative.h
++++ b/package/PianoVideo/vt/PianoVideoNative.h
+@@ -11,7 +11,7 @@
+   uint32_t codedWidth = 320, codedHeight = 240, cropLeft = 0, cropTop = 0;
+   uint32_t yOffset = 0, uvOffset = 98304, bytes = 147456;
+   uint32_t codec = 0x61766331; // avc1 or hvc1
+-  uint32_t format = 0x34323076, bitdepth = 8; // 420v, linear NV12
++  uint32_t format = 0x34323076, bitdepth = 8, rawCount = 0; // 420v, linear NV12
+ };
+ struct Frame {
+   IOMemoryDescriptor *memory = nullptr; // retained until frameRelease
+@@ -20,6 +20,8 @@
+   uint64_t token = 0;
+   uint32_t index = ~0u;
+   bool noOutput = false; // explicit firmware NOSHOW, still owns its RAW loan
++  uint32_t zeroCopySurfaceId = 0; // non-zero when VPU wrote directly into IOSurface via L1[1]
++  int zeroCopySlot = -1;
+   Layout layout;
+ };
+ } }
+@@ -37,6 +39,16 @@
+ // Always pump HFI, including while the guest owes Dbuf/Demt. 0=picture, 1=none.
+ int piano_video_native_poll(uint32_t session, pianovideo::native::Frame *frame);
+ int piano_video_native_frame_release(uint32_t session, pianovideo::native::Frame *frame);
++// Zero-copy Direct-to-IOSurface helpers (fallback transparently to Stage A copy on non-zero return).
++bool piano_video_native_layout(uint32_t session, pianovideo::native::Layout *out);
++int piano_video_native_zerocopy_bind(uint32_t session, uint32_t surfaceId, IOMemoryDescriptor *md,
++                                     uint64_t allocOffset, uint32_t bytes, uint32_t *outIova, int *outSlot);
++bool piano_video_native_zerocopy_prepare_reuse(uint32_t session, int slot);
++void piano_video_native_zerocopy_release_inflight(uint32_t session, int slot);
++int piano_video_native_frame_release_ext(uint32_t session, pianovideo::native::Frame *frame,
++                                         uint32_t nextExtIova, uint32_t nextSurfaceId, int nextSlot, bool requeue);
++int piano_video_native_raw_requeue(uint32_t session, uint32_t index,
++                                   uint32_t extIova, uint32_t extSurfaceId, int extSlot);
+ void piano_video_native_cancel(uint32_t session);
+ int piano_video_native_drain(uint32_t session);
+ // 1=ACK+LAST and inputs returned, 0=pending, negative=error. Explicit no-output
+--- a/package/PianoVideo/vt/PianoVideoVTContract.h
++++ b/package/PianoVideo/vt/PianoVideoVTContract.h
+@@ -11,7 +11,7 @@
+ // Bound snapshots independently of the native AU limit. Rejected frames still
+ // need completion; a dfrm error reply alone does not retire a VT frame.
+ constexpr uint32_t kMaxMessageBytes = 4u << 20;
+-constexpr uint32_t kMaxSurfaceBytes = 64u << 20; // bounded NV12/P010 task wiring
++constexpr uint32_t kMaxSurfaceBytes = 126u << 20; // bounded NV12/P010 task wiring (up to 8K 10-bit)
+ constexpr uint32_t kParameterBytes = 35; // start4+SPS22+start4+PPS5
+ // Same metadata for inventory registration and the global dcap query. Apple
+ // profile/level numbers are deliberately separate from the HFI enums. The
+@@ -34,6 +34,18 @@
+   const int values[]={p.array(&type,1),p.string(hevc?"PianoVideo native bounded HEVC Main Main10":"PianoVideo native bounded AVC High"),p.boolean(false),p.integer(400),p.string(hevc?"com.unixnu.pianovideo.decoder.hevc":"com.unixnu.pianovideo.decoder.avc"),capabilities(p,hevc)};
+   return p.dict(keys,values,6);
+ }
++inline int pixelBufferAttributes(vtwire::Plist &p,uint32_t width,uint32_t height,uint32_t pixelFormat,uint32_t depth) {
++  const int fmt=p.integer(pixelFormat);
++  const uint32_t bprAlign=depth==10?256u:128u;
++  const uint32_t extBottom=((height+31u)&~31u)-height;
++  int keys[7]={p.string("Width"),p.string("Height"),p.string("PixelFormatType"),
++               p.string("BytesPerRowAlignment"),p.string("PlaneAlignment"),p.string("IOSurfaceProperties"),0};
++  int values[7]={p.integer(width),p.integer(height),p.array(&fmt,1),
++                 p.integer(bprAlign),p.integer(4096),p.dict(nullptr,nullptr,0),0};
++  unsigned count=6;
++  if(extBottom){keys[count]=p.string("ExtendedPixelsBottom");values[count]=p.integer(extBottom);++count;}
++  return p.dict(keys,values,count);
++}
+ inline uint32_t completionInfo(uint32_t flags,bool image,int error) {return (flags&1)|((image&&!error)?0u:2u);}
+ inline bool atoms(const uint8_t *p, uint32_t n) {
+   const uint8_t *at = p, *end = p + n;
+@@ -324,12 +336,12 @@
+   return rows && width && stride >= width && offset <= size && width <= size-offset && rows-1 <= (size-offset-width)/stride;
+ }
+ inline bool layout(const native::Layout &l, uint64_t length) {
+-  const bool hevc=l.codec==vtwire::cc("hvc1"), ten=l.bitdepth==10;
+-  const uint32_t sampleBytes=ten?2:1, maxWidth=hevc?3840:1920, maxHeight=hevc?2160:1080;
++  const bool hevc=l.codec==vtwire::cc("hvc1"), av1=l.codec==vtwire::cc("av01"), avc=l.codec==vtwire::cc("avc1"), ten=l.bitdepth==10;
++  const uint32_t sampleBytes=ten?2:1, maxWidth=(hevc||av1)?7680:3840, maxHeight=(hevc||av1)?4320:2160;
+   const uint32_t expectedStride=((l.codedWidth*sampleBytes+(ten?255:127))&~(ten?255u:127u));
+-  return (hevc||l.codec==vtwire::cc("avc1")) && (!ten||hevc) && (l.bitdepth==8||ten) &&
++  return (hevc||av1||avc) && (!ten||hevc||av1) && (l.bitdepth==8||ten) &&
+     l.width >= 96 && l.height >= 96 && l.width <= maxWidth && l.height <= maxHeight && !((l.width|l.height)&1) &&
+-    l.codedWidth >= l.width && l.codedWidth <= maxWidth && l.codedHeight >= l.height && l.codedHeight <= (hevc?2176u:1088u) &&
++    l.codedWidth >= l.width && l.codedWidth <= maxWidth && l.codedHeight >= l.height && l.codedHeight <= ((hevc||av1)?4352u:2176u) &&
+     !((l.codedWidth|l.codedHeight|l.cropLeft|l.cropTop)&1) &&
+     l.cropLeft <= l.codedWidth-l.width && l.cropTop <= l.codedHeight-l.height &&
+     l.stride == expectedStride && l.scanlines == ((l.codedHeight+31)&~31u) &&
+@@ -347,14 +359,32 @@
+ };
+ inline bool surface(const Surface &s, uint32_t width = 320, uint32_t height = 240, uint32_t format = vtwire::cc("420v")) {
+   const bool ten=format==vtwire::cc("x420");const uint64_t rowBytes=uint64_t(width)*(ten?2:1);
+-  return (ten||format==vtwire::cc("420v")) && width >= 96 && height >= 96 && width <= 3840 && height <= 2160 && !((width|height)&1) &&
++  const uint32_t maxPlaneH=(height+31u)&~31u;
++  return (ten||format==vtwire::cc("420v")||format==vtwire::cc("420f")) && width >= 96 && height >= 96 && width <= 7680 && height <= 4320 && !((width|height)&1) &&
+     s.base && s.size && s.size <= kMaxSurfaceBytes && s.base <= UINT64_MAX-s.size && s.format == format && s.planes == 2 &&
+-    s.plane[0].width == width && s.plane[0].height == height && s.plane[1].width == width/2 && s.plane[1].height == height/2 &&
++    s.plane[0].width == width && s.plane[0].height >= height && s.plane[0].height <= maxPlaneH && !(s.plane[0].height & 1u) &&
++    s.plane[1].width == width/2 && s.plane[1].height == s.plane[0].height/2 &&
+     !s.plane[0].nonlinear && !s.plane[1].nonlinear &&
+     !(s.plane[0].offset&(ten?1u:0u)) && !(s.plane[1].offset&(ten?1u:0u)) &&
+     !(s.plane[0].stride&(ten?1u:0u)) && !(s.plane[1].stride&(ten?1u:0u)) &&
+     extent(s.plane[0].offset,s.plane[0].stride,height,rowBytes,s.size) && extent(s.plane[1].offset,s.plane[1].stride,height/2,rowBytes,s.size) &&
+     s.plane[1].offset >= s.plane[0].offset + uint64_t(height-1)*s.plane[0].stride + rowBytes;
++}
++// Strict hardware zero-copy admission: VPU 3.5 writes linear NV12/P010 directly
++// into the IOSurface via SMMU L1[1] only when every plane offset, stride, crop,
++// format, and 4 KiB page boundary matches identically. CoreVideo planar IOSurfaces
++// place a CVPlanarPixelBufferInfo header before plane[0] aligned to PlaneAlignment
++// (4096 B), so SMMU maps [allocOffset + plane[0].offset, +l.bytes) directly.
++inline bool zeroCopyCompatible(const native::Layout &l, const Surface &s, uint64_t allocOffset = 0) {
++  constexpr uint32_t kSlotMapBytes = 126u << 20;
++  const bool fmtOk = l.format == vtwire::cc("420v") || l.format == vtwire::cc("420f") || l.format == vtwire::cc("x420");
++  const uint64_t p0Off = s.plane[0].offset;
++  return fmtOk && l.cropLeft == 0 && l.cropTop == 0 && l.yOffset == 0 &&
++    !(allocOffset & 4095ull) && !(p0Off & 4095ull) && l.bytes && !(l.bytes & 4095u) && l.bytes <= kSlotMapBytes &&
++    layout(l, l.bytes) && surface(s, l.width, l.height, l.format) &&
++    s.plane[0].stride == l.stride && s.plane[1].stride == l.stride &&
++    s.plane[1].offset >= p0Off && (s.plane[1].offset - p0Off) == l.uvOffset &&
++    s.size >= p0Off && (s.size - p0Off) >= l.bytes;
+ }
+ // Native 27.3 IOSurface lookup lock result. Plane+0x6c is a byte:
+ // IOSurfaceClientGetBytesPerRowOfPlane 0x1876b7978 uses ldrb, as does
+--- a/package/PianoVideo/vt/PianoVideoVTHost.cpp
++++ b/package/PianoVideo/vt/PianoVideoVTHost.cpp
+@@ -16,6 +16,7 @@
+ #include "PianoVideoVTContract.h"
+ #include "PianoVideoVTSurface.h"
+ #include "../VideoStreamState.h"
++#include "../VideoZeroCopy.h"
+ using namespace vtwire;
+ using pianovideo::native::Frame;
+ namespace contract = pianovideo::vtcontract;
+@@ -57,6 +58,7 @@
+   unsigned surfaceLookups=0,surfaceInvalidates=0,surfaceReleases=0;
+   uint64_t copyFrames=0,copyTotalUs=0,copyMaxUs=0,workerWakeups=0,irqMissed=0;
+   Frame frame;
++  pianovideo::zerocopy::Pipeline zc;
+   uint64_t currentToken=0;
+   bool current=false, currentAccepted=false, currentEmitted=false, currentImage=false;
+   int currentError=0;
+@@ -232,6 +234,20 @@
+   if(!ok)failure(s,91,kNoMemory);
+   return ok;
+ }
++// Reuse the pinned 27.3 IOSurface layout documented above copyFrameKernel() with
++// runtime MetaClass check (OSDynamicCast) and explicit ID + range bounds validation.
++bool extractKernelSurfaceMemory(OSObject *surf,const contract::Surface &v,IOMemoryDescriptor **outMd,uint64_t *outOff){
++  if(!surf||!outMd||!outOff)return false;
++  *outMd=nullptr;*outOff=0;
++  const uint8_t *b=reinterpret_cast<const uint8_t *>(surf);
++  if(*reinterpret_cast<const uint32_t *>(b+0x10)!=v.id)return false;
++  OSObject *rawMd=*reinterpret_cast<OSObject *const *>(b+0x30);
++  IOMemoryDescriptor *md=OSDynamicCast(IOMemoryDescriptor,rawMd);
++  const uint64_t off=*reinterpret_cast<const uint64_t *>(b+0x88);
++  if(!md||off>md->getLength()||v.size>md->getLength()-off)return false;
++  *outMd=md;*outOff=off;
++  return true;
++}
+ bool copyFrame(Session *s,const Frame &f,const contract::Surface &lookup) {
+   if(s->kernelSurface)return copyFrameKernel(s,f,lookup);
+   if(s->writeSurfaceID || !f.memory || f.memory->getLength()<f.length || !f.cpu || !contract::layout(f.layout,f.length) || !contract::surface(lookup,f.layout.width,f.layout.height,f.layout.format)){failure(s,60,kBadData);return false;}
+@@ -313,9 +329,42 @@
+   if(s->currentAccepted && !s->frames.retire(s->currentToken) && !s->stopping){
+     IOLockUnlock(s->lock);failure(s,73,kBadState);return;
+   }
++  s->zc.retireToken(s->currentToken);
+   s->guest.clear();s->current=false;s->currentAccepted=false;s->currentEmitted=false;
+   IOLockUnlock(s->lock);
+ }
++bool deliverStageA(Session *s,uint32_t surfaceID,const uint8_t uuid[16],bool hasSurface,int replyError){
++  contract::Surface v;bool ok=!replyError&&hasSurface&&lookupSurface(s,surfaceID,v);
++  IOLockLock(s->lock);const bool cancelled=s->stopping;IOLockUnlock(s->lock);
++  if(ok&&!cancelled){
++    const uint64_t copyStart=nowUs();
++    ok=copyFrame(s,s->frame,v);
++    if(ok){
++      const uint64_t copyUs=nowUs()-copyStart;
++      ++s->copyFrames;
++      s->copyTotalUs+=copyUs;
++      if(copyUs>s->copyMaxUs)s->copyMaxUs=copyUs;
++    }
++  }else ok=false;
++  // Unconditionally drop kernelSurface (if copyFrame skipped) and any acquired IOSurfaceRoot lease.
++  OSSafeReleaseNULL(s->kernelSurface);
++  const bool disposed=releaseSurface(s);ok=ok&&disposed;
++  ++s->zc.stageACopies;
++  bool requeue=true;
++  IOLockLock(s->lock);const unsigned unusedLive=s->zc.unusedLiveCount(s->frames);IOLockUnlock(s->lock);
++  const auto next=s->zc.takeRecycleBinding(s->frame.index,false,&requeue,unusedLive);
++  const int released=piano_video_native_frame_release_ext(s->native,&s->frame,next.iova,next.surfaceId,next.slot,requeue);
++  if(released){failure(s,74,released);return false;}
++  if(cancelled)return false;
++  if(!ok){
++    // Emit failure immediately when firstError was not already latched; otherwise break so
++    // worker teardown delivers error Demt to every pending frame without waiting.
++    emitFrame(s,kDecodeError,nullptr);
++    return false;
++  }
++  emitFrame(s,0,hasSurface?uuid:nullptr);
++  return true;
++}
+ // Caller holds the session lock. A deferred success becomes DMA-eligible only
+ // after its actual reply is in the receive queue. Never wait inside selector3:
+ // its caller holds the guest send mutex needed by Dbuf/Demt acknowledgement.
+@@ -374,25 +423,57 @@
+     if(stage&&replied){
+       progress=true;
+       if(stage==cc("Dbuf")){
+-        contract::Surface v;bool ok=!replyError&&hasSurface&&lookupSurface(s,surfaceID,v);
+-        IOLockLock(s->lock);const bool cancelled=s->stopping;IOLockUnlock(s->lock);
+-        if(ok&&!cancelled){
+-          const uint64_t copyStart=nowUs();
+-          ok=copyFrame(s,s->frame,v);
+-          if(ok){
+-            const uint64_t copyUs=nowUs()-copyStart;
+-            ++s->copyFrames;
+-            s->copyTotalUs+=copyUs;
+-            if(copyUs>s->copyMaxUs)s->copyMaxUs=copyUs;
++        if(s->zc.preAcquireInFlight){
++          IOLockLock(s->lock);s->guest.clear();const bool cancelled=s->stopping;IOLockUnlock(s->lock);
++          contract::Surface v;pianovideo::native::Layout l;
++          bool bound=false,disableFuture=false;int bindRc=0;
++          uint64_t allocOff=0;IOMemoryDescriptor *md=nullptr;
++          if(!cancelled&&!replyError&&hasSurface&&piano_video_native_layout(s->native,&l)&&lookupSurface(s,surfaceID,v)){
++            bool ownMd=false;
++            if(s->kernelSurface){
++              (void)extractKernelSurfaceMemory(s->kernelSurface,v,&md,&allocOff);
++            }else if(v.base){
++              md=IOMemoryDescriptor::withAddressRange(v.base,v.size,kIODirectionInOut,s->client->task);
++              ownMd=md!=nullptr;
++            }
++            uint32_t zcIova=0;int zcSlot=-1;
++            const bool compat=md&&contract::zeroCopyCompatible(l,v,allocOff);
++            if(compat){
++              bindRc=piano_video_native_zerocopy_bind(s->native,surfaceID,md,allocOff+v.plane[0].offset,l.bytes,&zcIova,&zcSlot);
++              if(bindRc==0){
++                if(s->zc.onPrefetchBound(surfaceID,zcIova,zcSlot,uuid))bound=true;
++                else piano_video_native_zerocopy_release_inflight(s->native,zcSlot);
++              }
++            }else disableFuture=true;
++            if(ownMd)md->release();
++          }else if(!cancelled&&!replyError&&hasSurface){disableFuture=true;}
++          // Always dispose kernelSurface and any IOSurfaceRoot lease acquired by lookupSurface().
++          OSSafeReleaseNULL(s->kernelSurface);
++          if(s->surfaceLease.held())(void)releaseSurface(s);
++          if(!bound){
++            if(!cancelled&&!replyError&&hasSurface&&s->zc.zcFallbacks==0)
++              IOLog("PianoVideoVT V10: zerocopy fallback sid %u md %u allocOff %llu size %llu fmt %08x/%08x dim %ux%u/%ux%u "
++                    "p0 off %llu bpr %llu p1 off %llu bpr %llu want bpr %u uv %u bytes %u crop %u/%u bindRc %d\n",
++                    surfaceID,unsigned(md!=nullptr),allocOff,v.size,v.format,l.format,
++                    l.width,l.height,l.codedWidth,l.codedHeight,
++                    v.plane[0].offset,v.plane[0].stride,v.plane[1].offset,v.plane[1].stride,
++                    l.stride,l.uvOffset,l.bytes,l.cropLeft,l.cropTop,bindRc);
++            s->zc.onPrefetchFallback(!cancelled&&!replyError&&hasSurface,surfaceID,uuid,disableFuture);
+           }
+-        }else ok=false;
+-        // Unmap first, then drop this lookup's references. Keep the session's
+-        // client alive: stop() revokes creator authorization for the whole task.
+-        const bool disposed=releaseSurface(s);ok=ok&&disposed;
+-        const int released=piano_video_native_frame_release(s->native,&s->frame);
+-        if(released){failure(s,74,released);break;}
+-        if(cancelled)break;
+-        emitFrame(s,ok?0:kDecodeError,hasSurface?uuid:nullptr);
++          if(s->zc.parkedCount){
++            bool unparkFailed=false;
++            while(s->zc.parkedCount){
++              IOLockLock(s->lock);const unsigned unusedLive=s->zc.unusedLiveCount(s->frames);IOLockUnlock(s->lock);
++              uint32_t unparkIdx=0;pianovideo::zerocopy::BoundSurface unparkBind;
++              if(!s->zc.takeUnparkBinding(false,&unparkIdx,&unparkBind,unusedLive))break;
++              const int rrc=piano_video_native_raw_requeue(s->native,unparkIdx,unparkBind.iova,unparkBind.surfaceId,unparkBind.slot);
++              if(rrc){failure(s,74,rrc);unparkFailed=true;break;}
++            }
++            if(unparkFailed)break;
++          }
++        }else{
++          if(!deliverStageA(s,surfaceID,uuid,hasSurface,replyError))break;
++        }
+       }else{
+         if(replyError){failure(s,31,replyError);break;}
+         if(s->currentAccepted&&s->currentImage)droidvm_vthost_frames_out=droidvm_vthost_frames_out+1;
+@@ -407,26 +488,94 @@
+         settleCurrent(s);
+       }
+     }
+-    if(!s->current){
++    // Trigger zero-copy prefetch BEFORE starting the next delivery (even when s->frame.memory
++    // is already ready on fast 4K60 clips) so parked warmup RAW slots promote immediately.
++    // For > 32 MiB surfaces (8K8/8K10), pace to <= 1 prefetch per delivered frame and yield
++    // to a ready frame so cold binds never stall held dfrm admissions.
++    if(!s->current&&!s->zc.preAcquireInFlight){
++      pianovideo::native::Layout zcLayout;
++      if(piano_video_native_layout(s->native,&zcLayout)){
++        s->zc.initRawCount(zcLayout.rawCount);
++        if(zcLayout.cropLeft==0&&zcLayout.cropTop==0){
++          uint64_t prefetchToken=0;
++          IOLockLock(s->lock);
++          const bool canPace=s->zc.allowPrefetch(zcLayout.bytes>(32u<<20),s->frame.memory!=nullptr);
++          const bool wantPrefetch=canPace&&s->zc.pickPrefetchToken(s->frames,&prefetchToken);
++          IOLockUnlock(s->lock);
++          if(wantPrefetch&&s->zc.beginPrefetch(prefetchToken)){
++            progress=true;
++            uint8_t b[128];const uint64_t id=s->nextRequest++;Writer w(b,sizeof b);
++            w.header(cc("Dbuf"),FlagHostRequest,s->uuid,id);w.s64(cc(",frm"),int64_t(prefetchToken));
++            if(!request(s,w,b,id,cc("Dbuf"))){s->zc.abortPrefetch();break;}
++          }
++        }else if(!s->zc.fallbackOnly){s->zc.fallbackOnly=true;}
++      }
++    }
++    if(!s->current&&!s->zc.preAcquireInFlight){
+       contract::RejectedFrame rejected;
+       IOLockLock(s->lock);const bool reject=s->rejected.pop(rejected);IOLockUnlock(s->lock);
+       if(reject){progress=true;s->current=true;s->currentToken=uint64_t(rejected.token);s->currentAccepted=false;emitFrame(s,rejected.error);}
+       else if(s->frame.memory){
+         progress=true;
++        pianovideo::native::Layout zcLayout;
++        if(piano_video_native_layout(s->native,&zcLayout))s->zc.initRawCount(zcLayout.rawCount);
+         IOLockLock(s->lock);auto *f=s->frames.find(s->frame.token);
+         const bool valid=f&&f->phase==pianovideo::stream::Phase::Submitted;
+-        const uint32_t flags=valid?f->flags:0;if(valid)f->phase=pianovideo::stream::Phase::Delivering;IOLockUnlock(s->lock);
+-        if(!valid){failure(s,75,kBadData);break;}
+-        s->current=true;s->currentAccepted=true;s->currentToken=s->frame.token;
+-        if((flags&2)||s->frame.noOutput){
+-          const int released=piano_video_native_frame_release(s->native,&s->frame);
+-          if(released){failure(s,74,released);break;}emitFrame(s,0);
+-        }else{
++        const uint32_t flags=valid?f->flags:0;
++        uint64_t dbufToken=0;uint32_t reuseSid=0;uint8_t reuseUuid[16]={};int releaseReadySlot=-1;
++        const auto action=valid?s->zc.planDelivery(s->frame.index,s->frame.zeroCopySurfaceId,s->frame.zeroCopySlot,
++                                                   s->frame.token,(flags&2)||s->frame.noOutput,s->frames,
++                                                   &dbufToken,&reuseSid,reuseUuid,&releaseReadySlot)
++                               :pianovideo::zerocopy::DeliveryAction::Error;
++        if(valid&&action!=pianovideo::zerocopy::DeliveryAction::Error&&action!=pianovideo::zerocopy::DeliveryAction::ZeroCopyRefillDbuf)
++          f->phase=pianovideo::stream::Phase::Delivering;
++        const unsigned unusedLive=s->zc.unusedLiveCount(s->frames);
++        IOLockUnlock(s->lock);
++        if(!valid||action==pianovideo::zerocopy::DeliveryAction::Error){
++          failure(s,75,kBadData);break;
++        }
++        if(action==pianovideo::zerocopy::DeliveryAction::ZeroCopyRefillDbuf){
++          if(!s->zc.beginPrefetch(dbufToken)){failure(s,75,kBadData);break;}
+           uint8_t b[128];const uint64_t id=s->nextRequest++;Writer w(b,sizeof b);
+-          w.header(cc("Dbuf"),FlagHostRequest,s->uuid,id);w.s64(cc(",frm"),int64_t(s->currentToken));request(s,w,b,id,cc("Dbuf"));
++          w.header(cc("Dbuf"),FlagHostRequest,s->uuid,id);w.s64(cc(",frm"),int64_t(dbufToken));
++          if(!request(s,w,b,id,cc("Dbuf"))){s->zc.abortPrefetch();break;}
++        }else{
++          s->current=true;s->currentAccepted=true;s->currentToken=s->frame.token;
++          if(action==pianovideo::zerocopy::DeliveryAction::EmitNoOutput){
++            const bool keepZc=s->frame.zeroCopySurfaceId!=0&&piano_video_native_zerocopy_prepare_reuse(s->native,s->frame.zeroCopySlot);
++            if(s->frame.zeroCopySurfaceId&&!keepZc){failure(s,75,kBadData);break;}
++            bool requeue=true;
++            const auto next=s->zc.takeRecycleBinding(s->frame.index,keepZc,&requeue,unusedLive);
++            const int released=piano_video_native_frame_release_ext(s->native,&s->frame,next.iova,next.surfaceId,next.slot,requeue);
++            if(released){failure(s,74,released);break;}emitFrame(s,0);
++          }else if(action==pianovideo::zerocopy::DeliveryAction::ZeroCopyDeliver){
++            bool requeue=true;
++            const auto next=s->zc.takeRecycleBinding(s->frame.index,false,&requeue,unusedLive);
++            const int released=piano_video_native_frame_release_ext(s->native,&s->frame,next.iova,next.surfaceId,next.slot,requeue);
++            if(released){failure(s,74,released);break;}emitFrame(s,0,reuseUuid);
++          }else if(action==pianovideo::zerocopy::DeliveryAction::StageAUseFallback||action==pianovideo::zerocopy::DeliveryAction::StageAUseReady){
++            if(releaseReadySlot>=0)piano_video_native_zerocopy_release_inflight(s->native,releaseReadySlot);
++            if(!deliverStageA(s,reuseSid,reuseUuid,true,0))break;
++          }else{
++            uint8_t b[128];const uint64_t id=s->nextRequest++;Writer w(b,sizeof b);
++            w.header(cc("Dbuf"),FlagHostRequest,s->uuid,id);w.s64(cc(",frm"),int64_t(dbufToken));request(s,w,b,id,cc("Dbuf"));
++          }
+         }
+       }
+     }
++    if(s->zc.parkedCount){
++      bool unparkFailed=false;
++      while(s->zc.parkedCount){
++        IOLockLock(s->lock);const bool needArena=s->frames.pending>0&&!s->zc.preAcquireInFlight;
++        const unsigned unusedLive=s->zc.unusedLiveCount(s->frames);IOLockUnlock(s->lock);
++        uint32_t unparkIdx=0;pianovideo::zerocopy::BoundSurface unparkBind;
++        if(!s->zc.takeUnparkBinding(needArena,&unparkIdx,&unparkBind,unusedLive))break;
++        progress=true;
++        const int rrc=piano_video_native_raw_requeue(s->native,unparkIdx,unparkBind.iova,unparkBind.surfaceId,unparkBind.slot);
++        if(rrc){failure(s,74,rrc);unparkFailed=true;break;}
++      }
++      if(unparkFailed)break;
++    }
+     // Submit the oldest accepted AU. EBD releases DMA input, never frame credit.
+     IOLockLock(s->lock);
+     auto *queued=s->frames.nextQueued();const int chosen=queued?int(queued-s->frames.frames):-1;
+@@ -442,7 +591,7 @@
+       }
+     }
+     IOLockLock(s->lock);const bool finish=s->finishWanted;const bool rejectedPending=s->rejected.count!=0;IOLockUnlock(s->lock);
+-    if(finish&&chosen<0&&!s->current&&!s->frame.memory&&!rejectedPending){
++    if(finish&&chosen<0&&!s->current&&!s->zc.preAcquireInFlight&&!s->frame.memory&&!rejectedPending){
+       // This endpoint requires decode-order output and one complete picture per
+       // AU. Keep pumping those pictures and their guest ACKs; Finish is a join,
+       // not EOS. Even preroll calls it with its ready first picture in flight.
+@@ -533,6 +682,7 @@
+   closeSurface(s);
+   IOLog("PianoVideoVT V6p: surface final lookup %u invalidate %u release %u held %u maps %u open %u close %u\n",
+     s->surfaceLookups,s->surfaceInvalidates,s->surfaceReleases,unsigned(s->surfaceLease.held()),s->maps,s->surfaceOpens,s->surfaceCloses);
++  s->zc.cancelAll([&](int slot){piano_video_native_zerocopy_release_inflight(s->native,slot);});
+   if(s->frame.memory)piano_video_native_frame_release(s->native,&s->frame);
+   for(auto &in:s->inputs)if(in.bytes){IOFree(in.bytes,contract::kMaxAuBytes);in={};}
+   if(finish){Header h;h.type=cc("dfin");h.request=finishID;memcpy(h.uuid,s->uuid,16);status(s->client,h,kDecodeError);}
+@@ -540,9 +690,10 @@
+   IOLog("PianoVideoVT V6: worker close session %u status %d pending0 cancelled %u surface-open %u surface-close %u maps %u high-water %u worker-joined-next 1\n",
+         s->native,s->closeError,s->frames.cancelled,s->surfaceOpens,s->surfaceCloses,s->maps,s->frames.highWater);
+   const uint64_t sessionIrqs=piano_video_native_irq_count()-irqStart;
+-  IOLog("PianoVideoVT: copy stats session %u frames %llu total-us %llu max-us %llu irqs %llu wakeups %llu\n",
++  IOLog("PianoVideoVT: copy stats session %u frames %llu total-us %llu max-us %llu irqs %llu wakeups %llu zc-frames %u stageA-copies %u fallbacks %u no-output-reuses %u\n",
+         s->native,(unsigned long long)s->copyFrames,(unsigned long long)s->copyTotalUs,(unsigned long long)s->copyMaxUs,
+-        (unsigned long long)sessionIrqs,(unsigned long long)s->workerWakeups);
++        (unsigned long long)sessionIrqs,(unsigned long long)s->workerWakeups,
++        s->zc.zcFrames,s->zc.stageACopies,s->zc.zcFallbacks,s->zc.zcNoOutputReuses);
+   IOLockLock(s->lock);s->native=0;s->workerRunning=false;IOLockWakeup(s->lock,&s->workerRunning,false);IOLockUnlock(s->lock);
+   thread_terminate(current_thread());
+ }
+@@ -567,12 +718,12 @@
+ }
+ void attributes(Session *s) {
+   Plist *p=new Plist();if(!p){failure(s,10,kNoMemory);return;}
+-  uint8_t b[640];const int fmt=p->integer(s->config.pixelFormat());
+-  const int keys[]={p->string("Width"),p->string("Height"),p->string("PixelFormatType"),p->string("BytesPerRowAlignment"),p->string("PlaneAlignment"),p->string("IOSurfaceProperties")};
+-  const int values[]={p->integer(s->config.s.width),p->integer(s->config.s.height),p->array(&fmt,1),p->integer(64),p->integer(256),p->dict(nullptr,nullptr,0)};
+-  const int attrs=p->dict(keys,values,6);Writer w(b,sizeof b);w.header(cc("Dpba"),0,s->uuid,0);w.plist(cc(",pba"),*p,attrs);send(s->client,w,b);delete p;
+-  if(!s->config.isHevc())IOLog("PianoVideoVT V8: Dpba active %ux%u 420v IOSurface pool\n",s->config.s.width,s->config.s.height);
+-  else IOLog("PianoVideoVT V9: Dpba active %ux%u format %08x depth %u IOSurface pool\n",s->config.s.width,s->config.s.height,s->config.pixelFormat(),s->config.depth);
++  uint8_t b[768];
++  const int attrs=contract::pixelBufferAttributes(*p,s->config.s.width,s->config.s.height,s->config.pixelFormat(),s->config.depth);
++  Writer w(b,sizeof b);w.header(cc("Dpba"),0,s->uuid,0);w.plist(cc(",pba"),*p,attrs);send(s->client,w,b);delete p;
++  const uint32_t extBottom=((s->config.s.height+31u)&~31u)-s->config.s.height;
++  IOLog("PianoVideoVT V10: Dpba active %ux%u format %08x depth %u bprAlign %u planeAlign 4096 extBottom %u\n",
++    s->config.s.width,s->config.s.height,s->config.pixelFormat(),s->config.depth,s->config.depth==10?256u:128u,extBottom);
+ }
+ int start(Session *s,const Header &h,const uint8_t *m,uint32_t n) {
+   IOLockLock(s->lock);const bool started=s->started||s->stopping;IOLockUnlock(s->lock);if(started)return kBadState;

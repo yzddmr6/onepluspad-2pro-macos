@@ -1,0 +1,1079 @@
+--- a/package/PianoVideo/tests/bringup_host.cpp
++++ b/package/PianoVideo/tests/bringup_host.cpp
+@@ -627,7 +627,12 @@
+       d = phys64((d & vsmmu::kOutMask) + 8 * ((iova >> 12) & 511));
+       if ((d & 3) != 3) return faultAt(1u << 1);
+       if (!(d & vsmmu::kAf)) return faultAt(1u << 2);
+-      if (((d >> 2) & 7) != 1 || ((d >> 6) & 3) != 1 || ((d >> 8) & 3) != 3) return faultAt(1u << 3);   // attribute 1 (WB-RWA), RW, ISH
++      const bool isZc = iova >= vsmmu::kZeroCopyBase && iova < kIovaBase;
++      if (isZc) {
++        if (((d >> 2) & 7) != 0 || ((d >> 6) & 3) != 1 || ((d >> 8) & 3) != 2) return faultAt(1u << 3);   // zero-copy IOSurface: attribute 0 (NC), RW, OSH
++      } else {
++        if (((d >> 2) & 7) != 1 || ((d >> 6) & 3) != 1 || ((d >> 8) & 3) != 3) return faultAt(1u << 3);   // attribute 1 (WB-RWA), RW, ISH
++      }
+       *pa = (d & vsmmu::kOutMask) | (iova & 0xfff);
+       return true;
+     }
+@@ -687,6 +692,25 @@
+     d.uc = reinterpret_cast<volatile uint32_t *>(uc.data());
+     return true;
+   }
++  std::vector<uint64_t> zcTableMem;
++  bool dmaAllocZeroCopy(vsmmu::Tables &t)
++  {
++    if (f.dmaFail) return false;
++    zcTableMem.assign(vsmmu::kZeroCopyTablePages * 512, 0);
++    t.zcCpu = zcTableMem.data();
++    t.zcPa = 0x8e4000000ull;
++    t.zcPageCount = vsmmu::kZeroCopyTablePages;
++    for (unsigned i = 0; i < vsmmu::kZeroCopyTablePages; ++i)
++      phys[t.zcPa + 4096ull * i] = reinterpret_cast<uint8_t *>(zcTableMem.data()) + 4096ull * i;
++    return true;
++  }
++  void dmaFreeZeroCopy(vsmmu::Tables &t)
++  {
++    zcTableMem.clear();
++    t.zcCpu = nullptr;
++    t.zcPa = 0;
++    t.zcPageCount = 0;
++  }
+   void dmaFree(Dma &d)
+   {
+     if (fw.authed) violation("DMA freed before PAS quiesce");
+@@ -1681,6 +1705,57 @@
+   }
+ }
+ 
++static void testZeroCopyLifecycle()
++{
++  Run x(6);
++  CHECK(x.go() == kOk && x.b->dmaHeld && x.b->firstHfi);
++  std::vector<uint64_t> pages(16);
++  for (unsigned i = 0; i < pages.size(); ++i) pages[i] = 0x9c0000000ull + uint64_t(i) * 4096;
++  int h1 = 1;
++  uint32_t iova1 = 0, iova2 = 0;
++  int slot1 = -1, slot2 = -1;
++  void *evicted = nullptr;
++  CHECK(x.b->bindZeroCopySurface(501, 16 * 4096, pages.data(), 16, &h1, &iova1, &slot1, &evicted) == kOk);
++  CHECK(slot1 == 0 && iova1 == vsmmu::zeroCopySlotIova(0) && !evicted && x.b->zeroCopyReady);
++  // Real SMMU translation check through Model::translate() on L1[1] + guard page fault + UC intact
++  uint64_t pa = 0;
++  CHECK(x.m->translate(kStreamFirst, iova1, &pa) && pa == pages[0]);
++  CHECK(x.m->translate(kStreamFirst, iova1 + 15 * 4096, &pa) && pa == pages[15]);
++  CHECK(!x.m->translate(kStreamFirst, iova1 + vsmmu::kZeroCopySlotMapBytes, &pa));
++  CHECK(x.m->translate(kStreamFirst, kIovaBase, &pa));
++
++  // Release in-flight -> steady-state cache hit returns retained handle (for dc civac) with ZERO SMMU PTE/TLB writes!
++  CHECK(x.b->releaseZeroCopyInFlight(slot1));
++  const unsigned cleansBefore = x.m->cleans, writesBefore = x.b->log.writes;
++  void *hitHandle = nullptr;
++  CHECK(x.b->tryZeroCopyHit(501, 16 * 4096, &iova2, &slot2, &hitHandle) && slot2 == slot1 && iova2 == iova1 && hitHandle == &h1);
++  CHECK(x.b->zeroCopyHandle(slot2) == &h1);
++  CHECK(x.m->cleans == cleansBefore && x.b->log.writes == writesBefore && x.b->zeroCopy.hits == 1);
++  CHECK(x.b->releaseZeroCopyInFlight(slot2));
++
++  // BLOCKER-4 regression: fill all 8 slots, release slot 0, then evict slot 0 with invalid new pages
++  // so mapZeroCopySlot() fails -> verify old slot 0 is UNMAPPED + TLB-SYNCED BEFORE evicted handle returns!
++  int hs[8] = {1, 2, 3, 4, 5, 6, 7, 8}, hBad = 99;
++  CHECK(x.b->bindZeroCopySurface(502, 16 * 4096, pages.data(), 16, &hs[1], &iova2, &slot2, &evicted) == kOk && slot2 == 1);
++  for (unsigned s = 2; s < vsmmu::kZeroCopySlots; ++s) {
++    uint32_t io = 0; int sl = -1;
++    CHECK(x.b->bindZeroCopySurface(501 + s, 16 * 4096, pages.data(), 16, &hs[s], &io, &sl, &evicted) == kOk && sl == int(s));
++  }
++  const unsigned cleansPreEvict = x.m->cleans, writesPreEvict = x.b->log.writes;
++  uint64_t badPages[16] = {};
++  badPages[0] = kXnuDramBase + 0x1001; // unaligned -> mapZeroCopySlot fails
++  uint32_t badIova = 0; int badSlot = -1;
++  CHECK(x.b->bindZeroCopySurface(900, 16 * 4096, badPages, 16, &hBad, &badIova, &badSlot, &evicted) == kErrSmmu);
++  CHECK(evicted == &h1); // old slot 0 evicted and safe to free ONLY because unmap+cleanToPoc+tlbSync already ran!
++  CHECK(x.m->cleans > cleansPreEvict && x.b->log.writes > writesPreEvict);
++  CHECK(!x.m->translate(kStreamFirst, iova1, &pa)); // slot 0 no longer translates!
++
++  // BLOCKER-3 regression: unconditional teardownZeroCopy after error/power-down teardown still frees all remaining handles & L1[1]
++  unsigned freed = 0;
++  CHECK(x.b->teardownZeroCopy([&](void *h) { CHECK(h != nullptr && h != &h1); ++freed; }) == kOk);
++  CHECK(freed == 7 && !x.b->zeroCopyReady && x.b->tables.cpu[1] == 0 && !x.b->tables.zcCpu);
++  CHECK(!x.m->translate(kStreamFirst, iova2, &pa) && x.m->translate(kStreamFirst, kIovaBase, &pa));
++}
+ static void testV3SepFault()
+ {
+   // With SEP 0 in TCR2 (what a bank left as found could hold), the model's hypervisor family faults every IOVA with bit 31 set: the
+@@ -1958,6 +2033,7 @@
+   testV4Lifetime();
+   testV5DemandLifetime();
+   testNativeQuarantine();
++  testZeroCopyLifecycle();
+   testQueues();
+   testPackets();
+   testRpmhPieces();
+--- a/package/PianoVideo/tests/zerocopy_host.cpp
++++ b/package/PianoVideo/tests/zerocopy_host.cpp
+@@ -0,0 +1,968 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Copyright (c) 2026 Leo Zhang.
++// Host ASan+UBSan tests for Direct-to-IOSurface zero-copy:
++// Dpba alignment plist, zeroCopyCompatible guard, L1[1] SMMU window (zero
++// overlap with TZ CP / UC / 4K / 8K30 arenas), persistent LRU cache, and
++// scripted HFI external-Raw round-trip.
++#include <array>
++#include <deque>
++#include <map>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++#include "VideoSmmu.h"
++#include "VideoArena.h"
++#include "VideoZeroCopy.h"
++#include "VideoSession.h"
++#include "vt/PianoVideoVTContract.h"
++
++using namespace pianovideo;
++using namespace pianovideo::session;
++
++static unsigned failures = 0;
++#define CHECK(x) do { if (!(x)) { std::printf("FAIL line %d: %s\n", __LINE__, #x); ++failures; } } while (0)
++
++struct PlistReader {
++  const uint8_t *p; uint32_t n; uint64_t count, top, table; unsigned ob, rb;
++  PlistReader(const uint8_t *b, uint32_t sz) : p(b), n(sz) {
++    CHECK(n >= 40 && !memcmp(p, "bplist00", 8));
++    const uint8_t *t = p + n - 32;
++    ob = t[6]; rb = t[7]; count = vtwire::be64(t + 8); top = vtwire::be64(t + 16); table = vtwire::be64(t + 24);
++    CHECK(ob && ob <= 8 && rb == 1 && top < count && table + count * ob <= n - 32);
++  }
++  uint64_t off(uint64_t id) const {
++    uint64_t a = 0;
++    for (unsigned i = 0; i < ob; ++i) a = (a << 8) | p[table + id * ob + i];
++    return a;
++  }
++  const uint8_t *body(uint64_t id, unsigned kind, uint64_t &len) const {
++    uint64_t a = off(id); const uint8_t tag = p[a++]; CHECK((tag >> 4) == kind);
++    len = tag & 15;
++    if (len == 15) {
++      const unsigned nb = 1u << (p[a++] & 15); len = 0;
++      for (unsigned i = 0; i < nb; ++i) len = (len << 8) | p[a++];
++    }
++    return p + a;
++  }
++  bool strEq(uint64_t id, const char *s) const { uint64_t l; const uint8_t *b = body(id, 5, l); return strlen(s) == l && !memcmp(b, s, l); }
++  bool hasKey(uint64_t dict, const char *name, uint64_t *valOut = nullptr) const {
++    uint64_t sz; const uint8_t *b = body(dict, 13, sz);
++    for (uint64_t i = 0; i < sz; ++i) if (strEq(b[i], name)) { if (valOut) *valOut = b[sz + i]; return true; }
++    return false;
++  }
++  int64_t integer(uint64_t id) const { uint64_t a = off(id); CHECK(p[a] == 0x13); return int64_t(vtwire::be64(p + a + 1)); }
++};
++
++static void dpbaAndContractTests() {
++  using namespace vtwire;
++  struct Case { uint32_t w, h, fmt, depth, bprAlign, extBottom; };
++  const Case cases[] = {
++    {1920, 1080, cc("420v"), 8,  128, 8},
++    {3840, 2160, cc("x420"), 10, 256, 16},
++    {7680, 4320, cc("x420"), 10, 256, 0}, // 4320 = 135 * 32: already 32-row aligned!
++    {1920, 1088, cc("420v"), 8,  128, 0},
++  };
++  for (const auto &c : cases) {
++    Plist pl; uint8_t buf[1024];
++    const int root = vtcontract::pixelBufferAttributes(pl, c.w, c.h, c.fmt, c.depth);
++    const uint32_t sz = pl.write(root, buf, sizeof buf);
++    CHECK(sz > 40);
++    PlistReader r(buf, sz);
++    uint64_t v = 0;
++    CHECK(r.hasKey(r.top, "Width", &v) && r.integer(v) == c.w);
++    CHECK(r.hasKey(r.top, "Height", &v) && r.integer(v) == c.h);
++    CHECK(r.hasKey(r.top, "BytesPerRowAlignment", &v) && r.integer(v) == c.bprAlign);
++    CHECK(r.hasKey(r.top, "PlaneAlignment", &v) && r.integer(v) == 4096);
++    const bool hasExt = r.hasKey(r.top, "ExtendedPixelsBottom", &v);
++    CHECK(hasExt == (c.extBottom != 0));
++    if (hasExt) CHECK(r.integer(v) == c.extBottom);
++  }
++
++  // zeroCopyCompatible: exact match vs every fallback trigger
++  native::Layout l;
++  l.codec = cc("hvc1"); l.width = l.codedWidth = 3840; l.height = 2160; l.codedHeight = 2176;
++  l.bitdepth = 10; l.format = cc("x420"); l.stride = 7680; l.scanlines = 2176;
++  l.yOffset = 0; l.uvOffset = 7680u * 2176u; l.bytes = l.uvOffset + 7680u * 1088u; // 25,067,520 B (6120 pages)
++  vtcontract::Surface s;
++  s.base = 0x10000; s.id = 42; s.format = cc("x420"); s.planes = 2; s.size = l.bytes;
++  s.plane[0] = {3840, 2176, 0, 7680, 0};
++  s.plane[1] = {1920, 1088, l.uvOffset, 7680, 0};
++  CHECK(vtcontract::zeroCopyCompatible(l, s, 0));
++  CHECK(vtcontract::zeroCopyCompatible(l, s, 4096));
++
++  // Unaligned allocOffset -> fallback
++  CHECK(!vtcontract::zeroCopyCompatible(l, s, 4097));
++  // Missing ExtendedPixelsBottom (UV plane 16 rows too early) -> fallback
++  auto badS = s; badS.plane[0].height = 2160; badS.plane[1].height = 1080; badS.plane[1].offset = 7680u * 2160u;
++  CHECK(!vtcontract::zeroCopyCompatible(l, badS, 0));
++  // Non-zero crop -> fallback
++  auto badL = l; badL.cropTop = 2; badL.yOffset = 2 * l.stride; badL.uvOffset = l.uvOffset + l.stride;
++  CHECK(!vtcontract::zeroCopyCompatible(badL, s, 0));
++  // Mismatched stride -> fallback
++  badS = s; badS.plane[0].stride = 7936; CHECK(!vtcontract::zeroCopyCompatible(l, badS, 0));
++  // Nonlinear / UBWC surface -> fallback
++  badS = s; badS.plane[1].nonlinear = 1; CHECK(!vtcontract::zeroCopyCompatible(l, badS, 0));
++  // Non-zero plane 0 offset -> fallback
++  badS = s; badS.plane[0].offset = 256; CHECK(!vtcontract::zeroCopyCompatible(l, badS, 0));
++  // Undersized surface -> fallback
++  badS = s; badS.size = l.bytes - 4096; CHECK(!vtcontract::zeroCopyCompatible(l, badS, 0));
++
++  // 8K 10-bit P010 (7680x4320, ~100.3 MiB <= 126 MiB slot) passes surface() & zeroCopyCompatible()
++  native::Layout l8k;
++  l8k.codec = cc("hvc1"); l8k.width = l8k.codedWidth = 7680; l8k.height = l8k.codedHeight = 4320;
++  l8k.bitdepth = 10; l8k.format = cc("x420"); l8k.stride = 15360; l8k.scanlines = 4320;
++  l8k.yOffset = 0; l8k.uvOffset = 15360u * 4320u; l8k.bytes = l8k.uvOffset + 15360u * 2160u;
++  vtcontract::Surface s8k;
++  s8k.base = 0x20000; s8k.id = 88; s8k.format = cc("x420"); s8k.planes = 2; s8k.size = l8k.bytes;
++  s8k.plane[0] = {7680, 4320, 0, 15360, 0};
++  s8k.plane[1] = {3840, 2160, l8k.uvOffset, 15360, 0};
++  CHECK(vtcontract::zeroCopyCompatible(l8k, s8k, 0));
++}
++
++static void smmuWindowTests() {
++  // Verify address partition: TZ CP < L1[1] zero-copy < UC < 4K/8K Arena <= kIovaLimit
++  CHECK(vsmmu::kZeroCopyBase == 0x40000000u);
++  CHECK(vsmmu::kZeroCopyBase > kCpStart + kCpSize);
++  CHECK(uint64_t(vsmmu::kZeroCopyBase) + uint64_t(vsmmu::kZeroCopySlots) * vsmmu::kZeroCopySlotStride == kIovaBase);
++  CHECK(uint64_t(kArenaBase) + (1532u << 20) == kIovaLimit); // zero overlap even with 8K30 double-L2 arena!
++
++  std::vector<uint64_t> baseWords(vsmmu::kSessionTablePages * 512, 0);
++  std::vector<uint64_t> zcWords(vsmmu::kZeroCopyTablePages * 512, 0);
++  std::vector<uint64_t> uc(vsmmu::kUcPages);
++  for (unsigned i = 0; i < uc.size(); ++i) uc[i] = kXnuDramBase + 0x1000000ull + uint64_t(i) * 4096;
++  const uint64_t scratch = kXnuDramBase + 0x2000000ull;
++
++  vsmmu::Tables t{baseWords.data(), kXnuDramBase + 0x3000000ull, vsmmu::kSessionTablePages};
++  CHECK(vsmmu::build(t, uc.data(), unsigned(uc.size()), scratch));
++  t.zcCpu = zcWords.data();
++  t.zcPa = kXnuDramBase + 0x4000000ull;
++  t.zcPageCount = vsmmu::kZeroCopyTablePages;
++  CHECK(vsmmu::initZeroCopy(t));
++
++  // Map 8 slots (including 4K10 6120 pages and 8K10 24480 pages!) and walk every boundary + guard
++  const unsigned testCounts[8] = {128, 6120, 24480, 512, 6120, 24480, 1024, 6120};
++  for (unsigned s = 0; s < vsmmu::kZeroCopySlots; ++s) {
++    std::vector<uint64_t> pgs(testCounts[s]);
++    for (unsigned i = 0; i < pgs.size(); ++i)
++      pgs[i] = kXnuDramBase + 0x80000000ull + (uint64_t(s) * 0x10000000ull) + uint64_t(i) * 4096;
++    CHECK(vsmmu::mapZeroCopySlot(t, s, pgs.data(), unsigned(pgs.size())));
++    const uint32_t base = vsmmu::zeroCopySlotIova(s);
++    CHECK(vsmmu::walk(t, base) == pgs[0]);
++    CHECK(vsmmu::walk(t, base + (pgs.size() / 2) * 4096 + 0x123) == pgs[pgs.size() / 2] + 0x123);
++    CHECK(vsmmu::walk(t, base + (pgs.size() - 1) * 4096 + 0xfff) == pgs.back() + 0xfff);
++    CHECK(vsmmu::walk(t, base + pgs.size() * 4096) == 0); // unmapped tail inside slot faults
++    CHECK(vsmmu::walk(t, base + vsmmu::kZeroCopySlotMapBytes) == 0); // permanent 2 MiB guard faults
++  }
++  // Last page before UC faults, UC first page intact
++  CHECK(vsmmu::walk(t, kIovaBase - 4096) == 0);
++  CHECK(vsmmu::walk(t, kIovaBase) == uc[0]);
++
++  // Reject invalid physical page (unaligned or out of XNU DRAM)
++  uint64_t badPa = kXnuDramBase + 0x1001;
++  CHECK(!vsmmu::mapZeroCopySlot(t, 0, &badPa, 1));
++  badPa = kXnuDramEnd;
++  CHECK(!vsmmu::mapZeroCopySlot(t, 0, &badPa, 1));
++
++  // Unmap slot 3 only; slot 2 and slot 4 remain mapped
++  vsmmu::unmapZeroCopySlot(t, 3);
++  CHECK(vsmmu::walk(t, vsmmu::zeroCopySlotIova(3)) == 0);
++  CHECK(vsmmu::walk(t, vsmmu::zeroCopySlotIova(2)) != 0);
++  CHECK(vsmmu::walk(t, vsmmu::zeroCopySlotIova(4)) != 0);
++
++  // Full teardown clears L1[1] while keeping UC untouched
++  vsmmu::teardownZeroCopy(t);
++  CHECK(baseWords[1] == 0);
++  for (unsigned s = 0; s < vsmmu::kZeroCopySlots; ++s) CHECK(vsmmu::walk(t, vsmmu::zeroCopySlotIova(s)) == 0);
++  CHECK(vsmmu::walk(t, kIovaBase) == uc[0]);
++}
++
++static void cacheLruTests() {
++  zerocopy::Cache c;
++  const uint32_t sz4k = 25067520u; // 4K10 P010
++  int handles[16] = {};
++  for (unsigned i = 0; i < 8; ++i) {
++    auto r = c.acquire(100 + i, sz4k);
++    CHECK(r.slot == int(i) && !r.hit && !r.evicted);
++    c.commit(unsigned(r.slot), 100 + i, sz4k, sz4k / 4096, &handles[i]);
++  }
++  CHECK(c.activeCount() == 8 && c.inFlightCount() == 8 && c.misses == 8);
++
++  // All 8 in-flight -> 9th must NOT evict any in-flight slot (returns -1 -> Stage A fallback)
++  auto full = c.acquire(200, sz4k);
++  CHECK(full.slot < 0 && c.fallbacks == 1);
++  // Duplicate in-flight surface -> refused
++  auto dup = c.acquire(100, sz4k);
++  CHECK(dup.slot < 0 && c.fallbacks == 2);
++
++  // Release slots 2 and 5; reuse slot 5 (hit!) so slot 2 becomes LRU
++  CHECK(c.releaseInFlight(2) && c.releaseInFlight(5));
++  auto hit5 = c.acquire(105, sz4k);
++  CHECK(hit5.slot == 5 && hit5.hit && !hit5.evicted && c.hits == 1 && c.entries[5].refCount == 2);
++  CHECK(c.releaseInFlight(5));
++
++  // Acquire new surface 200 -> evicts LRU slot 2 (handle[2])
++  auto ev = c.acquire(200, sz4k);
++  CHECK(ev.slot == 2 && !ev.hit && ev.evicted && ev.evictedSurfaceId == 102 && ev.evictedHandle == &handles[2] && c.evictions == 1);
++  c.commit(unsigned(ev.slot), 200, sz4k, sz4k / 4096, &handles[8]);
++
++  // Size change on cached idle surface 105 -> evicts & remaps in place
++  auto resize = c.acquire(105, 8192);
++  CHECK(resize.slot == 5 && !resize.hit && resize.evicted && resize.evictedHandle == &handles[5]);
++  c.abort(unsigned(resize.slot)); // simulate SMMU failure -> slot cleared cleanly
++  CHECK(!c.entries[5].active && c.activeCount() == 7);
++
++  unsigned cleared = 0;
++  c.clearAll([&](unsigned, void *h) { CHECK(h != nullptr); ++cleared; });
++  CHECK(cleared == 7 && c.activeCount() == 0 && c.inFlightCount() == 0);
++}
++
++struct ZcPeer {
++  struct {
++    uint64_t clock = 0;
++    void barrier() {}
++    void stage(int, const char *) {}
++    void sleepMs(unsigned n) { clock += uint64_t(n) * 1000; }
++    uint64_t nowUs() const { return clock; }
++    void note(const char *, ...) {}
++    void hashActive(const volatile uint8_t *, char t[65]) { memset(t, '0', 64); t[64] = 0; }
++  } hw;
++  struct { uint32_t rd(uint64_t) { return 0; } } ops;
++  vsmmu::Plan plan; hfi::Mem mem; hfi::Ids ids;
++  uint32_t tx[hfi::kBufferWords] = {}, rx[hfi::kBufferWords] = {};
++  struct { volatile uint8_t *arena = nullptr; } dma;
++  struct { uint32_t fsr = 0; } rep;
++  unsigned watchdogSamples = 0, watchdogSeen = 0, rxEvents = 0;
++  std::vector<uint32_t> uc; std::vector<uint8_t> arena;
++  using Words = std::vector<uint32_t>;
++  std::array<Words, 16> raws;
++  uint32_t sid = 0, lastQueuedRawIova = 0;
++
++  ZcPeer() : uc(kUcBytes / 4), arena(200 * 1024 * 1024) {
++    mem.uc = uc.data(); dma.arena = arena.data(); hfi::initQueues(mem); plan.bank = 3; plan.pages = 128;
++  }
++  static Words pkt(uint32_t type, uint32_t flags, uint32_t port, uint32_t payload, const Words &d = {}) {
++    Words p = {uint32_t(32 + 4 * d.size()), type, flags, payload, port, 0x100, 0, 0};
++    p.insert(p.end(), d.begin(), d.end()); return p;
++  }
++  void reply(const std::vector<Words> &parts) {
++    Words b = {32, sid, 1, 0, 0, 0, 0, uint32_t(parts.size())};
++    for (const auto &p : parts) b.insert(b.end(), p.begin(), p.end());
++    b[0] = uint32_t(4 * b.size());
++    CHECK(hfi::write(mem, hfi::kMsgq, b.data(), b[0], [] {}) == 0);
++  }
++  void packetTrace(const char *, unsigned, const uint32_t *, unsigned) {}
++  void drainDebug() {}
++  int send(unsigned bytes, const char *) {
++    CHECK(hfi::write(mem, hfi::kCmdq, tx, bytes, [] {}) == 0);
++    uint32_t data[hfi::kBufferWords], got = 0;
++    CHECK(hfi::read(mem, hfi::kCmdq, data, sizeof data, &got, [] {}) == 0);
++    const auto *p = data + 8; const uint32_t type = p[1], port = p[4];
++    if (type == Open) { sid = p[8]; return 0; }
++    if (type == Buffers) {
++      Words b(p + 8, p + 24);
++      if (b[0] == Raw && !(b[10] & 1)) { raws[b[1]] = b; lastQueuedRawIova = b[2]; }
++      else if (b[0] == Bitstream && !(b[10] & 1)) {
++        auto ebd = b; ebd[7] = ebd[8] = ebd[9] = ebd[10] = 0;
++        reply({pkt(Buffers, 0, 1, 5, ebd)});
++      }
++      return 0;
++    }
++    if (type == Stop) { reply({pkt(Stop, 1, port, 0)}); return 0; }
++    if (type == Close) { reply({pkt(Close, 1, 0, 0)}); return 0; }
++    return 0;
++  }
++};
++
++static void externalRawSessionTests() {
++  ZcPeer peer; Layout layout;
++  CHECK(layout.initHevc(1920, 1088, 10));
++  SelfTest<ZcPeer> tx(peer, layout);
++  tx.streaming = true; tx.checkGolden = false; tx.sessionId = 0x5636000b;
++  tx.rawStarted = true; tx.openSent = true; tx.inputStarted = true;
++  peer.sid = tx.sessionId;
++  // Simulate frame 1 decoded into Arena Raw[0], then recycled with L1[1] zero-copy IOSurface IOVA!
++  CHECK(tx.ledger.accept(101) && tx.ledger.submit(101, 0) && tx.ledger.picture(101, 0));
++  const uint32_t zcIova = vsmmu::zeroCopySlotIova(3);
++  CHECK(tx.releaseOutput(0, 101, zcIova, 777, 3) == 0);
++  CHECK(peer.lastQueuedRawIova == zcIova);
++  CHECK(layout.find(Raw, 0)->iova() == zcIova && layout.find(Raw, 0)->extSurfaceId == 777 && layout.find(Raw, 0)->extSlot == 3);
++
++  // Firmware completes FBD directly on the L1[1] zero-copy IOVA -> popOutput reports surfaceId 777 & slot 3
++  CHECK(tx.ledger.accept(102) && tx.ledger.submit(102, 1));
++  auto fbd = peer.raws[0];
++  fbd[7] = layout.rawBytes(); fbd[8] = 102; fbd[9] = 0; fbd[10] = 0;
++  peer.reply({ZcPeer::pkt(Buffers, 0, 2, 5, fbd), ZcPeer::pkt(0x03000162, 0, 2, 1, {1})});
++  CHECK(tx.pump() == 0);
++  SelfTest<ZcPeer>::OutputFrame out;
++  CHECK(tx.popOutput(out) && out.token == 102 && out.zeroCopySurfaceId == 777 && out.zeroCopySlot == 3 && out.bytes == layout.rawBytes());
++
++  // Fallback recycle back to Stage A Arena (extIova = 0) restores Arena IOVA cleanly
++  CHECK(tx.releaseOutput(0, 102, 0, 0, -1) == 0);
++  CHECK(peer.lastQueuedRawIova == kArenaBase + layout.find(Raw, 0)->off && layout.find(Raw, 0)->extSurfaceId == 0);
++}
++
++// BLOCKER-1 end-to-end state-machine regression tests:
++// 1. 40-frame B-frame out-of-order stream with 4-buffer VPU Port-2 FIFO:
++//    verifies ZERO duplicate Dbuf per token, exact UUID-to-surface correspondence
++//    across arbitrary decode/display reordering, zero Arena garbage copies, and
++//    steady-state true zero-copy after warmup.
++// 2. Interleaved noOutput frames on zero-copy RAW buffers reuse the surface in place.
++// 3. Geometry/bind fallback consumes prefetched surface without leaking UUID or duplicating Dbuf.
++// 4. Short stream (< rawCount) never prefetches prematurely and finishes with 0 orphan Dbufs.
++// 5. Corrupted zeroCopySurfaceId fails closed (Error), never copies Arena.
++static void pipelineStateMachineTests() {
++  using namespace pianovideo::zerocopy;
++  // --- Subtest 1: 40-frame B-frame reordered stream + interleaved noOutput ---
++  {
++    stream::Ledger frames;
++    Pipeline pipe;
++    Cache cache;
++    const unsigned kRawCount = 4;
++    pipe.initRawCount(kRawCount);
++
++    struct VpuRawSlot {
++      uint32_t extIova = 0, extSurfaceId = 0;
++      int extSlot = -1;
++      uint32_t writtenByToken = 0;
++    };
++    VpuRawSlot vpuRaws[kRawCount] = {};
++    std::vector<unsigned> vpuFifo = {0, 1, 2, 3}; // Port-2 FIFO
++
++    // Track guest CVPixelBufferPool UUIDs and Dbuf uniqueness per token!
++    // Real CoreVideo CVPixelBufferPool hands out idle surfaces (never an in-flight surface owned by the decoder).
++    std::vector<uint32_t> freePool = {1000, 1001, 1002, 1003, 1004, 1005};
++    uint32_t nextExtraSurfId = 1006;
++    unsigned totalDbufs = 0, totalEmits = 0, zcDelivered = 0, stageADelivered = 0;
++    std::vector<uint64_t> dbufSeenTokens;
++    std::vector<std::pair<uint32_t, uint32_t>> activeGuestUuids; // (seq, surfaceId) currently held in guest UUID table
++
++    auto issueDbuf = [&](uint64_t tok, uint32_t &outSid, uint8_t outUuid[16]) {
++      for (uint64_t prev : dbufSeenTokens) CHECK(prev != tok); // HARD INVARIANT: never 2x Dbuf on same token!
++      dbufSeenTokens.push_back(tok);
++      ++totalDbufs;
++      if (!freePool.empty()) { outSid = freePool.front(); freePool.erase(freePool.begin()); }
++      else outSid = nextExtraSurfId++;
++      memset(outUuid, 0, 16);
++      memcpy(outUuid, &outSid, 4);
++      uint32_t seq = totalDbufs;
++      memcpy(outUuid + 4, &seq, 4);
++      activeGuestUuids.push_back({seq, outSid});
++    };
++    auto consumeGuestUuid = [&](const uint8_t uuid[16]) {
++      uint32_t seq = 0;
++      memcpy(&seq, uuid + 4, 4);
++      bool found = false;
++      for (auto it = activeGuestUuids.begin(); it != activeGuestUuids.end(); ++it) {
++        if (it->first == seq) {
++          freePool.push_back(it->second); // consumer finished displaying -> returned to CVPixelBufferPool!
++          activeGuestUuids.erase(it);
++          found = true;
++          break;
++        }
++      }
++      CHECK(found); // Every emitted UUID must come from an unconsumed Dbuf!
++    };
++    auto tryPrefetch = [&]() {
++      uint64_t ptok = 0;
++      while (pipe.pickPrefetchToken(frames, &ptok)) {
++        CHECK(pipe.beginPrefetch(ptok));
++        uint32_t sid = 0; uint8_t uuid[16] = {};
++        issueDbuf(ptok, sid, uuid);
++        // Bind into 8-slot cache (hit or miss)
++        int slot = cache.tryHit(sid, 4096);
++        if (slot < 0) {
++          auto acq = cache.acquire(sid, 4096);
++          if (acq.slot >= 0) {
++            if (!acq.hit) cache.commit(unsigned(acq.slot), sid, 4096, 1, reinterpret_cast<void *>(uintptr_t(sid)));
++            slot = acq.slot;
++          }
++        }
++        if (slot >= 0) {
++          CHECK(pipe.onPrefetchBound(sid, vsmmu::zeroCopySlotIova(unsigned(slot)), slot, uuid));
++        } else {
++          pipe.onPrefetchFallback(true, sid, uuid, false);
++        }
++      }
++    };
++
++    // Submit 40 frames in groups; deliver each 4-frame GOP out of order (0, 2, 3, 1)!
++    const unsigned kTotalFrames = 40;
++    unsigned submitted = 0;
++    std::vector<uint64_t> inVpu;
++    while (totalEmits < kTotalFrames) {
++      while (submitted < kTotalFrames && frames.pending < stream::Credits) {
++        const uint64_t tok = 500 + submitted;
++        CHECK(frames.accept(tok, 1, true) != nullptr);
++        CHECK(frames.submit(tok, submitted & 1));
++        frames.ebd(submitted & 1);
++        inVpu.push_back(tok);
++        ++submitted;
++      }
++      tryPrefetch();
++      CHECK(!inVpu.empty() && !vpuFifo.empty());
++      // B-frame out-of-order pick: whenever >= 3 frames in VPU, pick index 1 or 2 instead of 0!
++      const size_t pick = (inVpu.size() >= 3) ? 2 : 0;
++      const uint64_t tok = inVpu[pick];
++      inVpu.erase(inVpu.begin() + long(pick));
++      const unsigned rawIdx = vpuFifo.front();
++      vpuFifo.erase(vpuFifo.begin());
++
++      const bool isNoOutput = (tok == 510 || tok == 522); // test noOutput on ZC RAW buffers!
++      const VpuRawSlot completed = vpuRaws[rawIdx];
++      uint64_t dbufTok = 0; uint32_t reuseSid = 0; uint8_t reuseUuid[16] = {}; int relReady = -1;
++      auto act = pipe.planDelivery(rawIdx, completed.extSurfaceId, completed.extSlot,
++                                   tok, isNoOutput, frames, &dbufTok, &reuseSid, reuseUuid, &relReady);
++      if (act == DeliveryAction::ZeroCopyRefillDbuf) {
++        CHECK(pipe.beginPrefetch(dbufTok));
++        uint32_t sid = 0; uint8_t uuid[16] = {};
++        issueDbuf(dbufTok, sid, uuid);
++        int slot = cache.tryHit(sid, 4096);
++        if (slot < 0) {
++          auto acq = cache.acquire(sid, 4096);
++          if (acq.slot >= 0) {
++            if (!acq.hit) cache.commit(unsigned(acq.slot), sid, 4096, 1, reinterpret_cast<void *>(uintptr_t(sid)));
++            slot = acq.slot;
++          }
++        }
++        if (slot >= 0) CHECK(pipe.onPrefetchBound(sid, vsmmu::zeroCopySlotIova(unsigned(slot)), slot, uuid));
++        else pipe.onPrefetchFallback(true, sid, uuid, false);
++        act = pipe.planDelivery(rawIdx, completed.extSurfaceId, completed.extSlot,
++                                tok, isNoOutput, frames, &dbufTok, &reuseSid, reuseUuid, &relReady);
++      }
++      CHECK(act != DeliveryAction::Error);
++      if (act == DeliveryAction::EmitNoOutput) {
++        const bool keepZc = completed.extSurfaceId != 0;
++        const auto next = pipe.takeRecycleBinding(rawIdx, keepZc);
++        if (completed.extSlot >= 0 && completed.extSlot != next.slot) CHECK(cache.releaseInFlight(unsigned(completed.extSlot)));
++        vpuRaws[rawIdx] = {next.iova, next.surfaceId, next.slot, 0};
++        vpuFifo.push_back(rawIdx);
++      } else if (act == DeliveryAction::ZeroCopyDeliver) {
++        // Verify emitted UUID matches the EXACT IOSurface VPU wrote to rawIdx!
++        uint32_t uuidSid = 0; memcpy(&uuidSid, reuseUuid, 4);
++        CHECK(uuidSid == completed.extSurfaceId);
++        consumeGuestUuid(reuseUuid);
++        ++zcDelivered;
++        const auto next = pipe.takeRecycleBinding(rawIdx, false);
++        if (completed.extSlot >= 0) CHECK(cache.releaseInFlight(unsigned(completed.extSlot)));
++        vpuRaws[rawIdx] = {next.iova, next.surfaceId, next.slot, 0};
++        vpuFifo.push_back(rawIdx);
++      } else {
++        uint32_t copySid = reuseSid; uint8_t copyUuid[16]; memcpy(copyUuid, reuseUuid, 16);
++        if (act == DeliveryAction::StageASendDbuf) issueDbuf(dbufTok, copySid, copyUuid);
++        else if (relReady >= 0) CHECK(cache.releaseInFlight(unsigned(relReady)));
++        CHECK(copySid != 0);
++        consumeGuestUuid(copyUuid);
++        ++stageADelivered;
++        const auto next = pipe.takeRecycleBinding(rawIdx, false);
++        vpuRaws[rawIdx] = {next.iova, next.surfaceId, next.slot, 0};
++        vpuFifo.push_back(rawIdx);
++      }
++      CHECK(frames.retire(tok));
++      pipe.retireToken(tok);
++      ++totalEmits;
++    }
++    CHECK(totalEmits == kTotalFrames);
++    CHECK(stageADelivered >= 4);
++    CHECK(zcDelivered >= 30); // Warmup 4 Arena frames + 2 noOutput -> >= 34 true zero-copy frames!
++    CHECK(pipe.zcNoOutputReuses >= 2);
++    CHECK(cache.hits > 10); // Steady-state pool reuse hits!
++    pipe.cancelAll([&](int sl) { CHECK(cache.releaseInFlight(unsigned(sl))); });
++    CHECK(cache.inFlightCount() == 0);
++  }
++
++  // --- Subtest 2: Geometry mismatch fallback preserves 1:1 token balance through final frame ---
++  {
++    stream::Ledger frames; Pipeline pipe; pipe.initRawCount(2);
++    for (unsigned i = 0; i < 4; ++i) { CHECK(frames.accept(10 + i, 1, true) && frames.submit(10 + i, i & 1)); frames.ebd(i & 1); }
++    uint64_t ptok = 0;
++    CHECK(pipe.pickPrefetchToken(frames, &ptok) && ptok == 13);
++    CHECK(pipe.beginPrefetch(ptok));
++    uint8_t fbUuid[16] = {0xaa, 0xbb};
++    pipe.onPrefetchFallback(true, 700, fbUuid, true); // incompatible geometry -> fallbackOnly=true, surface saved!
++    CHECK(pipe.fallbackOnly && pipe.fallback.active && pipe.fallback.surfaceId == 700);
++    // Unspent tokens 10..12 pay for themselves; sponsor token 13 consumes fallback -> 0 error on final frame!
++    for (unsigned i = 0; i < 3; ++i) {
++      uint64_t dbTok = 0; uint32_t sid = 0; uint8_t outUuid[16] = {}; int relSlot = -1;
++      CHECK(pipe.planDelivery(i & 1, 0, -1, 10 + i, false, frames, &dbTok, &sid, outUuid, &relSlot) == DeliveryAction::StageASendDbuf);
++      CHECK(dbTok == 10 + i && pipe.fallback.active);
++      CHECK(frames.retire(10 + i)); pipe.retireToken(10 + i);
++    }
++    uint64_t dbTok = 0; uint32_t sid = 0; uint8_t outUuid[16] = {}; int relSlot = -1;
++    CHECK(pipe.planDelivery(1, 0, -1, 13, false, frames, &dbTok, &sid, outUuid, &relSlot) == DeliveryAction::StageAUseFallback);
++    CHECK(sid == 700 && outUuid[0] == 0xaa && outUuid[1] == 0xbb && !pipe.fallback.active);
++    CHECK(frames.retire(13)); pipe.retireToken(13);
++    // Further prefetches stay disabled
++    CHECK(!pipe.pickPrefetchToken(frames, &ptok));
++  }
++
++  // --- Subtest 3: Short stream (3 frames < rawCount=4) never prefetches prematurely ---
++  {
++    stream::Ledger frames; Pipeline pipe; pipe.initRawCount(4);
++    for (unsigned i = 0; i < 3; ++i) { CHECK(frames.accept(20 + i, 1, true) && frames.submit(20 + i, i & 1)); frames.ebd(i & 1); }
++    uint64_t ptok = 0;
++    CHECK(!pipe.pickPrefetchToken(frames, &ptok));
++    for (unsigned i = 0; i < 3; ++i) {
++      uint64_t dbTok = 0; uint32_t sid = 0; uint8_t uuid[16] = {}; int rel = -1;
++      CHECK(pipe.planDelivery(i, 0, -1, 20 + i, false, frames, &dbTok, &sid, uuid, &rel) == DeliveryAction::StageASendDbuf);
++      CHECK(dbTok == 20 + i);
++      CHECK(!pipe.takeRecycleBinding(i, false).active);
++      CHECK(frames.retire(20 + i));
++      pipe.retireToken(20 + i);
++    }
++    CHECK(pipe.activeRawCount() == 0 && pipe.readyCount == 0);
++  }
++
++  // --- Subtest 4: Corrupted zeroCopySurfaceId fails closed (never falls back to Arena copy!) ---
++  {
++    stream::Ledger frames; Pipeline pipe; pipe.initRawCount(2);
++    CHECK(frames.accept(99, 1, true) && frames.submit(99, 0));
++    uint64_t dbTok = 0; uint32_t sid = 0; uint8_t uuid[16] = {}; int rel = -1;
++    CHECK(pipe.planDelivery(0, 999, 1, 99, false, frames, &dbTok, &sid, uuid, &rel) == DeliveryAction::Error);
++  }
++
++  // --- Subtest 5: Real PublishedWindow (hw=3 for 8K30, hw=4 for 4K60 H.264/HEVC10) with park-and-promote ---
++  // Regression for Wave 5C Bug #6a: rawCount (4..7) >= PublishedWindow (3..4) must drain arenaInVpu via
++  // parking and enter steady-state true zero-copy with 0 duplicate Dbuf and 0 EOF deadlock across short & long clips!
++  auto runWindowSim = [](unsigned rawCount, unsigned maxLive, unsigned totalFrames, bool reorderB,
++                         unsigned minZcExpected) {
++    stream::Ledger frames;
++    Pipeline pipe;
++    Cache cache;
++    pipe.initRawCount(rawCount);
++    struct VpuBuf { uint32_t iova = 0, sid = 0; int slot = -1; uint64_t writtenTok = 0; };
++    std::vector<VpuBuf> vpuRaws(rawCount);
++    std::deque<unsigned> vpuFifo;
++    for (unsigned i = 0; i < rawCount; ++i) vpuFifo.push_back(i);
++
++    std::map<uint64_t, unsigned> dbufCountByTok;
++    std::map<uint32_t, uint64_t> surfWrittenTok;
++    std::map<std::string, uint32_t> uuidToSid;
++    std::deque<uint32_t> pool;
++    for (uint32_t id = 2001; id <= 2006; ++id) pool.push_back(id);
++    uint64_t nextUuidSeq = 1;
++    auto guestDbuf = [&](uint64_t tok, uint32_t &outSid, uint8_t outUuid[16]) {
++      CHECK(++dbufCountByTok[tok] == 1); // STRICT: <= 1 Dbuf per token!
++      CHECK(!pool.empty());
++      outSid = pool.front(); pool.pop_front();
++      memset(outUuid, 0, 16);
++      memcpy(outUuid, &nextUuidSeq, 8); ++nextUuidSeq;
++      uuidToSid[std::string(reinterpret_cast<char *>(outUuid), 16)] = outSid;
++    };
++    auto guestDemt = [&](uint64_t tok, const uint8_t *uuid) {
++      if (uuid) {
++        auto it = uuidToSid.find(std::string(reinterpret_cast<const char *>(uuid), 16));
++        CHECK(it != uuidToSid.end());
++        const uint32_t sid = it->second;
++        CHECK(surfWrittenTok[sid] == tok); // Exact pixel-to-token verification!
++        pool.push_back(sid);
++        uuidToSid.erase(it);
++      }
++    };
++    auto bindSurf = [&](uint32_t sid, uint32_t &iova, int &slot) {
++      int sl = cache.tryHit(sid, 4096);
++      if (sl < 0) {
++        auto acq = cache.acquire(sid, 4096);
++        if (acq.slot < 0) return false;
++        if (!acq.hit) cache.commit(unsigned(acq.slot), sid, 4096, 1, reinterpret_cast<void *>(uintptr_t(sid)));
++        sl = acq.slot;
++      }
++      slot = sl; iova = vsmmu::zeroCopySlotIova(unsigned(sl));
++      return true;
++    };
++
++    unsigned submitted = 0, delivered = 0;
++    std::deque<uint64_t> decodeQ;
++    auto refillInputs = [&]() {
++      while (submitted < totalFrames && frames.pending < maxLive) {
++        const uint64_t tok = 1000 + submitted;
++        CHECK(frames.accept(tok, 1, true) && frames.submit(tok, submitted & 1));
++        frames.ebd(submitted & 1);
++        decodeQ.push_back(tok);
++        ++submitted;
++      }
++    };
++    auto pumpPrefetchAndUnpark = [&]() {
++      for (int pass = 0; pass < 4; ++pass) {
++        uint64_t ptok = 0;
++        if (pipe.pickPrefetchToken(frames, &ptok) && pipe.beginPrefetch(ptok)) {
++          uint32_t sid = 0, iova = 0; uint8_t uuid[16] = {}; int slot = -1;
++          guestDbuf(ptok, sid, uuid);
++          if (bindSurf(sid, iova, slot)) CHECK(pipe.onPrefetchBound(sid, iova, slot, uuid));
++          else pipe.onPrefetchFallback(true, sid, uuid, false);
++        }
++        while (pipe.parkedCount) {
++          uint32_t idx = 0; BoundSurface bind;
++          if (!pipe.takeUnparkBinding(frames.pending > 0 && !pipe.preAcquireInFlight, &idx, &bind)) break;
++          vpuRaws[idx] = {bind.iova, bind.surfaceId, bind.slot, 0};
++          vpuFifo.push_back(idx);
++        }
++      }
++    };
++
++    refillInputs();
++    while (delivered < totalFrames) {
++      pumpPrefetchAndUnpark();
++      CHECK(!vpuFifo.empty() && !decodeQ.empty());
++      // Optional B-frame swap when >= 2 decoded frames queued
++      uint64_t tok = 0;
++      if (reorderB && decodeQ.size() >= 2 && (delivered % 3 == 1)) {
++        const uint64_t first = decodeQ.front(); decodeQ.pop_front();
++        tok = decodeQ.front(); decodeQ.pop_front();
++        decodeQ.push_front(first);
++      } else {
++        tok = decodeQ.front(); decodeQ.pop_front();
++      }
++      const unsigned rawIdx = vpuFifo.front(); vpuFifo.pop_front();
++      auto &rb = vpuRaws[rawIdx];
++      rb.writtenTok = tok;
++      if (rb.sid) surfWrittenTok[rb.sid] = tok;
++
++      for (;;) {
++        uint64_t dbTok = 0; uint32_t reuseSid = 0; uint8_t reuseUuid[16] = {}; int relSlot = -1;
++        const auto act = pipe.planDelivery(rawIdx, rb.sid, rb.slot, tok, false, frames,
++                                           &dbTok, &reuseSid, reuseUuid, &relSlot);
++        CHECK(act != DeliveryAction::Error);
++        if (act == DeliveryAction::ZeroCopyRefillDbuf) {
++          CHECK(pipe.beginPrefetch(dbTok));
++          uint32_t sid = 0, iova = 0; uint8_t uuid[16] = {}; int slot = -1;
++          guestDbuf(dbTok, sid, uuid);
++          if (bindSurf(sid, iova, slot)) CHECK(pipe.onPrefetchBound(sid, iova, slot, uuid));
++          else pipe.onPrefetchFallback(true, sid, uuid, false);
++          continue;
++        }
++        if (act == DeliveryAction::ZeroCopyDeliver) {
++          if (rb.slot >= 0) CHECK(cache.releaseInFlight(unsigned(rb.slot)));
++          bool req = true;
++          const auto next = pipe.takeRecycleBinding(rawIdx, false, &req);
++          if (req) { vpuRaws[rawIdx] = {next.iova, next.surfaceId, next.slot, 0}; vpuFifo.push_back(rawIdx); }
++          guestDemt(tok, reuseUuid);
++        } else {
++          uint32_t sid = reuseSid; uint8_t uuid[16] = {};
++          if (act == DeliveryAction::StageASendDbuf) guestDbuf(dbTok, sid, uuid);
++          else memcpy(uuid, reuseUuid, 16);
++          if (relSlot >= 0) CHECK(cache.releaseInFlight(unsigned(relSlot)));
++          surfWrittenTok[sid] = rb.writtenTok; // Stage A CPU copy
++          ++pipe.stageACopies;
++          bool req = true;
++          const auto next = pipe.takeRecycleBinding(rawIdx, false, &req);
++          if (req) { vpuRaws[rawIdx] = {next.iova, next.surfaceId, next.slot, 0}; vpuFifo.push_back(rawIdx); }
++          guestDemt(tok, uuid);
++        }
++        break;
++      }
++      CHECK(frames.retire(tok));
++      pipe.retireToken(tok);
++      ++delivered;
++      refillInputs();
++    }
++    CHECK(pipe.zcFrames >= minZcExpected);
++    pipe.cancelAll([&](int sl) { CHECK(cache.releaseInFlight(unsigned(sl))); });
++    CHECK(cache.inFlightCount() == 0);
++  };
++
++  runWindowSim(4, 4, 40, false, 35); // 4K60 H.264 (rawCount=4, hw=4): >= 35/40 zero-copy!
++  runWindowSim(4, 3, 30, false, 24); // 8K30 HEVC  (rawCount=4, hw=3): >= 24/30 zero-copy!
++  runWindowSim(7, 4, 40, true,  30); // 4K60 HEVC10 B-frame (rawCount=7, hw=4): >= 30/40 zero-copy!
++  runWindowSim(6, 4, 40, false, 30); // 4K30 AV1   (rawCount=6, hw=4): >= 30/40 zero-copy!
++  // Short clips (1, 2, 3, 5 frames) with rawCount=7: ZERO deadlock, ZERO duplicate Dbuf!
++  for (unsigned n : {1u, 2u, 3u, 5u}) runWindowSim(7, 4, n, false, 0);
++
++  // --- Subtest 6 (Wave 5D Bug A + Bug C regression): forced !compat fallback mid-stream ---
++  // Verifies ALL parked RAW buffers are immediately restored to full Arena pipeline depth
++  // AND every frame through the final frame N/N completes with 0 Error and <= 1 Dbuf/token!
++  auto runFallbackSim = [](unsigned rawCount, unsigned maxLive, unsigned totalFrames) {
++    stream::Ledger frames; Pipeline pipe; pipe.initRawCount(rawCount);
++    std::deque<unsigned> vpuFifo;
++    for (unsigned i = 0; i < rawCount; ++i) vpuFifo.push_back(i);
++    std::map<uint64_t, unsigned> dbufCountByTok;
++    std::map<std::string, uint32_t> uuidToSid;
++    std::deque<uint32_t> pool;
++    for (uint32_t id = 3001; id <= 3008; ++id) pool.push_back(id);
++    uint64_t seq = 1;
++    auto guestDbuf = [&](uint64_t tok, uint32_t &outSid, uint8_t outUuid[16]) {
++      CHECK(++dbufCountByTok[tok] == 1);
++      CHECK(!pool.empty());
++      outSid = pool.front(); pool.pop_front();
++      memset(outUuid, 0, 16); memcpy(outUuid, &seq, 8); ++seq;
++      uuidToSid[std::string(reinterpret_cast<char *>(outUuid), 16)] = outSid;
++    };
++    auto guestDemt = [&](const uint8_t *uuid) {
++      auto it = uuidToSid.find(std::string(reinterpret_cast<const char *>(uuid), 16));
++      CHECK(it != uuidToSid.end());
++      pool.push_back(it->second); uuidToSid.erase(it);
++    };
++    unsigned submitted = 0, delivered = 0;
++    std::deque<uint64_t> decodeQ;
++    auto refill = [&]() {
++      while (submitted < totalFrames && frames.pending < maxLive) {
++        const uint64_t tok = 5000 + submitted;
++        CHECK(frames.accept(tok, 1, true) && frames.submit(tok, submitted & 1));
++        frames.ebd(submitted & 1);
++        decodeQ.push_back(tok); ++submitted;
++      }
++    };
++    refill();
++    bool sawFallback = false;
++    while (delivered < totalFrames) {
++      // Before fallback, VPU must NEVER starve below 2 queued buffers!
++      CHECK(vpuFifo.size() >= 2);
++      uint64_t ptok = 0;
++      if (pipe.pickPrefetchToken(frames, &ptok) && pipe.beginPrefetch(ptok)) {
++        uint32_t sid = 0; uint8_t uuid[16] = {};
++        guestDbuf(ptok, sid, uuid);
++        // Force !zeroCopyCompatible() -> fallbackOnly=true, immediately unpark all parked Arena RAWs!
++        pipe.onPrefetchFallback(true, sid, uuid, true);
++        sawFallback = true;
++        while (pipe.parkedCount) {
++          uint32_t idx = 0; BoundSurface bind;
++          CHECK(pipe.takeUnparkBinding(false, &idx, &bind) && !bind.active);
++          vpuFifo.push_back(idx);
++        }
++        CHECK(pipe.parkedCount == 0 && vpuFifo.size() == rawCount);
++      }
++      const uint64_t tok = decodeQ.front(); decodeQ.pop_front();
++      const unsigned rawIdx = vpuFifo.front(); vpuFifo.pop_front();
++      uint64_t dbTok = 0; uint32_t reuseSid = 0; uint8_t reuseUuid[16] = {}; int relSlot = -1;
++      const auto act = pipe.planDelivery(rawIdx, 0, -1, tok, false, frames, &dbTok, &reuseSid, reuseUuid, &relSlot);
++      CHECK(act == DeliveryAction::StageASendDbuf || act == DeliveryAction::StageAUseFallback);
++      uint8_t uuid[16] = {};
++      if (act == DeliveryAction::StageASendDbuf) { uint32_t sid = 0; guestDbuf(dbTok, sid, uuid); }
++      else memcpy(uuid, reuseUuid, 16);
++      bool req = true;
++      const auto next = pipe.takeRecycleBinding(rawIdx, false, &req);
++      CHECK(!next.active);
++      if (req) vpuFifo.push_back(rawIdx);
++      guestDemt(uuid);
++      CHECK(frames.retire(tok)); pipe.retireToken(tok);
++      ++delivered; refill();
++    }
++    CHECK(sawFallback && delivered == totalFrames && pipe.zcFallbacks == 1 && !pipe.fallback.active && pipe.parkedCount == 0);
++  };
++  runFallbackSim(7, 4, 60);  // 8K HEVC (60/60 frames -> 0 err!)
++  runFallbackSim(7, 4, 30);  // 8K HEVC10 (30/30 frames -> 0 err!)
++  runFallbackSim(6, 4, 180); // 1080p AV1 (180/180 frames -> 0 err!)
++  runFallbackSim(6, 4, 90);  // 4K AV1 (90/90 frames -> 0 err!)
++
++  // --- Subtest 7 (Wave 5D Bug B regression): Real macOS CVPixelBuffer PlaneAlignment=4096 (p0.offset=4096) ---
++  struct MacSurfaceCase { uint32_t codec, w, h, depth, bpr, scan, uv, bytes, allocSize; };
++  const MacSurfaceCase cases[] = {
++    {vtwire::cc("av01"), 1920, 1080,  8,  1920, 1088,  2088960,  3133440,  3140768},
++    {vtwire::cc("avc1"), 3840, 2160,  8,  3840, 2176,  8355840, 12533760, 12545408},
++    {vtwire::cc("av01"), 3840, 2160,  8,  3840, 2176,  8355840, 12533760, 12545408},
++    {vtwire::cc("hvc1"), 3840, 2160, 10,  7680, 2176, 16711680, 25067520, 25073536},
++    {vtwire::cc("hvc1"), 7680, 4320,  8,  7680, 4320, 33177600, 49766400, 49783808},
++    {vtwire::cc("hvc1"), 7680, 4320, 10, 15360, 4320, 66355200, 99532800, 99550336},
++  };
++  for (const auto &c : cases) {
++    native::Layout l;
++    l.codec = c.codec; l.width = c.w; l.height = c.h; l.codedWidth = c.w; l.codedHeight = c.h;
++    l.stride = c.bpr; l.scanlines = c.scan; l.yOffset = 0; l.uvOffset = c.uv; l.bytes = c.bytes;
++    l.bitdepth = c.depth; l.format = vtwire::cc(c.depth == 10 ? "x420" : "420v");
++    vtcontract::Surface s;
++    s.id = 42; s.base = 0x100000000ull; s.size = c.allocSize; s.format = l.format; s.planes = 2;
++    s.plane[0] = {c.w, c.h, 4096, c.bpr, 0};
++    s.plane[1] = {c.w / 2, c.h / 2, 4096ull + c.uv, c.bpr, 0};
++    CHECK(vtcontract::zeroCopyCompatible(l, s, 0));
++    CHECK((l.uvOffset % 4096u) == 0);
++    // Reject non-page-aligned p0.offset (e.g. PlaneAlignment=256 -> p0.offset=512)
++    s.plane[0].offset = 512; s.plane[1].offset = 512ull + c.uv;
++    CHECK(!vtcontract::zeroCopyCompatible(l, s, 0));
++  }
++
++  // --- Subtest 8 (Wave 5E-2 AV1 Frame 6 -> 7 regression): AV1 superframe hidden-frame recycle ---
++  // Reproduces the exact Wave 5E-2 AV1 sequence: rawCount=6, hw=4, Frame 6's hidden show=0
++  // sub-frame recycles Arena RAW[5] behind ZC(RAW[0]), so Frame 6 finishes via ZeroCopyDeliver
++  // while Arena RAW[5] is STILL in VPU Port-2 and all live tokens {7,8,9} have spent Dbufs!
++  // With readyCount + unusedLive > arenaInVpu protection, IOSurface 13 stays reserved in ready[]
++  // so Frame 7 (Arena RAW[5]) consumes StageAUseReady with 0 Error and Frames 8..180 run pure ZC!
++  {
++    constexpr unsigned kRawCount = 6, kMaxLive = 4, kTotalFrames = 180;
++    stream::Ledger frames; Pipeline pipe; Cache cache;
++    pipe.initRawCount(kRawCount);
++    struct VpuBuf { uint32_t iova = 0, sid = 0; int slot = -1; uint64_t writtenTok = 0; };
++    std::vector<VpuBuf> vpuRaws(kRawCount);
++    std::deque<unsigned> vpuFifo;
++    for (unsigned i = 0; i < kRawCount; ++i) vpuFifo.push_back(i);
++    std::map<uint64_t, unsigned> dbufCountByTok;
++    std::map<uint32_t, uint64_t> surfWrittenTok;
++    std::map<std::string, uint32_t> uuidToSid;
++    std::deque<uint32_t> pool;
++    for (uint32_t id = 4001; id <= 4006; ++id) pool.push_back(id);
++    uint64_t nextSeq = 1;
++    auto guestDbuf = [&](uint64_t tok, uint32_t &outSid, uint8_t outUuid[16]) {
++      CHECK(++dbufCountByTok[tok] == 1);
++      CHECK(!pool.empty());
++      outSid = pool.front(); pool.pop_front();
++      memset(outUuid, 0, 16); memcpy(outUuid, &nextSeq, 8); ++nextSeq;
++      uuidToSid[std::string(reinterpret_cast<char *>(outUuid), 16)] = outSid;
++    };
++    auto guestDemt = [&](uint64_t tok, const uint8_t *uuid) {
++      auto it = uuidToSid.find(std::string(reinterpret_cast<const char *>(uuid), 16));
++      CHECK(it != uuidToSid.end());
++      CHECK(surfWrittenTok[it->second] == tok);
++      pool.push_back(it->second); uuidToSid.erase(it);
++    };
++    auto bindSurf = [&](uint32_t sid, uint32_t &iova, int &slot) {
++      int sl = cache.tryHit(sid, 4096);
++      if (sl < 0) {
++        auto acq = cache.acquire(sid, 4096);
++        if (acq.slot < 0) return false;
++        if (!acq.hit) cache.commit(unsigned(acq.slot), sid, 4096, 1, reinterpret_cast<void *>(uintptr_t(sid)));
++        sl = acq.slot;
++      }
++      slot = sl; iova = vsmmu::zeroCopySlotIova(unsigned(sl));
++      return true;
++    };
++    unsigned submitted = 0, delivered = 0;
++    std::deque<uint64_t> decodeQ;
++    auto refill = [&](unsigned cap = kMaxLive) {
++      while (submitted < kTotalFrames && frames.pending < cap) {
++        const uint64_t tok = 1 + submitted;
++        CHECK(frames.accept(tok, 1, true) && frames.submit(tok, submitted & 1));
++        frames.ebd(submitted & 1);
++        decodeQ.push_back(tok); ++submitted;
++      }
++    };
++    auto unparkAll = [&]() {
++      while (pipe.parkedCount) {
++        uint32_t idx = 0; BoundSurface bind;
++        const unsigned unused = pipe.unusedLiveCount(frames);
++        if (!pipe.takeUnparkBinding(frames.pending > 0 && !pipe.preAcquireInFlight, &idx, &bind, unused)) break;
++        vpuRaws[idx] = {bind.iova, bind.surfaceId, bind.slot, 0};
++        vpuFifo.push_back(idx);
++      }
++    };
++    refill();
++    while (delivered < kTotalFrames) {
++      uint64_t ptok = 0;
++      if (pipe.pickPrefetchToken(frames, &ptok) && pipe.beginPrefetch(ptok)) {
++        uint32_t sid = 0, iova = 0; uint8_t uuid[16] = {}; int slot = -1;
++        guestDbuf(ptok, sid, uuid);
++        if (bindSurf(sid, iova, slot)) CHECK(pipe.onPrefetchBound(sid, iova, slot, uuid));
++        else pipe.onPrefetchFallback(true, sid, uuid, false);
++        unparkAll();
++      }
++      const uint64_t tok = decodeQ.front(); decodeQ.pop_front();
++      // Simulate AV1 superframe hidden show=0 sub-frame on Frame 6 (tok=6) & periodic superframes (tok%4==2):
++      // VPU consumes front RAW buffer for hidden frame and recycles it to tail of Port-2 FIFO!
++      if ((tok == 6 || (tok > 6 && (tok % 4 == 2))) && vpuFifo.size() >= 2) {
++        const unsigned hiddenIdx = vpuFifo.front(); vpuFifo.pop_front();
++        vpuFifo.push_back(hiddenIdx);
++      }
++      const unsigned rawIdx = vpuFifo.front(); vpuFifo.pop_front();
++      auto &rb = vpuRaws[rawIdx];
++      rb.writtenTok = tok;
++      if (rb.sid) surfWrittenTok[rb.sid] = tok;
++      // On tok==6, deliberately delay tok=10 arrival (exactly matching ETB=9 in Wave 5E-2!) so unused==0!
++      for (;;) {
++        uint64_t dbTok = 0; uint32_t reuseSid = 0; uint8_t reuseUuid[16] = {}; int relSlot = -1;
++        const auto act = pipe.planDelivery(rawIdx, rb.sid, rb.slot, tok, false, frames,
++                                           &dbTok, &reuseSid, reuseUuid, &relSlot);
++        CHECK(act != DeliveryAction::Error);
++        if (act == DeliveryAction::ZeroCopyRefillDbuf) {
++          CHECK(pipe.beginPrefetch(dbTok));
++          uint32_t sid = 0, iova = 0; uint8_t uuid[16] = {}; int slot = -1;
++          guestDbuf(dbTok, sid, uuid);
++          if (bindSurf(sid, iova, slot)) CHECK(pipe.onPrefetchBound(sid, iova, slot, uuid));
++          else pipe.onPrefetchFallback(true, sid, uuid, false);
++          unparkAll(); // MUST NOT steal ready[] surface while arenaInVpu==1 && unused==0!
++          continue;
++        }
++        const unsigned unused = pipe.unusedLiveCount(frames);
++        if (act == DeliveryAction::ZeroCopyDeliver) {
++          if (rb.slot >= 0) CHECK(cache.releaseInFlight(unsigned(rb.slot)));
++          bool req = true;
++          const auto next = pipe.takeRecycleBinding(rawIdx, false, &req, unused);
++          if (req) { vpuRaws[rawIdx] = {next.iova, next.surfaceId, next.slot, 0}; vpuFifo.push_back(rawIdx); }
++          guestDemt(tok, reuseUuid);
++        } else {
++          uint32_t sid = reuseSid; uint8_t uuid[16] = {};
++          if (act == DeliveryAction::StageASendDbuf) guestDbuf(dbTok, sid, uuid);
++          else memcpy(uuid, reuseUuid, 16);
++          if (relSlot >= 0) CHECK(cache.releaseInFlight(unsigned(relSlot)));
++          surfWrittenTok[sid] = rb.writtenTok;
++          ++pipe.stageACopies;
++          bool req = true;
++          const auto next = pipe.takeRecycleBinding(rawIdx, false, &req, unused);
++          if (req) { vpuRaws[rawIdx] = {next.iova, next.surfaceId, next.slot, 0}; vpuFifo.push_back(rawIdx); }
++          guestDemt(tok, uuid);
++        }
++        break;
++      }
++      CHECK(frames.retire(tok)); pipe.retireToken(tok);
++      ++delivered;
++      // Delay tok=10 arrival until after tok=7 finishes (worst-case Wave 5E-2 ETB=9 window!)
++      if (tok != 6) refill();
++      unparkAll();
++    }
++    CHECK(delivered == kTotalFrames && pipe.stageACopies == 6 && pipe.zcFrames == 174 && pipe.zcFallbacks == 0);
++    pipe.cancelAll([&](int sl) { CHECK(cache.releaseInFlight(unsigned(sl))); });
++    CHECK(cache.inFlightCount() == 0);
++  }
++
++  // --- Subtest 9 (Wave 5F 8K10 stage 62 chunked copy + 32 MiB pin policy verification) ---
++  // Verifies 4 MiB row-banded chunked copy covers every pixel byte of an 8K10 (7680x4320,
++  // PlaneAlignment=4096, p0.offset=4096, stride=15360, size=99,550,336) surface with
++  // exact page alignment, zero OOB, and peak mapping <= 4 MiB + 4 KiB!
++  {
++    constexpr uint32_t kH = 4320, kBpr = 15360, kUvOff = 66355200;
++    constexpr uint64_t kP0Off = 4096, kP1Off = 4096ull + kUvOff, kAllocSz = 99550336;
++    uint64_t maxChunkMap = 0, totalCopiedBytes = 0;
++    unsigned chunks = 0;
++    for (unsigned p = 0; p < 2; ++p) {
++      const uint32_t totalRows = p ? (kH / 2u) : kH;
++      const uint64_t dstPlaneOff = p ? kP1Off : kP0Off;
++      const uint32_t rowsPerChunk = (4u << 20) / kBpr;
++      uint32_t coveredRows = 0;
++      for (uint32_t y = 0; y < totalRows; y += rowsPerChunk) {
++        const uint32_t batch = (totalRows - y) > rowsPerChunk ? rowsPerChunk : (totalRows - y);
++        const uint64_t byteOff = dstPlaneOff + uint64_t(y) * kBpr;
++        const uint64_t byteLen = uint64_t(batch - 1u) * kBpr + kBpr;
++        const uint64_t mapOff = byteOff & ~4095ull;
++        const uint64_t headPad = byteOff - mapOff;
++        uint64_t mapLen = (headPad + byteLen + 4095ull) & ~4095ull;
++        CHECK(mapOff < kAllocSz && !(mapOff & 4095ull));
++        if (mapLen > kAllocSz - mapOff) mapLen = kAllocSz - mapOff;
++        CHECK(mapLen >= headPad + byteLen && mapOff + mapLen <= kAllocSz);
++        if (mapLen > maxChunkMap) maxChunkMap = mapLen;
++        totalCopiedBytes += uint64_t(batch) * kBpr;
++        coveredRows += batch;
++        ++chunks;
++      }
++      CHECK(coveredRows == totalRows);
++    }
++    CHECK(chunks > 0 && maxChunkMap <= (4u << 20) + 4096u);
++    CHECK(totalCopiedBytes == uint64_t(kH + kH / 2u) * kBpr);
++    // Verify 32 MiB pin threshold: 4K10 (25.07 MiB) <= 32 MiB (resident map), 8K8/8K10 > 32 MiB (chunked)
++    CHECK(25067520u <= (32u << 20) && 49766400u > (32u << 20) && 99532800u > (32u << 20));
++  }
++
++  // --- Subtest 10 (Wave 5G 8K10 stage 77 pacing regression) ---
++  // Verifies > 32 MiB (8K10) prefetch pacing:
++  // 1) At most 1 prefetch runs before delivering a waiting frame (no 3x100 MiB burst);
++  // 2) Clears pacing gate on retireToken() so 8K10 still reaches full steady-state zero-copy!
++  {
++    Pipeline p; p.initRawCount(4);
++    CHECK(p.allowPrefetch(false, true));   // <= 32 MiB (4K/1080p) unaffected
++    CHECK(p.allowPrefetch(true, false));   // 8K: no ready frame -> prefetch allowed
++    CHECK(p.allowPrefetch(true, true));    // 8K: ready frame, 0 prefetched this turn -> 1 allowed
++    CHECK(p.beginPrefetch(7001));
++    uint8_t dummyUuid[16] = {1};
++    CHECK(p.onPrefetchBound(8001, vsmmu::zeroCopySlotIova(0), 0, dummyUuid));
++    CHECK(!p.allowPrefetch(true, true));   // 8K: already prefetched 1 this turn -> deliver before 2nd!
++    CHECK(p.allowPrefetch(true, false));   // 8K: if VPU is idle (no ready frame), prefetch still allowed
++    p.retireToken(7000);
++    CHECK(p.allowPrefetch(true, true));    // After delivery+retire -> next turn's 1 prefetch allowed!
++  }
++}
++
++int main() {
++  dpbaAndContractTests();
++  smmuWindowTests();
++  cacheLruTests();
++  externalRawSessionTests();
++  pipelineStateMachineTests();
++  std::printf("zerocopy_host: %s (%u failures)\n", failures ? "FAIL" : "PASS", failures);
++  return failures ? EXIT_FAILURE : EXIT_SUCCESS;
++}

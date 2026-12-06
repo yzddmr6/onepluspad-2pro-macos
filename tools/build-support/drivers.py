@@ -451,6 +451,8 @@ def video_driver():
             files.extractall(root, filter='data')
         run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', root,
             '-i', video / 'erhai-video.patch')
+        run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', root,
+            '-i', video / 'zerocopy-iosurface.patch')
         run(sys.executable, video / 'video-pin.py', PROJECT / 'boards/erhai/board.toml',
             PROJECT / 'pins/vendor-firmware.lock.toml', root / 'ErhaiVideoBoard.h')
         package = root / 'package'
