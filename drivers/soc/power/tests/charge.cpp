@@ -617,6 +617,41 @@ int main() {
         Sim n; n.m.otgRequest = true; n.run(20000);
         assert(n.count(OtgAp) == 0 && n.count(OtgVbus) == 0 && n.count(OtgMa) == 0);
     }
+    { // Flexible 50-95% charge limit validation, NVRAM parsing, boot-arg precedence, and 5% hysteresis across bounds.
+        assert(ChargeModel::validLimit(0) && ChargeModel::validLimit(50) && ChargeModel::validLimit(80) && ChargeModel::validLimit(95));
+        assert(!ChargeModel::validLimit(1) && !ChargeModel::validLimit(49) && !ChargeModel::validLimit(96) && !ChargeModel::validLimit(100));
+        unsigned parsed = 999;
+        assert(ChargeModel::parseLimit("0", 1, parsed) && parsed == 0);
+        assert(ChargeModel::parseLimit("50", 2, parsed) && parsed == 50);
+        assert(ChargeModel::parseLimit(" 85\n\0", 5, parsed) && parsed == 85);
+        assert(ChargeModel::parseLimit("95", 2, parsed) && parsed == 95);
+        parsed = 77;
+        assert(!ChargeModel::parseLimit(nullptr, 0, parsed) && !ChargeModel::parseLimit("", 0, parsed));
+        assert(!ChargeModel::parseLimit("   ", 3, parsed) && !ChargeModel::parseLimit("49", 2, parsed));
+        assert(!ChargeModel::parseLimit("96", 2, parsed) && !ChargeModel::parseLimit("100", 3, parsed));
+        assert(!ChargeModel::parseLimit("80a", 3, parsed) && !ChargeModel::parseLimit("-80", 3, parsed));
+        assert(!ChargeModel::parseLimit("999999999999", 12, parsed) && parsed == 77);
+        // Precedence: explicit boot-arg overrides NVRAM (including 0 to disable), invalid boot-arg falls back to 0.
+        assert(ChargeModel::resolveInitialLimit(true, 70, true, 85) == 70);
+        assert(ChargeModel::resolveInitialLimit(true, 0, true, 85) == 0);
+        assert(ChargeModel::resolveInitialLimit(true, 49, true, 85) == 0);
+        assert(ChargeModel::resolveInitialLimit(false, 0, true, 90) == 90);
+        assert(ChargeModel::resolveInitialLimit(false, 0, true, 96) == 0);
+        assert(ChargeModel::resolveInitialLimit(false, 0, false, 80) == 0);
+        // 50% lower bound: hold at 50%, stay held at 45%, resume below 45%; invalid limits (49, 96) never hold.
+        Sim low; low.raise(); low.f.limit = 50; size_t at = low.mark();
+        low.f.battery.capacity = 5000; low.tick(); assert(low.m.held && low.find(ChgEn, 0, at) >= 0);
+        low.f.battery.capacity = 4500; low.run(12000); assert(low.m.held && low.find(ChgEn, 1, at) < 0);
+        low.f.battery.capacity = 4499; low.tick(); assert(!low.m.held && low.find(ChgEn, 1, at) >= 0);
+        // 95% upper bound: hold at 95%, stay held at 90%, resume below 90%.
+        Sim hi; hi.raise(); hi.f.limit = 95; at = hi.mark();
+        hi.f.battery.capacity = 9500; hi.tick(); assert(hi.m.held && hi.find(ChgEn, 0, at) >= 0);
+        hi.f.battery.capacity = 9000; hi.run(12000); assert(hi.m.held && hi.find(ChgEn, 1, at) < 0);
+        hi.f.battery.capacity = 8999; hi.tick(); assert(!hi.m.held && hi.find(ChgEn, 1, at) >= 0);
+        // Out-of-range limits never hold charging.
+        Sim inv; inv.dcp(); inv.f.limit = 49; inv.f.battery.capacity = 9900; inv.tick(); assert(!inv.m.held);
+        inv.f.limit = 96; inv.tick(); assert(!inv.m.held);
+    }
     UsbcPanState pan = {1, 0, 0, 0}; uint8_t wire[32] = {};
     assert(usbc_pan_next(&pan, wire) == 24);
     pbat_put32(wire, USBC_PAN_OWNER); pbat_put32(wire + 4, 2); pbat_put32(wire + 8, 0x16);

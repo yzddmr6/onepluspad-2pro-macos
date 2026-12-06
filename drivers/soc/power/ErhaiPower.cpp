@@ -9,8 +9,11 @@
 #include "UsbcPan.h"
 #include "ChargeModel.h"
 #include "PumpLink.h"
+#include <libkern/c++/OSData.h>
 #include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
 #include <libkern/c++/OSDictionary.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <pexpert/pexpert.h>
 #include <IOKit/IOLib.h>
@@ -412,6 +415,7 @@ static void telemetry(uint64_t clock) {
     put("Path", m.supply.path);
     put("PathReason", m.supply.reason);
     put("CellPhase", m.cell.phase);
+    put("ChargeLimit", __atomic_load_n(&chargeLimit, __ATOMIC_RELAXED));
     d->setObject("Held", m.held ? kOSBooleanTrue : kOSBooleanFalse);
     applied(d, "ChargeEnable", ChgEn); applied(d, "FloatMV", Fv); applied(d, "ChargeUA", Fcc);
     applied(d, "FullPara", FullPara); applied(d, "SetFull", SetFull);
@@ -697,6 +701,41 @@ static void worker(void *, wait_result_t) {
         if (dropped) number("DroppedMessages", dropped);
     }
 }
+static bool readNvramChargeLimit(unsigned *out) {
+    IORegistryEntry *options = IORegistryEntry::fromPath("/options", gIODTPlane);
+    if (!options) return false;
+    OSObject *obj = options->copyProperty("erhai-charge-limit");
+    options->release();
+    if (!obj) return false;
+    bool ok = false;
+    if (OSString *s = OSDynamicCast(OSString, obj)) {
+        ok = ChargeModel::parseLimit(s->getCStringNoCopy(), s->getLength(), *out);
+    } else if (OSData *d = OSDynamicCast(OSData, obj)) {
+        ok = ChargeModel::parseLimit(static_cast<const char *>(d->getBytesNoCopy()), d->getLength(), *out);
+    } else if (OSNumber *n = OSDynamicCast(OSNumber, obj)) {
+        const uint64_t v = n->unsigned64BitValue();
+        if (v <= ChargeModel::maxLimit && ChargeModel::validLimit(unsigned(v))) {
+            *out = unsigned(v);
+            ok = true;
+        }
+    }
+    obj->release();
+    return ok;
+}
+static void writeNvramChargeLimit(unsigned limit) {
+    IORegistryEntry *options = IORegistryEntry::fromPath("/options", gIODTPlane);
+    if (!options) return;
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%u", limit);
+    options->setProperty("erhai-charge-limit", buf);
+    options->release();
+}
+static void wakeWorker() {
+    if (!runtime.lock) return;
+    IOLockLock(runtime.lock);
+    signal();
+    IOLockUnlock(runtime.lock);
+}
 static bool start(IOService *service) {
     if (runtime.service) return false;
     runtime.lock = IOLockAlloc();
@@ -704,8 +743,10 @@ static bool start(IOService *service) {
     uint32_t events = 1;
     PE_parse_boot_argn("erhai-port-events", &events, sizeof(events));
     portEvents = events != 0;
-    PE_parse_boot_argn("erhai-charge-limit", &chargeLimit, sizeof(chargeLimit));
-    if (!ChargeModel::validLimit(chargeLimit)) chargeLimit = 0;
+    unsigned bootLimit = 0, nvramLimit = 0;
+    const bool hasBootLimit = PE_parse_boot_argn("erhai-charge-limit", &bootLimit, sizeof(bootLimit));
+    const bool hasNvramLimit = !hasBootLimit && readNvramChargeLimit(&nvramLimit);
+    chargeLimit = ChargeModel::resolveInitialLimit(hasBootLimit, bootLimit, hasNvramLimit, nvramLimit);
     runtime.service = service;
     session.model.fixedMv = ERHAI_FIXED_PD_MV;
     session.model.maxInputUA = ERHAI_PD_INPUT_MAX_UA;
@@ -743,9 +784,13 @@ public:
     IOReturn setProperties(OSObject *properties) override {
         OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
         OSNumber *n = dict ? OSDynamicCast(OSNumber, dict->getObject("erhai-charge-limit")) : nullptr;
-        if (!n || n->unsigned64BitValue() > 80 || !erhaipower::ChargeModel::validLimit(n->unsigned32BitValue()))
+        if (!n || n->unsigned64BitValue() > erhaipower::ChargeModel::maxLimit ||
+            !erhaipower::ChargeModel::validLimit(n->unsigned32BitValue()))
             return kIOReturnBadArgument;
-        __atomic_store_n(&erhaipower::chargeLimit, n->unsigned32BitValue(), __ATOMIC_RELAXED);
+        const unsigned limit = n->unsigned32BitValue();
+        __atomic_store_n(&erhaipower::chargeLimit, limit, __ATOMIC_RELAXED);
+        erhaipower::writeNvramChargeLimit(limit);
+        erhaipower::wakeWorker();
         return kIOReturnSuccess;
     }
     bool start(IOService *provider) override {

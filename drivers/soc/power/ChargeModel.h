@@ -16,6 +16,7 @@
 #include "ChargeCell.h"
 #include "ChargeEnvelope.h"
 #include "ChargeSupply.h"
+#include <stddef.h>
 
 namespace erhaipower {
 struct ChargeModel {
@@ -61,7 +62,30 @@ struct ChargeModel {
     bool otgVbus = false;             // the boost as last acknowledged
     bool otgMaTried = false;          // the current limit was written (a refusal is not retried, as in Linux)
 
-    static bool validLimit(unsigned n) { return n == 0 || n == 80; }
+    // User charge-hold limits: 0 disables the hold; 50-95% holds at limit and resumes after a 5% drop.
+    static constexpr unsigned minLimit = 50, maxLimit = 95, limitHysteresis = 5;
+    static bool validLimit(unsigned n) { return n == 0 || (n >= minLimit && n <= maxLimit); }
+    static bool parseLimit(const char *bytes, size_t len, unsigned &out) {
+        if (!bytes) return false;
+        while (len && bytes[len - 1] == '\0') --len;
+        size_t i = 0;
+        while (i < len && (bytes[i] == ' ' || bytes[i] == '\t' || bytes[i] == '\r' || bytes[i] == '\n')) ++i;
+        while (len > i && (bytes[len - 1] == ' ' || bytes[len - 1] == '\t' || bytes[len - 1] == '\r' || bytes[len - 1] == '\n')) --len;
+        if (i >= len) return false;
+        unsigned v = 0;
+        for (; i < len; ++i) {
+            if (bytes[i] < '0' || bytes[i] > '9') return false;
+            v = v * 10 + unsigned(bytes[i] - '0');
+            if (v > maxLimit) return false;
+        }
+        if (!validLimit(v)) return false;
+        out = v;
+        return true;
+    }
+    static unsigned resolveInitialLimit(bool hasBootArg, unsigned bootVal, bool hasNvram, unsigned nvramVal) {
+        if (hasBootArg) return validLimit(bootVal) ? bootVal : 0;
+        return hasNvram && validLimit(nvramVal) ? nvramVal : 0;
+    }
     bool full() const { return online && cell.phase == Cell::Full; }
     bool raised(const Facts &f) const { return online && supply.raisedPath() && supply.risen(f); }
     // The input is changing: a 9 V request taken while VBUS is not there
@@ -154,7 +178,7 @@ struct ChargeModel {
         if (hold) { publish(now); return {}; }
         if (f.battery.known)
             held = validLimit(f.limit) && f.limit &&
-                (f.battery.capacity >= f.limit * 100 || (held && f.battery.capacity >= (f.limit - 5) * 100));
+                (f.battery.capacity >= f.limit * 100 || (held && f.battery.capacity >= (f.limit - limitHysteresis) * 100));
         // The pump path decides on the cell state before this sample, and
         // the cell supervisor stands aside while a pump session runs or
         // closes (pd_update, then buck_tick; serial_stop keeps serial_probe
