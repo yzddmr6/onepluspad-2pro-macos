@@ -450,3 +450,18 @@ cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
   -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_llcc_island.c -o "$OUT/t"
 "$OUT/t"
 '''
+
+[[test]]
+name = "kernel-rpmh-cache"
+paths = ["kernel/patches/xnu-12377.121.6/local/0112-arm64-unified-rpmh-sleep-tcs.patch", "tests/kernel/test_rpmh_cache.c"]
+run = '''
+git init -q "$OUT/xnu"
+git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_rpmh.h \
+  "$PWD/kernel/patches/xnu-12377.121.6/local/0112-arm64-unified-rpmh-sleep-tcs.patch"
+! grep -qE '^\+.*(PIANO_RSC_TCS_CMD_WAIT|0x20u.*wr32|mxa\.lvl)' "$PWD/kernel/patches/xnu-12377.121.6/local/0112-arm64-unified-rpmh-sleep-tcs.patch"
+grep -q '"xo\.lvl"' "$OUT/xnu/osfmk/arm64/piano_rpmh.h"
+grep -q '"nsp2\.lvl"' "$OUT/xnu/osfmk/arm64/piano_rpmh.h"
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_rpmh_cache.c -o "$OUT/t"
+"$OUT/t"
+'''
