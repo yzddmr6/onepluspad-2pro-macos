@@ -383,10 +383,11 @@ def platform_standin():
                    DRIVERS / 'common/platform/KeyStoreStandIn.cpp',
                    DRIVERS / 'common/platform/DiagnosticDataReadOnly.cpp'])
     # AppleCredentialManager's library for the Secure Enclave this SoC lacks (SepManagerStandIn.cpp),
-    # and the system-keybag-only AppleKeyStore service needed for bluetoothd link-key persistence.
+    # and the software AppleKeyStore service for system and per-user keybags (KeyStoreStandIn.cpp).
     descriptor = OUTPUT / 'ARMPlatformStandIn.json'
     spec = json.loads(descriptor.read_text())
     spec['stands_in_for'].append('com.apple.driver.AppleSEPManager')
+    spec.setdefault('libraries', {})['com.apple.kpi.bsd'] = '18.0.0'
     spec.setdefault('personalities', {})['AppleKeyStore'] = {
         'CFBundleIdentifier': 'com.unixnu.driver.ARMPlatformStandIn',
         'IOClass': 'AppleKeyStore',

@@ -2,7 +2,9 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <openssl/evp.h>
 #include <set>
 #include <string>
@@ -11,6 +13,7 @@
 using UInt32 = uint32_t;
 using IOByteCount = size_t;
 using IOReturn = int32_t;
+using uid_t = uint32_t;
 
 constexpr IOReturn kIOReturnSuccess = 0;
 constexpr IOReturn kIOReturnError = static_cast<IOReturn>(0xe00002bc);
@@ -21,6 +24,7 @@ constexpr IOReturn kIOReturnBadArgument = static_cast<IOReturn>(0xe00002c2);
 constexpr IOReturn kIOReturnNoSpace = static_cast<IOReturn>(0xe00002d6);
 constexpr IOReturn kIOReturnNotReady = static_cast<IOReturn>(0xe00002d8);
 constexpr IOReturn kIOReturnNotPermitted = static_cast<IOReturn>(0xe00002e2);
+constexpr IOReturn kIOReturnNotFound = static_cast<IOReturn>(0xe00002f0);
 constexpr const char *kIOClientPrivilegeAdministrator = "root";
 
 struct MockTask {
@@ -28,6 +32,20 @@ struct MockTask {
     std::set<std::string> entitlements;
 };
 using task_t = MockTask *;
+
+inline uid_t gCurrentUid = 0;
+inline uid_t kauth_getuid() { return gCurrentUid; }
+
+struct IOLock {
+    std::mutex mu;
+};
+inline IOLock *IOLockAlloc() { return new IOLock; }
+inline void IOLockFree(IOLock *l) { delete l; }
+inline void IOLockLock(IOLock *l) { l->mu.lock(); }
+inline void IOLockUnlock(IOLock *l) { l->mu.unlock(); }
+
+inline void *IOMallocZero(size_t n) { return std::calloc(1, n); }
+inline void IOFree(void *p, size_t) { std::free(p); }
 
 class OSObject {
 public:
@@ -87,6 +105,11 @@ public:
     size_t getLength() const { return length; }
     IOReturn prepare() { ++prepared; return prepareResult; }
     IOReturn complete() { ++completed; return kIOReturnSuccess; }
+    IOByteCount readBytes(size_t offset, void *dst, size_t n) const
+    {
+        std::memcpy(dst, bytes + offset, n);
+        return n;
+    }
     IOByteCount writeBytes(size_t offset, const void *src, size_t n)
     {
         std::memcpy(bytes + offset, src, n);
@@ -105,6 +128,8 @@ struct IOExternalMethodArguments {
     uint32_t structureOutputDescriptorSize = 0;
     const void *structureInput = nullptr;
     uint32_t structureInputSize = 0;
+    IOMemoryDescriptor *structureInputDescriptor = nullptr;
+    uint32_t structureInputDescriptorSize = 0;
 };
 
 struct IOExternalMethodDispatch {};
@@ -144,6 +169,7 @@ public:
     unsigned publications = 0, stops = 0;
     virtual bool start(IOService *) { return true; }
     virtual void stop(IOService *) { ++stops; }
+    virtual void free() {}
     void setName(const char *) {}
     bool setProperty(const char *, bool) { return true; }
     void registerService() { ++publications; }

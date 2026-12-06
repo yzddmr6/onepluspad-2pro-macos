@@ -584,8 +584,10 @@ Native peripheral and display integration:
   (pins/keystore.lock.toml):
   drivers/common/platform/KeyStoreStandIn.cpp adapts NativeKeyStoreEvents.cpp,
   replacing its local SHA-256 implementation with XNU libkern SHA-256, wiring
-  IOMemoryDescriptor output buffers, and restricting open and selectors to the
-  system keybag for root secd and bluetoothd.
+  IOMemoryDescriptor input/output buffers, gating callers with a capability
+  whitelist table (secd/securityd_system/coreauthd, applekeystored, bluetoothd),
+  and adding per-UID software user keybags while keeping unauthorized -uid state
+  queries on kIOReturnNotFound.
 - ArmVirtPlatform contributors, https://github.com/UniXNU/SoftwareAES,
   e060206f9128b40569edf12b46991828fa4633d3, BSD-2-Clause-Patent
   (pins/software-aes.lock.toml):
