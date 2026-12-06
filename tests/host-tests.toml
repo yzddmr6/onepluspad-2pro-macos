@@ -260,6 +260,24 @@ c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 '''
 
 [[test]]
+name = "usb-sleep"
+paths = ["drivers/soc/usb/patches/", "drivers/soc/usb/tests/", "pins/kernel.lock.toml"]
+needs = ["BUILD"]
+run = '''
+c=$(python3 -c 'import tomllib; print([o["commit"] for o in tomllib.load(open("pins/kernel.lock.toml", "rb"))["origin"] if o["name"] == "native"][0])')
+git -C "$BUILD/driver-inputs/native" archive "$c" package/PianoDwc3 package/PianoUsbHost/SmmuIdentity.h package/common/PianoIrq.h | tar -x -C "$OUT"
+for p in erhai-usb usb-output-queue usb-wedge-recovery usb-host-repeater usb-acm-rx usb-shared usb-smmu-dram usb-handoff-cancel usb-sleep-clocks-gdsc; do
+  patch -s --batch --forward --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/usb/patches/$p.patch"
+done
+c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/package/PianoDwc3" "$OUT/package/PianoDwc3/tests/usb_sleep_host.cpp" -o "$OUT/t_sleep"
+"$OUT/t_sleep"
+c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/package/PianoDwc3" "$OUT/package/PianoDwc3/tests/usb_gadget_host.cpp" -o "$OUT/t_gadget"
+"$OUT/t_gadget"
+c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/package/PianoDwc3" drivers/soc/usb/tests/sleep_clocks_gdsc.cpp -o "$OUT/t_clocks"
+"$OUT/t_clocks"
+'''
+
+[[test]]
 name = "usb-host-lifecycle"
 paths = ["drivers/soc/usb/host/", "pins/usb-host.lock.toml"]
 needs = ["BUILD"]

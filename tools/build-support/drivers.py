@@ -335,7 +335,7 @@ def usb_driver():
             files.extractall(stage, filter='data')
         for patch in ('erhai-usb.patch', 'usb-output-queue.patch', 'usb-wedge-recovery.patch',
                       'usb-host-repeater.patch', 'usb-acm-rx.patch', 'usb-shared.patch', 'usb-smmu-dram.patch',
-                      'usb-handoff-cancel.patch'):
+                      'usb-handoff-cancel.patch', 'usb-sleep-clocks-gdsc.patch'):
             run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
                 '-i', DRIVERS / 'soc/usb/patches' / patch)
         usb = stage / 'package/PianoDwc3'
