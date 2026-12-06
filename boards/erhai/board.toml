@@ -491,6 +491,11 @@ memory = "paged"
 # about half of this board's 15144 MiB, and the first figure to revisit with measured desktop peaks.
 mapped_cap_mib = 7168
 render_reserve_mib = 1536
+# GPU idle power management (piano-gpu-idle, piano-gpu-idle-ddr): mode 2 enables GMU slumber and drops
+# host DDR/CX/MX votes when idle. The 3392x2400@120 Hz dual-DSI panel needs a minimum DDR floor of level 8
+# while lit to avoid DPU scanout underruns; the driver's default slumber and rail floor (0x140) apply.
+idle_mode = 2
+idle_ddr_level = 8
 
 # OPD2413 512 GB stock geometry; prepare-dualboot.py at the installer source pin.
 # Existing userdata is deliberately not moved to a new alignment.
