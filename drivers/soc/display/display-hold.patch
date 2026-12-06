@@ -1,0 +1,129 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+--- a/package/NativeGopDisplay/GopCompose.h	2026-12-06 09:27:22.720897241 +0800
++++ b/package/NativeGopDisplay/GopCompose.h	2026-12-06 09:27:22.744923865 +0800
+@@ -452,6 +452,7 @@
+   bool last = false;      // the countdown's last refresh (tick 30): it runs even after a fence-covered frame
+   bool fenced = false;    // wait for the GPU's fence first
+   uint32_t fence = 0;
++  uint64_t holdWatermark = 0;   // active display-hold tickets taken before this swap (0: none)
+   bool flip = false;      // flip mode: a full job may be shown by the DPU itself
+   // What of layer 0 the job must compose (damage, 2026-11-12): frameAll, the whole panel (a frame without a dirty region, layer 0
+   // off, a forced refresh); else only frameDamage (a frame's dirty region, possibly empty; a cursor job's is empty). A refresh of the
+@@ -477,6 +478,8 @@
+     j.fenced = true;
+     j.fence = older.fence;
+   }
++  if (older.holdWatermark > j.holdWatermark)
++    j.holdWatermark = older.holdWatermark;
+   j.overlayChanged = older.overlayChanged || newer.overlayChanged;
+   j.frameAll = older.frameAll || newer.frameAll;
+   j.frameDamage = j.frameAll ? Rect() : unite(older.frameDamage, newer.frameDamage);
+--- a/package/NativeGopDisplay/NativeGopDisplay.cpp	2026-12-06 09:27:22.727602436 +0800
++++ b/package/NativeGopDisplay/NativeGopDisplay.cpp	2026-12-06 09:27:22.745979874 +0800
+@@ -519,6 +519,7 @@
+     // Since 2026-11-12 a frame the GPU has not finished is never copied (50 ms before, then copied anyway: the login's white bands):
+     // native-gop-display-gpu-fence-ms (default 1000, 10..10000) is only the hang guard; a job whose wait hits it is left undrawn (the
+     // previous frame stays), its swap completes, and the ticks retry until the GPU retired the fence (GopCompose.h verdict).
++    const OSSymbol *fGpuHoldSymbol = nullptr;
+     uint32_t fGpuFenceWaitMs;
+     bool fGpuFences;
+     IOService *fGpu;                  // retained once found (written once, by the swap path)
+@@ -646,6 +647,8 @@
+     bool gpuFence(uint32_t *fence);
+     bool waitGpuFence(uint32_t fence, bool *answered);
+     bool gpuRetired(uint32_t fence);
++    bool gpuHoldWatermark(uint64_t *watermark);
++    bool waitGpuHold(uint64_t watermark, uint32_t *fence, bool *haveFence);
+     SwapInfo fSwapInfo[kSwapInfoRing];   // held while kSwapInfoHeld is set, sent in order afterwards
+     // The frame on screen (fPipe's layer 0) is composed again on a few ticks after its swap (1, 2, 4, 8, 16, 30): a renderer that
+     // swapped before its work was done (a GPU) is shown complete once it finishes. Only while the family keeps it on screen (it does
+@@ -915,6 +918,7 @@
+     PE_parse_boot_argn("native-gop-display-thumb", &fThumbPeriod, sizeof(fThumbPeriod));
+     fThumbLimit = 3;   // the console ring is 7 MiB and a thumbnail is about 3 KB: a few say what the panel showed
+     PE_parse_boot_argn("native-gop-display-thumbs", &fThumbLimit, sizeof(fThumbLimit));
++    fGpuHoldSymbol = OSSymbol::withCStringNoCopy("native-adreno-display-hold");
+     unsigned gpuFence = 1;
+     PE_parse_boot_argn("native-gop-display-gpu-fence", &gpuFence, sizeof(gpuFence));
+     fGpuFences = gpuFence != 0;
+@@ -1223,6 +1227,7 @@
+             reinterpret_cast<const OSObject *>(surface)->release();
+         surface = nullptr;
+     }
++    OSSafeReleaseNULL(fGpuHoldSymbol);
+     OSSafeReleaseNULL(fScanoutMap);
+     OSSafeReleaseNULL(fRamSurface);
+     fScanout = nullptr;
+@@ -1922,8 +1927,11 @@
+     }
+     uint32_t fence = 0;
+     const bool fenced = gpuFence(&fence);
++    uint64_t holdWatermark = 0;
++    gpuHoldWatermark(&holdWatermark);
+     gopcompose::LayerChange change;
+-    const Job job = fPipe.swapJob(layers, fenced, fence, fFlipMode, &change);
++    Job job = fPipe.swapJob(layers, fenced, fence, fFlipMode, &change);
++    job.holdWatermark = holdWatermark;
+     erhaiTrace(fTrace, kErhaiTraceSwapProgram, swapID, fenced ? fence : 0, uint32_t(job.content));
+     for (const void *taken : change.taken)   // the layers' own references
+         if (taken)
+@@ -2438,6 +2446,42 @@
+     return static_cast<int32_t>(retired - fence) >= 0;
+ }
+ 
++// Snapshot the highest active display-hold ticket at swap time (0 when no deferred commits are in flight).
++bool NativeGopDisplay::gpuHoldWatermark(uint64_t *watermark)
++{
++    *watermark = 0;
++    if (!fGpuFences || !fGpuHoldSymbol)
++        return false;
++    IOService *gpu = __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE);
++    if (!gpu)
++        return false;
++    return gpu->callPlatformFunction(fGpuHoldSymbol, false, watermark, nullptr, nullptr, nullptr) == kIOReturnSuccess;
++}
++
++// Copy thread: wait until all display-hold tickets <= watermark have finished submitting, then read the newest submitted GPU fence.
++// Returns false only when waiting for the hold timed out; sets *haveFence = true only when the GPU returned a valid submitted fence.
++bool NativeGopDisplay::waitGpuHold(uint64_t watermark, uint32_t *fence, bool *haveFence)
++{
++    *haveFence = false;
++    if (!watermark || !fGpuHoldSymbol)
++        return true;
++    IOService *gpu = __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE);
++    if (!gpu)
++        return true;
++    uint32_t submitted = 0, retired = 0;
++    const IOReturn r = gpu->callPlatformFunction(fGpuHoldSymbol, false, &watermark, &submitted, &retired,
++                                                 reinterpret_cast<void *>(static_cast<uintptr_t>(fGpuFenceWaitMs)));
++    if (r == kIOReturnUnsupported || r == kIOReturnNotReady)
++        return true;
++    if (r != kIOReturnSuccess)
++        return false;
++    if (submitted) {
++        *fence = submitted;
++        *haveFence = true;
++    }
++    return true;
++}
++
+ void NativeGopDisplay::copyThreadMain(void *owner, wait_result_t)
+ {
+     static_cast<NativeGopDisplay *>(owner)->copyLoop();
+@@ -2485,8 +2529,15 @@
+                 fAbSwitches++;
+             }
+         }
++        bool holdHaveFence = false;
++        uint32_t holdFence = job.fence;
++        const bool holdDrained = !job.holdWatermark || waitGpuHold(job.holdWatermark, &holdFence, &holdHaveFence);
++        if (job.holdWatermark && holdDrained && holdHaveFence) {
++            job.fence = holdFence;
++            job.fenced = true;
++        }
+         bool answered = false;   // a GPU that does not answer has no fence to go by: drawn as without fences
+-        const bool retired = !job.fenced || waitGpuFence(job.fence, &answered) || !answered;
++        const bool retired = holdDrained && (!job.fenced || waitGpuFence(job.fence, &answered) || !answered);
+         const bool covered = job.fenced && answered && retired;
+         erhaiTrace(fTrace, kErhaiTraceFenceDone, uint32_t(job.content), job.fence,
+                    (retired ? 1u : 0u) | (answered ? 2u : 0u) | (job.fenced ? 4u : 0u) | (job.refresh ? 8u : 0u));
