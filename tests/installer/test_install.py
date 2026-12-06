@@ -1132,6 +1132,55 @@ class Acceptance(unittest.TestCase):
             with self.assertRaises(ValueError):
                 identity.pack(ecid, mac)
 
+    def test_identity_v2_layout_and_v1_derivation(self):
+        # Official SipHash-2-4 8-byte vector (key 00..0f, msg 00..07).
+        self.assertEqual(
+            identity._siphash24_u64(0x0706050403020100, 0x0f0e0d0c0b0a0908, 0x0706050403020100),
+            0x93f5f5799a932462,
+        )
+        ecid = bytes.fromhex('0102030405060708')
+        mac = bytes.fromhex('0200ff345678')
+        v1 = identity.pack(ecid, mac)
+        ver, u_ecid, u_mac, serial, mlb, rom = identity.unpack_details(v1)
+        self.assertEqual((ver, u_ecid, u_mac, rom), (1, ecid, mac, mac))
+        self.assertEqual(serial, '6V1SFJQC5N')
+        self.assertEqual(mlb, 'MF0011MG5PA90HWD7')
+
+        v2 = identity.pack_v2(ecid, mac, 'ABCDEFGH12', '1234567890ABCDEFG')
+        self.assertEqual(len(v2), 64)
+        self.assertEqual(v2[:8], b'DRID\x02\x00\x00\x00')
+        self.assertEqual(struct.unpack_from('<I', v2, 60)[0], zlib.crc32(v2[:60]))
+        self.assertEqual(identity.unpack(v2), (ecid, mac))
+        self.assertEqual(identity.unpack_details(v2), (2, ecid, mac, 'ABCDEFGH12', '1234567890ABCDEFG', mac))
+
+        # Corrupting CRC, reserved bytes, version/size, or invalid serial/MLB fails cleanly.
+        for bad in (
+            v2[:63], v2 + b'\x00', v2[:30] + b'!' + v2[31:],
+            v2[:56] + b'\x01' + v2[57:], v2[:4] + b'\x01\x00' + v2[6:],
+        ):
+            with self.assertRaises(ValueError):
+                identity.unpack_details(bad)
+        for bad_s, bad_m in (('short', '1234567890ABCDEFG'), ('abcdefgh12', '1234567890ABCDEFG'),
+                             ('ABCDEFGH12', 'short'), ('ABCDEFGH12', '1234567890abcdefg')):
+            with self.assertRaises(ValueError):
+                identity.pack_v2(ecid, mac, bad_s, bad_m)
+
+        # Deterministic derivation produces unique, unbiased tokens across distinct tablets.
+        serials, mlbs = set(), set()
+        for i in range(1, 201):
+            e = struct.pack('<Q', i * 0x10001)
+            m = bytes([0x02, (i >> 8) & 0xff, i & 0xff, 0x11, 0x22, 0x33])
+            serials.add(identity.derive_serial(e, m))
+            mlbs.add(identity.derive_mlb(e, m))
+        self.assertEqual(len(serials), 200)
+        self.assertEqual(len(mlbs), 200)
+
+        # Freshly generated v2 identities are 64 bytes and unique across invocations.
+        gen = [identity.unpack_details(identity.generate()) for _ in range(8)]
+        self.assertTrue(all(g[0] == 2 and len(g[3]) == 10 and len(g[4]) == 17 and g[5] == g[2] for g in gen))
+        self.assertEqual(len({g[3] for g in gen}), 8)
+        self.assertEqual(len({g[4] for g in gen}), 8)
+
     def test_installer_pack_native_stages_esp_for_macos_and_linux_layouts(self):
         pack_dir = self.root / 'pack-src'
         (pack_dir / 'esp-files/EFI/UniXNU').mkdir(parents=True)

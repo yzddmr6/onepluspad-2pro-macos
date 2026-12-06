@@ -33,23 +33,12 @@ static VOID FileMark(struct mailbox *box, const CHAR8 *name, UINT64 value)
 //   16  Wi-Fi MAC, first byte first: unicast, not all zero
 //   22  zero (6 bytes)
 //   28  CRC-32 (IEEE 802.3) of bytes 0-27, u32 little-endian
+// Version 2 (64 B) adds serial/MLB at 28..54 and CRC-32 at 60..63 (parsed by darwin_identity_parse in DarwinBundle.h).
 // The values identify this tablet: the checkpoints say whether the file was used, never what it holds.
-static const CHAR8 *IdentityProblem(CONST UINT8 *Data, UINTN Bytes)
-{
-    if (Bytes != 32) return "size";
-    if (CompareMem(Data, "DRID", 4) || Data[4] != 1 || Data[5]) return "format";
-    UINT32 crc = Data[28] | (UINT32)Data[29] << 8 | (UINT32)Data[30] << 16 | (UINT32)Data[31] << 24;
-    UINT32 sum;
-    if (EFI_ERROR(gBS->CalculateCrc32((VOID *)Data, 28, &sum)) || sum != crc) return "checksum";
-    if (IsZeroBuffer(Data + 8, 8)) return "ECID";
-    if ((Data[16] & 1) || IsZeroBuffer(Data + 16, 6)) return "MAC";
-    return NULL;
-}
-
 static VOID ReadIdentity(struct mailbox *box, EFI_FILE_PROTOCOL *root, DEVICE_IDENTITY *identity)
 {
     EFI_FILE_PROTOCOL *file;
-    UINT8 data[33];
+    UINT8 data[DARWIN_IDENTITY_V2_BYTES + 1];
     UINTN read = sizeof(data);
     CHAR8 line[64];
     EFI_STATUS status = root->Open(root, &file, L"\\EFI\\DARWIN\\IDENTITY.BIN", EFI_FILE_MODE_READ, 0);
@@ -60,16 +49,13 @@ static VOID ReadIdentity(struct mailbox *box, EFI_FILE_PROTOCOL *root, DEVICE_ID
     }
     status = file->Read(file, &read, data);
     file->Close(file);
-    const CHAR8 *problem = EFI_ERROR(status) ? "read" : IdentityProblem(data, read);
+    const CHAR8 *problem = EFI_ERROR(status) ? "read" : darwin_identity_parse(data, read, identity);
     if (problem) {
         AsciiSPrint(line, sizeof(line), "ESP identity ignored: %a\n", problem);
         checkpoint(box, line);
         return;
     }
-    CopyMem(identity->Ecid, data + 8, sizeof(identity->Ecid));
-    CopyMem(identity->WifiMac, data + 16, sizeof(identity->WifiMac));
-    identity->Present = TRUE;
-    checkpoint(box, "ESP identity loaded\n");
+    checkpoint(box, identity->Version == 2U ? "ESP identity v2 loaded\n" : "ESP identity v1 loaded\n");
 }
 
 static EFI_STATUS ReadBundle(struct mailbox *box, EFI_FILE_PROTOCOL *file, const struct boot_bundle **out, UINTN *outPages)
@@ -128,6 +114,23 @@ static EFI_STATUS ReadBundle(struct mailbox *box, EFI_FILE_PROTOCOL *file, const
         if (outPages) *outPages = pages;
     }
     return status;
+}
+
+static VOID ReadIdentityFromHandle(struct mailbox *box, EFI_HANDLE handle, DEVICE_IDENTITY *identity)
+{
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs = NULL; EFI_FILE_PROTOCOL *root = NULL;
+    if (!handle || EFI_ERROR(gBS->HandleProtocol(handle, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&fs)) ||
+        EFI_ERROR(fs->OpenVolume(fs, &root))) return;
+    ReadIdentity(box, root, identity); root->Close(root);
+}
+VOID DarwinReadIdentity(struct mailbox *box, EFI_HANDLE volumeHandle, DEVICE_IDENTITY *identity)
+{
+    ZeroMem(identity, sizeof(*identity));
+    if (volumeHandle) { ReadIdentityFromHandle(box, volumeHandle, identity); return; }
+    EFI_HANDLE *handles = NULL; UINTN count = 0;
+    if (EFI_ERROR(gBS->LocateHandleBuffer(ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &count, &handles))) return;
+    for (UINTN i = 0; i < count && !identity->Present; ++i) ReadIdentityFromHandle(box, handles[i], identity);
+    FreePool(handles);
 }
 
 EFI_STATUS DarwinReadBundle(

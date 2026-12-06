@@ -361,6 +361,11 @@ paths = ["tests/boot/test_boot_compose.py", "tools/boot-hook.py", "tools/build-s
 run = "python3 tests/boot/test_boot_compose.py"
 
 [[test]]
+name = "darwin-identity"
+paths = ["boot/darwin/"]
+run = "cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iboot/darwin boot/darwin/tests/identity.c -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "apple-sdk"
 paths = ["tests/tools/test_apple_sdk.py", "tools/apple-sdk"]
 run = "python3 tests/tools/test_apple_sdk.py"

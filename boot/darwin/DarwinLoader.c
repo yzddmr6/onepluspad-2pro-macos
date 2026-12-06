@@ -147,6 +147,7 @@ TryBundle:
     identity.Present = FALSE;
     if (embedded) {
         input = mHandoff->bundle;
+        DarwinReadIdentity(box, Request->Volume, &identity);
     } else {
         EFI_STATUS loadStatus = DarwinReadBundle(
             box,
@@ -183,10 +184,12 @@ TryBundle:
     UINT64 kernel_span = kernel.End - kernel.Base;
     UINT64 args_pa = ALIGN_VALUE(address + kernel_span, SIZE_16KB);
     UINT8 *tree = (UINT8 *)(UINTN)(args_pa + EFI_PAGE_SIZE);
-    UINT64 seed_pa = ALIGN_VALUE((UINTN)tree + input->tree_bytes, EFI_PAGE_SIZE);
+    UINTN tree_bytes = input->tree_bytes;
+    UINTN tree_cap = tree_bytes + DARWIN_ADT_EXTRA_BYTES;
+    UINT64 seed_pa = ALIGN_VALUE((UINTN)tree + tree_cap, EFI_PAGE_SIZE);
     UINT64 trust_pa = ALIGN_VALUE(seed_pa + input->seed_bytes, EFI_PAGE_SIZE);
     UINT64 top = ALIGN_VALUE(trust_pa + input->trust_bytes, SIZE_16KB);
-    if (ram.Address != MAIN_BASE || top < address || top + MAIN_SPAN / 64 < top ||
+    if (ram.Address != MAIN_BASE || tree_cap < tree_bytes || top < address || top + MAIN_SPAN / 64 < top ||
         top + MAIN_SPAN / 64 > ram.Address + ram.Length) {
         checkpoint(box, "KC window full\n");
         status = EFI_OUT_OF_RESOURCES;
@@ -206,11 +209,38 @@ TryBundle:
     UINTN pos = 0, seed = MAX_UINTN, trust = MAX_UINTN, addon = MAX_UINTN, policy = MAX_UINTN;
     UINT64 owned = 0;
     BOOLEAN packed = FALSE;
-    if (!AdtNode(tree, input->tree_bytes, &pos, 0, 3, &seed, &trust, &addon,
-                 &policy, &owned, &packed) || pos != input->tree_bytes) {
+    if (!AdtNode(tree, tree_bytes, &pos, 0, 3, &seed, &trust, &addon,
+                 &policy, &owned, &packed) || pos != tree_bytes) {
         checkpoint(box, "ADT parse failed\n");
         status = EFI_COMPROMISED_DATA;
         goto FailBeforeExit;
+    }
+    if (identity.Present) {
+        set_chosen(box, tree, "unique-chip-id", identity.Ecid, sizeof(identity.Ecid));
+        set_chosen(box, tree, "mac-address-wifi0", identity.WifiMac, sizeof(identity.WifiMac));
+    } else {
+        UINTN ep = 0, el = 0, mp = 0, ml = 0;
+        UINT8 *ecid = chosen_property(tree, &ep, 0, "unique-chip-id", &el),
+              *mac = chosen_property(tree, &mp, 0, "mac-address-wifi0", &ml);
+        if (ecid && mac && el == sizeof(identity.Ecid) && ml == sizeof(identity.WifiMac) &&
+            darwin_identity_from_adt(ecid, mac, &identity))
+            checkpoint(box, "DarwinBoot identity derived from ADT ECID\n");
+    }
+    if (identity.Present) {
+        UINTN npos = 0, nlen = 0;
+        UINT8 *nvram = chosen_property(tree, &npos, 0, "nvram-proxy-data", &nlen);
+        checkpoint(box, nvram && darwin_nvram_set_identity(nvram, nlen, &identity)
+                        ? "DarwinBoot NVRAM MLB/ROM applied\n" : "DarwinBoot NVRAM MLB/ROM skipped\n");
+        if (darwin_adt_set_root_property(tree, &tree_bytes, tree_cap, "serial-number", (const UINT8 *)identity.Serial, DARWIN_SERIAL_LEN + 1U))
+            checkpoint(box, "DarwinBoot serial-number applied\n");
+        if (darwin_adt_set_root_property(tree, &tree_bytes, tree_cap, "mlb-serial-number", (const UINT8 *)identity.Mlb, DARWIN_MLB_LEN + 1U))
+            checkpoint(box, "DarwinBoot mlb-serial-number applied\n");
+        if (tree_bytes != input->tree_bytes) {
+            pos = 0; seed = trust = addon = policy = MAX_UINTN; owned = 0; packed = FALSE;
+            if (!AdtNode(tree, tree_bytes, &pos, 0, 3, &seed, &trust, &addon, &policy, &owned, &packed) || pos != tree_bytes) {
+                checkpoint(box, "ADT identity update failed\n"); status = EFI_COMPROMISED_DATA; goto FailBeforeExit;
+            }
+        }
     }
     UINT8 *outside = match_chosen(tree, "darwinboot-memory-outside", OutsideInput, sizeof(OutsideInput),
                                   128 * sizeof(struct memory_run));
@@ -220,11 +250,6 @@ TryBundle:
         checkpoint(box, "FD and ADT memory maps differ\n");
         status = EFI_COMPROMISED_DATA;
         goto FailBeforeExit;
-    }
-
-    if (identity.Present) {
-        set_chosen(box, tree, "unique-chip-id", identity.Ecid, sizeof(identity.Ecid));
-        set_chosen(box, tree, "mac-address-wifi0", identity.WifiMac, sizeof(identity.WifiMac));
     }
     refresh_seed(box, tree);
     const UINT8 *seed_data = adt + input->tree_bytes;
@@ -256,7 +281,7 @@ TryBundle:
     args->MemorySizeActual = MAIN_USABLE;
     args->TopOfKernelData = top;
     args->DeviceTree = args->VirtualBase + (UINTN)tree - ram.Address;
-    args->DeviceTreeLength = input->tree_bytes;
+    args->DeviceTreeLength = (UINT32)tree_bytes;
     CopyMem(args->CommandLine, input->command_line, sizeof(args->CommandLine));
     append_boot_args(args->CommandLine, sizeof(args->CommandLine), Request->BootArgs);
     args->Video[0] = display.Address;
