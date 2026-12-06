@@ -268,6 +268,123 @@ static void testOversizedUnknownDropAndA2dpReassembly()
   assert((toCtrl[1] == std::vector<uint8_t>{0x01, 0x03, 0x0c, 0x00}));
 }
 
+static void testHfpScoVscRoutingAndFraming()
+{
+  ErhaiBtHciShim shim;
+  shim.resetController();
+
+  // 1. Wave 5A live-captured Apple/Broadcom VSCs must ALL stay Unknown HCI Command (0x01),
+  // never blindly ACKed as 0x00 (PatchRAM 0xfc2e/0xfc4c/0xfc4e, HW filters 0xfce9/0xfd47, etc.).
+  struct LiveVsc { uint16_t op; uint8_t plen; };
+  const LiveVsc liveUnknowns[] = {
+      {0xfc2eu, 0}, {0xfc4cu, 36}, {0xfc4eu, 4}, {0xff5eu, 4},
+      {0xfd3cu, 8}, {0xfce9u, 14}, {0xfce2u, 8}, {0xfd47u, 3},
+  };
+  Fifo txIn;
+  for (const auto &v : liveUnknowns) {
+    std::vector<uint8_t> cmd(4 + v.plen, 0x11);
+    cmd[0] = 0x01; cmd[1] = uint8_t(v.op & 0xffu); cmd[2] = uint8_t(v.op >> 8); cmd[3] = v.plen;
+    txIn.push(cmd.data(), cmd.size());
+  }
+  std::vector<std::vector<uint8_t>> toCtrl;
+  std::vector<uint8_t> toHost;
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.empty());
+  assert(toHost.size() == 8u * 7u);
+  for (size_t i = 0; i < 8u; ++i) {
+    const uint8_t *ev = toHost.data() + i * 7u;
+    assert(ev[0] == 0x04 && ev[1] == 0x0e && ev[2] == 0x04 && ev[3] == 0x01);
+    assert(ev[4] == uint8_t(liveUnknowns[i].op & 0xffu) && ev[5] == uint8_t(liveUnknowns[i].op >> 8));
+    assert(ev[6] == 0x01u);  // Unknown HCI Command
+  }
+
+  // 2. Documented Broadcom SCO/WBS VSCs (0xfc1c/0xfc1e/0xfc7e): valid lengths return 0x00, bad lengths return 0x12.
+  toHost.clear();
+  txIn.push({0x01, 0x1c, 0xfc, 0x05, 0x01, 0x02, 0x00, 0x00, 0x00});  // valid Write_SCO_PCM_INT_Param
+  txIn.push({0x01, 0x1c, 0xfc, 0x03, 0x01, 0x02, 0x00});              // bad len -> 0x12
+  txIn.push({0x01, 0x1e, 0xfc, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00});  // valid Write_PCM_Data_Format
+  txIn.push({0x01, 0x1e, 0xfc, 0x04, 0x00, 0x00, 0x00, 0x00});        // bad len -> 0x12
+  txIn.push({0x01, 0x7e, 0xfc, 0x03, 0x01, 0x02, 0x00});              // valid Enable_WBS (mSBC on)
+  txIn.push({0x01, 0x7e, 0xfc, 0x00});                                // bad len -> 0x12
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.empty() && toHost.size() == 6u * 7u);
+  const uint8_t expSt[6] = {0x00, 0x12, 0x00, 0x12, 0x00, 0x12};
+  for (size_t i = 0; i < 6u; ++i) assert(toHost[i * 7u + 6u] == expSt[i]);
+  assert(shim.scoPcmRoutingReq == 0x01u && shim.wbsEnabled);
+
+  // 3. Enhanced_Setup_Synchronous_Connection (0x043d, 59 B) and Enhanced_Accept (0x043e, 63 B):
+  // rewrite Broadcom PCM data path (0x01) -> 0x00 (HCI) and zero PCM/transport-unit bytes while preserving mSBC coding.
+  std::vector<uint8_t> setup(4 + 59, 0x00);
+  setup[0] = 0x01; setup[1] = 0x3d; setup[2] = 0x04; setup[3] = 59;
+  setup[4 + 10] = 0x03;  // tx_coding_format.id = Transparent (mSBC)
+  setup[4 + 15] = 0x03;  // rx_coding_format.id = Transparent (mSBC)
+  setup[4 + 32] = 0x03;  // in_coding_format.id = Transparent
+  setup[4 + 37] = 0x03;  // out_coding_format.id = Transparent
+  setup[4 + 46] = 0x02; setup[4 + 47] = 0x02;  // PCM data format
+  setup[4 + 48] = 0x03; setup[4 + 49] = 0x03;  // PCM MSB pos
+  setup[4 + 50] = 0x01; setup[4 + 51] = 0x01;  // in/out_data_path = PCM -> must become 0x00
+  setup[4 + 52] = 0x10; setup[4 + 53] = 0x10;  // transport unit size -> must become 0x00
+  setup[4 + 54] = 0x0d; setup[4 + 58] = 0x02;  // max_latency=13 ms, retrans_effort=2 (preserved)
+
+  std::vector<uint8_t> accept(4 + 63, 0x00);
+  accept[0] = 0x01; accept[1] = 0x3e; accept[2] = 0x04; accept[3] = 63;
+  accept[4 + 14] = 0x02;  // CVSD
+  accept[4 + 54] = 0x02; accept[4 + 55] = 0xff;  // in=vendor(->0x00), out=0xff Audio Test (preserved)
+  accept[4 + 56] = 0x08; accept[4 + 57] = 0x08;
+
+  txIn.push(setup.data(), setup.size());
+  txIn.push(accept.data(), accept.size());
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 2);
+  assert(shim.scoPathRewrites == 3u);
+  assert(toCtrl[0][4 + 10] == 0x03 && toCtrl[0][4 + 15] == 0x03 && toCtrl[0][4 + 32] == 0x03 && toCtrl[0][4 + 37] == 0x03);
+  assert(toCtrl[0][4 + 46] == 0x00 && toCtrl[0][4 + 47] == 0x00 && toCtrl[0][4 + 48] == 0x00 && toCtrl[0][4 + 49] == 0x00);
+  assert(toCtrl[0][4 + 50] == 0x00 && toCtrl[0][4 + 51] == 0x00 && toCtrl[0][4 + 52] == 0x00 && toCtrl[0][4 + 53] == 0x00);
+  assert(toCtrl[0][4 + 54] == 0x0d && toCtrl[0][4 + 58] == 0x02);
+  assert(toCtrl[1][4 + 14] == 0x02 && toCtrl[1][4 + 54] == 0x00 && toCtrl[1][4 + 56] == 0x00);
+  assert(toCtrl[1][4 + 55] == 0xff && toCtrl[1][4 + 57] == 0x08);
+
+  // 4. Read_Buffer_Size (0x1005) RX learns SCO MTU (60 B); H4 0x03 TX drops empty/oversized frames cleanly,
+  // forwards valid 60 B eSCO frames intact, and RX 0x03 passes through RxFramer without corruption.
+  const uint8_t bufSizeEv[14] = {
+      0x04, 0x0e, 0x0b, 0x01, 0x05, 0x10, 0x00,
+      0xfd, 0x03,  // ACL len = 1021
+      60u,         // SCO MTU = 60 bytes
+      0x08, 0x00,  // ACL pkts = 8
+      0x08, 0x00,  // SCO pkts = 8
+  };
+  std::vector<uint8_t> rxOut;
+  shim.forwardRealRx(bufSizeEv, sizeof(bufSizeEv), [&](const uint8_t *p, size_t n) {
+    rxOut.insert(rxOut.end(), p, p + n);
+    return n;
+  });
+  assert(shim.scoMtu == 60u && rxOut.size() == sizeof(bufSizeEv));
+
+  std::vector<uint8_t> scoEmpty = {0x03, 0x01, 0x00, 0x00};
+  std::vector<uint8_t> scoTooBig(4 + 61, 0xee);
+  scoTooBig[0] = 0x03; scoTooBig[1] = 0x01; scoTooBig[2] = 0x00; scoTooBig[3] = 61;
+  std::vector<uint8_t> scoValid(4 + 60, 0x5a);
+  scoValid[0] = 0x03; scoValid[1] = 0x01; scoValid[2] = 0x00; scoValid[3] = 60;
+  toCtrl.clear();
+  txIn.push(scoEmpty.data(), scoEmpty.size());
+  txIn.push(scoTooBig.data(), scoTooBig.size());
+  txIn.push(scoValid.data(), scoValid.size());
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(shim.scoDroppedTx == 2u && toCtrl.size() == 1u && toCtrl[0] == scoValid);
+
+  // RX H4 SCO 0x03 frame passes cleanly byte-by-byte through RxFramer.
+  rxOut.clear();
+  for (uint8_t b : scoValid) {
+    shim.forwardRealRx(&b, 1, [&](const uint8_t *p, size_t n) { rxOut.push_back(*p); return n; });
+  }
+  assert(rxOut == scoValid);
+
+  // HCI_Reset clears learned scoMtu and WBS state.
+  txIn.push({0x01, 0x03, 0x0c, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(shim.scoMtu == 0u && !shim.wbsEnabled);
+}
+
 }  // namespace
 
 int main()
@@ -275,6 +392,7 @@ int main()
   testVscAndRxFramerAcrossSessions();
   testLeOwnAddressSanitization();
   testOversizedUnknownDropAndA2dpReassembly();
-  std::puts("hci_shim: Broadcom VSCs, continuous RX framer, LE address sanitization, oversized drop and A2DP MTU PASS");
+  testHfpScoVscRoutingAndFraming();
+  std::puts("hci_shim: Broadcom VSCs, continuous RX framer, LE address sanitization, HFP/SCO routing, oversized drop and A2DP MTU PASS");
   return 0;
 }

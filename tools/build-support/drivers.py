@@ -424,8 +424,9 @@ def bluetooth_driver():
     with tarfile.open(archive) as files:
         files.extractall(stage, filter='data')
     archive.unlink()
-    run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
-        '-i', DRIVERS / 'soc/bluetooth/erhai-bluetooth.patch')
+    for bt_patch in ('erhai-bluetooth.patch', 'a2dp-transport.patch'):
+        run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
+            '-i', DRIVERS / 'soc/bluetooth' / bt_patch)
     board_header = Path('/build/bluetooth/ErhaiWifiBoard.h')
     run(sys.executable, DRIVERS / 'soc/wifi/board-header.py', PROJECT / 'boards/erhai/board.toml', board_header)
     bt = stage / 'package/PianoBluetooth'
