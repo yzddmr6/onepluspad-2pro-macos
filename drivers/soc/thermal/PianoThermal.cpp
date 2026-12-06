@@ -160,14 +160,15 @@ class PianoThermal : public IOService {
     scmi::Domain domains[2]{};
     int saved[2]={-1,-1}, applied[2]={-1,-1};
     struct Load { uint32_t ticks[CPU_STATE_MAX]{}; bool valid=false; } loads[64];
-    unsigned busy[2]{}, task[2]{}, demand[2]{}, sampleMs=100, cpus=0;
+    // Sample faster than the 32 ms PELT half-life (Governor.h); initScmi() raises sampleMs if rateLimitUs needs more.
+    unsigned busy[2]{}, task[2]{}, demand[2]{}, sampleMs=25, cpus=0;
     uint64_t boostSamples[2]{}, raisedSamples[2]{}, levelChanges[2]{}, busyTicks[64]{};
     uint64_t residency[2][scmi::kMaxLevels]{}, residencyStamp[2]{};
     int residencyLevel[2]={-1,-1};
     bool taskDemand=false;
     int appliedClassPolicy=-1;
     void applyClassPolicy();
-    void readLoad();
+    void readLoad(bool publish);
     unsigned active[3]{}, gpuKhz=0, xoStage=0;
     adc::Err connectorErr[sizeof(adc::connectors)/sizeof(adc::connectors[0])]{};
     bool parked=false, halting=false, attached=false;
@@ -178,7 +179,7 @@ class PianoThermal : public IOService {
     void initScmi();
     void initAdc();
     void readConnectors();
-    void scaleCpu(unsigned domain,unsigned pressure);
+    void scaleCpu(unsigned domain,unsigned pressure,bool publish);
     void poll();
     void cleanup();
     static void tick(OSObject *owner,IOTimerEventSource *) { static_cast<PianoThermal *>(owner)->poll(); }
@@ -274,7 +275,7 @@ void PianoThermal::applyClassPolicy() {
     setProperty("all-clusters",value!=0);
 }
 
-void PianoThermal::readLoad() {
+void PianoThermal::readLoad(bool publish) {
     busy[0]=busy[1]=task[0]=task[1]=0;
     const uint64_t now=mach_absolute_time();
     const auto *topology=ml_get_topology_info();
@@ -308,14 +309,15 @@ void PianoThermal::readLoad() {
         if (i>=cpus) cpus=i+1;
     }
     for (unsigned d=0; d<2; ++d) demand[d]=task[d]>busy[d]?task[d]:busy[d];
-    setArray(this,"cpu-busy-ticks",busyTicks,cpus);
+    if (publish) setArray(this,"cpu-busy-ticks",busyTicks,cpus);
 }
 
-void PianoThermal::scaleCpu(unsigned d,unsigned pressure) {
+void PianoThermal::scaleCpu(unsigned d,unsigned pressure,bool publish) {
     auto &dom=domains[d];
     if (!dom.count) return;
-    int current=-1;
-    int status=scmi::levelGet(channel,dom,d,current);
+    int current=residencyLevel[d];
+    int status=0;
+    if (publish || current<0) status=scmi::levelGet(channel,dom,d,current);
     // Time at each level: the level read back at the previous sample held until this one.
     const uint64_t now=mach_absolute_time();
     if (residencyLevel[d]>=0 && now>residencyStamp[d]) residency[d][residencyLevel[d]]+=now-residencyStamp[d];
@@ -335,10 +337,8 @@ void PianoThermal::scaleCpu(unsigned d,unsigned pressure) {
     if (cap) { unsigned ceiling=scmi::fastestAtMost(dom,cap); if (target>ceiling) target=ceiling; }
     if (pressure==2) target=0;
     else if (pressure==1 && target) --target;
-    char name[48];
-    snprintf(name,sizeof(name),"cpu%u-target-khz",d); setProperty(name,dom.levels[target].khz,32);
-    snprintf(name,sizeof(name),"cpu%u-thermal-pressure",d); setProperty(name,pressure,32);
-    if (dom.canSet && (current<0 || target!=unsigned(current))) {
+    const bool needSet=dom.canSet && (current<0 || (target!=unsigned(current) && (publish || int(target)!=applied[d])));
+    if (needSet) {
         status=scmi::levelSet(channel,dom,d,target);
         if (!status) { applied[d]=target; ++levelChanges[d]; }
         // Read back: a requested level is not a measured clock.
@@ -347,6 +347,10 @@ void PianoThermal::scaleCpu(unsigned d,unsigned pressure) {
     if (!status && current<0) status=-2;
     residencyLevel[d]=status ? -1 : current;
     if (!status && current==int(dom.count-1) && demand[d]>=governor::kBoostPermille) ++boostSamples[d];
+    if (!publish) return;
+    char name[48];
+    snprintf(name,sizeof(name),"cpu%u-target-khz",d); setProperty(name,dom.levels[target].khz,32);
+    snprintf(name,sizeof(name),"cpu%u-thermal-pressure",d); setProperty(name,pressure,32);
     snprintf(name,sizeof(name),"cpu%u-boost-samples",d); setProperty(name,boostSamples[d],64);
     snprintf(name,sizeof(name),"cpu%u-task-raised-samples",d); setProperty(name,raisedSamples[d],64);
     snprintf(name,sizeof(name),"cpu%u-level-changes",d); setProperty(name,levelChanges[d],64);
@@ -363,58 +367,66 @@ void PianoThermal::scaleCpu(unsigned d,unsigned pressure) {
 }
 
 void PianoThermal::poll() {
-    const bool log=!(polls++%600);
+    const uint64_t tickIndex=polls++;
+    const unsigned slowDiv=sampleMs<100 ? 100/sampleMs : 1;
+    const unsigned adcDiv=sampleMs<1000 ? 1000/sampleMs : 1;
+    const unsigned logDiv=sampleMs<60000 ? 60000/sampleMs : 1;
+    const bool log=!(tickIndex%logDiv);
+    const bool slowTick=log || !(tickIndex%slowDiv);
+    const bool adcTick=log || !(tickIndex%adcDiv);
     applyClassPolicy();
-    readLoad();
-    bool critical=false;
-    for (unsigned c=0; c<4; ++c) {
-        if (!tm[c].base) continue;
-        int peak=-2049;
-        unsigned hottest=0, valid=0;
-        for (unsigned s=0; s<erhai::tsens[c].count; ++s) {
-            // Linux tsens_read_temp (drivers/thermal/qcom/tsens.c, MAX_READ_RETRY): up to three reads for a sample with the
-            // VALID bit; without one, the second read when it equals the first, else the third when it equals the second.
-            // A sensor read once and skipped on a clear VALID bit dropped out of 5-9 % of the samples on this tablet.
-            uint32_t reads[3]={}, raw=0;
-            bool got=false;
-            for (unsigned r=0; r<3 && !got; ++r) {
-                reads[r]=tm[c].read(0xa0+4*s);
-                if (reads[r]&(1u<<21)) { raw=reads[r]; got=true; }
+    readLoad(slowTick);
+    if (slowTick) {
+        bool critical=false;
+        for (unsigned c=0; c<4; ++c) {
+            if (!tm[c].base) continue;
+            int peak=-2049;
+            unsigned hottest=0, valid=0;
+            for (unsigned s=0; s<erhai::tsens[c].count; ++s) {
+                // Linux tsens_read_temp (drivers/thermal/qcom/tsens.c, MAX_READ_RETRY): up to three reads for a sample with the
+                // VALID bit; without one, the second read when it equals the first, else the third when it equals the second.
+                // A sensor read once and skipped on a clear VALID bit dropped out of 5-9 % of the samples on this tablet.
+                uint32_t reads[3]={}, raw=0;
+                bool got=false;
+                for (unsigned r=0; r<3 && !got; ++r) {
+                    reads[r]=tm[c].read(0xa0+4*s);
+                    if (reads[r]&(1u<<21)) { raw=reads[r]; got=true; }
+                }
+                if (!got) {
+                    if ((reads[0]&0xfff)==(reads[1]&0xfff)) raw=reads[1];
+                    else if ((reads[1]&0xfff)==(reads[2]&0xfff)) raw=reads[2];
+                    else continue;
+                }
+                int temp=int(raw&0xfff);
+                if (temp&0x800) temp-=4096;
+                if (temp>peak) { peak=temp; hottest=s; }
+                ++valid;
+                if (temp>=erhai::critical) critical=true;
+                if (s==0 || s>erhai::tsens[c].passiveLast) continue;
+                int trip=c==2 ? erhai::gpuTrip : erhai::cpuTrip;
+                int hyst=c==2 ? erhai::gpuHyst : erhai::cpuHyst;
+                if (temp>=trip) active[c]|=1u<<s;
+                if (temp<trip-hyst) active[c]&=~(1u<<s);
             }
-            if (!got) {
-                if ((reads[0]&0xfff)==(reads[1]&0xfff)) raw=reads[1];
-                else if ((reads[1]&0xfff)==(reads[2]&0xfff)) raw=reads[2];
-                else continue;
+            if (log || critical) {
+                if (valid) IOLog("PianoThermal: TSENS%u peak s%u = %d deci-C (%u valid)\n",c,hottest,peak,valid);
+                else IOLog("PianoThermal: TSENS%u no valid sensors\n",c);
             }
-            int temp=int(raw&0xfff);
-            if (temp&0x800) temp-=4096;
-            if (temp>peak) { peak=temp; hottest=s; }
-            ++valid;
-            if (temp>=erhai::critical) critical=true;
-            if (s==0 || s>erhai::tsens[c].passiveLast) continue;
-            int trip=c==2 ? erhai::gpuTrip : erhai::cpuTrip;
-            int hyst=c==2 ? erhai::gpuHyst : erhai::cpuHyst;
-            if (temp>=trip) active[c]|=1u<<s;
-            if (temp<trip-hyst) active[c]&=~(1u<<s);
         }
-        if (log || critical) {
-            if (valid) IOLog("PianoThermal: TSENS%u peak s%u = %d deci-C (%u valid)\n",c,hottest,peak,valid);
-            else IOLog("PianoThermal: TSENS%u no valid sensors\n",c);
+        if (critical) {
+            for (unsigned d=0; d<2; ++d) scaleCpu(d,2,true);
+            piano_thermal_state=3;
+            adreno830_dcvs_park();
+            if (!halting) {
+                halting=true;
+                IOLog("PianoThermal: critical trip, requesting halt\n");
+                thread_call_enter(shutdownCall);
+            }
+            timer->setTimeoutMS(1000);
+            return;
         }
     }
-    if (critical) {
-        for (unsigned d=0; d<2; ++d) scaleCpu(d,2);
-        piano_thermal_state=3;
-        adreno830_dcvs_park();
-        if (!halting) {
-            halting=true;
-            IOLog("PianoThermal: critical trip, requesting halt\n");
-            thread_call_enter(shutdownCall);
-        }
-        timer->setTimeoutMS(1000);
-        return;
-    }
-    if (adcReady && polls%10==1) {
+    if (adcReady && adcTick) {
         adc::Reading reading;
         auto err=adc.convert(adc::xo,reading);
         if (err==adc::Err::none) {
@@ -429,13 +441,15 @@ void PianoThermal::poll() {
         }
         readConnectors();
     }
-    for (unsigned d=0; d<2; ++d) scaleCpu(d,active[d]?2:xoStage);
-    unsigned cap=active[2]?erhai::lowestGpuKhz:(xoStage?erhai::xoGpuKhz:0);
-    if (!parked && gpuKhz!=cap) {
-        if (gpuCeiling(cap)) gpuKhz=cap;
-        else if (cap) { adreno830_dcvs_park(); parked=true; }
+    for (unsigned d=0; d<2; ++d) scaleCpu(d,active[d]?2:xoStage,slowTick);
+    if (slowTick || adcTick) {
+        unsigned cap=active[2]?erhai::lowestGpuKhz:(xoStage?erhai::xoGpuKhz:0);
+        if (!parked && gpuKhz!=cap) {
+            if (gpuCeiling(cap)) gpuKhz=cap;
+            else if (cap) { adreno830_dcvs_park(); parked=true; }
+        }
+        piano_thermal_state=(active[0] || active[1] || active[2] || xoStage) ? 2 : 0;
     }
-    piano_thermal_state=(active[0] || active[1] || active[2] || xoStage) ? 2 : 0;
     if (log) {
         uint32_t flags=0;
         int temperature=adreno830_thermal_state(&flags);
