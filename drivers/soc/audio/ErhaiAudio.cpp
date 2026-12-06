@@ -34,6 +34,27 @@ GprSpfProbe probe;
 uint64_t commandDeadline, probeDeadline, healthDeadline;
 unsigned generation, graphStarts, graphStops;
 bool started, streaming, speakerFailed, dspFailed, tdmClockHeld, acquiringHeldClock;
+struct PlaybackStats {
+    uint64_t periods, zeroPadPeriods, missingFrames, droppedFrames, maxReturnUs, lastReturnUs;
+    uint32_t fifoMin, fifoMax;
+    bool fifoSampled;
+};
+PlaybackStats stats;
+
+void sampleFifoLocked(unsigned level) {
+    if(!stats.fifoSampled) {
+        stats.fifoMin=stats.fifoMax=level;
+        stats.fifoSampled=true;
+    } else {
+        if(level<stats.fifoMin) stats.fifoMin=level;
+        if(level>stats.fifoMax) stats.fifoMax=level;
+    }
+}
+void setStreaming(bool on) {
+    IOLockLock(lock);
+    streaming=on;
+    IOLockUnlock(lock);
+}
 
 void wake() {
     wakeup=true;
@@ -65,10 +86,12 @@ void running(void *,int out,int input) {
 unsigned play(void *,const int16_t *in,unsigned count) {
     IOLockLock(lock);
     unsigned n=requested && available ? (count<fifoFrames-frames?count:fifoFrames-frames) : 0;
+    if(requested && n<count) stats.droppedFrames+=count-n;
     unsigned first=n<fifoFrames-wr?n:fifoFrames-wr;
     if(first) memcpy(fifo[wr],in,4*first);
     if(n>first) memcpy(fifo,in+first*2,4*(n-first));
     wr=(wr+n)%fifoFrames; frames+=n;
+    if(streaming) sampleFifoLocked(frames);
     IOLockUnlock(lock); return n;
 }
 void control(void *,int level,int muted) {
@@ -105,6 +128,7 @@ void publishReady(bool out,bool input) {
 void fill(unsigned slot) {
     auto *dst=static_cast<int16_t *>(pcmAt(slot*periodBytes));
     IOLockLock(lock);
+    sampleFifoLocked(frames);
     unsigned n=periodFrames<frames?periodFrames:frames;
     for(unsigned j=0;j<n;++j) {
         int left=mute?0:int(fifo[rd][0])*int(volume)/100;
@@ -112,14 +136,21 @@ void fill(unsigned slot) {
         *dst++=left; *dst++=right; *dst++=left; *dst++=right;
         rd=(rd+1)%fifoFrames;
     }
-    frames-=n; IOLockUnlock(lock);
+    frames-=n;
+    sampleFifoLocked(frames);
+    ++stats.periods;
+    if(n<periodFrames) {
+        ++stats.zeroPadPeriods;
+        stats.missingFrames+=periodFrames-n;
+    }
+    IOLockUnlock(lock);
     if(n<periodFrames) bzero(dst,(periodFrames-n)*8);
     dmaClean(pcmAt(slot*periodBytes),periodBytes);
 }
 void abortGraph(int error, bool disconnected) {
     if(!started) return;
     ar_seq_abort(&seq,error,disconnected);
-    streaming=false;
+    setStreaming(false);
 }
 int ampsOnJob(void *context) { return runHardwareAction(ampsOn,context); }
 int ampsOffJob(void *context) { return runHardwareAction(ampsOff,context); }
@@ -138,13 +169,13 @@ void beginGraph() {
     acquiringHeldClock=!tdmClockHeld && holdClock;
     unsigned n; auto *steps=ar_speaker_steps_held(tdmClockHeld?1:0,holdClock?1:0,&n);
     ar_seq_init(&seq,steps,n,AR_PORT_APM,AR_PORT_PRM,0x1000+(generation++%255)*0x200,&plan);
-    started=true; streaming=false;
+    started=true; setStreaming(false);
 }
 void advance(uint64_t now,bool output,bool allowCommand) {
     uint8_t packet[GPR_MAX_PACKET];
     if(seq.state==ArSeqWaiting && now>=commandDeadline) ar_seq_timeout(&seq);
     if(seq.state==ArSeqUp && !output && (!streaming||!pump.in_flight)) {
-        ar_seq_stop(&seq); streaming=false;
+        ar_seq_stop(&seq); setStreaming(false);
     }
     uint32_t n=allowCommand?ar_seq_next(&seq,packet,sizeof(packet)):0;
     if(n) {
@@ -158,7 +189,7 @@ void advance(uint64_t now,bool output,bool allowCommand) {
             abortGraph(ArSeqErrBuild,false); return;
         }
         pump.token_base=0x4000u+((generation-1)&0xffu)*slots;
-        streaming=true; healthDeadline=now+2000;
+        setStreaming(true); healthDeadline=now+2000;
         ++graphStarts;
         service->setProperty("PlaybackGraphStarts",graphStarts,32);
         IOLog("ErhaiAudio: speaker graph running, handle %#x, period %u frames, starts %u\n",
@@ -199,10 +230,27 @@ void advance(uint64_t now,bool output,bool allowCommand) {
                 service->setProperty("PlaybackLastReturnedPeriods",pump.returned,32);
             }
         }
+        PlaybackStats snap;
+        IOLockLock(lock);
+        snap=stats;
+        stats={};
+        streaming=false;
+        IOLockUnlock(lock);
+        service->setProperty("PlaybackLastPeriods",snap.periods,64);
+        service->setProperty("PlaybackLastZeroPadPeriods",snap.zeroPadPeriods,64);
+        service->setProperty("PlaybackLastMissingFrames",snap.missingFrames,64);
+        service->setProperty("PlaybackLastDroppedFrames",snap.droppedFrames,64);
+        service->setProperty("PlaybackLastFifoMinFrames",snap.fifoMin,32);
+        service->setProperty("PlaybackLastFifoMaxFrames",snap.fifoMax,32);
+        service->setProperty("PlaybackLastMaxReturnUs",snap.maxReturnUs,64);
+        IOLog("ErhaiAudio: playback stats session %u periods %llu zero-pad %llu missing-frames %llu dropped-frames %llu fifo-min %u fifo-max %u max-return-us %llu\n",
+              graphStarts,(unsigned long long)snap.periods,(unsigned long long)snap.zeroPadPeriods,
+              (unsigned long long)snap.missingFrames,(unsigned long long)snap.droppedFrames,
+              snap.fifoMin,snap.fifoMax,(unsigned long long)snap.maxReturnUs);
         IOLog("ErhaiAudio: graph closed error %d step %s status %#x undo errors %u, returned periods %u, starts %u stops %u\n",
               seq.error,ar_seq_step_name(&seq,seq.failed_step),seq.error_status,seq.undo_errors,pump.returned,
               graphStarts,graphStops);
-        started=streaming=false;
+        started=false;
     }
 }
 void packet(const Message &m) {
@@ -225,6 +273,14 @@ void packet(const Message &m) {
     if(streaming && answer.opcode==AR_OP_WRITE_DONE && answer.dst_port==AR_PORT_DATA &&
        answer.token>=pump.token_base && answer.token-pump.token_base<slots) {
         if(kind!=ArWriteDone || ar_pump_done(&pump,&answer)<0) abortGraph(ArSeqErrAnswer,false);
+        else {
+            const uint64_t nowUs=nowNs()/1000;
+            if(stats.lastReturnUs) {
+                const uint64_t gap=nowUs>stats.lastReturnUs?nowUs-stats.lastReturnUs:0;
+                if(gap>stats.maxReturnUs) stats.maxReturnUs=gap;
+            }
+            stats.lastReturnUs=nowUs;
+        }
     }
     erhaicapture::packet(m.bytes,m.size,answer,kind);
 }
