@@ -268,6 +268,180 @@ static void testOversizedUnknownDropAndA2dpReassembly()
   assert((toCtrl[1] == std::vector<uint8_t>{0x01, 0x03, 0x0c, 0x00}));
 }
 
+static std::vector<uint8_t> makeCmdComplete(uint16_t opcode, uint8_t status = 0x00)
+{
+  return {0x04, 0x0e, 0x04, 0x01, uint8_t(opcode & 0xffu), uint8_t((opcode >> 8) & 0xffu), status};
+}
+
+static void pumpWithCtrlEcho(ErhaiBtHciShim &shim, Fifo &txIn, std::vector<std::vector<uint8_t>> &toCtrl,
+                             std::vector<uint8_t> &toHost, size_t maxDeliver = 64)
+{
+  for (;;) {
+    bool progress = false;
+    for (;;) {
+      const int action = shim.pullFrame([&](uint8_t *dst, uint32_t max) { return txIn.take(dst, max); });
+      if (action == 0) break;
+      progress = true;
+      if (action == 2) {
+        shim.drainRx([&](const uint8_t *p, size_t n) {
+          toHost.insert(toHost.end(), p, p + n);
+          return n;
+        });
+        continue;
+      }
+      assert(action == 1);
+      std::vector<uint8_t> cmd(shim.txBuf, shim.txBuf + shim.txHave);
+      toCtrl.push_back(cmd);
+      shim.consumeForwarded();
+      if (cmd.size() >= 4 && cmd[0] == 0x01) {
+        const uint16_t op = uint16_t(cmd[1]) | (uint16_t(cmd[2]) << 8);
+        const auto cc = makeCmdComplete(op, 0x00);
+        // Feed 1 byte at a time with optional backpressure to stress RX framer + CC suppression.
+        size_t off = 0;
+        while (off < cc.size()) {
+          const size_t took = shim.forwardRealRx(cc.data() + off, 1, [&](const uint8_t *p, size_t n) {
+            const size_t k = n < maxDeliver ? n : maxDeliver;
+            toHost.insert(toHost.end(), p, p + k);
+            return k;
+          });
+          off += took;
+          shim.drainRx([&](const uint8_t *p, size_t n) {
+            toHost.insert(toHost.end(), p, p + n);
+            return n;
+          });
+        }
+      }
+    }
+    if (!progress) break;
+  }
+}
+
+static void testMultiAdvBridgeAndRotation()
+{
+  ErhaiBtHciShim shim;
+  shim.resetController();
+  shim.tick(1000);
+
+  Fifo txIn;
+  std::vector<std::vector<uint8_t>> toCtrl;
+  std::vector<uint8_t> toHost;
+
+  // 1. Create 2 Multi-Adv instances (0xfd48) like bluetoothd LE_InitMultipleAdvertising.
+  txIn.push({0x01, 0x48, 0xfd, 0x07, 0x01, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66});
+  txIn.push({0x01, 0x48, 0xfd, 0x07, 0x01, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x5f});
+  pumpWithCtrlEcho(shim, txIn, toCtrl, toHost, 1);
+
+  assert(toCtrl.empty());  // Creating instances requires no controller HCI traffic.
+  const std::vector<uint8_t> expectedCreate = {
+      0x04, 0x0e, 0x05, 0x01, 0x48, 0xfd, 0x00, 0x00,
+      0x04, 0x0e, 0x05, 0x01, 0x48, 0xfd, 0x00, 0x01,
+  };
+  assert(toHost == expectedCreate);
+  toHost.clear();
+
+  // 2. Configure instance 0 (NearbyInfo-like) + enable it -> emits 0x2005, 0x2006, 0x2008, 0x2009, 0x200a(1).
+  txIn.push({0x01, 0x4a, 0xfd, 0x08, 0x00, 0xb0, 0x01, 0xb0, 0x01, 0x03, 0x07, 0x00});
+  std::vector<uint8_t> adv0 = {0x01, 0x4b, 0xfd, 0x21, 0x00, 0x05, 0x04, 0xff, 0x4c, 0x00, 0x10};
+  adv0.resize(4 + 33, 0x00);
+  txIn.push(adv0.data(), adv0.size());
+  txIn.push({0x01, 0x4d, 0xfd, 0x07, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00});
+  pumpWithCtrlEcho(shim, txIn, toCtrl, toHost, 2);
+
+  // Host receives ONLY the 3 VSC Command Completes; all 5 injected CCs are swallowed.
+  const std::vector<uint8_t> expectedCfg0 = {
+      0x04, 0x0e, 0x04, 0x01, 0x4a, 0xfd, 0x00,
+      0x04, 0x0e, 0x04, 0x01, 0x4b, 0xfd, 0x00,
+      0x04, 0x0e, 0x04, 0x01, 0x4d, 0xfd, 0x00,
+  };
+  assert(toHost == expectedCfg0);
+  assert(toCtrl.size() == 5);
+  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x05, 0x20, 0x06, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66}));
+  assert(toCtrl[1][1] == 0x06 && toCtrl[1][2] == 0x20 && toCtrl[1][4 + 4] == 0x03 && toCtrl[1][4 + 5] == 0x01);
+  assert(toCtrl[2][1] == 0x08 && toCtrl[2][2] == 0x20 && toCtrl[2][4] == 0x05 && toCtrl[2][9] == 0x10);
+  assert(toCtrl[3][1] == 0x09 && toCtrl[3][2] == 0x20 && toCtrl[3][4] == 0x00);
+  assert((toCtrl[4] == std::vector<uint8_t>{0x01, 0x0a, 0x20, 0x01, 0x01}));
+  assert(shim.ctrlAdvEnabled);
+
+  // 3. Configure + enable instance 1 (AirDrop Type 5 burst) -> disables adv first (0x200a(0)), programs inst 1, enables.
+  toCtrl.clear();
+  toHost.clear();
+  txIn.push({0x01, 0x4a, 0xfd, 0x08, 0x01, 0x20, 0x00, 0x30, 0x00, 0x03, 0x07, 0x00});
+  std::vector<uint8_t> adv1 = {0x01, 0x4b, 0xfd, 0x21, 0x01, 0x06, 0x05, 0xff, 0x4c, 0x00, 0x05, 0x12};
+  adv1.resize(4 + 33, 0x00);
+  txIn.push(adv1.data(), adv1.size());
+  txIn.push({0x01, 0x4d, 0xfd, 0x07, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00});
+  pumpWithCtrlEcho(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 6);
+  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x0a, 0x20, 0x01, 0x00}));
+  assert((toCtrl[1] == std::vector<uint8_t>{0x01, 0x05, 0x20, 0x06, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x5f}));
+  assert(toCtrl[3][1] == 0x08 && toCtrl[3][2] == 0x20 && toCtrl[3][9] == 0x05);
+  assert((toCtrl[5] == std::vector<uint8_t>{0x01, 0x0a, 0x20, 0x01, 0x01}));
+  assert(shim.activeAdvSlot == 1);
+
+  // 4. Time-sliced rotation: after 150 ms with 2 enabled slots, tick() switches back to slot 0!
+  toCtrl.clear();
+  toHost.clear();
+  shim.tick(1149);
+  pumpWithCtrlEcho(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.empty());
+  shim.tick(1150);
+  pumpWithCtrlEcho(shim, txIn, toCtrl, toHost);
+  assert(shim.activeAdvSlot == 0);
+  assert(toCtrl.size() == 6);
+  assert(toCtrl[3][9] == 0x10);  // slot 0 NearbyInfo data back on air
+  assert(toHost.empty());        // zero unsolicited events leaked to host
+
+  // 5. Host LE_Set_Random_Address (0x2005) while advertising is ON must wrap with 0x200a(0) -> 0x2005 -> re-enable.
+  toCtrl.clear();
+  toHost.clear();
+  txIn.push({0x01, 0x05, 0x20, 0x06, 0x01, 0x02, 0x03, 0x04, 0x05, 0x46});
+  pumpWithCtrlEcho(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 7);  // 0x200a(0), host 0x2005, then 5 cmds to re-sync slot 0
+  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x0a, 0x20, 0x01, 0x00}));
+  assert((toCtrl[1] == std::vector<uint8_t>{0x01, 0x05, 0x20, 0x06, 0x01, 0x02, 0x03, 0x04, 0x05, 0x46}));
+  assert((toCtrl[6] == std::vector<uint8_t>{0x01, 0x0a, 0x20, 0x01, 0x01}));
+  assert((toHost == makeCmdComplete(0x2005, 0x00)));  // Host sees ONLY its own 0x2005 CC!
+
+  // 6. Disable both instances -> stops advertising and restores host random address.
+  toCtrl.clear();
+  toHost.clear();
+  txIn.push({0x01, 0x4d, 0xfd, 0x07, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+  txIn.push({0x01, 0x4d, 0xfd, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+  pumpWithCtrlEcho(shim, txIn, toCtrl, toHost);
+  assert(!shim.ctrlAdvEnabled);
+  assert(shim.activeAdvSlot == -1);
+  assert(toCtrl.size() == 2);
+  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x0a, 0x20, 0x01, 0x00}));
+  assert((toCtrl[1] == std::vector<uint8_t>{0x01, 0x05, 0x20, 0x06, 0x01, 0x02, 0x03, 0x04, 0x05, 0x46}));
+
+  // 7. Update address (0xfd4e) + remove instance (0xfd49) + peripheral LE Connection Complete clears ctrlAdvEnabled.
+  toCtrl.clear();
+  toHost.clear();
+  txIn.push({0x01, 0x4e, 0xfd, 0x08, 0x00, 0x01, 0xde, 0xad, 0xbe, 0xef, 0x01, 0x42});
+  txIn.push({0x01, 0x4d, 0xfd, 0x07, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00});
+  pumpWithCtrlEcho(shim, txIn, toCtrl, toHost);
+  assert(shim.ctrlAdvEnabled);
+  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x05, 0x20, 0x06, 0xde, 0xad, 0xbe, 0xef, 0x01, 0x42}));
+
+  // Simulate LE Connection Complete (subevent 0x01, status 0x00, role 0x01 = peripheral).
+  const uint8_t leConnEv[22] = {0x04, 0x3e, 0x13, 0x01, 0x00, 0x40, 0x00, 0x01};
+  std::vector<uint8_t> evOut;
+  shim.forwardRealRx(leConnEv, sizeof(leConnEv), [&](const uint8_t *p, size_t n) {
+    evOut.insert(evOut.end(), p, p + n);
+    return n;
+  });
+  assert(evOut.size() == sizeof(leConnEv));
+  assert(!shim.ctrlAdvEnabled);
+
+  // Remove both instances cleanly.
+  toCtrl.clear();
+  toHost.clear();
+  txIn.push({0x01, 0x49, 0xfd, 0x01, 0x00});
+  txIn.push({0x01, 0x49, 0xfd, 0x01, 0x01});
+  pumpWithCtrlEcho(shim, txIn, toCtrl, toHost);
+  assert(shim.activeAdvSlot == -1);
+}
+
 }  // namespace
 
 int main()
@@ -275,6 +449,7 @@ int main()
   testVscAndRxFramerAcrossSessions();
   testLeOwnAddressSanitization();
   testOversizedUnknownDropAndA2dpReassembly();
-  std::puts("hci_shim: Broadcom VSCs, continuous RX framer, LE address sanitization, oversized drop and A2DP MTU PASS");
+  testMultiAdvBridgeAndRotation();
+  std::puts("hci_shim: Broadcom VSCs, Multi-Adv bridge, continuous RX framer, LE address sanitization, oversized drop and A2DP MTU PASS");
   return 0;
 }
