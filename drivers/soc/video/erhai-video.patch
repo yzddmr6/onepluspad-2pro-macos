@@ -1276,7 +1276,7 @@
  #pragma once
  #include <stdint.h>
  #include "VideoHw.h"
-@@ -13,7 +11,7 @@
+@@ -13,9 +11,11 @@
  namespace session
  {
  constexpr uint32_t kArenaBase = kIovaBase + kUcRegionBytes;
@@ -1284,8 +1284,12 @@
 +constexpr uint32_t kAvcArenaBytes = 256 * 1024 * 1024, kArenaBytes = uint32_t(kIovaLimit - kArenaBase);
  constexpr unsigned kArenaPages = kArenaBytes / 4096, kMaxN = 64, kSlots = 141;
  constexpr uint32_t kInputBytes = 7077888, kRawBytes = 147456, kDpbBytes = 155648, kUvOffset = 98304;
++// Linux iris_instance.h:17-18 (DEFAULT_WIDTH/DEFAULT_HEIGHT) & iris_vdec.c:32-33,229-232.
++constexpr uint32_t kDefaultWidth = 320u, kDefaultHeight = 240u;
  constexpr uint32_t comvBytes(unsigned n) { return 43008 * n + 512; }
-@@ -33,29 +31,28 @@
+ enum BufferType : uint32_t { Bitstream = 1, Raw = 2, Partial = 5, Dpb = 6, Bin = 7, Line = 8, Comv = 10, NonComv = 11, Persist = 12 };
+ constexpr uint32_t scratchType[5] = {Bin, Comv, NonComv, Line, Partial};
+@@ -33,29 +33,32 @@
    unsigned used = 0;
    uint32_t bytes = 0;
    bool general = false;
@@ -1297,6 +1301,7 @@
 +  unsigned dpbCount = kMaxN;
 +  unsigned rawCount = kMaxN;
 +  CodecGeometry geo;
++  CodecGeometry initGeo;
 +  uint32_t arenaLimit() const { return kArenaBytes; }
    uint32_t arenaBytes() const {
 -    if (!hevc) return kAvcArenaBytes;
@@ -1317,7 +1322,10 @@
 -  uint32_t persistBytes() const { return hevc ? HevcGeometry::PersistBytes : 498176; }
 +  unsigned scratchCount() const { return 5; }
 +  unsigned maxN() const { return general ? dpbCount : kMaxN; }
-+  uint32_t scratchSize(unsigned i, unsigned n) const { return general ? geo.scratchBytes(i, n) : scratchBytes(i, n); }
++  uint32_t scratchSize(unsigned i, unsigned n, unsigned set = 1) const {
++    if (!general) return scratchBytes(i, n);
++    return set == 0 ? initGeo.scratchBytes(i, n) : geo.scratchBytes(i, n);
++  }
 +  uint32_t rawBytes() const { return general ? geo.raw : kRawBytes; }
 +  uint32_t dpbBytes() const { return general ? geo.dpb : kDpbBytes; }
 +  uint32_t uvOffset() const { return general ? geo.uvOffset : kUvOffset; }
@@ -1332,7 +1340,7 @@
      if (!capacity || used >= kSlots || end > arenaLimit())
        return false;
      Buffer &b = buf[used++];
-@@ -71,42 +68,81 @@
+@@ -71,42 +74,85 @@
    }
    bool init()
    {
@@ -1343,6 +1351,7 @@
 +    codec = caps::CodecId::Avc;
 +    dpbCount = rawCount = kMaxN;
 +    geo = CodecGeometry{};
++    initGeo = CodecGeometry{};
      return populate();
    }
 -  bool init(uint32_t codedWidth, uint32_t codedHeight)
@@ -1354,8 +1363,10 @@
 -    if (!geometry.configure(codedWidth, codedHeight)) return false;
 +    general = false;
 +    codec = id;
-+    if (!geo.configure(id, codedWidth, codedHeight, depth)) {
++    if (!geo.configure(id, codedWidth, codedHeight, depth) ||
++        !initGeo.configure(id, kDefaultWidth, kDefaultHeight, depth)) {
 +      geo = CodecGeometry{};
++      initGeo = CodecGeometry{};
 +      return false;
 +    }
      general = true;
@@ -1367,8 +1378,9 @@
 +    // Determine target DPB/RAW capacities matching Linux iris_vpu_buffer.c:
 +    // - VP9: dpb >= 9 (output_min_count / split mode, no clamping below 9)
 +    // - AV1: dpb = 11, raw = 4 (iris_vpu_dpb_count / output_min_count)
-+    // - AVC/HEVC: fit up to 16 down to max(4, minDpb) within kArenaBytes.
-+    unsigned wantDpb = 16, floorDpb = 4, wantRaw = 16, floorRaw = 2;
++    // - AVC/HEVC: dpb fits up to 16 down to max(4, minDpb) within kArenaBytes;
++    //   linear RAW pool uses Linux output_min_count() = 4 (iris_vpu_buffer.c:2375).
++    unsigned wantDpb = 16, floorDpb = 4, wantRaw = 4, floorRaw = 4;
 +    if (id == caps::CodecId::Vp9) {
 +      wantDpb = (minDpb >= 9 && minDpb <= 16) ? minDpb : 9u;
 +      floorDpb = 9u;
@@ -1383,14 +1395,10 @@
 +      const unsigned need = minDpb ? (minDpb > 16u ? 16u : minDpb) : 4u;
 +      wantDpb = 16u;
 +      floorDpb = need < 4u ? 4u : need;
-+      wantRaw = wantDpb;
-+      floorRaw = floorDpb;
 +    }
 +
 +    for (unsigned d = wantDpb; d >= floorDpb; --d) {
-+      const unsigned rStart = (id == caps::CodecId::Avc || id == caps::CodecId::Hevc) ? d : wantRaw;
-+      const unsigned rEnd = (id == caps::CodecId::Avc || id == caps::CodecId::Hevc) ? d : floorRaw;
-+      for (unsigned r = rStart; r >= rEnd; --r) {
++      for (unsigned r = wantRaw; r >= floorRaw; --r) {
 +        dpbCount = d;
 +        rawCount = r;
 +        if (populate()) return true;
@@ -1404,6 +1412,7 @@
 -    return populate();
 +    general = false;
 +    geo = CodecGeometry{};
++    initGeo = CodecGeometry{};
 +    return false;
    }
    bool populate()
@@ -1420,10 +1429,13 @@
 -      if (!add(Dpb, i, dpbBytes(), 2) || !add(Raw, i, rawBytes(), 2))
 -        return false;
 -    return used == 3 + 2 * scratchCount() + 2 * maxN();
-+    const unsigned scratchN = dpbCount > rawCount ? dpbCount : rawCount;
++    const caps::CodecCaps *ccaps = caps::findById(codec);
++    const unsigned initScratchN = (general && ccaps) ? ccaps->defaultMinOutput : (dpbCount > rawCount ? dpbCount : rawCount);
++    const unsigned postScratchN = dpbCount > rawCount ? dpbCount : rawCount;
 +    for (unsigned set = 0; set < 2; ++set) {
++      const unsigned n = set == 0 ? initScratchN : postScratchN;
 +      for (unsigned i = 0; i < scratchCount(); ++i) {
-+        const uint32_t sz = scratchSize(i, scratchN);
++        const uint32_t sz = scratchSize(i, n, set);
 +        if (!sz) continue;
 +        if (!add(scratchType[i], set, sz, 1)) return false;
 +      }
@@ -2678,23 +2690,24 @@
 +    unsigned count = 0;
      for (unsigned i = 0; i < layout.scratchCount(); ++i) {
 -      Buffer &b = *layout.find(scratchType[i], set);
-+      Buffer *bp = layout.find(scratchType[i], set);
-+      if (!bp) continue;
-+      Buffer &b = *bp;
-       b.size = layout.scratchSize(i, n);
+-      b.size = layout.scratchSize(i, n);
 -      if(!b.size || b.size>b.capacity)return fail(kErrHfi);
 -      if (buffer(b))
 -        return r.error;
++      Buffer *bp = layout.find(scratchType[i], set);
++      if (!bp) continue;
++      Buffer &b = *bp;
++      b.size = layout.scratchSize(i, n, set);
 +      if (!b.size || b.size > b.capacity) return fail(kErrHfi);
 +      if (buffer(b)) return r.error;
 +      ++count;
      }
 -    o.hw.note("V8 scratch set %u N %u COMV %u count %u general %u",set,n,layout.scratchSize(1,n),layout.scratchCount(),unsigned(layout.general));
-+    o.hw.note("V11 scratch set %u N %u COMV %u count %u general %u", set, n, layout.scratchSize(1, n), count, unsigned(layout.general));
++    o.hw.note("V11 scratch set %u N %u COMV %u count %u general %u", set, n, layout.scratchSize(1, n, set), count, unsigned(layout.general));
      return 0;
    }
    // Format/layout-only control path. No AU, frame credit or output port is
-@@ -739,21 +877,33 @@
+@@ -739,21 +877,38 @@
      openSent = true;
      if (consumed())
        return r.error;
@@ -2706,17 +2719,23 @@
 +    if (property(0x03000100, hfiCodec, 0, 9) || property(0x03000168, 0, 1) ||
          (streaming && property(0x0300015b, 1, 1)))
        return r.error;
++    // Pre-PSC port 1 uses Linux's 320x240 default resolution and zero crop (iris_vdec.c:32-33,229-232)
++    // to match set=0 internal buffers; real coded geometry and crop are set after PSC.
      for (unsigned i = 1; i < pscCount(); ++i) {
 -      if(!pscField(i))continue;
 +      if (!pscField(i)) continue;
        if (i == 2) {
-         if (pair(pscId(i), psc.crop[0], psc.crop[1], 1))
-           return r.error;
--      } else if (property(pscId(i), psc.value(i), 1, (i == 7 || i == 8 || i == 10) ? 9 : i == 9 ? 10 : 1))
+-        if (pair(pscId(i), psc.crop[0], psc.crop[1], 1))
++        const uint32_t c0 = layout.general ? 0u : psc.crop[0];
++        const uint32_t c1 = layout.general ? 0u : psc.crop[1];
++        if (pair(pscId(i), c0, c1, 1))
++          return r.error;
 +      } else {
 +        const uint32_t payloadType = (i == 7 || i == 8 || i == 10 || i == 11 || i == 12) ? 9u : i == 9 ? 10u : 1u;
-+        if (property(pscId(i), psc.value(i), 1, payloadType))
-+          return r.error;
++        const uint32_t val = (i == 1 && layout.general) ? ((kDefaultWidth << 16) | kDefaultHeight) : psc.value(i);
++        if (property(pscId(i), val, 1, payloadType))
+           return r.error;
+-      } else if (property(pscId(i), psc.value(i), 1, (i == 7 || i == 8 || i == 10) ? 9 : i == 9 ? 10 : 1))
 +      }
 +    }
 +    if (layout.general && layout.codec == caps::CodecId::Av1) {
@@ -2734,7 +2753,7 @@
          subscribe(1, false) || subscribe(1, true))
        return r.error;
      stage(Input);
-@@ -779,7 +929,7 @@
+@@ -779,7 +934,7 @@
      for (unsigned i = 0; i < accessUnitBytes; ++i)
        o.dma.arena[input.off + i] = accessUnit[i];
      o.hw.barrier();
@@ -2743,7 +2762,7 @@
      ++r.etb;
      stage(FirstPsc); // RX may arrive immediately after ETB; the next pump sees this phase
      if (buffer(input, false, accessUnitBytes) || wait([this] { return r.psc == 1; }))
-@@ -791,9 +941,10 @@
+@@ -791,9 +946,10 @@
          pair(0x03000104, (rawPixelStride()<<16)|rawScanlines(), (rawPixelStride()<<16)|((rawScanlines()/2+15)&~15u), 2))
        return r.error;
      for (unsigned i = 0; i < layout.scratchCount(); ++i)
@@ -2757,7 +2776,7 @@
        return r.error;
      const uint32_t cause = Settings;
      if (tx(Resume, 3, 1, 1, &cause, 1) || subscribe(2, false))
-@@ -812,15 +963,13 @@
+@@ -812,15 +968,13 @@
      rawStarted = true;
      if (tx(Start, 3, 2, 0) || consumed())
        return r.error;
@@ -2777,7 +2796,7 @@
        if (streaming && layout.general) { o.hw.barrier(); if (buffer(b)) return r.error; continue; }
        for (unsigned j = 0; j < layout.rawBytes(); ++j)
          o.dma.arena[b.off + j] = 0xa5;
-@@ -836,36 +985,36 @@
+@@ -836,36 +990,36 @@
      }
      if (streaming) {
        accessUnit = nullptr; accessUnitBytes = 0;
@@ -2821,7 +2840,7 @@
      return buffer(b,false,size);
    }
    bool popOutput(OutputFrame &f) {
-@@ -875,8 +1024,7 @@
+@@ -875,8 +1029,7 @@
      if(!streaming||!ledger.release(index,t)||!ledger.retire(t))return fail(kErrHfi);
      Buffer *b=layout.find(Raw,index);
      if(!b||b->queued||b->readonly||b->pendingRelease)return fail(kErrHfi);
@@ -2831,7 +2850,7 @@
      return 0;
    }
    int beginDrain() {
-@@ -899,19 +1047,25 @@
+@@ -899,19 +1052,25 @@
      if(!ledger.drainReady()||!f||f->phase!=stream::Phase::Submitted)return -22;
      return ledger.retire(t)?0:-22;
    }
@@ -2860,7 +2879,7 @@
        stage(StopRaw);
        stopPending = 2;
        int got = tx(Stop, 7, 2, 0);
-@@ -919,9 +1073,10 @@
+@@ -919,9 +1078,10 @@
          got = wait([this] { return r.stopRaw; });
        if (got && !rc)
          rc = got;
@@ -2873,7 +2892,7 @@
        stage(StopInput);
        stopPending = 1;
        int got = tx(Stop, 7, 1, 0);
-@@ -929,9 +1084,10 @@
+@@ -929,9 +1089,10 @@
          got = wait([this] { return r.stopInput; });
        if (got && !rc)
          rc = got;
@@ -2886,7 +2905,7 @@
        stage(Closing);
        closeSent = true;
        int got = tx(Close, 7, 0, 0);
-@@ -939,15 +1095,22 @@
+@@ -939,15 +1100,22 @@
          got = wait([this] { return r.closed; });
        if (got && !rc)
          rc = got;
@@ -3433,7 +3452,7 @@
    std::vector<uint64_t> words(tableCount * 512), pages(pageCount), uc(vsmmu::kUcPages);
    for (unsigned i = 0; i < pages.size(); ++i)
      pages[i] = kXnuDramBase + 0x100000000ull + uint64_t((i * 149u) % pageCount) * 4096;
-@@ -80,186 +76,142 @@
+@@ -80,186 +76,161 @@
    CHECK(mapped && unmapped >= l.used * 4);
    CHECK(vsmmu::walk(t, kArenaBase - 1) == kXnuDramBase + 0x3000fff);
    CHECK(!vsmmu::walk(t, kArenaBase + l.arenaBytes()));
@@ -3582,21 +3601,11 @@
 -    CHECK(!l.hevc && !l.general && !l.used && !l.bytes && !l.hevcGeometry.width && !l.geometry.width);
 +    CHECK(!l.initCodec(caps::CodecId::Hevc, v[0], v[1], v[2]));
 +    CHECK(!l.general && !l.used && !l.bytes && !l.geo.width);
-+  }
-+}
-+static void multiCodecDynamicTests() {
-+  // 4K H.264 fits in 1020 MiB with N=16 and PARTIAL queued.
-+  {
-+    Layout l;
-+    CHECK(l.initCodec(caps::CodecId::Avc, 3840, 2160, 8));
-+    CHECK(l.codec == caps::CodecId::Avc && l.dpbCount == 16 && l.rawCount == 16);
-+    CHECK(l.arenaBytes() > 500u * 1024 * 1024 && l.arenaBytes() <= kArenaBytes);
-+    CHECK(l.find(Comv, 0) && l.find(NonComv, 0) && l.find(Partial, 0));
-+    verifyLayout(l);
-+    verifyArena(l);
    }
 -  for (bool hevc : {false,true}) {
-+  // 4K HEVC Main10 fits up to N=16 within kIovaLimit.
++}
++static void multiCodecDynamicTests() {
++  // 4K H.264 fits with N=16 DPB, 4 linear RAW buffers (output_min_count), and PARTIAL queued.
 +  {
      Layout l;
 -    l.hevc = hevc;
@@ -3612,9 +3621,20 @@
 -    CHECK(!l.add(Raw,1,4096,2) && l.used == 1 && l.bytes == UINT32_MAX);
 -    l.bytes = 0; l.used = kSlots;
 -    CHECK(!l.add(Raw,1,4096,2) && l.used == kSlots && !l.bytes);
++    CHECK(l.initCodec(caps::CodecId::Avc, 3840, 2160, 8));
++    CHECK(l.codec == caps::CodecId::Avc && l.dpbCount == 16 && l.rawCount == 4);
++    CHECK(l.arenaBytes() > kAvcArenaBytes && l.arenaBytes() <= kArenaBytes);
++    CHECK(l.find(Comv, 0) && l.find(NonComv, 0) && l.find(Partial, 0));
++    verifyLayout(l);
++    verifyArena(l);
++  }
++  // 4K HEVC Main10 fits up to N=16 within kIovaLimit.
++  {
++    Layout l;
 +    CHECK(l.initCodec(caps::CodecId::Hevc, 3840, 2176, 10));
 +    CHECK(l.codec == caps::CodecId::Hevc && l.dpbCount == 16);
 +    CHECK(l.find(Partial, 0) && l.arenaBytes() <= kArenaBytes);
++    CHECK(l.rawCount == 4);
 +    verifyLayout(l);
 +  }
 +  // VP9 Profile 0 (8-bit) and Profile 2 (10-bit) up to 4K: 9 DPB / 4 RAW, PARTIAL present, no COMV/NON_COMV.
@@ -3659,6 +3679,24 @@
 +    CHECK(!vsmmu::walk(t, uint32_t(kIovaLimit)));
 +    vsmmu::unmap(t, hiIova, 1);
 +    CHECK(!vsmmu::walk(t, hiIova));
++  }
++  // Verify pre-PSC set=0 scratch sizing uses 320x240 across all codecs and resolutions.
++  for (auto id : {caps::CodecId::Avc, caps::CodecId::Hevc, caps::CodecId::Vp9, caps::CodecId::Av1}) {
++    Layout l;
++    CHECK(l.initCodec(id, 3840, 2160, 8));
++    const unsigned minOut = caps::findById(id)->defaultMinOutput;
++    CodecGeometry gDef;
++    CHECK(gDef.configure(id, kDefaultWidth, kDefaultHeight, 8));
++    for (unsigned i = 0; i < l.scratchCount(); ++i) {
++      const Buffer *b0 = l.find(scratchType[i], 0);
++      const Buffer *b1 = l.find(scratchType[i], 1);
++      const uint32_t want0 = gDef.scratchBytes(i, minOut);
++      const uint32_t want1 = l.geo.scratchBytes(i, l.dpbCount);
++      if (want0) { CHECK(b0 && b0->capacity == want0 && l.scratchSize(i, minOut, 0) == want0); }
++      else CHECK(!b0);
++      if (want1) { CHECK(b1 && b1->capacity == want1 && l.scratchSize(i, l.dpbCount, 1) == want1); }
++      else CHECK(!b1);
++    }
    }
  }
  int main() {
@@ -3669,7 +3707,7 @@
 -    CHECK(l.geometry.width == v.w && l.geometry.height == v.h);
 -    CHECK(l.geometry.stride == v.stride && l.geometry.scanlines == v.rows);
 +    CHECK(l.initCodec(caps::CodecId::Avc, v.w, v.h, 8));
-+    CHECK(l.general && l.maxN() == 16 && l.used == 45);
++    CHECK(l.general && l.maxN() == 16 && l.used == 33);
 +    CHECK(l.geo.width == v.w && l.geo.height == v.h);
 +    CHECK(l.geo.stride == v.stride && l.geo.scanlines == v.rows);
      CHECK(l.uvOffset() == v.uv && l.rawBytes() == v.raw && l.dpbBytes() == v.dpb);
@@ -3683,7 +3721,7 @@
 -      CHECK(a && b && a->off != b->off);
 -    }
 +    CHECK(l.scratchSize(4,4) > 0);
-+    CHECK(l.find(Raw,15) && l.find(Dpb,15) && !l.find(Raw,16) && l.find(Partial,0));
++    CHECK(l.find(Raw,3) && !l.find(Raw,4) && l.find(Dpb,15) && !l.find(Dpb,16) && l.find(Partial,0));
      verifyLayout(l);
 -    CHECK(!l.hevc && l.arenaBytes() == kAvcArenaBytes);
 -    if (v.w == 1920) CHECK(l.bytes == 186449920); // 177.8125 MiB, including every guard
@@ -3822,16 +3860,17 @@
          ++partial;
        }
        if (bt == 6) {
-@@ -176,7 +178,7 @@
+@@ -176,15 +178,15 @@
          ++dpbs;
        }
        if (bt == 2) {
 -        CHECK(raw && resumed && b[5] == (hevc ? hg.raw : 147456) && b[7] == 0);
 +        CHECK(raw && resumed && b[5] == ((hevc || generalArena) ? hg.raw : 147456) && b[7] == 0);
          raws.push_back(b);
-         if(hevc && raws.size()==firmwareMinimum) {
+-        if(hevc && raws.size()==firmwareMinimum) {
++        if(hevc && raws.size()==(firmwareMinimum < 4u ? firmwareMinimum : 4u)) {
            b[7]=(hevcPicture&0x40)?0:hg.raw;b[8]=uint32_t(expectedToken);b[9]=uint32_t(expectedToken>>32);b[10]=0;
-@@ -184,7 +186,7 @@
+           reply({packet(0x01000009,0,2,5,b),packet(0x03000162,0,2,1,{hevcPicture})});
          }
        }
        if (bt == 1) {
@@ -3864,14 +3903,15 @@
    tx.streaming=true;tx.activeWidth=1920;tx.activeHeight=1080;
    tx.expectedProfile=4;tx.expectedLevel=11;
    tx.psc.resolution=0x07800440;tx.psc.crop[0]=0;tx.psc.crop[1]=8;
-@@ -495,12 +497,12 @@
+@@ -495,16 +497,16 @@
    tx.psc.crop[1]=8;CHECK(tx.adoptPscGeometry());
    tx.psc.resolution=0x07800438;tx.psc.crop[1]=0;
    CHECK(tx.pscSupported() && tx.adoptPscGeometry());
 -  CHECK(layout.geometry.stride==1920 && layout.geometry.scanlines==1088 && layout.rawBytes()==3133440);
-+  CHECK(layout.geo.stride==1920 && layout.geo.scanlines==1088 && layout.rawBytes()==3133440);
-   CHECK(layout.find(Raw,15)->size==3133440 && layout.find(Dpb,15)->size==3153920);
+-  CHECK(layout.find(Raw,15)->size==3133440 && layout.find(Dpb,15)->size==3153920);
 -  std::vector<uint64_t> words(vsmmu::kSessionTablePages*512),pages(kArenaPages),uc(vsmmu::kUcPages);
++  CHECK(layout.geo.stride==1920 && layout.geo.scanlines==1088 && layout.rawBytes()==3133440);
++  CHECK(layout.find(Raw,3)->size==3133440 && layout.find(Dpb,15)->size==3153920);
 +  std::vector<uint64_t> words(vsmmu::kMaxSessionTablePages*512),pages(kArenaPages),uc(vsmmu::kUcPages);
    for(unsigned i=0;i<pages.size();++i)pages[i]=0x900000000ull+4096ull*i;
    for(unsigned i=0;i<uc.size();++i)uc[i]=0x8d0000000ull+4096ull*i;
@@ -3880,23 +3920,37 @@
    CHECK(vsmmu::build(tables,uc.data(),unsigned(uc.size()),0x8e1000000ull));
    CHECK(buildArena(tables,layout,pages.data()));
    // Exercise the newly added L3 tables beyond the old 64 MiB aperture.
-@@ -514,8 +516,8 @@
+-  const auto *last=layout.find(Raw,15);CHECK(last && last->off>64*1024*1024);
++  const auto *last=layout.find(Dpb,15);CHECK(last && last->off>64*1024*1024);
+   CHECK(vsmmu::walk(tables,last->iova()+last->capacity-1)==pages[(last->off+last->capacity-1)/4096]+((last->capacity-1)&4095));
+   CHECK(!vsmmu::walk(tables,last->iova()+((last->capacity+16383)&~16383u)));
+   CHECK(!vsmmu::walk(tables,kArenaBase+kArenaBytes));
+@@ -514,9 +516,9 @@
    // owned RAW without DRAIN. It is a protocol test, not firmware decode proof.
    for(uint32_t depth : {8u,10u})for(uint32_t kind : {1u,0x10u,0x20u,0x40u}) {
      Peer p;p.hevc=true;p.depth=depth;p.hevcPicture=kind;p.firmwareMinimum=6;
 -    CHECK(p.hg.configure(320,256,depth));
 -    Layout layout;CHECK(layout.initHevc(320,256,depth));SelfTest<Peer> tx(p,layout);
+-    for(unsigned i=0;i<layout.maxN();++i) {
 +    CHECK(p.hg.configure(caps::CodecId::Hevc,320,256,depth));
 +    Layout layout;CHECK(layout.initCodec(caps::CodecId::Hevc,320,256,depth));p.expectedInputCap=layout.inputBytes();SelfTest<Peer> tx(p,layout);
-     for(unsigned i=0;i<layout.maxN();++i) {
++    for(unsigned i=0;i<layout.rawCount;++i) {
        const auto &raw=*layout.find(Raw,i);
        std::fill(p.arena.begin()+raw.off,p.arena.begin()+raw.off+raw.capacity,0x5c);
-@@ -537,7 +539,7 @@
+     }
+@@ -531,13 +533,13 @@
+     CHECK(tx.nativeInput(0x5635abcd,kAccessUnit,sizeof kAccessUnit,kTimestamp));
+     CHECK(tx.transaction()==0 && tx.pump()==0);
+     bool pristine=true;
+-    for(unsigned i=0;i<layout.maxN();++i) {
++    for(unsigned i=0;i<layout.rawCount;++i) {
+       const auto &raw=*layout.find(Raw,i);
+       for(unsigned j=0;j<raw.capacity;++j)pristine&=p.arena[raw.off+j]==0x5c;
      }
      CHECK(pristine); // this peer returns FBD metadata without writing pixels
      CHECK(tx.psc.n==6 && tx.psc.returned==0x7ae && tx.r.psc==1 && tx.r.decoded==1);
 -    CHECK(p.partial==0 && p.releaseCount==4 && p.dpbs==6 && p.raws.size()==6);
-+    CHECK(p.partial==2 && p.releaseCount==5 && p.dpbs==6 && p.raws.size()==6);
++    CHECK(p.partial==2 && p.releaseCount==5 && p.dpbs==6 && p.raws.size()==4);
      CHECK(p.comvCounts==std::vector<uint32_t>({4,6}));
      SelfTest<Peer>::OutputFrame output;CHECK(tx.popOutput(output));
      CHECK(output.token==kTimestamp && output.bytes==((kind&0x40)?0:p.hg.raw));
@@ -3929,7 +3983,7 @@
    rejected.streaming=true;rejected.activeWidth=320;rejected.activeHeight=256;
    rejected.r.stage=FirstPsc;rejected.deadline=UINT64_MAX;
    bad.reply({Peer::packet(Settings,0,1,0),Peer::packet(0x03000103,0,1,1,{0x01400100}),
-@@ -575,13 +579,107 @@
+@@ -575,13 +579,116 @@
      Peer::packet(0x03000124,0,1,1,{6}),Peer::packet(0x03000107,0,1,9,{0}),
      Peer::packet(0x03000108,0,1,9,{4}),Peer::packet(kHevcTier,0,1,9,{0})},rejected.sessionId);
    CHECK(rejected.pump()==kErrHfi && rejected.r.psc==0);
@@ -3951,16 +4005,23 @@
 +    tx.psc.crop[0] = 0; tx.psc.crop[1] = 0; tx.initialPsc = tx.psc;
 +    CHECK(tx.prepareInput() == 0);
 +    bool seenCodec5 = false, seenStage2 = false, seenNoOutputSub = false, seenColor = false;
++    bool seenDefaultRes = false;
++    uint32_t prePscLineSize = 0;
 +    for (const auto &v : p.properties) {
 +      if (v[0] == 0x03000100) { CHECK(v[3] == hfi::kHfiCodecDecodeVp9); seenCodec5 = true; }
++      if (v[0] == 0x03000103) { CHECK(v[3] == ((kDefaultWidth << 16) | kDefaultHeight)); seenDefaultRes = true; }
 +      if (v[0] == 0x0300010a) { CHECK(v[3] == 2); seenStage2 = true; }
 +      if (v[0] == 0x03000155) seenColor = true;
 +      CHECK(v[0] != 0x03000193 && v[0] != 0x03000120 && v[0] != 0x03000128 && v[0] != kHevcTier);
 +    }
 +    for (const auto &v : p.subscriptions)
 +      if (v.size() >= 2 && v[0] == 2 && v[1] == hfi::kHfiPropNoOutput) seenNoOutputSub = true;
-+    CHECK(seenCodec5 && seenStage2 && !seenColor && seenNoOutputSub);
-+    CHECK(layout.find(Partial, 0) && layout.find(Partial, 0)->queued);
++    CHECK(seenCodec5 && seenDefaultRes && seenStage2 && !seenColor && seenNoOutputSub);
++    CHECK(layout.find(Line, 0));
++    CodecGeometry defVp9; CHECK(defVp9.configure(caps::CodecId::Vp9, kDefaultWidth, kDefaultHeight, 8));
++    prePscLineSize = layout.find(Line, 0)->size;
++    CHECK(prePscLineSize == defVp9.line);
++    CHECK(layout.find(Partial, 0) && layout.find(Partial, 0)->queued && layout.find(Partial, 0)->size == defVp9.partial);
 +
 +    // Whole VP9 superframe [altref+show] with caller token: altref triggers NOSHOW FBD which re-queues
 +    // RAW and keeps token in ledger; subsequent shown FBD delivers picture cleanly.
@@ -4000,16 +4061,18 @@
 +    tx.expectedProfile = 0; tx.expectedLevel = 8; tx.expectedTier = 0; tx.checkGolden = false;
 +    tx.psc.resolution = (640u << 16) | 480u; tx.psc.depth = 0x000a000a; tx.psc.n = 11; tx.initialPsc = tx.psc;
 +    CHECK(tx.prepareInput() == 0);
-+    bool seenCodec7 = false, seenStage1 = false, seenDrap = false, seenOpPoint = false;
++    bool seenCodec7 = false, seenStage1 = false, seenDrap = false, seenOpPoint = false, seenDefaultRes = false;
 +    for (const auto &v : p.properties) {
 +      if (v[0] == 0x03000100) { CHECK(v[3] == hfi::kHfiCodecDecodeAv1); seenCodec7 = true; }
++      if (v[0] == 0x03000103) { CHECK(v[3] == ((kDefaultWidth << 16) | kDefaultHeight)); seenDefaultRes = true; }
 +      if (v[0] == 0x0300010a) { CHECK(v[3] == 1); seenStage1 = true; }
 +      if (v[0] == hfi::kHfiPropAv1DrapConfig) { CHECK(v[3] == 0); seenDrap = true; }
 +      if (v[0] == hfi::kHfiPropAv1OpPoint) { CHECK(v[3] == 0); seenOpPoint = true; }
 +    }
-+    CHECK(seenCodec7 && seenStage1 && seenDrap && seenOpPoint);
-+    CHECK(layout.find(Partial, 0) && layout.find(Partial, 0)->queued);
-+    CHECK(layout.find(Comv, 0) && layout.find(Comv, 0)->queued);
++    CHECK(seenCodec7 && seenDefaultRes && seenStage1 && seenDrap && seenOpPoint);
++    CodecGeometry defAv1; CHECK(defAv1.configure(caps::CodecId::Av1, kDefaultWidth, kDefaultHeight, 10));
++    CHECK(layout.find(Partial, 0) && layout.find(Partial, 0)->queued && layout.find(Partial, 0)->size == defAv1.partial);
++    CHECK(layout.find(Comv, 0) && layout.find(Comv, 0)->queued && layout.find(Comv, 0)->size == defAv1.scratchBytes(1, 11));
 +    CHECK(!layout.find(NonComv, 0));
 +    CHECK(tx.dpbQueueCount() == 11 && tx.rawQueueCount() == 4);
 +
@@ -4040,7 +4103,7 @@
    for (unsigned n : {1u, 4u, 7u, 64u})
 --- a/package/PianoVideo/tests/stream_host.cpp
 +++ b/package/PianoVideo/tests/stream_host.cpp
-@@ -201,7 +201,7 @@
+@@ -201,12 +201,12 @@
    // General native buffers are firmware outputs, not CPU sentinel fixtures.
    // Poison their backing independently of the decoder and inspect every slot
    // before any modeled FBD; this catches hidden writes as well as wrong extents.
@@ -4049,6 +4112,12 @@
    std::fill(f.peer.arena.begin(),f.peer.arena.end(),0x3c);
    diagnostic::History history;f.tx.history=&history;
    f.start();
+   bool pristine=true;
+-  for(unsigned i=0;i<f.layout.maxN();++i) {
++  for(unsigned i=0;i<f.layout.rawCount;++i) {
+     const auto &raw=*f.layout.find(Raw,i);
+     for(unsigned j=0;j<raw.capacity;++j)pristine&=f.peer.arena[raw.off+j]==0x3c;
+   }
 @@ -381,21 +381,30 @@
      Fixture f;f.peer.n=n;f.start(77);f.peer.output(77,1);f.pump();f.releaseAll();f.drain();f.close();
      CHECK(f.tx.psc.n==n&&f.peer.dpbs==n&&f.peer.comvCounts==std::vector<uint32_t>({4,n}));
