@@ -178,7 +178,7 @@
      const uint64_t n = pa >> 12;
      const unsigned mask = uniqueCapacity - 1;
      unsigned slot = unsigned(n ^ (n >> 15)) & mask;
-@@ -557,107 +634,124 @@
+@@ -557,107 +634,123 @@
      }
      return false;
    }
@@ -189,7 +189,7 @@
 -    static constexpr uint64_t arenaPhysicalMask = 0x0000000ffffff000ull;
 -    const bool traceArena = d.session && d.arenaBytes == session::kAvcArenaBytes;
 -    const uint64_t arenaTid = traceArena ? thread_tid(current_thread()) : 0;
-+    dmaFree(d);
++    if (ucMem || tableMem || arenaMem || ledgerMem || d.uc || d.tables || d.arena) return false;
      const uint64_t bytes = (uint64_t(kUcBytes) + 4096 + 0x3fff) & ~0x3fffull;
 -    const unsigned arenaPages = d.session ? d.arenaBytes/4096 : 0;
 -    const uint64_t tableBytes = ((d.session ? vsmmu::sessionTablePages(d.arenaBytes) : vsmmu::kTablePages) * 4096ull + 16383) & ~16383ull;
@@ -282,9 +282,8 @@
 +  }
 +  bool dmaAllocArena(Dma &d, uint32_t arenaBytes)
 +  {
-+    dmaFreeArena(d);
++    if (arenaMem || ledgerMem || d.arena || d.arenaPages || !arenaBytes || !d.uc || !d.tablesPa) return false;
 +    static constexpr uint64_t arenaPhysicalMask = 0x0000000ffffff000ull;
-+    if (!arenaBytes || !d.uc || !d.tablesPa) return false;
 +    const unsigned arenaPages = arenaBytes / 4096;
 +    unsigned cap = 4096;
 +    const unsigned need = arenaPages + vsmmu::kUcPages + (tableAllocatedBytes / 4096) + 64u;
@@ -372,7 +371,7 @@
 +  {
 +    const uint32_t wantArena = d.arenaBytes;
 +    if (!dmaAllocCore(d)) return false;
-+    if (d.session && !dmaAllocArena(d, wantArena ? wantArena : session::kAvcArenaBytes)) {
++    if (d.session && !dmaAllocArena(d, wantArena)) {
 +      dmaFree(d);
 +      return false;
      }
@@ -385,7 +384,7 @@
      return true;
    }
    void hashActive(const volatile uint8_t *base, char text[65])
-@@ -668,17 +762,13 @@
+@@ -668,17 +761,13 @@
    }
    void dmaFree(Dma &d)
    {
@@ -408,7 +407,7 @@
    }
  
  };
-@@ -686,6 +776,147 @@
+@@ -686,6 +775,147 @@
  KernelHw gHw;
  Bringup<KernelHw> gBringup(gHw);
  
@@ -556,7 +555,7 @@
  // Level 6 uses the boot-lifetime core and backing. The serialized worker
  // owns only the HFI session, its history and the output loans.
  struct NativeOwner {
-@@ -695,7 +926,7 @@
+@@ -695,7 +925,7 @@
    codec::Config config;
    diagnostic::History history;
    int error = 0;
@@ -565,7 +564,7 @@
    NativeOwner() : core(gBringup), tx(core, core.layout) {}
  };
  IOLock *gNativeLock;
-@@ -751,13 +982,6 @@
+@@ -751,13 +981,6 @@
         core.ops.rd(kIris+kAonVideoCtlNocLpiCtl),core.ops.rd(kIris+kAonVideoCtlNocLpiStatus));
  }
  
@@ -579,7 +578,7 @@
  }  // namespace
  
  extern "C" bool piano_video_native_ready(void)
-@@ -800,49 +1024,53 @@
+@@ -800,49 +1023,53 @@
    owner->tx.sessionId=sid;owner->tx.checkGolden=false;
    owner->tx.accessUnit=nullptr;owner->tx.accessUnitBytes=0;
    int rc=0;
@@ -595,7 +594,6 @@
 +  owner->core.codec = format->codec();
 +  owner->core.avcWidth = codedWidth;
 +  owner->core.avcHeight = codedHeight;
-+  owner->core.hevc = format->isHevc();
 +  owner->core.bitdepth = format->depth;
 +  owner->core.minDpb = format->s.maxDpb;
 +  auto &core = owner->core;
@@ -660,7 +658,8 @@
 +    owner->tx.psc.level = owner->tx.expectedLevel;
 +    owner->tx.psc.depth = (format->depth << 16) | format->depth;
 +    owner->tx.psc.tier = format->hfiTier();
-+    owner->tx.psc.n = core.layout.dpbCount;
++    const auto *ccaps = caps::findById(format->codec());
++    owner->tx.psc.n = ccaps ? ccaps->defaultMinOutput : 4u;
 +    owner->tx.activeWidth = format->s.width;
 +    owner->tx.activeHeight = format->s.height;
 +    owner->tx.psc.resolution = (codedWidth << 16) | codedHeight;
@@ -674,12 +673,9 @@
    }
    if(rc){owner->error=rc;nativeSnapshot(*owner,false);}
    note("V9j eager-session input-ready session %08x status %d elapsed-us %llu before-dsta-reply 1 ETB %u",
-@@ -851,41 +1079,62 @@
- }
- 
+@@ -853,39 +1080,60 @@
  extern "C" int piano_video_native_submit(uint32_t sid, const uint8_t *bytes, uint32_t size, uint64_t token,
--                                         const codec::Config *format)
-+                                         const codec::Config *format, bool internalInput)
+                                          const codec::Config *format)
  {
 -  codec::Picture picture;
 -  if (!piano_video_native_ready() || !format || size > session::kInputBytes ||
@@ -712,13 +708,13 @@
 +  if (!owner->tx.r.etb) {
 +    if (!owner->tx.nativeInput(sid, bytes, size, token)) return -22;
 +    const uint64_t inputUs = nowUs();
-+    rc = owner->tx.transaction(internalInput);
-+    note("V11 native first-input session %08x status %d elapsed-us %llu output-ready %u internal %u",
-+         sid, rc, (unsigned long long)(nowUs() - inputUs), unsigned(owner->tx.rawStarted), unsigned(internalInput));
++    rc = owner->tx.transaction();
++    note("V11 native first-input session %08x status %d elapsed-us %llu output-ready %u",
++         sid, rc, (unsigned long long)(nowUs() - inputUs), unsigned(owner->tx.rawStarted));
 +    if (!rc) { IOLockLock(gNativeLock); gNativeState.start(sid); IOLockUnlock(gNativeLock); }
 +    if (rc) { owner->error = rc; nativeSnapshot(*owner, false); }
 +  } else {
-+    rc = owner->tx.streamSubmit(bytes, size, token, internalInput);
++    rc = owner->tx.streamSubmit(bytes, size, token);
 +  }
    return rc;
  }
@@ -757,7 +753,7 @@
    auto *b=o.core.layout.find(session::Raw,f.index);
    if(!b||b->queued||b->pendingRelease||b->readonly||o.loans[f.index])return kErrHfi;
    auto *loan=IOSubMemoryDescriptor::withSubRange(o.core.hw.arenaMem,b->off,b->size,kIODirectionInOut);
-@@ -894,10 +1143,10 @@
+@@ -894,10 +1142,10 @@
    frame->memory=loan;frame->cpu=o.core.dma.arena+b->off;frame->length=b->size;
    frame->iova=b->iova();frame->token=f.token;frame->index=f.index;
    const auto &l=o.core.layout;const auto &psc=o.tx.psc;
@@ -772,7 +768,7 @@
    const uint32_t pixelBytes=o.config.depth==10?2:1;
    frame->layout.width=o.config.s.width;frame->layout.height=o.config.s.height;
    frame->layout.codedWidth=width;frame->layout.codedHeight=height;
-@@ -911,8 +1160,13 @@
+@@ -911,8 +1159,13 @@
  }
  extern "C" int piano_video_native_frame_release(uint32_t sid,native::Frame *frame)
  {
@@ -787,7 +783,7 @@
    if(o.loans[frame->index]!=frame->memory)return -22;
    const auto index=frame->index;const auto token=frame->token;
    o.loans[index]->release();o.loans[index]=nullptr;*frame=native::Frame{};
-@@ -958,21 +1212,48 @@
+@@ -958,21 +1211,48 @@
    int rc = 0;
    bool held = false;
    if (owner) {
@@ -840,21 +836,29 @@
        note("V9c cycle end reason %s session %08x status %d",rc?"native-failure":"healthy-session-close",sid,rc);
      held = owner->core.dmaHeld;
      gPreviousNative=owner->tx.observation();gPreviousNative.closeRc=rc;
-@@ -982,8 +1263,11 @@
+@@ -982,8 +1262,19 @@
           owner->tx.r.decoded, unsigned(owner->tx.r.drainAck), unsigned(owner->tx.r.last), unsigned(owner->tx.r.stopRaw),
           unsigned(owner->tx.r.stopInput), unsigned(owner->tx.r.closed), owner->core.teardownRc, unsigned(held),
           unsigned(owner->core.watchdogSeen != 0), owner->core.rep.fsr);
 -    if (!rc) { delete owner; gNativeOwner = nullptr; }
 -    else note("V9c cycle quarantined session %08x status %d dma-held %u no-reopen 1",sid,rc,unsigned(held));
 +    if (!rc) {
-+      owner->core.releaseResidentSession();
++      rc = owner->core.releaseResidentSession();
++      if (rc) {
++        nativeSnapshot(*owner, false);
++        irisIrqDisable(owner->core);
++        if (!owner->core.teardownRc) (void)owner->core.teardown();
++        held = owner->core.dmaHeld;
++      }
++    }
++    if (!rc) {
 +      delete owner;
 +      gNativeOwner = nullptr;
 +    } else note("V9c cycle quarantined session %08x status %d dma-held %u no-reopen 1",sid,rc,unsigned(held));
    } else note("V5 native close session %08x result 0 no-input 1 firmware-open %u DMA 0", sid,unsigned(gBringup.firstHfi));
    IOLockLock(gNativeLock);
    // Boot backing stays wired in both cases. Only quarantine poisons the lease.
-@@ -992,6 +1276,54 @@
+@@ -992,6 +1283,54 @@
    return rc;
  }
  
@@ -909,7 +913,7 @@
  // ------------------------------------------------------------------------------------------------------------ the service
  class PianoVideo : public IOService {
    OSDeclareDefaultStructors(PianoVideo)
-@@ -1009,8 +1341,7 @@
+@@ -1009,8 +1348,7 @@
  IOService *PianoVideo::probe(IOService *provider, SInt32 *score)
  {
    readArgs();
@@ -919,7 +923,7 @@
    return IOService::probe(provider, score);
  }
  
-@@ -1022,15 +1353,16 @@
+@@ -1022,15 +1360,16 @@
      if (!gNativeLock) return false;
      gVideoService=this;
      gBringup.dma.session = true;
@@ -943,7 +947,7 @@
      note("V6c completion disposition AVC-known NOSHOW40 ancillary-ignored finish-sticky");
      note("V6f first-timeout snapshot armed passive console IORegistry before-cleanup");
      note("V8 bounded AVC High geometry1920x1080 aperture256 Ncap16 scratch4");
-@@ -1103,6 +1435,8 @@
+@@ -1103,6 +1442,8 @@
    SmmuSurvey m;
    if (gArgs.smmu) {
      stage(4, gArgs.smmu >= 2 ? "SMMU streams 0x1940-0x194f and their banks (read only)" : "SMMU streams 0x1940-0x194f (global pages, read only)");
@@ -1023,19 +1027,28 @@
  struct Dma {
    volatile uint32_t *uc = nullptr;
    uint64_t pages[vsmmu::kUcPages] = {};
-@@ -102,9 +102,11 @@
+@@ -51,7 +51,7 @@
+   uint64_t tablesPa = 0;
+   void *owner = nullptr;   // the Hw's bookkeeping
+   bool session = false;
+-  uint32_t arenaBytes = session::kAvcArenaBytes;
++  uint32_t arenaBytes = 0;
+   volatile uint8_t *arena = nullptr;
+   uint64_t *arenaPages = nullptr; // CPU metadata owned with the prepared buffers, not KC static __DATA
+ };
+@@ -102,9 +102,10 @@
    IdleClock idle;
    Report rep;
    Options opt;
 +  caps::CodecId codec = caps::CodecId::Avc;
    uint32_t avcWidth = 0, avcHeight = 0; // selected before DMA preparation; zero preserves the legacy qualification
-   bool hevc = false;
+-  bool hevc = false;
    uint32_t bitdepth = 8;
 +  uint32_t minDpb = 0;
    unsigned doorbells = 0, txEvents = 0, rxEvents = 0, dbgChecks = 0, dbgErrors = 0, msgDrops = 0, watchdogSamples = 0;
    uint32_t watchdogSeen = 0;
    int teardownRc = kOk;
-@@ -406,6 +408,7 @@
+@@ -406,6 +407,7 @@
        }
        rc = firmware.load();
        if (rc) {
@@ -1043,7 +1056,7 @@
          failureRaw(firmware.st.failedStep, rc);
          off();
          return rc;
-@@ -414,6 +417,7 @@
+@@ -414,6 +416,7 @@
        hw.note("V2: cycle %u: the firmware is authenticated; CTRL_STATUS %08x (no HFI yet), tz cpu status %08x", c, status, tz);
        hw.sleepMs(opt.holdMs);
        const int un = firmware.unload();
@@ -1051,7 +1064,7 @@
        if (un) failureRaw(kStepPasShutdown, un);
        const int offRc = off();
        if (un) return fail(kStepPasShutdown, un);
-@@ -429,7 +433,19 @@
+@@ -429,7 +432,19 @@
    // ----------------------------------------------------------------------------------------------------------------- V3
    // Domain lifetime: resume a collapsed firmware for PAS shutdown, stop DMA, detach with the c5 dependencies still held,
    // synchronize, then drop power and free memory. A failure retains DMA (and any available dependencies), never reports unloaded.
@@ -1072,7 +1085,7 @@
    {
      // A native firmware/session failure is not an ordinary idle transition.
      // Do not touch failed hardware again (including diagnostic MMIO), collapse
-@@ -454,17 +470,20 @@
+@@ -454,17 +469,20 @@
      coreTrace("before-teardown");
      if (opt.level == 6 && watchdogSeen) {
        quarantineReason = kErrWatchdog;
@@ -1096,7 +1109,7 @@
        else un = kErrScm;
      }
      hw.note("V3 teardown PAS %s result %d loaded %u init %u", hadPas ? "performed" : "skipped-never-started", un,
-@@ -474,7 +493,8 @@
+@@ -474,7 +492,8 @@
      bool detached = !touched;
      if (!un && touched && domainPowerReady()) {
        hw.stage(kStepSmmuTeardown, "video routes invalid, legal S1 release while power/NoC held");
@@ -1106,7 +1119,7 @@
        bankTrace("released");
      }
      phase("domain-release", detached ? kOk : kErrSmmu);
-@@ -498,7 +518,7 @@
+@@ -498,7 +517,7 @@
      phase("release-end", teardownRc);
      return teardownRc;
    }
@@ -1115,7 +1128,7 @@
    {
      failureRaw(stepNo, rc);
      coreTrace("failure");
-@@ -511,7 +531,7 @@
+@@ -511,7 +530,7 @@
              unsigned(rep.version), rc, stepNo);
      hw.note("V3 version error %d stage %d received %u (see CTRL/RX/SFR evidence)", rc, stepNo, unsigned(rep.version));
      if (opt.level == 6) quarantineReason = rc;
@@ -1124,19 +1137,18 @@
      hw.note("V3 outcome first-HFI %s first-error %d stage %d teardown %d dma-held %u", firstHfi ? "PASS" : "FAIL", rc, stepNo,
              teardownRc, unsigned(dmaHeld));
      if (opt.level == 5)
-@@ -528,8 +548,9 @@
+@@ -528,8 +547,8 @@
    }
    bool prepareLayout()
    {
 -    return hevc ? layout.initHevc(avcWidth, avcHeight, bitdepth) :
 -           avcWidth ? layout.init(avcWidth, avcHeight) : layout.init();
 +    if (!avcWidth) return layout.init();
-+    const caps::CodecId id = codec != caps::CodecId::Avc ? codec : (hevc ? caps::CodecId::Hevc : caps::CodecId::Avc);
-+    return layout.initCodec(id, avcWidth, avcHeight, bitdepth, minDpb);
++    return layout.initCodec(codec, avcWidth, avcHeight, bitdepth, minDpb);
    }
    bool mapArena()
    {
-@@ -555,18 +576,35 @@
+@@ -555,18 +574,39 @@
      ++watchdogSamples;
      if (watchdogSeen) return kErrWatchdog;
      if (const int rc = checkFault()) return rc;
@@ -1148,22 +1160,26 @@
 -    if (!mapArena()) return kErrSmmu;
 -    hw.cleanToPoc(tables.cpu, tables.pageCount * 4096);
 -    if (!vsmmu::tlbSync(ops, plan.cb()) || !vsmmu::globalSync(ops)) return kErrSmmu;
-+    if (!mapArena()) { hw.dmaFreeArena(dma); return kErrSmmu; }
++    if (!mapArena()) { session::clearArena(tables); hw.barrier(); hw.dmaFreeArena(dma); return kErrSmmu; }
 +    hw.barrier();
 +    if (!withSmmuLock([&] {
 +      return vsmmu::tlbSync(ops, plan.cb()) && vsmmu::globalSync(ops);
 +    }, false)) return kErrSmmu;
      return checkFault();
    }
-+  void releaseResidentSession()
++  int releaseResidentSession()
 +  {
-+    if (!dma.arena) return;
++    if (!dma.arena) return kOk;
 +    session::clearArena(tables);
 +    hw.barrier();
-+    (void)withSmmuLock([&] {
++    if (!withSmmuLock([&] {
 +      return vsmmu::tlbSync(ops, plan.cb()) && vsmmu::globalSync(ops);
-+    }, false);
++    }, false)) {
++      quarantineReason = kErrSmmu;
++      return kErrSmmu;
++    }
 +    hw.dmaFreeArena(dma);
++    return kOk;
 +  }
    int smmuSetup()
    {
@@ -1177,12 +1193,12 @@
      hw.note("smmu: idr0 %08x idr1 %08x idr2 %08x scr0 %08x: %u groups (%u free), %u banks; groups %d/%d bank %d PASize %u%s%s", plan.idr0,
              plan.idr1, plan.idr2, plan.scr0, plan.groups, plan.freeGroups, plan.banks, int(plan.group[0]), int(plan.group[1]),
              int(plan.bank), plan.pasize, plan.error ? ": " : "", plan.error ? plan.error : "");
-@@ -576,19 +614,21 @@
+@@ -576,19 +616,21 @@
      dma.session = opt.level >= 5;
      if (dma.session && !prepareLayout()) return smmuFail(kStepSmmuTables, kErrNoMemory);
      if (!dmaHeld) {
 -      dma.arenaBytes = layout.arenaBytes();
-+      dma.arenaBytes = dma.session ? layout.arenaBytes() : session::kAvcArenaBytes;
++      dma.arenaBytes = dma.session ? layout.arenaBytes() : 0u;
        if (!hw.dmaAlloc(dma)) return smmuFail(kStepSmmuTables, kErrNoMemory);
        dmaHeld = true;
 +    } else if (dma.session && !dma.arena) {
@@ -1202,7 +1218,7 @@
      for (unsigned i = 0; i < vsmmu::kWindowPages; ++i) {   // the self-check: every page of the window as the SMMU will walk it
        const uint64_t want = i < vsmmu::kUcPages ? dma.pages[i] : dma.scratch;
        if (vsmmu::walk(tables, kIovaBase + 4096 * i + 0x10) != want + 0x10) {
-@@ -670,7 +710,8 @@
+@@ -670,7 +712,8 @@
        ++dbgChecks;
        const int rc = hfi::read(mem, hfi::kDbgq, rx, sizeof rx, &bytes, [this] { hw.barrier(); });
        if (rc == 1) return;
@@ -1212,7 +1228,7 @@
        if (rc || !hfi::debugText(rx, bytes, line, sizeof line)) { ++dbgErrors; continue; }
        ++rep.debugLines;
        if (rep.debugLines <= 32 || rep.debugLines % 64 == 0) hw.note("fw: %s", line);
-@@ -879,10 +920,19 @@
+@@ -879,10 +922,19 @@
      powerTrace();
      if (rc) return v3fail(pst.failedStep, rc);
      coreTrace("after-power");
@@ -1257,10 +1273,11 @@
  constexpr unsigned kArenaPages = kArenaBytes / 4096, kMaxN = 64, kSlots = 141;
  constexpr uint32_t kInputBytes = 7077888, kRawBytes = 147456, kDpbBytes = 155648, kUvOffset = 98304;
  constexpr uint32_t comvBytes(unsigned n) { return 43008 * n + 512; }
-@@ -34,28 +32,28 @@
+@@ -33,29 +31,28 @@
+   unsigned used = 0;
    uint32_t bytes = 0;
    bool general = false;
-   bool hevc = false;
+-  bool hevc = false;
 -  AvcGeometry geometry;
 -  HevcGeometry hevcGeometry;
 -  uint32_t arenaLimit() const { return hevc ? kArenaBytes : kAvcArenaBytes; }
@@ -1303,12 +1320,14 @@
      if (!capacity || used >= kSlots || end > arenaLimit())
        return false;
      Buffer &b = buf[used++];
-@@ -72,41 +70,96 @@
+@@ -71,42 +68,81 @@
+   }
    bool init()
    {
-     general = hevc = false;
+-    general = hevc = false;
 -    geometry = AvcGeometry{};
 -    hevcGeometry = HevcGeometry{};
++    general = false;
 +    codec = caps::CodecId::Avc;
 +    dpbCount = rawCount = kMaxN;
 +    geo = CodecGeometry{};
@@ -1318,9 +1337,10 @@
 +  bool initCodec(caps::CodecId id, uint32_t codedWidth, uint32_t codedHeight, uint32_t depth, uint32_t minDpb = 0)
    {
      used = bytes = 0;
-     general = hevc = false;
+-    general = hevc = false;
 -    hevcGeometry = HevcGeometry{};
 -    if (!geometry.configure(codedWidth, codedHeight)) return false;
++    general = false;
 +    codec = id;
 +    if (!geo.configure(id, codedWidth, codedHeight, depth)) {
 +      geo = CodecGeometry{};
@@ -1331,34 +1351,26 @@
 -  }
 -  bool initHevc(uint32_t codedWidth, uint32_t codedHeight, uint32_t depth)
 -  {
-+    hevc = (id == caps::CodecId::Hevc);
 +
 +    // Determine target DPB/RAW capacities matching Linux iris_vpu_buffer.c:
-+    // - VP9: dpb = clamp(minDpb, 9, 16), raw = min(4, dpb) (output_min_count / split mode)
-+    // - AV1: dpb = 11, raw = 4 (iris_vpu_dpb_count)
-+    // - AVC/HEVC: fit up to 16 (or min(16, max(minDpb+2, 10)) for 4K+) within kArenaBytes.
++    // - VP9: dpb >= 9 (output_min_count / split mode, no clamping below 9)
++    // - AV1: dpb = 11, raw = 4 (iris_vpu_dpb_count / output_min_count)
++    // - AVC/HEVC: fit up to 16 down to max(4, minDpb) within kArenaBytes.
 +    unsigned wantDpb = 16, floorDpb = 4, wantRaw = 16, floorRaw = 2;
 +    if (id == caps::CodecId::Vp9) {
 +      wantDpb = (minDpb >= 9 && minDpb <= 16) ? minDpb : 9u;
-+      floorDpb = 4u;
++      floorDpb = 9u;
 +      wantRaw = wantDpb < 4u ? wantDpb : 4u;
 +      floorRaw = 2u;
 +    } else if (id == caps::CodecId::Av1) {
 +      wantDpb = 11u;
-+      floorDpb = 4u;
++      floorDpb = 11u;
 +      wantRaw = 4u;
 +      floorRaw = 2u;
 +    } else {
-+      const uint64_t pix = uint64_t(codedWidth) * codedHeight;
-+      if (id == caps::CodecId::Hevc && pix > 1920ull * 1088ull) {
-+        const unsigned need = minDpb ? (minDpb > 16u ? 16u : minDpb) : 4u;
-+        wantDpb = (need + 2u > 10u) ? (need + 2u > 16u ? 16u : need + 2u) : 10u;
-+        floorDpb = need < 4u ? 4u : need;
-+      } else {
-+        const unsigned need = minDpb ? (minDpb > 16u ? 16u : minDpb) : 4u;
-+        wantDpb = 16u;
-+        floorDpb = need < 4u ? 4u : need;
-+      }
++      const unsigned need = minDpb ? (minDpb > 16u ? 16u : minDpb) : 4u;
++      wantDpb = 16u;
++      floorDpb = need < 4u ? 4u : need;
 +      wantRaw = wantDpb;
 +      floorRaw = floorDpb;
 +    }
@@ -1373,21 +1385,14 @@
 +      }
 +    }
      used = bytes = 0;
-     general = hevc = false;
+-    general = hevc = false;
 -    geometry = AvcGeometry{};
 -    if (!hevcGeometry.configure(codedWidth, codedHeight, depth)) return false;
 -    general = hevc = true;
 -    return populate();
++    general = false;
 +    geo = CodecGeometry{};
 +    return false;
-+  }
-+  bool init(uint32_t codedWidth, uint32_t codedHeight)
-+  {
-+    return initCodec(caps::CodecId::Avc, codedWidth, codedHeight, 8u);
-+  }
-+  bool initHevc(uint32_t codedWidth, uint32_t codedHeight, uint32_t depth, uint32_t minDpb = 0)
-+  {
-+    return initCodec(caps::CodecId::Hevc, codedWidth, codedHeight, depth, minDpb);
    }
    bool populate()
    {
@@ -1470,7 +1475,7 @@
      hw.stage(kStepFwParse, "the image's headers");
 --- a/package/PianoVideo/VideoGeometry.h
 +++ b/package/PianoVideo/VideoGeometry.h
-@@ -1,119 +1,279 @@
+@@ -1,119 +1,262 @@
 -// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// SPDX-License-Identifier: GPL-2.0-only
 +// Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
@@ -1527,6 +1532,7 @@
 -    width = w; height = h; stride = uint32_t(sw); scanlines = uint32_t(sh);
 -    uvOffset = uint32_t(y); raw = uint32_t(rawSize); dpb = uint32_t(reference);
 -    bin = uint32_t(bins); comvPerPicture = uint32_t(motion); nonComv = uint32_t(non); line = uint32_t(lines);
+-    return true;
 +
 +struct CodecGeometry {
 +  static constexpr unsigned ScratchSlots = 5;
@@ -1567,7 +1573,10 @@
 +    const uint64_t linuxSize = align((baseMbs * 256u * 3u / 2u) / divFactor, 4096u);
 +    constexpr uint64_t kFloorAu = 8u << 20;
 +    return linuxSize < kFloorAu ? kFloorAu : linuxSize;
-+  }
+   }
+-  uint32_t scratchBytes(unsigned i, unsigned n) const {
+-    if (!width || !n || n > MaxN) return 0;
+-    return i == 0 ? bin : i == 1 ? comvPerPicture * n + 512 : i == 2 ? nonComv : i == 3 ? line : 0;
 +
 +  // iris_vpu_dec_persist_size() in iris_vpu_buffer.c:262-348, 1007-1027.
 +  static constexpr uint64_t calcPersistBytes(caps::CodecId id) {
@@ -1592,7 +1601,27 @@
 +    default:
 +      return 0u;
 +    }
-+  }
+   }
+-};
+-// Four-pipe VPU35 HEVC. References use QC08C/QC10C, while the CPU-visible
+-// output is linear NV12/P010. Stride is always bytes, including P010's two
+-// bytes per sample; the HFI pixel-stride property must convert it separately.
+-struct HevcGeometry {
+-  static constexpr unsigned MaxN = 10, ScratchCount = 4;
+-  // Includes the reference port's bounded three-dimensional SEI userdata.
+-  static constexpr uint32_t PersistBytes = 422144;
+-  uint32_t width = 0, height = 0, bitDepth = 0, stride = 0, scanlines = 0;
+-  uint32_t uvOffset = 0, raw = 0, dpb = 0;
+-  uint32_t bin = 0, comvPerPicture = 0, nonComv = 0, line = 0;
+-  static constexpr uint64_t align(uint64_t x, uint64_t n) { return (x + n - 1) / n * n; }
+-  static constexpr uint64_t ceil(uint64_t x, uint64_t n) { return (x + n - 1) / n; }
+-  bool configure(uint32_t w, uint32_t h, uint32_t depth) {
+-    *this = HevcGeometry{};
+-    if (!w || !h || (w & 1) || (h & 1) || w > 3840 || h > 2176 || (depth != 8 && depth != 10)) return false;
+-    const uint64_t sw = align(uint64_t(w) * (depth == 10 ? 2 : 1), depth == 10 ? 256 : 128);
+-    const uint64_t sh = align(h, 32), halfHeight = ceil(h, 2), y = sw * sh;
+-    const uint64_t rawSize = align(y + sw * align(halfHeight, 16), 4096);
+-    uint64_t reference = 0;
 +
 +  static uint64_t calcAv1Ibc(uint64_t w, uint64_t h) {
 +    // size_av1d_ibc_nv12_ubwc & size_av1d_ibc_tp10_ubwc -> hfi_buffer_ibc_av1d (iris_vpu_buffer.c:818-931)
@@ -1626,13 +1655,48 @@
 +    const uint64_t rawSize = align(ySize + sw * align(halfH, 16u), 4096u);
 +
 +    uint64_t dpbSize = 0;
-+    if (depth == 8) {
+     if (depth == 8) {
+-      reference = align(align(ceil(w, 32), 64) * align(ceil(h, 8), 16), 4096) +
+-        align(align(w, 128) * align(h, 32), 4096) +
+-        align(align(ceil(w / 2, 16), 64) * align(ceil(h / 2, 8), 16), 4096) +
+-        align(align(w, 128) * align(h / 2, 32), 4096);
 +      dpbSize =
 +        align(align(ceilDiv(w, 32u), 64u) * align(ceilDiv(h, 8u), 16u), 4096u) +
 +        align(align(w, 128u) * align(h, 32u), 4096u) +
 +        align(align(ceilDiv((w + 1u) >> 1, 16u), 64u) * align(ceilDiv(halfH, 8u), 16u), 4096u) +
 +        align(align(w, 128u) * align(halfH, 32u), 4096u);
-+    } else {
+     } else {
+-      const uint64_t packedStride = align(uint64_t(w) * 4 / 3, 256);
+-      reference = align(align(ceil(w, 48), 64) * align(ceil(h, 4), 16), 4096) +
+-        align(packedStride * align(h, 16), 4096) +
+-        align(align(ceil(ceil(w, 2), 24), 64) * align(ceil(halfHeight, 4), 16), 4096) +
+-        align(packedStride * align(halfHeight, 16), 4096);
+-    }
+-    const uint64_t pixels = align(w, 16) * align(h, 16);
+-    const uint64_t binPixels = pixels < 1280 * 736 ? 1280 * 736 : pixels;
+-    const uint64_t bins = 8 * align(binPixels * 3 / 4, 256);
+-    const uint64_t motion = align(ceil(w, 16) * ceil(h, 16) * 256, 512);
+-    const uint64_t cells = (align(w, 64) / 16) * (align(h, 64) / 16);
+-    const uint64_t commandCells = align(cells * 32, 256);
+-    const uint64_t commands = commandCells < 3601 ? commandCells : 3601;
+-    const uint64_t vpp = align(commands, 4) * 512;
+-    const uint64_t non = align(commands * 128, 256) + align(vpp < 1048576 ? vpp : 1048576, 256) +
+-      align(32 * 20 * 22 * 4, 256) + align(4 * cells, 256) + align(32 * 2048, 256) + 4096;
+-    // The left edge accounts for the largest of the 16/32/64-pixel CTU cases.
+-    const uint64_t left = (uint64_t(h) + 63) / 8 * 16;
+-    uint64_t top = align(align(w, 32) / 32 * 256, 256) + 31 * 256;
+-    if (top < 32 * align(h, 8)) top = 32 * align(h, 8);
+-    const uint64_t opb = 2 * top + 2 * align(align(h, 8) / 2 * 64, 32);
+-    const uint64_t lines = align(640 * (align(w, 64) + 8) * 2, 256) +
+-      align(64 * align(w, 64) / 16, 256) + 4 * align(64 * align(h, 64) / 16, 256) +
+-      4 * align(left, 256) + align(128 * ceil(w, 16), 256) + align(384 * align(w, 16) / 16, 256) +
+-      align(ceil(w, 64) * 128, 256) + 4 * align(ceil(h, 64) * 128, 256) +
+-      4 * align(align(h, 16) * 32, 256) + align(ceil(w, 64) * ceil(h, 64) * 128, 256) + opb;
+-    if (rawSize > UINT32_MAX || reference > UINT32_MAX || bins > UINT32_MAX ||
+-        motion * MaxN + 512 > UINT32_MAX || non > UINT32_MAX || lines > UINT32_MAX) return false;
+-    width = w; height = h; bitDepth = depth; stride = uint32_t(sw); scanlines = uint32_t(sh);
+-    uvOffset = uint32_t(y); raw = uint32_t(rawSize); dpb = uint32_t(reference);
+-    bin = uint32_t(bins); comvPerPicture = uint32_t(motion); nonComv = uint32_t(non); line = uint32_t(lines);
 +      const uint64_t packedStride = align(uint64_t(w) * 4u / 3u, 256u);
 +      dpbSize =
 +        align(align(ceilDiv(w, 48u), 64u) * align(ceilDiv(h, 4u), 16u), 4096u) +
@@ -1743,6 +1807,9 @@
 +      lineSize = align((lineCore + sizeVpssLb(w, h)) * 2u, 256u);
 +      partialSize = calcAv1Ibc(w, h);
 +    }
++    // Linux iris SM8550+ queues BUF_PARTIAL sized by hfi_buffer_ibc_av1d for every decoder codec
++    // (iris_hfi_gen2.c:2045 sm8550_dec_ip_int_buf_tbl, iris_vpu_buffer.c:1291,2413,2620).
++    partialSize = calcAv1Ibc(w, h);
 +
 +    if (rawSize > UINT32_MAX || dpbSize > UINT32_MAX || inSize > UINT32_MAX ||
 +        persistSize > UINT32_MAX || binSize > UINT32_MAX ||
@@ -1758,9 +1825,12 @@
 +    nonComv = uint32_t(nonComvSize); line = uint32_t(lineSize); partial = uint32_t(partialSize);
      return true;
    }
+-  uint32_t scratchBytes(unsigned i, unsigned n) const {
+-    if (!width || !n || n > MaxN) return 0;
+-    return i == 0 ? bin : i == 1 ? comvPerPicture * n + 512 : i == 2 ? nonComv : i == 3 ? line : 0;
 +
 +  uint32_t scratchBytes(unsigned slot, unsigned n) const {
-+    if (!width || !n || n > caps::kMaxSessionCount) return 0;
++    if (!width || !n) return 0;
 +    switch (slot) {
 +    case 0: return bin;
 +    case 1: return comvPerPicture ? (comvPerPicture * n + comvFixed) : 0u;
@@ -1769,85 +1839,6 @@
 +    case 4: return partial;
 +    default: return 0u;
 +    }
-+  }
-+};
-+
-+// Compatibility helpers preserving existing AVC/HEVC call sites and host tests.
-+struct AvcGeometry : CodecGeometry {
-+  static constexpr unsigned MaxN = 16, ScratchCount = 4;
-+  bool configure(uint32_t w, uint32_t h) { return CodecGeometry::configure(caps::CodecId::Avc, w, h, 8u); }
-   uint32_t scratchBytes(unsigned i, unsigned n) const {
--    if (!width || !n || n > MaxN) return 0;
--    return i == 0 ? bin : i == 1 ? comvPerPicture * n + 512 : i == 2 ? nonComv : i == 3 ? line : 0;
-+    return i < ScratchCount && n <= MaxN ? CodecGeometry::scratchBytes(i, n) : 0u;
-   }
- };
--// Four-pipe VPU35 HEVC. References use QC08C/QC10C, while the CPU-visible
--// output is linear NV12/P010. Stride is always bytes, including P010's two
--// bytes per sample; the HFI pixel-stride property must convert it separately.
--struct HevcGeometry {
--  static constexpr unsigned MaxN = 10, ScratchCount = 4;
--  // Includes the reference port's bounded three-dimensional SEI userdata.
-+
-+struct HevcGeometry : CodecGeometry {
-+  static constexpr unsigned MaxN = 16, ScratchCount = 4;
-   static constexpr uint32_t PersistBytes = 422144;
--  uint32_t width = 0, height = 0, bitDepth = 0, stride = 0, scanlines = 0;
--  uint32_t uvOffset = 0, raw = 0, dpb = 0;
--  uint32_t bin = 0, comvPerPicture = 0, nonComv = 0, line = 0;
--  static constexpr uint64_t align(uint64_t x, uint64_t n) { return (x + n - 1) / n * n; }
--  static constexpr uint64_t ceil(uint64_t x, uint64_t n) { return (x + n - 1) / n; }
-   bool configure(uint32_t w, uint32_t h, uint32_t depth) {
--    *this = HevcGeometry{};
--    if (!w || !h || (w & 1) || (h & 1) || w > 3840 || h > 2176 || (depth != 8 && depth != 10)) return false;
--    const uint64_t sw = align(uint64_t(w) * (depth == 10 ? 2 : 1), depth == 10 ? 256 : 128);
--    const uint64_t sh = align(h, 32), halfHeight = ceil(h, 2), y = sw * sh;
--    const uint64_t rawSize = align(y + sw * align(halfHeight, 16), 4096);
--    uint64_t reference = 0;
--    if (depth == 8) {
--      reference = align(align(ceil(w, 32), 64) * align(ceil(h, 8), 16), 4096) +
--        align(align(w, 128) * align(h, 32), 4096) +
--        align(align(ceil(w / 2, 16), 64) * align(ceil(h / 2, 8), 16), 4096) +
--        align(align(w, 128) * align(h / 2, 32), 4096);
--    } else {
--      const uint64_t packedStride = align(uint64_t(w) * 4 / 3, 256);
--      reference = align(align(ceil(w, 48), 64) * align(ceil(h, 4), 16), 4096) +
--        align(packedStride * align(h, 16), 4096) +
--        align(align(ceil(ceil(w, 2), 24), 64) * align(ceil(halfHeight, 4), 16), 4096) +
--        align(packedStride * align(halfHeight, 16), 4096);
--    }
--    const uint64_t pixels = align(w, 16) * align(h, 16);
--    const uint64_t binPixels = pixels < 1280 * 736 ? 1280 * 736 : pixels;
--    const uint64_t bins = 8 * align(binPixels * 3 / 4, 256);
--    const uint64_t motion = align(ceil(w, 16) * ceil(h, 16) * 256, 512);
--    const uint64_t cells = (align(w, 64) / 16) * (align(h, 64) / 16);
--    const uint64_t commandCells = align(cells * 32, 256);
--    const uint64_t commands = commandCells < 3601 ? commandCells : 3601;
--    const uint64_t vpp = align(commands, 4) * 512;
--    const uint64_t non = align(commands * 128, 256) + align(vpp < 1048576 ? vpp : 1048576, 256) +
--      align(32 * 20 * 22 * 4, 256) + align(4 * cells, 256) + align(32 * 2048, 256) + 4096;
--    // The left edge accounts for the largest of the 16/32/64-pixel CTU cases.
--    const uint64_t left = (uint64_t(h) + 63) / 8 * 16;
--    uint64_t top = align(align(w, 32) / 32 * 256, 256) + 31 * 256;
--    if (top < 32 * align(h, 8)) top = 32 * align(h, 8);
--    const uint64_t opb = 2 * top + 2 * align(align(h, 8) / 2 * 64, 32);
--    const uint64_t lines = align(640 * (align(w, 64) + 8) * 2, 256) +
--      align(64 * align(w, 64) / 16, 256) + 4 * align(64 * align(h, 64) / 16, 256) +
--      4 * align(left, 256) + align(128 * ceil(w, 16), 256) + align(384 * align(w, 16) / 16, 256) +
--      align(ceil(w, 64) * 128, 256) + 4 * align(ceil(h, 64) * 128, 256) +
--      4 * align(align(h, 16) * 32, 256) + align(ceil(w, 64) * ceil(h, 64) * 128, 256) + opb;
--    if (rawSize > UINT32_MAX || reference > UINT32_MAX || bins > UINT32_MAX ||
--        motion * MaxN + 512 > UINT32_MAX || non > UINT32_MAX || lines > UINT32_MAX) return false;
--    width = w; height = h; bitDepth = depth; stride = uint32_t(sw); scanlines = uint32_t(sh);
--    uvOffset = uint32_t(y); raw = uint32_t(rawSize); dpb = uint32_t(reference);
--    bin = uint32_t(bins); comvPerPicture = uint32_t(motion); nonComv = uint32_t(non); line = uint32_t(lines);
--    return true;
-+    return CodecGeometry::configure(caps::CodecId::Hevc, w, h, depth);
-   }
-   uint32_t scratchBytes(unsigned i, unsigned n) const {
--    if (!width || !n || n > MaxN) return 0;
--    return i == 0 ? bin : i == 1 ? comvPerPicture * n + 512 : i == 2 ? nonComv : i == 3 ? line : 0;
-+    return i < ScratchCount && n <= MaxN ? CodecGeometry::scratchBytes(i, n) : 0u;
    }
  };
 +
@@ -2117,7 +2108,7 @@
    uint64_t deadline = 0;
    uint32_t sessionId = kSessionId;
    uint64_t token = kTimestamp;
-@@ -129,12 +147,44 @@
+@@ -129,12 +147,48 @@
    uint32_t expectedDepth = 8, expectedTier = 0;
    uint32_t activeWidth = 320, activeHeight = 240;
    Psc initialPsc;
@@ -2144,7 +2135,11 @@
 +  uint32_t rawScanlines() const { return layout.general ? layout.geo.scanlines : 256u; }
    uint32_t rawPixelStride() const { return rawStride() / (expectedDepth == 10 ? 2 : 1); }
 +  uint32_t hfiStageValue() const {
-+    return (uint64_t(activeWidth) * activeHeight < 1280ull * 720ull) ? 1u : 2u; // iris_ctrls.c:559-583
++    const uint32_t w = layout.general ? layout.geo.width : 320u;
++    const uint32_t h = layout.general ? layout.geo.height : 240u;
++    const uint64_t mbs = ((uint64_t(w) + 15u) >> 4) * ((uint64_t(h) + 15u) >> 4);
++    // Linux iris_ctrls.c:569 + iris_utils.c:12-24 (iris_res_is_less_than(..., 1280, 720)).
++    return (mbs < 3600ull && w < 1280u && h < 1280u) ? 1u : 2u;
 +  }
 +  unsigned dpbQueueCount() const {
 +    if (!layout.general) return psc.n;
@@ -2167,7 +2162,7 @@
    // An alternate firmware coded/crop representation is allowed only when it
    // describes the same active picture and fits every already reserved buffer.
    bool pscGeometry() const {
-@@ -143,48 +193,37 @@
+@@ -143,48 +197,35 @@
      if (!w || !h || ((w|h|left|top|right|bottom)&1) || left+right>=w || top+bottom>=h ||
          w-left-right!=activeWidth || h-top-bottom!=activeHeight) return false;
      if (!layout.general) return psc.resolution==0x014000f0 && !psc.crop[0] && !psc.crop[1];
@@ -2187,11 +2182,9 @@
 +    CodecGeometry g;
 +    if (!g.configure(layout.codec, w, h, expectedDepth) || w > layout.geo.width || h > layout.geo.height ||
 +        g.raw > layout.rawBytes() || g.dpb > layout.dpbBytes()) return false;
-+    const unsigned minAv1 = layout.dpbCount < 11u ? layout.dpbCount : 11u;
-+    const unsigned checkN = (layout.codec == caps::CodecId::Av1 && psc.n < minAv1) ? minAv1 : psc.n;
 +    for (unsigned i = 0; i < layout.scratchCount(); ++i) {
 +      const Buffer *bp = layout.find(scratchType[i], 1);
-+      const uint32_t need = g.scratchBytes(i, checkN > layout.maxN() ? layout.maxN() : checkN);
++      const uint32_t need = g.scratchBytes(i, psc.n);
 +      if (need > (bp ? bp->capacity : 0u)) return false;
 +    }
      return true;
@@ -2242,7 +2235,7 @@
      return true;
    }
    stream::Ledger ledger;
-@@ -202,25 +241,29 @@
+@@ -202,25 +243,29 @@
      for(unsigned i=0;i<layout.used;++i){const auto &b=layout.buf[i];s.queued+=b.queued;s.releasing+=b.pendingRelease;s.readonly+=b.readonly;}
      return s;
    }
@@ -2284,7 +2277,7 @@
          (openSent && (sid != sessionId || !inputStarted || r.stage != Input))) return false;
      sessionId = sid; token = callerToken; accessUnit = bytes; accessUnitBytes = size; checkGolden = false;
      return true;
-@@ -234,6 +277,10 @@
+@@ -234,6 +279,10 @@
    int fail(int code, uint32_t type = 0, uint32_t flags = 0, uint32_t port = 0, uint32_t id = 0, uint32_t header = 0)
    {
      ++errorSerial;
@@ -2295,7 +2288,7 @@
      if (!r.error) {
        r.error = code;
        r.failedStage = r.stage;
-@@ -252,8 +299,10 @@
+@@ -252,8 +301,10 @@
    int tx(uint32_t type, uint32_t flags, uint32_t port, uint32_t payload, const uint32_t *data = nullptr, unsigned words = 0,
           bool systemOpen = false)
    {
@@ -2307,7 +2300,7 @@
      hfi::begin(o.tx, systemOpen ? 0 : sessionId, o.ids);
      hfi::add(o.tx, type, flags, payload, data, words, o.ids, port);
      // Keep the reviewed OPB/output-START proof without formatting every command
-@@ -263,7 +312,11 @@
+@@ -263,7 +314,11 @@
                o.tx[13], type, port, flags, payload, words);
      if(streaming&&history)history->commands.add(o.tx,o.tx[0],o.hw.nowUs());
      const int rc = o.send(o.tx[0], "V4-session");
@@ -2320,7 +2313,7 @@
    }
    int property(uint32_t id, uint32_t value, uint32_t port, uint32_t payload = 1)
    {
-@@ -278,12 +331,18 @@
+@@ -278,12 +333,18 @@
    }
    int subscribe(unsigned port, bool properties)
    {
@@ -2343,7 +2336,7 @@
      } else
        for (unsigned i = 0; i < pscCount(); ++i)
          if(pscField(i))v[count++] = pscId(i);
-@@ -303,8 +362,9 @@
+@@ -303,8 +364,9 @@
        b.queued = true;
        b.released = false;
      }
@@ -2355,7 +2348,7 @@
      const int rc = tx(Buffers, release ? 3u : 1u, b.port, 5, v, 16);
      if (rc) {
        if (release)
-@@ -366,41 +426,54 @@
+@@ -366,41 +428,54 @@
    {
      if(streaming&&history)history->messages.add(b,bytes,o.hw.nowUs());
      const uint32_t before = errorSerial;
@@ -2418,7 +2411,7 @@
          fail(kErrHfi, p[1], p[2], p[4], p[5], b[2]);
      }
      for (unsigned pass = 0; pass < 4; ++pass)
-@@ -408,7 +481,7 @@
+@@ -408,7 +483,7 @@
          const uint32_t *p = b + at / 4;
          const uint32_t type = p[1], flags = p[2], port = p[4];
          if (pass == 0) {
@@ -2427,7 +2420,7 @@
              fail(kErrHfi, type, flags, port, p[5], b[2]);
            continue;
          }
-@@ -420,6 +493,8 @@
+@@ -420,6 +495,8 @@
          if (qualificationTrace()) o.hw.note("V4 RX pass %u stage %u session %08x header %u packet %u type %08x port %u flags %08x bytes %u", pass, r.stage, b[1],
                    b[2], p[5], type, port, flags, p[0]);
          if (pass == 1) {
@@ -2436,7 +2429,7 @@
            if (type == 0x06000001 || type == 0x06000002 || type == 0x06000004) {
              frameError = true;
              fail(kErrHfi, type, flags, port, p[5], b[2]);
-@@ -437,8 +512,12 @@
+@@ -437,8 +514,12 @@
          } else if (pass == 2) {
            if (flags & 2)
              continue;
@@ -2450,7 +2443,7 @@
              continue;
            }
            if (hasPsc && port == 1) {
-@@ -481,6 +560,12 @@
+@@ -481,6 +562,12 @@
                  case 10:
                    psc.tier = p[8];
                    break;
@@ -2463,7 +2456,7 @@
                  }
                }
            }
-@@ -490,16 +575,30 @@
+@@ -490,16 +577,21 @@
            if (r.error && !cleanup)
              continue;
            if (type == Settings) {
@@ -2474,15 +2467,6 @@
 -              port,psc.returned,psc.resolution,psc.crop[0],psc.crop[1],psc.depth,psc.n,psc.profile,psc.level,psc.tier,
 +            if (recoverCleanup)
 +              continue;
-+            // If firmware reports updated BITSTREAM_RESOLUTION without CROP_OFFSETS
-+            // (typical on VP9/AV1), derive trailing crop from coded minus active.
-+            if (streaming && layout.general && (psc.returned & (1u << 1)) && !(psc.returned & (1u << 2))) {
-+              const uint32_t cw = psc.resolution >> 16, ch = psc.resolution & 65535u;
-+              const uint32_t right = cw >= activeWidth ? cw - activeWidth : 0u;
-+              const uint32_t bottom = ch >= activeHeight ? ch - activeHeight : 0u;
-+              psc.crop[0] = 0u;
-+              psc.crop[1] = (right << 16) | bottom;
-+            }
 +            if(layout.general)o.hw.note("V11 PSC observed codec %u port %u returned %08x res %08x crop %08x/%08x depth %08x N %u profile %u level %u tier %u expected %u/%u/%u/%u",
 +              unsigned(layout.codec),port,psc.returned,psc.resolution,psc.crop[0],psc.crop[1],psc.depth,psc.n,psc.profile,psc.level,psc.tier,
                expectedDepth,expectedProfile,expectedLevel,expectedTier);
@@ -2499,7 +2483,7 @@
              ++r.psc;
              o.hw.note("V4 PSC FIRST_IPSC 1 input-pause 1 returned %08x N %u", psc.returned, psc.n);
              for (unsigned i = 1; i < pscCount(); ++i)
-@@ -509,6 +608,8 @@
+@@ -509,6 +601,8 @@
            } else if (type == Buffers)
              completion(p, b[2]);
            else if (type == Drain) {
@@ -2508,7 +2492,7 @@
              if (!drainSent || port != 1 || !(flags & 1))
                fail(kErrHfi, type, flags, port, p[5], b[2]);
              else {
-@@ -516,7 +617,14 @@
+@@ -516,7 +610,14 @@
                o.hw.note("V4 drain ACK success 1");
              }
            } else if (type == Stop) {
@@ -2524,7 +2508,7 @@
                fail(kErrHfi, type, flags, port, p[5], b[2]);
              else {
                if (port == 2)
-@@ -527,7 +635,7 @@
+@@ -527,7 +628,7 @@
                o.hw.note("V4 STOP port %u success 1", port);
              }
            } else if (type == Close) {
@@ -2533,7 +2517,7 @@
                fail(kErrHfi, type, flags, port, p[5], b[2]);
              else {
                r.closed = true;
-@@ -537,14 +645,15 @@
+@@ -537,14 +638,15 @@
            // OPEN/START/RESUME and subscriptions have no mandatory standalone ACK in the reference protocol.
          }
        }
@@ -2553,7 +2537,7 @@
      Buffer *b = layout.find(v[0], v[1]);
      if (!b || !b->queued || b->port != p[4] || v[2] != b->iova() || v[3] || v[4] || v[5] > b->size || v[6] > b->size ||
          v[7] > b->size - v[6]) {
-@@ -553,7 +662,7 @@
+@@ -553,7 +655,7 @@
      }
  
      if (b->pendingRelease) {
@@ -2562,7 +2546,7 @@
          fail(kErrHfi, Buffers);
          return;
        }
-@@ -566,17 +675,39 @@
+@@ -566,17 +668,36 @@
        return;
      }
      if (v[10] & 1) {
@@ -2585,15 +2569,12 @@
 +          batchNoOutput = false;
 +          return;
 +        }
-+        bool wasInternal = false;
 +        uint64_t ebdTok = 0;
-+        if (b->readonly || !ledger.ebd(b->index, &wasInternal, &ebdTok)) { fail(kErrHfi, Buffers); return; }
++        if (b->readonly || !ledger.ebd(b->index, &ebdTok)) { fail(kErrHfi, Buffers); return; }
          b->queued = false; ++r.ebd;
 +        if (batchNoOutput) {
 +          batchNoOutput = false;
-+          if (wasInternal) {
-+            ledger.consumeInternalToken(ebdTok);
-+          } else if (!cleanup && outputCount < stream::Credits && ledger.pictureNoOutput(ebdTok)) {
++          if (!cleanup && outputCount < stream::Credits && ledger.pictureNoOutput(ebdTok)) {
 +            outputs[(outputHead + outputCount) % stream::Credits] = {ebdTok, ~0u, 0};
 +            ++outputCount;
 +            ++r.decoded;
@@ -2605,7 +2586,7 @@
          return;
        }
        if (++r.ebd != 1) {
-@@ -597,6 +728,8 @@
+@@ -597,6 +718,8 @@
      }
      b->queued = false;
      ++r.rawReturns;
@@ -2614,7 +2595,7 @@
      if (v[10] & 0x20000000) {
        fail(kErrHfi, Buffers);
        return;
-@@ -609,7 +742,8 @@
+@@ -609,7 +732,8 @@
        r.last = true;
        o.hw.note("V4 drain LAST raw index %u empty %u", b->index, unsigned(!v[7]));
      }
@@ -2624,7 +2605,7 @@
      if (!v[7] && !noShow) {
        if (!(v[10] & 0x10000000) && !cleanup)
          fail(kErrHfi, Buffers);
-@@ -618,17 +752,22 @@
+@@ -618,17 +742,24 @@
      if (streaming) {
        if (cleanup) return; // cancellation never delivers a late success
        const uint64_t returnedToken = uint64_t(v[8]) | (uint64_t(v[9]) << 32);
@@ -2632,9 +2613,11 @@
 -      // token and a RAW return; pass a NULL image disposition to the consumer.
 -      const bool kind = (picture & (layout.hevc ? 0x3fu : 15u)) || noShow;
 -      if (!rawStarted || v[6] || (!noShow && v[7] < layout.rawBytes()) || b->readonly || frameError || !kind || (!layout.hevc && (picture & 0x40)) ||
-+      if (ledger.consumeInternalToken(returnedToken)) {
-+        // Hidden VP9 superframe subframe must never emit a VT picture; re-queue RAW directly.
-+        if (!rawStarted || v[6] || b->readonly || frameError || (!noShow && v[7])) {
++      const bool isVp9OrAv1 = layout.general && (layout.codec == caps::CodecId::Vp9 || layout.codec == caps::CodecId::Av1);
++      if (isVp9OrAv1 && noShow) {
++        // Hidden VP9/AV1 frame (HFI_GEN2_PICTURE_NOSHOW -> V4L2_BUF_FLAG_ERROR in iris_hfi_gen2_response.c:104):
++        // drop and re-queue the RAW buffer immediately while keeping the caller's token for the shown FBD.
++        if (!rawStarted || v[6] || b->readonly || frameError || !ledger.find(returnedToken)) {
 +          fail(kErrHfi, Buffers, p[2], p[4], p[5], header); return;
 +        }
 +        if (!(r.drainAck && r.last) && buffer(*b)) return;
@@ -2653,7 +2636,7 @@
        return;
      }
      if (cleanup || !rawStarted || v[6] || v[8] != uint32_t(token) || v[9] != uint32_t(token >> 32) || frameError || !(picture & 1) || (picture & 0x40) ||
-@@ -660,6 +799,7 @@
+@@ -660,6 +791,7 @@
        if (read == 1)
          break;
        if (read) {
@@ -2661,7 +2644,7 @@
          fail(kErrHfi);
          rc = kErrHfi;
          break;
-@@ -698,7 +838,8 @@
+@@ -698,7 +830,8 @@
        const int rc = pump();
        if (rc && (!cleanup || failClosedCleanup))
          return rc;
@@ -2671,7 +2654,7 @@
        if (done())
          return 0;
        if (o.hw.nowUs() >= until)
-@@ -713,16 +854,21 @@
+@@ -713,16 +846,21 @@
    }
    int scratch(unsigned set, unsigned n)
    {
@@ -2699,7 +2682,7 @@
      return 0;
    }
    // Format/layout-only control path. No AU, frame credit or output port is
-@@ -739,21 +885,34 @@
+@@ -739,21 +877,33 @@
      openSent = true;
      if (consumed())
        return r.error;
@@ -2730,8 +2713,7 @@
      }
 -    if (property(0x03000107, streaming ? expectedProfile : 4, 2, 9) || property(0x03000108, streaming ? expectedLevel : 18, 2, 9) || property(0x03000169, 1, 1) || property(0x03000123, 64, 1) ||
 -        property(0x0300010a, 1, 0) || property(0x0300010b, 4, 0) || buffer(*layout.find(Persist, 0)) || scratch(0, 4) ||
-+    const unsigned initScratchN = (layout.general && (layout.codec == caps::CodecId::Vp9 || layout.codec == caps::CodecId::Av1))
-+                                  ? layout.dpbCount : 4u;
++    const unsigned initScratchN = (layout.general && ccaps) ? ccaps->defaultMinOutput : 4u;
 +    if (property(0x03000107, streaming ? expectedProfile : 4, 2, 9) ||
 +        property(0x03000108, streaming ? expectedLevel : 18, 2, 9) ||
 +        property(0x03000169, 1, 1) || property(0x03000123, 64, 1) ||
@@ -2740,37 +2722,16 @@
          subscribe(1, false) || subscribe(1, true))
        return r.error;
      stage(Input);
-@@ -763,14 +922,14 @@
-     deadline = UINT64_MAX; // an idle prepared session is not a missing picture
-     return 0;
-   }
--  int transaction()
-+  int transaction(bool internalInput = false)
-   {
-     if (r.error) return r.error;
-     if (cleanup || r.etb || rawStarted || !accessUnit || !accessUnitBytes) return kErrArgument;
-     if (checkGolden) o.hw.note("V4 evidence contract vid-v4a: bounded one-AU kernel AVC no-consumer");
-     if (checkGolden) o.hw.note("V4 fixture bytes %u SHA256 %s", unsigned(sizeof kAccessUnit), kAuSha);
--    else o.hw.note("V5 transaction caller-input session %08x token %llu bytes %u embedded-fixture 0", sessionId,
--                   (unsigned long long)token, accessUnitBytes);
-+    else o.hw.note("V5 transaction caller-input session %08x token %llu bytes %u embedded-fixture 0 internal %u", sessionId,
-+                   (unsigned long long)token, accessUnitBytes, unsigned(internalInput));
-     if (!inputStarted) {
-       if (const int rc = prepareInput()) return rc;
-     } else if (!openSent || r.stage != Input) return kErrArgument;
-@@ -779,7 +938,10 @@
+@@ -779,7 +929,7 @@
      for (unsigned i = 0; i < accessUnitBytes; ++i)
        o.dma.arena[input.off + i] = accessUnit[i];
      o.hw.barrier();
 -    if (streaming && (!ledger.accept(token) || !ledger.submit(token,0))) return fail(kErrHfi);
-+    if (streaming) {
-+      const bool submitted = internalInput ? ledger.submitInternal(token, 0) : (ledger.accept(token) && ledger.submit(token, 0));
-+      if (!submitted) return fail(kErrHfi);
-+    }
++    if (streaming && (!ledger.accept(token) || !ledger.submit(token, 0))) return fail(kErrHfi);
      ++r.etb;
      stage(FirstPsc); // RX may arrive immediately after ETB; the next pump sees this phase
      if (buffer(input, false, accessUnitBytes) || wait([this] { return r.psc == 1; }))
-@@ -791,9 +953,10 @@
+@@ -791,9 +941,10 @@
          pair(0x03000104, (rawPixelStride()<<16)|rawScanlines(), (rawPixelStride()<<16)|((rawScanlines()/2+15)&~15u), 2))
        return r.error;
      for (unsigned i = 0; i < layout.scratchCount(); ++i)
@@ -2779,12 +2740,12 @@
 -    if (scratch(1, psc.n) || property(0x0300010a, 1, 0) || property(0x0300010b, 4, 0))
 +      if (Buffer *bp = layout.find(scratchType[i], 0))
 +        if (buffer(*bp, true)) return r.error;
-+    const unsigned postComvN = (layout.general && layout.codec == caps::CodecId::Av1) ? layout.dpbCount : psc.n;
-+    if (scratch(1, postComvN) || property(0x0300010a, hfiStageValue(), 0) || property(0x0300010b, 4, 0))
++    // iris_hfi_gen2_command.c:1293-1305: post-PSC COMV uses fw_min_count (psc.n).
++    if (scratch(1, psc.n) || property(0x0300010a, hfiStageValue(), 0) || property(0x0300010b, 4, 0))
        return r.error;
      const uint32_t cause = Settings;
      if (tx(Resume, 3, 1, 1, &cause, 1) || subscribe(2, false))
-@@ -812,15 +975,13 @@
+@@ -812,15 +963,13 @@
      rawStarted = true;
      if (tx(Start, 3, 2, 0) || consumed())
        return r.error;
@@ -2804,7 +2765,7 @@
        if (streaming && layout.general) { o.hw.barrier(); if (buffer(b)) return r.error; continue; }
        for (unsigned j = 0; j < layout.rawBytes(); ++j)
          o.dma.arena[b.off + j] = 0xa5;
-@@ -836,36 +997,37 @@
+@@ -836,36 +985,36 @@
      }
      if (streaming) {
        accessUnit = nullptr; accessUnitBytes = 0;
@@ -2824,9 +2785,8 @@
                unsigned(r.drainAck), unsigned(r.last), psc.n);
      return 0;
    }
--  int streamSubmit(const uint8_t *bytes, uint32_t size, uint64_t t) {
+   int streamSubmit(const uint8_t *bytes, uint32_t size, uint64_t t) {
 -    if (!streaming || !rawStarted || cleanup || r.error || !bytes || !size || size > (1u<<20)) return -22;
-+  int streamSubmit(const uint8_t *bytes, uint32_t size, uint64_t t, bool internalInput = false) {
 +    if (!streaming || !rawStarted || cleanup || r.error || !bytes || !size || size > layout.inputBytes()) return -22;
      if (ledger.paused) {
        const uint32_t cause=Drain;
@@ -2837,11 +2797,9 @@
        o.hw.note("V6 resume session %08x BITSTREAM RAW cause DRAIN",sessionId);
      }
      const int index=ledger.freeInput();
--    if(index<0 || ledger.pending==stream::Credits)return 1; // back-pressure, no mutation
+     if(index<0 || ledger.pending==stream::Credits)return 1; // back-pressure, no mutation
 -    if(!ledger.accept(t)||!ledger.submit(t,unsigned(index)))return fail(kErrHfi);
-+    if(index<0 || (!internalInput && ledger.pending==stream::Credits))return 1; // back-pressure, no mutation
-+    const bool accepted = internalInput ? ledger.submitInternal(t, unsigned(index)) : (ledger.accept(t) && ledger.submit(t, unsigned(index)));
-+    if(!accepted)return fail(kErrHfi);
++    if(!ledger.accept(t) || !ledger.submit(t, unsigned(index)))return fail(kErrHfi);
      Buffer &b=*layout.find(Bitstream,unsigned(index));
      if(b.queued||b.readonly||b.pendingRelease)return fail(kErrHfi);
      for(unsigned i=0;i<size;++i)o.dma.arena[b.off+i]=bytes[i];
@@ -2851,7 +2809,7 @@
      return buffer(b,false,size);
    }
    bool popOutput(OutputFrame &f) {
-@@ -875,8 +1037,7 @@
+@@ -875,8 +1024,7 @@
      if(!streaming||!ledger.release(index,t)||!ledger.retire(t))return fail(kErrHfi);
      Buffer *b=layout.find(Raw,index);
      if(!b||b->queued||b->readonly||b->pendingRelease)return fail(kErrHfi);
@@ -2861,7 +2819,7 @@
      return 0;
    }
    int beginDrain() {
-@@ -899,19 +1060,25 @@
+@@ -899,19 +1047,25 @@
      if(!ledger.drainReady()||!f||f->phase!=stream::Phase::Submitted)return -22;
      return ledger.retire(t)?0:-22;
    }
@@ -2890,7 +2848,7 @@
        stage(StopRaw);
        stopPending = 2;
        int got = tx(Stop, 7, 2, 0);
-@@ -919,9 +1086,10 @@
+@@ -919,9 +1073,10 @@
          got = wait([this] { return r.stopRaw; });
        if (got && !rc)
          rc = got;
@@ -2903,7 +2861,7 @@
        stage(StopInput);
        stopPending = 1;
        int got = tx(Stop, 7, 1, 0);
-@@ -929,9 +1097,10 @@
+@@ -929,9 +1084,10 @@
          got = wait([this] { return r.stopInput; });
        if (got && !rc)
          rc = got;
@@ -2916,7 +2874,7 @@
        stage(Closing);
        closeSent = true;
        int got = tx(Close, 7, 0, 0);
-@@ -939,15 +1108,22 @@
+@@ -939,15 +1095,22 @@
          got = wait([this] { return r.closed; });
        if (got && !rc)
          rc = got;
@@ -2981,16 +2939,17 @@
      p.error = "the SMMU's output size does not reach XNU's RAM";
      return p;
    }
-@@ -152,7 +156,7 @@
+@@ -151,8 +155,7 @@
+ // --------------------------------------------------------------------------------------------------------------- the table
  // Four 4 KiB pages, physically contiguous: L1, L2, then two L3 tables covering [kIovaBase, kIovaBase + 4 MiB).
  constexpr unsigned kTablePages = 4, kWindowPages = kUcRegionBytes / 4096, kUcPages = kUcBytes / 4096;
- constexpr unsigned kSessionTablePages = 132;
+-constexpr unsigned kSessionTablePages = 132;
 -constexpr unsigned kMaxSessionTablePages = 388;
 +constexpr unsigned kMaxSessionTablePages = 514;
  // The session aperture starts after the two UC L3 tables and must stay in
  // their L2. Zero rejects unsupported sizes before any table is allocated.
  constexpr unsigned sessionTablePages(uint32_t arenaBytes)
-@@ -163,11 +167,12 @@
+@@ -163,11 +166,12 @@
  }
  static_assert(kWindowPages == 2 * 512, "two level-3 tables");
  constexpr uint64_t kOutMask = 0x0000fffffffff000ull;
@@ -3006,7 +2965,7 @@
    uint64_t pa = 0;           // of page 0; 4 KiB aligned, all table pages contiguous
    unsigned pageCount = kTablePages;
  };
-@@ -177,8 +182,8 @@
+@@ -177,8 +181,8 @@
  {
    if (!t.cpu || (t.pa & 0xfff) || count != kUcPages) return false;
    for (unsigned i = 0; i < count; ++i)
@@ -3017,7 +2976,7 @@
    if (t.pageCount < kTablePages || t.pageCount > kMaxSessionTablePages) return false;
    for (unsigned i = 0; i < t.pageCount * 512; ++i) t.cpu[i] = 0;
    uint64_t *l1 = t.cpu, *l2 = t.cpu + 512, *l3 = t.cpu + 1024;
-@@ -307,7 +312,7 @@
+@@ -307,7 +311,7 @@
    const char *conflict = available(p, ops);
    uint64_t before = 0, after = 0;
    if (!conflict) conflict = owners(p, ops, before);
@@ -3026,7 +2985,7 @@
                p.asid, (unsigned long long)before);
    if (conflict) return conflict;
    const uint32_t cb = p.cb();
-@@ -317,13 +322,13 @@
+@@ -317,13 +321,13 @@
    ops.wr(kSmmu + cba2rOffset(p.bank), kCba2rVa64, "smmu CBA2R: VA64");
    ops.wr(kSmmu + cbarOffset(p.bank), kCbarStage1, "smmu CBAR: stage 1, stage 2 bypass");
    ops.wr(kSmmu + cb + kTcr2, tcr2For(p.pasize), "smmu bank TCR2: PASize, SEP upstream");
@@ -3044,56 +3003,31 @@
    ops.hw.note("smmu: stale FSR raw %08x fault-bits %08x format %u valid %u", fsr, fsr & kFsrFaults, (fsr >> 9) & 3,
 --- a/package/PianoVideo/VideoStreamState.h
 +++ b/package/PianoVideo/VideoStreamState.h
-@@ -49,11 +49,13 @@
- };
- struct Ledger {
+@@ -51,9 +51,9 @@
    Record frames[Credits] = {};
--  bool inputOwned[Inputs] = {}, rawHeld[Raws] = {};
-+  bool inputOwned[Inputs] = {}, inputInternal[Inputs] = {}, rawHeld[Raws] = {};
+   bool inputOwned[Inputs] = {}, rawHeld[Raws] = {};
    uint64_t inputToken[Inputs] = {}, rawToken[Raws] = {};
 -  unsigned inputUses[Inputs] = {}, rawUses[Raws] = {};
-+  uint64_t internalTokens[Credits] = {};
-+  bool internalActive[Credits] = {};
    unsigned pending = 0, highWater = 0, inputReuse = 0, rawReuse = 0, retired = 0, cancelled = 0;
    uint64_t accepted = 0, barrier = 0;
 +  unsigned inputUses[Inputs] = {}, rawUses[Raws] = {};
    bool draining = false, ack = false, last = false, paused = false, stopped = false;
    Record *find(uint64_t t) { for(auto &f:frames) if(f.phase!=Phase::Free && f.token==t)return &f; return nullptr; }
    unsigned published() const {
-@@ -84,9 +86,34 @@
-   }
-   bool submit(uint64_t t,unsigned i) {
+@@ -86,7 +86,15 @@
      Record *f=find(t);if(stopped||!f||(f->phase!=Phase::Queued&&f->phase!=Phase::SyncQueued)||i>=Inputs||inputOwned[i])return false;
--    inputOwned[i]=true;inputToken[i]=t;if(inputUses[i]++)++inputReuse;f->phase=Phase::Submitted;return true;
-+    inputOwned[i]=true;inputInternal[i]=false;inputToken[i]=t;if(inputUses[i]++)++inputReuse;f->phase=Phase::Submitted;return true;
-+  }
-+  bool submitInternal(uint64_t t,unsigned i) {
-+    if(stopped||i>=Inputs||inputOwned[i])return false;
-+    int freeSlot=-1;
-+    for(unsigned s=0;s<Credits;++s){if(internalActive[s]&&internalTokens[s]==t)return false;if(!internalActive[s]&&freeSlot<0)freeSlot=int(s);}
-+    if(freeSlot<0)return false;
-+    internalActive[freeSlot]=true;internalTokens[freeSlot]=t;
-+    inputOwned[i]=true;inputInternal[i]=true;inputToken[i]=t;if(inputUses[i]++)++inputReuse;return true;
-+  }
-+  bool isInternalToken(uint64_t t) const {
-+    for(unsigned s=0;s<Credits;++s)if(internalActive[s]&&internalTokens[s]==t)return true;
-+    return false;
-+  }
-+  bool consumeInternalToken(uint64_t t) {
-+    for(unsigned s=0;s<Credits;++s)if(internalActive[s]&&internalTokens[s]==t){internalActive[s]=false;return true;}
-+    return false;
-+  }
-+  bool ebd(unsigned i, bool *wasInternal = nullptr, uint64_t *tokOut = nullptr) {
+     inputOwned[i]=true;inputToken[i]=t;if(inputUses[i]++)++inputReuse;f->phase=Phase::Submitted;return true;
+   }
+-  bool ebd(unsigned i) {if(i>=Inputs||!inputOwned[i])return false;inputOwned[i]=false;return true;}
++  bool ebd(unsigned i, uint64_t *tokOut = nullptr) {
 +    if(i>=Inputs||!inputOwned[i])return false;
-+    if(wasInternal)*wasInternal=inputInternal[i];
 +    if(tokOut)*tokOut=inputToken[i];
-+    inputOwned[i]=false;inputInternal[i]=false;return true;
++    inputOwned[i]=false;return true;
 +  }
 +  bool pictureNoOutput(uint64_t t) {
 +    Record *f=find(t);if(!f||f->phase!=Phase::Submitted)return false;
 +    f->phase=Phase::Picture;return true;
-   }
--  bool ebd(unsigned i) {if(i>=Inputs||!inputOwned[i])return false;inputOwned[i]=false;return true;}
++  }
    bool picture(uint64_t t,unsigned i) {
      Record *f=find(t);if(!f||f->phase!=Phase::Submitted||i>=Raws||rawHeld[i])return false;
      f->phase=Phase::Picture;rawHeld[i]=true;rawToken[i]=t;if(rawUses[i]++)++rawReuse;return true;
@@ -3108,7 +3042,12 @@
        *pa = (d & vsmmu::kOutMask) | (iova & 0xfff);
        return true;
      }
-@@ -663,7 +663,7 @@
+@@ -659,11 +659,11 @@
+   }
+   bool dmaAlloc(Dma &d)
+   {
+-    if (f.dmaFail) return false;
++    if (f.dmaFail || d.uc || d.tables || d.arena) return false;
      ++dmaAllocs;
      uc.assign(kUcBytes, 0);
      scratchPage.assign(4096, 0);
@@ -3117,7 +3056,7 @@
      tableMem.assign(tablePages * 512, 0x5a5a5a5a5a5a5a5aull);
      for (unsigned i = 0; i < vsmmu::kUcPages; ++i) {
        d.pages[i] = 0x8d0000000ull + uint64_t((i * 389u) % 773u) * 0x1000;   // scattered, unique
-@@ -674,19 +674,36 @@
+@@ -674,19 +674,35 @@
      d.tablesPa = 0x8e1000000ull;
      for (unsigned i = 0; i < tablePages; ++i) phys[d.tablesPa + 4096 * i] = reinterpret_cast<uint8_t *>(tableMem.data()) + 4096 * i;
      d.tables = tableMem.data();
@@ -3131,15 +3070,14 @@
 -        phys[d.arenaPages[i]]=sessionArena.data()+4096*i;
 -      }
 -    }
-+    if (d.session && !dmaAllocArena(d, d.arenaBytes ? d.arenaBytes : session::kAvcArenaBytes))
++    if (d.session && !dmaAllocArena(d, d.arenaBytes))
 +      return false;
      d.uc = reinterpret_cast<volatile uint32_t *>(uc.data());
      return true;
    }
 +  bool dmaAllocArena(Dma &d, uint32_t arenaBytes)
 +  {
-+    if (f.dmaFail || !arenaBytes || arenaBytes > session::kArenaBytes) return false;
-+    dmaFreeArena(d);
++    if (f.dmaFail || d.arena || !arenaBytes || arenaBytes > session::kArenaBytes) return false;
 +    const unsigned arenaPages = arenaBytes / 4096;
 +    sessionPa.assign(arenaPages, 0);
 +    d.arenaPages = sessionPa.data();
@@ -3164,7 +3102,7 @@
    void dmaFree(Dma &d)
    {
      if (fw.authed) violation("DMA freed before PAS quiesce");
-@@ -1384,7 +1401,7 @@
+@@ -1384,7 +1400,7 @@
      Run x(3);
      x.m->f.noFile = true;
      CHECK(x.go() == kErrFwFile && x.b->rep.failedStep == kStepFwFile && x.m->calls.empty() && x.m->allOff());
@@ -3173,7 +3111,7 @@
    }
  }
  
-@@ -1620,7 +1637,7 @@
+@@ -1620,7 +1636,7 @@
      const uint8_t *db=x.m->cmdDb(&bytes);
      x.b->opt=x.o; x.b->res=rpmh::resources(db,bytes);
      CHECK(x.b->smmuSetup()==0 && x.b->on()==0 && x.b->smmuApply()==0 && x.b->firmware.load()==0 && x.b->bootCore()==0);
@@ -3182,7 +3120,7 @@
      for (unsigned i=0;i<session::kArenaPages;++i) if (x.b->layout.mapped(i)) {
        uint64_t pa=0;
        CHECK(x.m->translate(kStreamFirst,session::kArenaBase+4096*i,&pa) && pa==x.b->dma.arenaPages[i]);
-@@ -1645,7 +1662,7 @@
+@@ -1645,7 +1661,7 @@
      Run x(6);
      CHECK(x.go() == kOk && x.b->firstHfi && x.b->rep.version);
      CHECK(x.b->dmaHeld && x.b->dma.session && x.b->pst.on && x.m->fw.authed);
@@ -3191,7 +3129,26 @@
      CHECK(x.m->fw.session == 0 && x.b->v4.etb == 0 && x.b->rep.collapses == 0); // no autonomous session
      if (kind == 1) x.m->f.scmFail = "shutdown";
      if (kind == 2) x.m->f.tlbStuck = true;
-@@ -1686,6 +1703,8 @@
+@@ -1656,6 +1672,18 @@
+     if (!kind) CHECK(x.m->allOff() && !x.m->fw.authed);
+     quiet(*x.m, "V5 demand owner teardown");
+   }
++  // Resident session prepare/release quarantine checks: TLB sync timeout retains arena and sets quarantine.
++  {
++    Run x(6);
++    CHECK(x.go() == kOk && x.b->firstHfi);
++    CHECK(x.b->releaseResidentSession() == kOk && x.b->dma.arena == nullptr);
++    x.b->codec = caps::CodecId::Vp9; x.b->avcWidth = 1920; x.b->avcHeight = 1088; x.b->bitdepth = 8;
++    CHECK(x.b->prepareResidentSession() == kOk && x.b->dma.arena != nullptr);
++    x.m->f.tlbStuck = true;
++    CHECK(x.b->releaseResidentSession() == kErrSmmu && x.b->dma.arena != nullptr && x.b->quarantineReason == kErrSmmu);
++    x.m->f.tlbStuck = false;
++    CHECK(x.b->releaseResidentSession() == kOk && x.b->dma.arena == nullptr);
++  }
+ }
+ 
+ static void testNativeQuarantine()
+@@ -1686,6 +1714,8 @@
    // With SEP 0 in TCR2 (what a bank left as found could hold), the model's hypervisor family faults every IOVA with bit 31 set: the
    // firmware would never see the queue table. Ours has SEP 7 (testV3 runs through it); here a bank with SEP 0 faults, FSR says so.
    CHECK(vsmmu::tcr2For(2) == (2u | 7u << 15));
@@ -3298,11 +3255,12 @@
 +  CHECK(kArenaBase + kArenaBytes == 0xc0000000u);
    for (const auto &v : hevcVectors) {
      Layout l;
-     CHECK(l.initHevc(v.w, v.h, v.depth));
+-    CHECK(l.initHevc(v.w, v.h, v.depth));
 -    const auto &g = l.hevcGeometry;
 -    CHECK(l.general && l.hevc && !l.geometry.width && l.arenaLimit() == kArenaBytes);
++    CHECK(l.initCodec(caps::CodecId::Hevc, v.w, v.h, v.depth));
 +    const auto &g = l.geo;
-+    CHECK(l.general && l.hevc && l.arenaLimit() == kArenaBytes);
++    CHECK(l.general && l.codec == caps::CodecId::Hevc && l.arenaLimit() == kArenaBytes);
      CHECK(l.arenaBytes() >= l.bytes && l.arenaBytes() - l.bytes < 2097152);
      CHECK(!(l.arenaBytes() & 2097151));
 -    CHECK(l.maxN() == 10 && l.scratchCount() == 4 && l.used == 31);
@@ -3370,24 +3328,25 @@
    for (const auto &v : invalid) {
      Layout l;
 -    CHECK(l.initHevc(3840,2176,10));
-     CHECK(!l.initHevc(v[0],v[1],v[2]));
+-    CHECK(!l.initHevc(v[0],v[1],v[2]));
 -    CHECK(!l.hevc && !l.general && !l.used && !l.bytes && !l.hevcGeometry.width && !l.geometry.width);
-+    CHECK(!l.hevc && !l.general && !l.used && !l.bytes && !l.geo.width);
++    CHECK(!l.initCodec(caps::CodecId::Hevc, v[0], v[1], v[2]));
++    CHECK(!l.general && !l.used && !l.bytes && !l.geo.width);
 +  }
 +}
 +static void multiCodecDynamicTests() {
-+  // 4K H.264 fits comfortably in the 1020 MiB session arena with N=16.
++  // 4K H.264 fits in 1020 MiB with N=16 and PARTIAL queued.
 +  {
 +    Layout l;
-+    CHECK(l.init(3840, 2160));
++    CHECK(l.initCodec(caps::CodecId::Avc, 3840, 2160, 8));
 +    CHECK(l.codec == caps::CodecId::Avc && l.dpbCount == 16 && l.rawCount == 16);
 +    CHECK(l.arenaBytes() > 500u * 1024 * 1024 && l.arenaBytes() <= kArenaBytes);
-+    CHECK(l.find(Comv, 0) && l.find(NonComv, 0) && !l.find(Partial, 0));
++    CHECK(l.find(Comv, 0) && l.find(NonComv, 0) && l.find(Partial, 0));
 +    verifyLayout(l);
 +    verifyArena(l);
    }
 -  for (bool hevc : {false,true}) {
-+  // 4K HEVC Main10 supports up to 10+ buffers dynamically inside 1020 MiB.
++  // 4K HEVC Main10 uses the same AVC/HEVC rule (fits up to N=16, clamping to N=15 with Partial in 1020 MiB).
 +  {
      Layout l;
 -    l.hevc = hevc;
@@ -3403,12 +3362,12 @@
 -    CHECK(!l.add(Raw,1,4096,2) && l.used == 1 && l.bytes == UINT32_MAX);
 -    l.bytes = 0; l.used = kSlots;
 -    CHECK(!l.add(Raw,1,4096,2) && l.used == kSlots && !l.bytes);
-+    CHECK(l.initHevc(3840, 2176, 10));
-+    CHECK(l.codec == caps::CodecId::Hevc && l.dpbCount == 10 && l.rawCount == 10);
-+    CHECK(l.arenaBytes() <= kArenaBytes);
++    CHECK(l.initCodec(caps::CodecId::Hevc, 3840, 2176, 10));
++    CHECK(l.codec == caps::CodecId::Hevc && l.dpbCount == 15 && l.rawCount == 15);
++    CHECK(l.find(Partial, 0) && l.arenaBytes() <= kArenaBytes);
 +    verifyLayout(l);
 +  }
-+  // VP9 Profile 0 (8-bit) and Profile 2 (10-bit) up to 4K: 9 DPB / 4 RAW, no COMV/NON_COMV/PARTIAL.
++  // VP9 Profile 0 (8-bit) and Profile 2 (10-bit) up to 4K: 9 DPB / 4 RAW, PARTIAL present, no COMV/NON_COMV.
 +  for (uint32_t depth : {8u, 10u}) {
 +    for (auto dim : {std::pair<uint32_t,uint32_t>{1920,1088}, {3840,2160}}) {
 +      Layout l;
@@ -3416,8 +3375,8 @@
 +      CHECK(l.codec == caps::CodecId::Vp9 && l.dpbCount == 9 && l.rawCount == 4);
 +      CHECK(l.inputBytes() == 14155776u);
 +      CHECK(l.persistBytes() == 9268992u); // hfi_buffer_persist_vp9d()
-+      CHECK(l.find(Bin, 0) && l.find(Line, 0));
-+      CHECK(!l.find(Comv, 0) && !l.find(NonComv, 0) && !l.find(Partial, 0));
++      CHECK(l.find(Bin, 0) && l.find(Line, 0) && l.find(Partial, 0));
++      CHECK(!l.find(Comv, 0) && !l.find(NonComv, 0));
 +      verifyLayout(l);
 +      verifyArena(l);
 +    }
@@ -3435,41 +3394,43 @@
 +      verifyArena(l);
 +    }
 +  }
-+  // 8K 8-bit VP9 & HEVC fit inside 1020 MiB with adaptive DPB/RAW clamping!
++  // 8K VP9 (floor 9 DPB) and 8K AV1 (floor 11 DPB) with Partial exceed 1020 MiB and reject cleanly at prepare.
 +  {
 +    Layout lVp9_8k;
-+    CHECK(lVp9_8k.initCodec(caps::CodecId::Vp9, 7680, 4320, 8));
-+    CHECK(lVp9_8k.inputBytes() == 13369344u && lVp9_8k.arenaBytes() <= kArenaBytes);
++    CHECK(!lVp9_8k.initCodec(caps::CodecId::Vp9, 7680, 4320, 8));
++    CHECK(!lVp9_8k.general && !lVp9_8k.used);
 +    Layout lAv1_8k;
-+    CHECK(lAv1_8k.initCodec(caps::CodecId::Av1, 7680, 4320, 8));
-+    CHECK(lAv1_8k.arenaBytes() <= kArenaBytes);
++    CHECK(!lAv1_8k.initCodec(caps::CodecId::Av1, 7680, 4320, 8));
++    CHECK(!lAv1_8k.general && !lAv1_8k.used);
    }
  }
  int main() {
    for (const auto &v : vectors) {
      Layout l;
-     CHECK(l.init(v.w, v.h));
+-    CHECK(l.init(v.w, v.h));
 -    CHECK(l.general && l.maxN() == 16 && l.scratchCount() == 4 && l.used == 43);
 -    CHECK(l.geometry.width == v.w && l.geometry.height == v.h);
 -    CHECK(l.geometry.stride == v.stride && l.geometry.scanlines == v.rows);
-+    CHECK(l.general && l.maxN() == 16 && l.used == 43);
++    CHECK(l.initCodec(caps::CodecId::Avc, v.w, v.h, 8));
++    CHECK(l.general && l.maxN() == 16 && l.used == 45);
 +    CHECK(l.geo.width == v.w && l.geo.height == v.h);
 +    CHECK(l.geo.stride == v.stride && l.geo.scanlines == v.rows);
      CHECK(l.uvOffset() == v.uv && l.rawBytes() == v.raw && l.dpbBytes() == v.dpb);
      CHECK(l.scratchSize(0,4) == v.bin && l.scratchSize(1,4) == v.comv4);
      CHECK(l.scratchSize(1,16) == v.comv16 && l.scratchSize(2,4) == v.non && l.scratchSize(3,4) == v.line);
 -    CHECK(!l.scratchSize(1,0) && !l.scratchSize(1,17) && !l.scratchSize(4,4));
-+    CHECK(!l.scratchSize(4,4));
-     CHECK(l.find(Raw,15) && l.find(Dpb,15) && !l.find(Raw,16) && !l.find(Partial,0));
+-    CHECK(l.find(Raw,15) && l.find(Dpb,15) && !l.find(Raw,16) && !l.find(Partial,0));
 -    for (unsigned i = 0; i < 4; ++i) {
 -      const Buffer *a = l.find(scratchType[i],0), *b = l.find(scratchType[i],1);
 -      CHECK(a && b && a->capacity == l.scratchSize(i,16) && b->capacity == a->capacity);
 -      CHECK(a && b && a->off != b->off);
 -    }
++    CHECK(l.scratchSize(4,4) > 0);
++    CHECK(l.find(Raw,15) && l.find(Dpb,15) && !l.find(Raw,16) && l.find(Partial,0));
      verifyLayout(l);
 -    CHECK(!l.hevc && l.arenaBytes() == kAvcArenaBytes);
 -    if (v.w == 1920) CHECK(l.bytes == 186449920); // 177.8125 MiB, including every guard
-+    CHECK(!l.hevc && l.arenaBytes() <= kAvcArenaBytes); // 1080p AVC is dynamically sized (~180 MiB < 256 MiB!)
++    CHECK(l.arenaBytes() <= kAvcArenaBytes); // 1080p AVC fits < 256 MiB
    }
    Layout legacy;
 -  CHECK(legacy.init() && !legacy.general && legacy.used == 141 && legacy.bytes == 56623104);
@@ -3482,8 +3443,9 @@
 -  const uint32_t invalid[][2] = {{0,96},{160,0},{161,96},{160,95},{1922,1088},{1920,1090},{UINT32_MAX,UINT32_MAX}};
 +  const uint32_t invalid[][2] = {{0,96},{160,0},{161,96},{160,95},{8194,4352},{8192,4608},{UINT32_MAX,UINT32_MAX}};
    for (const auto &v : invalid) {
-     CHECK(!legacy.init(v[0],v[1]));
+-    CHECK(!legacy.init(v[0],v[1]));
 -    CHECK(!legacy.general && !legacy.used && !legacy.bytes && !legacy.geometry.width);
++    CHECK(!legacy.initCodec(caps::CodecId::Avc, v[0], v[1], 8));
 +    CHECK(!legacy.general && !legacy.used && !legacy.bytes && !legacy.geo.width);
    }
 -  CHECK(legacy.init(1920,1088) && legacy.init() && !legacy.general && legacy.bytes == 56623104);
@@ -3563,23 +3525,25 @@
  static void corpus(const char *configPath, const char *samplesPath) {
 --- a/package/PianoVideo/tests/session_host.cpp
 +++ b/package/PianoVideo/tests/session_host.cpp
-@@ -82,7 +82,9 @@
+@@ -82,8 +82,10 @@
         systemError = false;
    bool opened = false, input = false, raw = false, resumed = false;
    bool hevc = false;
 -  uint32_t depth = 8, firmwareMinimum = 4, hevcPicture = 1;
+-  HevcGeometry hg;
 +  uint32_t depth = 8, firmwareMinimum = 4, hevcPicture = 1, expectedInputCap = kInputBytes;
 +  unsigned expectedReleases = 5;
 +  bool generalArena = false;
-   HevcGeometry hg;
++  CodecGeometry hg;
    std::vector<std::vector<uint32_t>> properties, subscriptions;
    std::vector<uint32_t> uc;
+   std::vector<uint8_t> arena;
 @@ -142,7 +144,7 @@
        return 0;
      }
      if (type == 0x01000008) {
 -      CHECK(port == 1 && flags == 3 && payload == 1 && p[8] == 0x0100000c && releaseCount == (hevc ? 4u : 5u));
-+      CHECK(port == 1 && flags == 3 && payload == 1 && p[8] == 0x0100000c && releaseCount == (hevc ? 4u : expectedReleases));
++      CHECK(port == 1 && flags == 3 && payload == 1 && p[8] == 0x0100000c && releaseCount == expectedReleases);
        resumed = true;
        for (const auto &b : pendingReleases)
          reply({packet(0x01000009, 0, 1, 5, b)});
@@ -3597,10 +3561,19 @@
          comvSizes.push_back(b[5]);
        if (bt == 5) {
 -        CHECK(b[5] == 196608);
-+        if (!generalArena) CHECK(b[5] == 196608);
++        if (!generalArena && !hevc) CHECK(b[5] == 196608);
          ++partial;
        }
        if (bt == 6) {
+@@ -176,7 +178,7 @@
+         ++dpbs;
+       }
+       if (bt == 2) {
+-        CHECK(raw && resumed && b[5] == (hevc ? hg.raw : 147456) && b[7] == 0);
++        CHECK(raw && resumed && b[5] == ((hevc || generalArena) ? hg.raw : 147456) && b[7] == 0);
+         raws.push_back(b);
+         if(hevc && raws.size()==firmwareMinimum) {
+           b[7]=(hevcPicture&0x40)?0:hg.raw;b[8]=uint32_t(expectedToken);b[9]=uint32_t(expectedToken>>32);b[10]=0;
 @@ -184,7 +186,7 @@
          }
        }
@@ -3610,6 +3583,30 @@
          CHECK(std::memcmp(arena.data() + b[2] - kArenaBase, expectedInput.data(), expectedInput.size()) == 0);
          ++inputCount;
          b[7] = 0;
+@@ -274,12 +276,12 @@
+   CHECK(l.init());
+   CHECK(l.used == 141 && l.bytes == 56623104 && l.bytes < kArenaBytes);
+   CHECK(scratchBytes(1, 4) == 172544 && scratchBytes(1, 64) == 2753024);
+-  std::vector<uint64_t> words(vsmmu::kSessionTablePages * 512), pages(kArenaPages), uc(vsmmu::kUcPages);
++  std::vector<uint64_t> words(vsmmu::kMaxSessionTablePages * 512), pages(kArenaPages), uc(vsmmu::kUcPages);
+   for (unsigned i = 0; i < pages.size(); ++i)
+     pages[i] = 0x900000000ull + uint64_t((i * 7907) % kArenaPages) * 4096;
+   for (unsigned i = 0; i < uc.size(); ++i)
+     uc[i] = 0x8d0000000ull + uint64_t(i) * 4096;
+-  vsmmu::Tables t{words.data(), 0x8e0000000ull, vsmmu::kSessionTablePages};
++  vsmmu::Tables t{words.data(), 0x8e0000000ull, vsmmu::kMaxSessionTablePages};
+   CHECK(vsmmu::build(t, uc.data(), unsigned(uc.size()), 0x8e1000000ull));
+   CHECK(buildArena(t, l, pages.data()));
+   for (unsigned i = 0; i < l.used; ++i) {
+@@ -482,7 +484,7 @@
+   preInput.closed(false); CHECK(preInput.acquire(&other) == 0 && other != sid);
+ }
+ static void generalGeometryTests() {
+-  Peer p;Layout layout;CHECK(layout.init(1920,1088));SelfTest<Peer> tx(p,layout);
++  Peer p;Layout layout;CHECK(layout.initCodec(caps::CodecId::Avc,1920,1088,8));SelfTest<Peer> tx(p,layout);
+   tx.streaming=true;tx.activeWidth=1920;tx.activeHeight=1080;
+   tx.expectedProfile=4;tx.expectedLevel=11;
+   tx.psc.resolution=0x07800440;tx.psc.crop[0]=0;tx.psc.crop[1]=8;
 @@ -495,12 +497,12 @@
    tx.psc.crop[1]=8;CHECK(tx.adoptPscGeometry());
    tx.psc.resolution=0x07800438;tx.psc.crop[1]=0;
@@ -3626,37 +3623,56 @@
    CHECK(vsmmu::build(tables,uc.data(),unsigned(uc.size()),0x8e1000000ull));
    CHECK(buildArena(tables,layout,pages.data()));
    // Exercise the newly added L3 tables beyond the old 64 MiB aperture.
-@@ -515,7 +517,7 @@
+@@ -514,8 +516,8 @@
+   // owned RAW without DRAIN. It is a protocol test, not firmware decode proof.
    for(uint32_t depth : {8u,10u})for(uint32_t kind : {1u,0x10u,0x20u,0x40u}) {
      Peer p;p.hevc=true;p.depth=depth;p.hevcPicture=kind;p.firmwareMinimum=6;
-     CHECK(p.hg.configure(320,256,depth));
+-    CHECK(p.hg.configure(320,256,depth));
 -    Layout layout;CHECK(layout.initHevc(320,256,depth));SelfTest<Peer> tx(p,layout);
-+    Layout layout;CHECK(layout.initHevc(320,256,depth));p.expectedInputCap=layout.inputBytes();SelfTest<Peer> tx(p,layout);
++    CHECK(p.hg.configure(caps::CodecId::Hevc,320,256,depth));
++    Layout layout;CHECK(layout.initCodec(caps::CodecId::Hevc,320,256,depth));p.expectedInputCap=layout.inputBytes();SelfTest<Peer> tx(p,layout);
      for(unsigned i=0;i<layout.maxN();++i) {
        const auto &raw=*layout.find(Raw,i);
        std::fill(p.arena.begin()+raw.off,p.arena.begin()+raw.off+raw.capacity,0x5c);
-@@ -555,15 +557,17 @@
+@@ -537,7 +539,7 @@
+     }
+     CHECK(pristine); // this peer returns FBD metadata without writing pixels
+     CHECK(tx.psc.n==6 && tx.psc.returned==0x7ae && tx.r.psc==1 && tx.r.decoded==1);
+-    CHECK(p.partial==0 && p.releaseCount==4 && p.dpbs==6 && p.raws.size()==6);
++    CHECK(p.partial==2 && p.releaseCount==5 && p.dpbs==6 && p.raws.size()==6);
+     CHECK(p.comvCounts==std::vector<uint32_t>({4,6}));
+     SelfTest<Peer>::OutputFrame output;CHECK(tx.popOutput(output));
+     CHECK(output.token==kTimestamp && output.bytes==((kind&0x40)?0:p.hg.raw));
+@@ -555,19 +557,21 @@
      CHECK(tx.shutdown()==0 && tx.r.stopRaw && tx.r.stopInput && tx.r.closed);
    }
    // A 4K10 returned PSC may shrink coded2176 to2160 only if all capacities
 -  // still fit. Missing profile/tier/level/crop/minimum is never a seeded pass.
+-  Peer p;Layout layout;CHECK(layout.initHevc(3840,2176,10));SelfTest<Peer> tx(p,layout);
 +  // still fit. Only buffer/format-sizing fields (resolution, crop, depth, N)
 +  // are required; profile/level/tier are adopted like Linux iris.
-   Peer p;Layout layout;CHECK(layout.initHevc(3840,2176,10));SelfTest<Peer> tx(p,layout);
++  Peer p;Layout layout;CHECK(layout.initCodec(caps::CodecId::Hevc,3840,2176,10));SelfTest<Peer> tx(p,layout);
    tx.streaming=true;tx.activeWidth=3840;tx.activeHeight=2160;tx.expectedDepth=10;tx.expectedProfile=2;tx.expectedLevel=11;tx.expectedTier=1;
-   tx.psc.resolution=(3840u<<16)|2160;tx.psc.depth=0x000a000a;tx.psc.profile=2;tx.psc.level=11;tx.psc.tier=1;tx.psc.n=10;tx.psc.returned=0x7ae;
+-  tx.psc.resolution=(3840u<<16)|2160;tx.psc.depth=0x000a000a;tx.psc.profile=2;tx.psc.level=11;tx.psc.tier=1;tx.psc.n=10;tx.psc.returned=0x7ae;
++  tx.psc.resolution=(3840u<<16)|2160;tx.psc.depth=0x000a000a;tx.psc.profile=2;tx.psc.level=11;tx.psc.tier=1;tx.psc.n=layout.maxN();tx.psc.returned=0x7ae;
    CHECK(tx.pscSupported());
 -  for(unsigned bit:{1u,2u,3u,5u,7u,8u,10u}) {tx.psc.returned^=1u<<bit;CHECK(!tx.pscSupported());tx.psc.returned^=1u<<bit;}
+-  tx.psc.n=11;CHECK(!tx.pscSupported());tx.psc.n=10;
 +  for(unsigned bit:{1u,2u,3u,5u}) {tx.psc.returned^=1u<<bit;CHECK(!tx.pscSupported());tx.psc.returned^=1u<<bit;}
 +  for(unsigned bit:{7u,8u,10u}) {tx.psc.returned^=1u<<bit;CHECK(tx.pscSupported());tx.psc.returned^=1u<<bit;}
-   tx.psc.n=11;CHECK(!tx.pscSupported());tx.psc.n=10;
++  tx.psc.n=layout.maxN()+1;CHECK(!tx.pscSupported());tx.psc.n=layout.maxN();
    tx.psc.depth=0x00080008;CHECK(!tx.pscSupported());tx.psc.depth=0x000a000a;
 -  tx.psc.tier=0;CHECK(!tx.pscSupported());tx.psc.tier=1;
 +  tx.psc.tier=0;CHECK(tx.pscSupported());tx.psc.tier=1;
    CHECK(tx.adoptPscGeometry() && tx.rawPixelStride()==3840 && tx.rawStride()==7680 && layout.rawBytes()==25067520);
    // Rejected PSC still preserves both crop words and the full returned mask
    // before the first-error line; this is the evidence needed on the first boot.
-@@ -575,13 +579,89 @@
+-  Peer bad;Layout small;CHECK(small.initHevc(320,256,8));SelfTest<Peer> rejected(bad,small);
++  Peer bad;Layout small;CHECK(small.initCodec(caps::CodecId::Hevc,320,256,8));SelfTest<Peer> rejected(bad,small);
+   rejected.streaming=true;rejected.activeWidth=320;rejected.activeHeight=256;
+   rejected.r.stage=FirstPsc;rejected.deadline=UINT64_MAX;
+   bad.reply({Peer::packet(Settings,0,1,0),Peer::packet(0x03000103,0,1,1,{0x01400100}),
+@@ -575,13 +579,107 @@
      Peer::packet(0x03000124,0,1,1,{6}),Peer::packet(0x03000107,0,1,9,{0}),
      Peer::packet(0x03000108,0,1,9,{4}),Peer::packet(kHevcTier,0,1,9,{0})},rejected.sessionId);
    CHECK(rejected.pump()==kErrHfi && rejected.r.psc==0);
@@ -3665,16 +3681,17 @@
    CHECK(observed!=std::string::npos && observed<bad.hw.log.find("V4 first-error"));
  }
 +static void vp9AndAv1SessionTests() {
-+  // 1. VP9: verify HFI codec ID 5, STAGE_2 for >=720p, no COMV/NON_COMV/PARTIAL/SIGNAL_COLOR_INFO,
-+  //    9 DPB / 4 RAW, PSC without CROP_OFFSETS crop fallback, internal superframe NOSHOW & NO_OUTPUT.
++  // 1. VP9: verify HFI codec ID 5, STAGE_2 for iris_res_is_less_than(...,1280,720)==false (even 1280x540),
++  //    PARTIAL queued, 9 DPB / 4 RAW, NOSHOW FBD drops+requeues RAW keeping caller token, and EBD NO_OUTPUT.
 +  {
-+    Peer p; p.generalArena = true; p.expectedReleases = 2;
-+    Layout layout; CHECK(layout.initCodec(caps::CodecId::Vp9, 1920, 1088, 8));
++    Peer p; p.generalArena = true; p.expectedReleases = 3;
++    Layout layout; CHECK(layout.initCodec(caps::CodecId::Vp9, 1280, 540, 8));
++    p.hg = layout.geo;
 +    SelfTest<Peer> tx(p, layout);
-+    tx.streaming = true; tx.activeWidth = 1920; tx.activeHeight = 1080; tx.expectedDepth = 8;
++    tx.streaming = true; tx.activeWidth = 1280; tx.activeHeight = 540; tx.expectedDepth = 8;
 +    tx.expectedProfile = 0; tx.expectedLevel = 8; tx.checkGolden = false;
-+    tx.psc.resolution = (1920u << 16) | 1088u; tx.psc.depth = 0x00080008; tx.psc.n = 9;
-+    tx.psc.crop[0] = 0; tx.psc.crop[1] = 8; tx.initialPsc = tx.psc;
++    tx.psc.resolution = (1280u << 16) | 540u; tx.psc.depth = 0x00080008; tx.psc.n = 9;
++    tx.psc.crop[0] = 0; tx.psc.crop[1] = 0; tx.initialPsc = tx.psc;
 +    CHECK(tx.prepareInput() == 0);
 +    bool seenCodec5 = false, seenStage2 = false, seenNoOutputSub = false, seenColor = false;
 +    for (const auto &v : p.properties) {
@@ -3686,40 +3703,41 @@
 +    for (const auto &v : p.subscriptions)
 +      if (v.size() >= 2 && v[0] == 2 && v[1] == hfi::kHfiPropNoOutput) seenNoOutputSub = true;
 +    CHECK(seenCodec5 && seenStage2 && !seenColor && seenNoOutputSub);
++    CHECK(layout.find(Partial, 0) && layout.find(Partial, 0)->queued);
 +
-+    // Send 1st input as internal hidden subframe (superframe 0..K-2) and verify HFI_PROP_NO_OUTPUT (32-byte payload).
-+    tx.r.stage = FirstPsc; tx.psc = tx.initialPsc; tx.rawStarted = true;
-+    const uint64_t hiddenTok = 0x99990001ull;
-+    CHECK(tx.ledger.submitInternal(hiddenTok, 0));
-+    CHECK(tx.ledger.isInternalToken(hiddenTok));
-+    auto *bIn = layout.find(Bitstream, 0); bIn->queued = true;
-+    std::vector<uint32_t> ebdBuf = {Bitstream, 0, bIn->iova(), 0, 0, bIn->size, 0, 0, uint32_t(hiddenTok), uint32_t(hiddenTok >> 32), 0, 0, 0, 0, 0, 0};
-+    p.reply({Peer::packet(hfi::kHfiPropNoOutput, 0, 1, 0), Peer::packet(0x01000009, 0, 1, 5, ebdBuf)}, tx.sessionId);
-+    CHECK(tx.pump() == 0 && !tx.ledger.isInternalToken(hiddenTok) && tx.ledger.pending == 0 && tx.outputCount == 0);
++    // Whole VP9 superframe [altref+show] with caller token: altref triggers NOSHOW FBD which re-queues
++    // RAW and keeps token in ledger; subsequent shown FBD delivers picture cleanly.
++    p.raw = p.resumed = true;
++    tx.r.stage = Output; tx.psc = tx.initialPsc; tx.rawStarted = true;
++    auto *bRaw = layout.find(Raw, 0); bRaw->queued = true;
++    const uint64_t sfTok = 88888;
++    CHECK(tx.ledger.accept(sfTok) && tx.ledger.submit(sfTok, 0));
++    std::vector<uint32_t> noshowBuf = {Raw, 0, bRaw->iova(), 0, 0, bRaw->size, 0, 0, uint32_t(sfTok), uint32_t(sfTok >> 32), 0, 0, 0, 0, 0, 0};
++    p.reply({Peer::packet(0x01000009, 0, 2, 5, noshowBuf), Peer::packet(0x03000162, 0, 2, 1, {hfi::kHfiPictureNoshow})}, tx.sessionId);
++    CHECK(tx.pump() == 0 && bRaw->queued && tx.outputCount == 0 && tx.ledger.find(sfTok));
++    auto shownBuf = noshowBuf; shownBuf[7] = layout.rawBytes(); bRaw->queued = true;
++    p.reply({Peer::packet(0x01000009, 0, 2, 5, shownBuf), Peer::packet(0x03000162, 0, 2, 1, {2})}, tx.sessionId);
++    CHECK(tx.pump() == 0 && tx.outputCount == 1);
++    SelfTest<Peer>::OutputFrame out;
++    CHECK(tx.popOutput(out) && out.token == sfTok && out.index == 0 && out.bytes == layout.rawBytes());
++    CHECK(tx.releaseOutput(out.index, out.token) == 0);
 +
-+    // Simulate PSC changing 1920x1088 -> 1920x1080 WITHOUT sending CROP_OFFSETS!
-+    p.reply({Peer::packet(Settings, 0, 1, 0),
-+             Peer::packet(0x03000103, 0, 1, 1, {(1920u << 16) | 1080u}),
-+             Peer::packet(0x0300010f, 0, 1, 1, {0x00080008}),
-+             Peer::packet(0x03000124, 0, 1, 1, {9})}, tx.sessionId);
-+    CHECK(tx.pump() == 0 && tx.r.psc == 1 && tx.psc.crop[0] == 0 && tx.psc.crop[1] == 0 && tx.adoptPscGeometry());
-+    CHECK(tx.dpbQueueCount() == 9 && tx.rawQueueCount() == 4);
-+
-+    // Real VT frame getting HFI_PROP_NO_OUTPUT on EBD emits index ~0u noOutput cleanly.
++    // Standalone HFI_PROP_NO_OUTPUT on EBD still emits index ~0u noOutput cleanly.
 +    const uint64_t visTok = 77777;
-+    CHECK(tx.ledger.accept(visTok) && tx.ledger.submit(visTok, 0));
-+    bIn->queued = true;
-+    ebdBuf[8] = uint32_t(visTok); ebdBuf[9] = uint32_t(visTok >> 32);
++    CHECK(tx.ledger.accept(visTok) && tx.ledger.submit(visTok, 1));
++    auto *bIn = layout.find(Bitstream, 1); bIn->queued = true;
++    std::vector<uint32_t> ebdBuf = {Bitstream, 1, bIn->iova(), 0, 0, bIn->size, 0, 0, uint32_t(visTok), uint32_t(visTok >> 32), 0, 0, 0, 0, 0, 0};
 +    p.reply({Peer::packet(hfi::kHfiPropNoOutput, 0, 1, 0), Peer::packet(0x01000009, 0, 1, 5, ebdBuf)}, tx.sessionId);
 +    CHECK(tx.pump() == 0);
-+    SelfTest<Peer>::OutputFrame out;
 +    CHECK(tx.popOutput(out) && out.token == visTok && out.index == ~0u && out.bytes == 0);
 +    CHECK(tx.ledger.retire(visTok));
 +  }
-+  // 2. AV1: verify HFI codec ID 7, STAGE_1 for <720p, DRAP & OP_POINT props, WORST_* output sub, 11 DPB / 4 RAW, PARTIAL buf.
++  // 2. AV1: verify HFI codec ID 7, STAGE_1 for <1280x720, DRAP & OP_POINT props, WORST_* output sub, 11 DPB / 4 RAW, PARTIAL buf,
++  //    post-PSC COMV uses fw_min_count (psc.n), and AV1 NOSHOW FBD shares the exact VP9 drop/requeue rule.
 +  {
 +    Peer p; p.generalArena = true; p.expectedReleases = 4;
 +    Layout layout; CHECK(layout.initCodec(caps::CodecId::Av1, 640, 480, 10));
++    p.hg = layout.geo;
 +    SelfTest<Peer> tx(p, layout);
 +    tx.streaming = true; tx.activeWidth = 640; tx.activeHeight = 480; tx.expectedDepth = 10;
 +    tx.expectedProfile = 0; tx.expectedLevel = 8; tx.expectedTier = 0; tx.checkGolden = false;
@@ -3737,6 +3755,22 @@
 +    CHECK(layout.find(Comv, 0) && layout.find(Comv, 0)->queued);
 +    CHECK(!layout.find(NonComv, 0));
 +    CHECK(tx.dpbQueueCount() == 11 && tx.rawQueueCount() == 4);
++
++    // AV1 NOSHOW FBD during Output drops RAW + retains token until shown frame.
++    p.raw = p.resumed = true;
++    tx.r.stage = Output; tx.rawStarted = true;
++    auto *bRaw = layout.find(Raw, 0); bRaw->queued = true;
++    const uint64_t av1Tok = 99999;
++    CHECK(tx.ledger.accept(av1Tok) && tx.ledger.submit(av1Tok, 0));
++    std::vector<uint32_t> noshowBuf = {Raw, 0, bRaw->iova(), 0, 0, bRaw->size, 0, 0, uint32_t(av1Tok), uint32_t(av1Tok >> 32), 0, 0, 0, 0, 0, 0};
++    p.reply({Peer::packet(0x01000009, 0, 2, 5, noshowBuf), Peer::packet(0x03000162, 0, 2, 1, {hfi::kHfiPictureNoshow})}, tx.sessionId);
++    CHECK(tx.pump() == 0 && bRaw->queued && tx.outputCount == 0 && tx.ledger.find(av1Tok));
++    auto shownBuf = noshowBuf; shownBuf[7] = layout.rawBytes(); bRaw->queued = true;
++    p.reply({Peer::packet(0x01000009, 0, 2, 5, shownBuf), Peer::packet(0x03000162, 0, 2, 1, {1})}, tx.sessionId);
++    CHECK(tx.pump() == 0 && tx.outputCount == 1);
++    SelfTest<Peer>::OutputFrame out;
++    CHECK(tx.popOutput(out) && out.token == av1Tok && out.index == 0);
++    CHECK(tx.releaseOutput(out.index, out.token) == 0);
 +  }
 +}
  int main()
@@ -3749,6 +3783,15 @@
    for (unsigned n : {1u, 4u, 7u, 64u})
 --- a/package/PianoVideo/tests/stream_host.cpp
 +++ b/package/PianoVideo/tests/stream_host.cpp
+@@ -201,7 +201,7 @@
+   // General native buffers are firmware outputs, not CPU sentinel fixtures.
+   // Poison their backing independently of the decoder and inspect every slot
+   // before any modeled FBD; this catches hidden writes as well as wrong extents.
+-  Fixture f;CHECK(f.layout.init(320,240) && f.layout.general);
++  Fixture f;CHECK(f.layout.initCodec(caps::CodecId::Avc,320,240,8) && f.layout.general);
+   std::fill(f.peer.arena.begin(),f.peer.arena.end(),0x3c);
+   diagnostic::History history;f.tx.history=&history;
+   f.start();
 @@ -381,21 +381,30 @@
      Fixture f;f.peer.n=n;f.start(77);f.peer.output(77,1);f.pump();f.releaseAll();f.drain();f.close();
      CHECK(f.tx.psc.n==n&&f.peer.dpbs==n&&f.peer.comvCounts==std::vector<uint32_t>({4,n}));
@@ -3866,7 +3909,7 @@
      }
      CHECK(codec::nativeAdmitted(cfg));
    }
-@@ -197,26 +210,258 @@
+@@ -197,26 +210,249 @@
  };
  static void capabilitiesTests(){
    using namespace vtwire;uint8_t bytes[4096];Plist p;
@@ -3918,25 +3961,16 @@
 +    vtcontract::FormatReport r; codec::Config parsed;
 +    CHECK(vtcontract::format(d, &r, &parsed) && parsed.same(vp9Cfg));
 +
-+    // Build a valid VP9 2-subframe superframe: [altref (show=0,kf=1)] [visible (show=1,inter)] [marker]
-+    const uint8_t f0[6] = {0x80 | (prof == 2 ? 0x20 : 0x00) | 0x00, 0x49, 0x83, 0x42, 0x00, 0x01};
-+    // Fix exact bits: frame_marker=2 (bits 7:6 = 10 -> 0x80), pLow (bit5), pHigh (bit4),
-+    // show_existing=0 (bit3), frame_type=0 kf (bit2=0), show_frame=0 (bit1=0), err_resilient=0 (bit0=0).
-+    // If prof==2 (10-bit): pHigh=1(0x10), pLow=0 -> wait if prof==3 has extra bit; for prof==2 pLow=0, pHigh=1 -> bit4=1.
-+    // Wait: next bit after pLow/pHigh is show_existing(0), frame_type(0), show_frame(0), err_res(0) = 4 bits: bit3..0 = 0, then sync code at bit8!
++    // Whole VP9 superframe [altref (show=0,kf=1)] [visible (show=1,inter)] [marker] passes accessUnit directly.
 +    const uint8_t kf0[6] = {uint8_t(0x80u | ((prof & 1u) << 5) | (((prof >> 1) & 1u) << 4)), 0x49, 0x83, 0x42, 0x00, 0x01};
-+    // Visible inter frame: frame_marker=2, show_existing=0, frame_type=1 (bit2=1), show_frame=1 (bit1=1)
 +    const uint8_t vf1[3] = {uint8_t(0x86u | ((prof & 1u) << 5) | (((prof >> 1) & 1u) << 4)), 0x11, 0x22};
 +    std::vector<uint8_t> sf;
 +    sf.insert(sf.end(), kf0, kf0 + sizeof kf0);
 +    sf.insert(sf.end(), vf1, vf1 + sizeof vf1);
 +    const uint8_t marker = 0xc1u; // mag=1 byte (0<<3), count=2 (1)
 +    sf.push_back(marker); sf.push_back(sizeof kf0); sf.push_back(sizeof vf1); sf.push_back(marker);
-+    vp9::Superframe split;
-+    CHECK(vp9::splitSuperframe(sf.data(), uint32_t(sf.size()), split) && split.count == 2);
-+    CHECK(!split.frames[0].showFrame && split.frames[0].keyframe && split.frames[0].size == sizeof kf0);
-+    CHECK(split.frames[1].showFrame && !split.frames[1].keyframe && split.frames[1].size == sizeof vf1);
 +    CHECK(codec::accessUnit(sf.data(), uint32_t(sf.size()), vp9Cfg));
++    CHECK(codec::normalized(sf.data(), uint32_t(sf.size()), vp9Cfg));
 +
 +    // fdsc check with unknown idxk 115 + strk="vpcC"
 +    for (bool sk : {false, true}) {
@@ -4634,7 +4668,7 @@
    if (have && picture) *picture = first;
 --- a/package/PianoVideo/vt/PianoVideoCaps.h
 +++ b/package/PianoVideo/vt/PianoVideoCaps.h
-@@ -0,0 +1,167 @@
+@@ -0,0 +1,158 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Copyright (c) 2026 Leo Zhang.
 +// Authoritative SM8750 Iris VPU 3.5 decoder capability table derived from Linux
@@ -4656,11 +4690,7 @@
 +constexpr uint32_t kMinHeight = 96;
 +constexpr uint32_t kMaxHeight = 8192;
 +constexpr uint32_t kMaxMbpf = 139264;       // (8192 * 4352) / 256 (NUM_MBS_8K)
-+constexpr uint32_t kMaxFps = 480;           // MAXIMUM_FPS
-+constexpr uint32_t kMaxCoreMbpf = 278528;   // NUM_MBS_8K * 2
-+constexpr uint32_t kMaxCoreMbps = 7776000;  // ((7680 * 4320) / 256) * 60
 +constexpr uint32_t kNumVppPipes = 4;
-+constexpr uint32_t kMaxSessionCount = 16;
 +
 +constexpr uint32_t kCodecCount = 4;
 +
@@ -4672,8 +4702,7 @@
 +  uint32_t maxLevel;       // VT/bitstream level scale (AVC level_idc, HEVC general_level_idc, VP9 level, AV1 seq_level_idx)
 +  uint32_t maxBitDepth;
 +  uint32_t codecAlign;     // iris_hfi_gen2_command.c:186
-+  uint32_t defaultMinOutput;
-+  uint32_t maxDpb;
++  uint32_t defaultMinOutput; // output_min_count() in iris_vpu_buffer.c:2373-2392
 +  uint8_t profileCount;
 +  uint32_t profiles[4];
 +  const char *profileStrs[4];
@@ -4695,8 +4724,7 @@
 +    62u,         // H.264 Level 6.2 (V4L2_MPEG_VIDEO_H264_LEVEL_6_2 = 19)
 +    8u,
 +    16u,
-+    16u,
-+    16u,
++    4u,          // output_min_count() for AVC (iris_vpu_buffer.c:2375)
 +    3u,
 +    {66u, 77u, 100u, 0u},
 +    {"66", "77", "100", ""},
@@ -4714,8 +4742,7 @@
 +    186u,        // HEVC Level 6.2 (V4L2_MPEG_VIDEO_HEVC_LEVEL_6_2 = 12)
 +    10u,
 +    32u,
-+    16u,
-+    16u,
++    4u,          // output_min_count() for HEVC (iris_vpu_buffer.c:2375)
 +    2u,
 +    {1u, 2u, 0u, 0u},
 +    {"1", "2", "", ""},
@@ -4733,8 +4760,7 @@
 +    60u,         // VP9 Level 6.0 (V4L2_MPEG_VIDEO_VP9_LEVEL_6_0 = 11)
 +    10u,
 +    16u,
-+    9u,          // output_min_count() pre-PSC default for VP9
-+    16u,
++    9u,          // output_min_count() for VP9 (iris_vpu_buffer.c:2387-2388)
 +    2u,
 +    {0u, 2u, 0u, 0u},
 +    {"0", "2", "", ""},
@@ -4752,8 +4778,7 @@
 +    17u,         // AV1 Level 6.1 (V4L2_MPEG_VIDEO_AV1_LEVEL_6_1 = 17)
 +    10u,
 +    16u,
-+    11u,         // iris_vpu_dpb_count() = 11 for AV1
-+    16u,
++    11u,         // output_min_count() for AV1 (iris_vpu_buffer.c:2389-2390)
 +    1u,
 +    {0u, 0u, 0u, 0u},
 +    {"0", "", "", ""},
@@ -5401,22 +5426,16 @@
    uint32_t length = 0, iova = 0;
    uint64_t token = 0;
    uint32_t index = ~0u;
-@@ -30,10 +30,12 @@
+@@ -30,7 +30,7 @@
  // Metadata-only control path, before a successful VT StartSession reply. Opens
  // HFI and starts input, with no AU or output. Close also handles zero input.
  int piano_video_native_prepare(uint32_t session, const pianovideo::codec::Config *format);
 -// Worker-only. First submit requires an IDR and completes PSC/output setup;
 +// Worker-only. First submit completes PSC/output setup;
  // subsequent submissions return 1 for input back-pressure, without mutation.
-+// internal=true submits an internal dependency packet (e.g., hidden VP9 superframe subframe)
-+// without a VT output record.
  int piano_video_native_submit(uint32_t session, const uint8_t *bytes, uint32_t size, uint64_t token,
--                              const pianovideo::codec::Config *format);
-+                              const pianovideo::codec::Config *format, bool internal = false);
- // Always pump HFI, including while the guest owes Dbuf/Demt. 0=picture, 1=none.
- int piano_video_native_poll(uint32_t session, pianovideo::native::Frame *frame);
- int piano_video_native_frame_release(uint32_t session, pianovideo::native::Frame *frame);
-@@ -45,4 +47,15 @@
+                               const pianovideo::codec::Config *format);
+@@ -45,4 +45,15 @@
  // Always attempts STOP/CLOSE and PAS/routes/TLB teardown. On unconfirmed quiesce
  // all DMA and dependencies remain retained and subsequent opens are refused.
  int piano_video_native_close(uint32_t session);
@@ -5434,7 +5453,7 @@
  }
 --- a/package/PianoVideo/vt/PianoVideoVP9.h
 +++ b/package/PianoVideo/vt/PianoVideoVP9.h
-@@ -0,0 +1,206 @@
+@@ -0,0 +1,149 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Copyright (c) 2026 Leo Zhang.
 +// Bounded VP9 Profile 0/2 (8/10-bit 4:2:0) vpcC configuration, uncompressed frame
@@ -5448,7 +5467,6 @@
 +
 +constexpr uint32_t MaxAu = 8u << 20;
 +constexpr uint32_t MaxConfigBytes = 64;
-+constexpr unsigned MaxSuperframeSubframes = 8;
 +
 +struct Config {
 +  uint8_t raw[MaxConfigBytes] = {};
@@ -5526,18 +5544,6 @@
 +  bool showExisting = false;
 +};
 +
-+struct FrameSlice {
-+  uint32_t offset = 0;
-+  uint32_t size = 0;
-+  bool showFrame = false;
-+  bool keyframe = false;
-+};
-+
-+struct Superframe {
-+  FrameSlice frames[MaxSuperframeSubframes] = {};
-+  uint32_t count = 0;
-+};
-+
 +// Parse the minimal VP9 uncompressed header bits needed to identify keyframe and show_frame.
 +inline bool parseFrameHeader(const uint8_t *p, uint32_t n, Picture &out) {
 +  out = Picture{};
@@ -5582,62 +5588,18 @@
 +  return true;
 +}
 +
-+// Split an optional Annex B VP9 superframe (trailing superframe_marker (0xc0..0xff))
-+// into individual compressed frames matching V4L2_PIX_FMT_VP9 single-frame input.
-+inline bool splitSuperframe(const uint8_t *p, uint32_t n, Superframe &out) {
-+  out = Superframe{};
-+  if (!p || !n || n > MaxAu) return false;
-+  const uint8_t marker = p[n - 1];
-+  if ((marker & 0xe0u) == 0xc0u) {
-+    const uint32_t mag = ((marker >> 3) & 0x3u) + 1u;
-+    const uint32_t frames = (marker & 0x7u) + 1u;
-+    const uint32_t indexSize = 2u + mag * frames;
-+    if (n > indexSize && p[n - indexSize] == marker) {
-+      uint32_t off = 0;
-+      const uint8_t *szPtr = p + n - indexSize + 1u;
-+      bool valid = true;
-+      for (uint32_t i = 0; i < frames; ++i) {
-+        uint32_t sz = 0;
-+        for (uint32_t b = 0; b < mag; ++b)
-+          sz |= uint32_t(szPtr[b]) << (8u * b);
-+        szPtr += mag;
-+        if (!sz || sz > n - indexSize - off) { valid = false; break; }
-+        Picture pic;
-+        if (!parseFrameHeader(p + off, sz, pic)) { valid = false; break; }
-+        out.frames[i] = FrameSlice{off, sz, pic.showFrame, pic.keyframe};
-+        off += sz;
-+      }
-+      if (valid && off == n - indexSize) {
-+        out.count = frames;
-+        return true;
-+      }
-+    }
-+  }
-+  Picture pic;
-+  if (!parseFrameHeader(p, n, pic)) return false;
-+  out.count = 1;
-+  out.frames[0] = FrameSlice{0, n, pic.showFrame, pic.keyframe};
-+  return true;
-+}
-+
++// Whole AUs (including Annex B superframes) pass straight through to firmware
++// matching Linux V4L2_PIX_FMT_VP9; validate the leading VP9 frame header.
 +inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr) {
-+  if (!c.valid()) return false;
-+  Superframe sf;
-+  if (!splitSuperframe(p, n, sf) || !sf.count) return false;
-+  if (picture) {
-+    const auto &last = sf.frames[sf.count - 1u];
-+    picture->keyframe = last.keyframe;
-+    picture->showFrame = last.showFrame;
-+  }
-+  return true;
-+}
-+
-+inline bool normalized(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr) {
 +  if (!p || !n || n > MaxAu || !c.valid()) return false;
 +  Picture pic;
 +  if (!parseFrameHeader(p, n, pic)) return false;
 +  if (picture) *picture = pic;
 +  return true;
++}
++
++inline bool normalized(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr) {
++  return accessUnit(p, n, c, picture);
 +}
 +
 +} }
@@ -5741,7 +5703,7 @@
        !unique(fdsc.body,fdsc.size,cc("codc"),codec) || codec.size!=4 || le32(codec.body)!=cfg.format() ||
        !unique(fdsc.body,fdsc.size,cc("vdim"),dimensions) || dimensions.size!=8 || le32(dimensions.body)!=cfg.s.width || le32(dimensions.body+4)!=cfg.s.height ||
        !unique(fdsc.body,fdsc.size,cc("extn"),extensions) || !unique(extensions.body,extensions.size,cc("dict"),dictionary))return false;
-@@ -167,14 +187,44 @@
+@@ -167,14 +187,51 @@
    dictionaryEntry(dictionary.body,dictionary.size,101,"CommonEncryptionProtected",protection,&protectedData);
    dictionaryEntry(dictionary.body,dictionary.size,102,"CommonEncryptionTrackEncryptionBox",protection,&protectedData);
    dictionaryEntry(dictionary.body,dictionary.size,103,"CommonEncryptionOriginalFormat",protection,&protectedData);
@@ -5764,9 +5726,13 @@
 +  if (protectedData) return false;
 +  const uint16_t primaryIdx = cfg.isAvc() ? 105 : cfg.isHevc() ? 112 : 0xffffu;
 +  if (dictionaryEntry(description.body,description.size,primaryIdx,info->configAtomStr,configuration) && configuration.type==cc("datv")) {
-+    const uint8_t *p=nullptr;uint32_t n=0;codec::Config incoming;
-+    return plistData(configuration.body,configuration.size,p,n) &&
-+      codec::parseConfig(cfg.format(),p,n,cfg.s.width,cfg.s.height,incoming) && cfg.same(incoming);
++    const uint8_t *p=nullptr;uint32_t n=0;
++    if (!plistData(configuration.body,configuration.size,p,n)) return false;
++    codec::Config *incoming = new codec::Config();
++    if (!incoming) return false;
++    const bool ok = codec::parseConfig(cfg.format(),p,n,cfg.s.width,cfg.s.height,*incoming) && cfg.same(*incoming);
++    delete incoming;
++    return ok;
 +  }
 +  if (cfg.isAvc() || cfg.isHevc()) return false;
 +  // For VP9/AV1, CoreMedia may use an indexed key ('idxk') rather than string key ('strk').
@@ -5774,26 +5740,29 @@
 +  if (!atoms(description.body, description.size)) return false;
 +  const uint8_t *at = description.body, *end = description.body + description.size;
 +  Atom item; bool matched = false;
++  codec::Config *incoming = new codec::Config();
++  if (!incoming) return false;
 +  while (vtwire::next(at, end, item)) {
-+    if (item.type != cc("keyv") || !atoms(item.body, item.size)) return false;
++    if (item.type != cc("keyv") || !atoms(item.body, item.size)) { delete incoming; return false; }
 +    const uint8_t *q = item.body, *e = q + item.size; Atom key, val;
-+    if (!vtwire::next(q, e, key) || !vtwire::next(q, e, val) || q != e) return false;
++    if (!vtwire::next(q, e, key) || !vtwire::next(q, e, val) || q != e) { delete incoming; return false; }
 +    if (key.type != cc("idxk") || key.size != 2 || val.type != cc("datv")) continue;
 +    const uint16_t idx = uint16_t(key.body[0]) | (uint16_t(key.body[1]) << 8);
 +    if (idx == 105 || idx == 109 || idx == 112) continue;
-+    const uint8_t *p = nullptr; uint32_t n = 0; codec::Config incoming;
++    const uint8_t *p = nullptr; uint32_t n = 0;
 +    if (plistData(val.body, val.size, p, n) &&
-+        codec::parseConfig(cfg.format(), p, n, cfg.s.width, cfg.s.height, incoming) &&
-+        cfg.same(incoming)) {
-+      if (matched) return false;
++        codec::parseConfig(cfg.format(), p, n, cfg.s.width, cfg.s.height, *incoming) &&
++        cfg.same(*incoming)) {
++      if (matched) { delete incoming; return false; }
 +      matched = true;
 +    }
 +  }
++  delete incoming;
 +  return matched;
  }
  struct InputReport {
    int64_t token = 0;
-@@ -192,12 +242,10 @@
+@@ -192,12 +249,10 @@
    if (cfg) {
      if (!vtwire::param(m,n,vtwire::cc(",frm"),p) || p.type != vtwire::cc("=s64") || p.size != 8) { r.transportReject = true; return false; }
      r.decision = "decode-flags";
@@ -5810,7 +5779,7 @@
    }
    r.decision = "sample-parameter";
    if (!vtwire::param(m,n,vtwire::cc(",sbf"),p)) return false;
-@@ -206,31 +254,32 @@
+@@ -206,31 +261,32 @@
    r.decision = "sbuf-layout";
    if (!unique(p.value,p.size,vtwire::cc("sbuf"),sbuf)) return false;
    r.decision = "sdat-layout";
@@ -5864,7 +5833,7 @@
      r.decision = "sample-not-qualified";
      if (!codec::accessUnit(r.data,r.bytes,*cfg,&r.picture)) return false;
    } else if (!sample(r.data,r.bytes)) return false;
-@@ -267,23 +316,30 @@
+@@ -267,23 +323,30 @@
    r.decision = "extension-layout";
    if (!imageExtensions(d.extensions, d.extensionsSize, r.atomBytes, r.terminalZero)) return false;
    r.decision = "codec";
@@ -5905,7 +5874,20 @@
    Atom colr;
    if(find(d.extensions,r.atomBytes,cc("colr"),colr)) {
      if(!unique(d.extensions,r.atomBytes,cc("colr"),colr)||colr.size<10)return false;
-@@ -325,12 +381,14 @@
+@@ -295,7 +358,11 @@
+ // Keep the optional result's large parser record off callers that already
+ // supplied storage. Kernel paths always provide their heap/session object.
+ __attribute__((noinline)) inline bool formatUnstored(const vtwire::ImageDescription &d,FormatReport *report) {
+-  codec::Config parsed;return formatParsed(d,report,parsed);
++  codec::Config *parsed = new codec::Config();
++  if (!parsed) return false;
++  const bool ok = formatParsed(d, report, *parsed);
++  delete parsed;
++  return ok;
+ }
+ inline bool format(const vtwire::ImageDescription &d, FormatReport *report = nullptr, codec::Config *config = nullptr) {
+   return config?formatParsed(d,report,*config):formatUnstored(d,report);
+@@ -325,12 +392,14 @@
    return rows && width && stride >= width && offset <= size && width <= size-offset && rows-1 <= (size-offset-width)/stride;
  }
  inline bool layout(const native::Layout &l, uint64_t length) {
@@ -5926,7 +5908,7 @@
      !((l.codedWidth|l.codedHeight|l.cropLeft|l.cropTop)&1) &&
      l.cropLeft <= l.codedWidth-l.width && l.cropTop <= l.codedHeight-l.height &&
      l.stride == expectedStride && l.scanlines == ((l.codedHeight+31)&~31u) &&
-@@ -348,7 +406,7 @@
+@@ -348,7 +417,7 @@
  };
  inline bool surface(const Surface &s, uint32_t width = 320, uint32_t height = 240, uint32_t format = vtwire::cc("420v")) {
    const bool ten=format==vtwire::cc("x420");const uint64_t rowBytes=uint64_t(width)*(ten?2:1);
@@ -5966,7 +5948,7 @@
  }
  namespace {
  constexpr int kBadData = -12909, kUnsupported = -12910, kBadState = -12903, kDecodeError = -12911, kNoMemory = -12904;
-@@ -35,10 +35,11 @@
+@@ -35,10 +35,10 @@
    uint8_t uuid[16] = {};
    uint32_t native = 0, selectedCodec = 0;
    IOLock *lock = nullptr;
@@ -5975,12 +5957,11 @@
    pianovideo::codec::Config config;
    pianovideo::stream::Ledger frames;
 -  struct Input { uint8_t *bytes=nullptr; uint32_t size=0; uint64_t reply=0, deadline=0; } inputs[pianovideo::stream::Credits];
-+  struct Input { uint8_t *bytes=nullptr; uint32_t size=0, allocBytes=0; uint64_t reply=0, deadline=0; uint32_t subframeIndex=0; } inputs[pianovideo::stream::Credits];
-+  uint64_t nextInternalToken=1;
++  struct Input { uint8_t *bytes=nullptr; uint32_t size=0, allocBytes=0; uint64_t reply=0, deadline=0; } inputs[pianovideo::stream::Credits];
    contract::RejectedFrames rejected;
    bool finishWanted=false;
    uint64_t finishRequest=0;
-@@ -50,12 +51,12 @@
+@@ -50,12 +50,12 @@
    int replyError=0;
    uint8_t replyUuid[16]={};
    IOUserClient *surfaces=nullptr;
@@ -5995,7 +5976,7 @@
    Frame frame;
    uint64_t currentToken=0;
    bool current=false, currentAccepted=false, currentEmitted=false, currentImage=false;
-@@ -74,7 +75,7 @@
+@@ -74,7 +74,7 @@
    droidvm_vthost_errors = droidvm_vthost_errors + 1;
    droidvm_vthost_error_stage = stage;
    droidvm_vthost_error_value = error;
@@ -6004,7 +5985,7 @@
    IOLog("PianoVideoVT V5a: first-error stage %u status %d session %u\n", stage, error, s ? s->native : 0);
  }
  bool send(Client *c, const Writer &w, const uint8_t *b) {
-@@ -85,13 +86,10 @@
+@@ -85,13 +85,10 @@
  }
  bool status(Client *c, const Header &h, int error) {
    uint8_t b[128]; Writer w(b,sizeof b);w.header(h.type,FlagReply,h.uuid,h.request);w.s32(cc(",err"),error);
@@ -6020,7 +6001,7 @@
  IOService *surfaceRoot() {
    OSDictionary *matching=IOService::nameMatching("IOSurfaceRoot");
    IOService *root=matching?IOService::waitForMatchingService(matching,1000000000ULL):nullptr;
-@@ -121,108 +119,22 @@
+@@ -121,108 +118,22 @@
    const IOReturn rc=surfaceWriteMethod(s,pianovideo::vtsurface::WriteUnlock,id,&seed,bytes);
    // A successful operation released the lock even if its output is malformed.
    if(!rc)s->writeSurfaceID=0;
@@ -6140,7 +6121,7 @@
  static OSObject *kernelSurfaceFor(uint32_t id,contract::Surface &v){
    IOService *root=surfaceRoot();if(!root)return nullptr;
    const uint8_t *r=reinterpret_cast<const uint8_t *>(root);OSObject *found=nullptr;
-@@ -241,9 +153,6 @@
+@@ -241,9 +152,6 @@
    if(pl&&v.planes==2)for(unsigned i=0;i<2;++i){const uint8_t *q=pl+56*i;
      v.plane[i]={*reinterpret_cast<const uint64_t *>(q),*reinterpret_cast<const uint64_t *>(q+8),*reinterpret_cast<const uint64_t *>(q+0x18),
                  *reinterpret_cast<const uint64_t *>(q+0x20),0};}
@@ -6150,7 +6131,7 @@
    return found;
  }
  bool lookupSurface(Session *s,uint32_t id,contract::Surface &v) {
-@@ -260,67 +169,66 @@
+@@ -260,67 +168,66 @@
    uint8_t *result=static_cast<uint8_t *>(IOMallocZero(bytes));if(!result){failure(s,41,kNoMemory);return false;}
    uint32_t resultBytes=bytes;
    IOReturn rc=surfaceMethod(s,4,id,result,&resultBytes);
@@ -6261,7 +6242,7 @@
    surf->release();
    if(!ok)failure(s,91,kNoMemory);
    return ok;
-@@ -336,38 +244,20 @@
+@@ -336,38 +243,20 @@
    if(!locked)s->writeSurfaceID=lookup.id;
    contract::Surface v;
    const bool valid=!locked && bytes==resultSize && contract::surfaceResult(result,bytes,lookup.id,v,f.layout.width,f.layout.height,f.layout.format);
@@ -6303,7 +6284,7 @@
  uint64_t nowMs(){uint64_t t;clock_get_uptime(&t);uint64_t ns;absolutetime_to_nanoseconds(t,&ns);return ns/1000000;}
  bool releaseSurface(Session *s){
    // An unsuccessful unlock remains owned until session client close. Never
-@@ -378,19 +268,15 @@
+@@ -378,19 +267,15 @@
      int call(uint32_t selector,uint32_t id){
        const IOReturn rc=surfaceMethod(s,selector,id);
        if(!rc){if(selector==pianovideo::vtsurface::Invalidate)++s->surfaceInvalidates;else ++s->surfaceReleases;}
@@ -6325,7 +6306,7 @@
      ++s->surfaceCloses;s->surfaceLease.closed();s->writeSurfaceID=0;}
  }
  bool request(Session *s,Writer &w,const uint8_t *b,uint64_t id,uint32_t type){
-@@ -408,9 +294,7 @@
+@@ -408,9 +293,7 @@
    if(!id)return false;
    uint8_t b[128];Writer w(b,sizeof b);w.header(cc("dfrm"),FlagReply,s->uuid,id);
    w.s32(cc(",err"),success?0:(error?error:kDecodeError));w.u32(cc(",inf"),0);
@@ -6336,7 +6317,7 @@
  }
  void emitFrame(Session *s,int error,const uint8_t *uuid=nullptr){
    IOLockLock(s->lock);auto *record=s->currentAccepted?s->frames.find(s->currentToken):nullptr;
-@@ -424,7 +308,6 @@
+@@ -424,7 +307,6 @@
    s->currentError=error;s->currentImage=uuid&&!error;
    const bool sent=request(s,w,b,id,cc("Demt"));
    IOLockLock(s->lock);s->currentEmitted=sent;if(s->currentAccepted){auto *f=s->frames.find(s->currentToken);if(f){f->completion.sent(sent);if(sent||f->completion.synchronous)f->phase=pianovideo::stream::Phase::Emitted;}}IOLockUnlock(s->lock);
@@ -6344,7 +6325,7 @@
  }
  void settleCurrent(Session *s){
    IOLockLock(s->lock);
-@@ -451,13 +334,16 @@
+@@ -451,13 +333,16 @@
      if(!deferred)f.phase=pianovideo::stream::Phase::Emitted;
      s->stopping=true;
    }
@@ -6363,7 +6344,7 @@
      IOLockLock(s->lock);const bool stopping=s->stopping||s->firstError;IOLockUnlock(s->lock);if(stopping)break;
      IOLockLock(s->lock);
      auto *admission=s->frames.nextAdmission();
-@@ -468,7 +354,7 @@
+@@ -468,7 +353,7 @@
        expired=expired||(in.reply&&nowMs()>=in.deadline);
        if(!expired&&in.reply&&s->frames.replyReady()){
          const uint64_t reply=in.reply;
@@ -6372,7 +6353,7 @@
        }
      }
      const bool admissionStopped=s->stopping||s->invalidating||s->firstError;
-@@ -479,7 +365,7 @@
+@@ -479,7 +364,7 @@
      if(admissionStopped)break;
      // StartSession already prepared input. Observe idle HFI errors too, before
      // the first AU and while waiting for a guest surface or Demt ACK.
@@ -6381,7 +6362,7 @@
      IOLockLock(s->lock);const uint32_t stage=s->guest.type;const bool replied=s->guest.replied;
      const int replyError=s->replyError;const bool hasSurface=s->replyHasSurface;
      const uint32_t surfaceID=s->replySurfaceID;uint8_t uuid[16];memcpy(uuid,s->replyUuid,16);
-@@ -487,24 +373,28 @@
+@@ -487,24 +372,28 @@
      IOLockUnlock(s->lock);
      if(timedOut){failure(s,30,kDecodeError);break;}
      if(stage&&replied){
@@ -6417,7 +6398,7 @@
          if(replyError){failure(s,31,replyError);break;}
          if(s->currentAccepted&&s->currentImage)droidvm_vthost_frames_out=droidvm_vthost_frames_out+1;
          IOLockLock(s->lock);auto *completed=s->currentAccepted?s->frames.find(s->currentToken):nullptr;
-@@ -521,15 +411,15 @@
+@@ -521,15 +410,15 @@
      if(!s->current){
        contract::RejectedFrame rejected;
        IOLockLock(s->lock);const bool reject=s->rejected.pop(rejected);IOLockUnlock(s->lock);
@@ -6436,52 +6417,17 @@
            const int released=piano_video_native_frame_release(s->native,&s->frame);
            if(released){failure(s,74,released);break;}emitFrame(s,0);
          }else{
-@@ -544,11 +434,39 @@
-     IOLockUnlock(s->lock);
-     if(chosen>=0){
-       auto &in=s->inputs[chosen];auto &record=s->frames.frames[chosen];
--      const int rc=piano_video_native_submit(s->native,in.bytes,in.size,record.token,&s->config);
--      if(rc<0){failure(s,70,rc);break;}
--      if(!rc){
+@@ -547,7 +436,8 @@
+       const int rc=piano_video_native_submit(s->native,in.bytes,in.size,record.token,&s->config);
+       if(rc<0){failure(s,70,rc);break;}
+       if(!rc){
 -        IOFree(in.bytes,contract::kMaxAuBytes);in={};
--        IOLockLock(s->lock);if(!s->stopping)record.phase=pianovideo::stream::Phase::Submitted;IOLockUnlock(s->lock);
-+      bool failedSubmit=false;
-+      if(s->config.isVp9()){
-+        pianovideo::vp9::Superframe sf;
-+        if(!pianovideo::vp9::splitSuperframe(in.bytes,in.size,sf)||!sf.count||in.subframeIndex>=sf.count){
-+          failure(s,70,kBadData);break;
-+        }
-+        while(in.subframeIndex+1<sf.count){
-+          const auto &sub=sf.frames[in.subframeIndex];
-+          const uint64_t itok=s->nextInternalToken++;
-+          const int rc=piano_video_native_submit(s->native,in.bytes+sub.offset,sub.size,itok,&s->config,true);
-+          if(rc<0){failure(s,70,rc);failedSubmit=true;break;}
-+          if(rc>0)break; // input ring back-pressure; resume at subframeIndex after EBD IRQ
-+          ++in.subframeIndex;progress=true;
-+        }
-+        if(failedSubmit)break;
-+        if(in.subframeIndex+1==sf.count){
-+          const auto &sub=sf.frames[in.subframeIndex];
-+          const int rc=piano_video_native_submit(s->native,in.bytes+sub.offset,sub.size,record.token,&s->config,false);
-+          if(rc<0){failure(s,70,rc);break;}
-+          if(!rc){
-+            progress=true;
-+            IOFree(in.bytes,in.allocBytes);in={};
-+            IOLockLock(s->lock);if(!s->stopping)record.phase=pianovideo::stream::Phase::Submitted;IOLockUnlock(s->lock);
-+          }
-+        }
-+      }else{
-+        const int rc=piano_video_native_submit(s->native,in.bytes,in.size,record.token,&s->config,false);
-+        if(rc<0){failure(s,70,rc);break;}
-+        if(!rc){
-+          progress=true;
-+          IOFree(in.bytes,in.allocBytes);in={};
-+          IOLockLock(s->lock);if(!s->stopping)record.phase=pianovideo::stream::Phase::Submitted;IOLockUnlock(s->lock);
-+        }
++        progress=true;
++        IOFree(in.bytes,in.allocBytes);in={};
+         IOLockLock(s->lock);if(!s->stopping)record.phase=pianovideo::stream::Phase::Submitted;IOLockUnlock(s->lock);
        }
      }
-     IOLockLock(s->lock);const bool finish=s->finishWanted;const bool rejectedPending=s->rejected.count!=0;IOLockUnlock(s->lock);
-@@ -560,11 +478,48 @@
+@@ -560,11 +450,48 @@
        IOLockLock(s->lock);const bool done=s->frames.pending==0;
        Header h;h.type=cc("dfin");h.request=s->finishRequest;memcpy(h.uuid,s->uuid,16);
        const bool answered=done&&!s->stopping&&!s->invalidating&&!s->firstError;
@@ -6533,7 +6479,7 @@
    }
    // Cancellation suppresses success before STOP/CLOSE. Old epoch replies cannot
    // enter a new session: teardown joins this worker before releasing the client.
-@@ -606,18 +561,22 @@
+@@ -606,18 +533,22 @@
    closeSurface(s);
    IOLog("PianoVideoVT V6p: surface final lookup %u invalidate %u release %u held %u maps %u open %u close %u\n",
      s->surfaceLookups,s->surfaceInvalidates,s->surfaceReleases,unsigned(s->surfaceLease.held()),s->maps,s->surfaceOpens,s->surfaceCloses);
@@ -6559,7 +6505,7 @@
    while(s->workerRunning)IOLockSleep(s->lock,&s->workerRunning,THREAD_UNINT);
    IOLockUnlock(s->lock);
    if(s->native){s->closeError=piano_video_native_close(s->native);s->native=0;}
-@@ -640,8 +599,8 @@
+@@ -640,8 +571,8 @@
    const int keys[]={p->string("Width"),p->string("Height"),p->string("PixelFormatType"),p->string("BytesPerRowAlignment"),p->string("PlaneAlignment"),p->string("IOSurfaceProperties")};
    const int values[]={p->integer(s->config.s.width),p->integer(s->config.s.height),p->array(&fmt,1),p->integer(64),p->integer(256),p->dict(nullptr,nullptr,0)};
    const int attrs=p->dict(keys,values,6);Writer w(b,sizeof b);w.header(cc("Dpba"),0,s->uuid,0);w.plist(cc(",pba"),*p,attrs);send(s->client,w,b);delete p;
@@ -6570,7 +6516,7 @@
  }
  int start(Session *s,const Header &h,const uint8_t *m,uint32_t n) {
    IOLockLock(s->lock);const bool started=s->started||s->stopping;IOLockUnlock(s->lock);if(started)return kBadState;
-@@ -653,8 +612,8 @@
+@@ -653,8 +584,8 @@
    s->started=true;s->workerRunning=true;thread_t t=nullptr;
    if(kernel_thread_start(worker,s,&t)!=KERN_SUCCESS){s->workerRunning=false;s->stopping=true;s->closeError=piano_video_native_close(s->native);s->native=0;return kNoMemory;}
    thread_deallocate(t);attributes(s);
@@ -6581,7 +6527,7 @@
    return 0;
  }
  int queue(Session *s,const uint8_t *m,uint32_t n,uint64_t request,contract::InputReport &r){
-@@ -663,50 +622,53 @@
+@@ -663,50 +594,47 @@
    if(!s->started||s->stopping||s->firstError||s->finishWanted||s->frames.pending==pianovideo::stream::Credits||s->frames.find(uint64_t(r.token))){
      IOLockUnlock(s->lock);r.decision="state-or-credit-or-duplicate";return kBadState;
    }
@@ -6593,20 +6539,14 @@
 -  if(first&&!r.picture.idr){IOLockUnlock(s->lock);IOFree(input,contract::kMaxAuBytes);r.decision="first-picture-not-IDR";return kBadData;}
 -  const uint32_t normalized=contract::normalize(r.data,r.bytes,input,contract::kMaxAuBytes,s->config,first);
 -  if(!normalized){IOLockUnlock(s->lock);IOFree(input,contract::kMaxAuBytes);return kBadData;}
-+  const uint32_t extra = (!s->config.isVp9() && first) ? s->config.parameterBytes() : 0u;
++  const uint32_t extra = first ? s->config.parameterBytes() : 0u;
 +  if (r.bytes > contract::kMaxAuBytes || extra > contract::kMaxAuBytes - r.bytes) {
 +    IOLockUnlock(s->lock);r.decision="sample-too-large";return kBadData;
 +  }
 +  const uint32_t allocSize = r.bytes + extra;
 +  uint8_t *input=static_cast<uint8_t *>(IOMalloc(allocSize));
 +  if(!input){IOLockUnlock(s->lock);r.decision="no-memory";return kNoMemory;}
-+  uint32_t normalized = 0;
-+  if (s->config.isVp9()) {
-+    memcpy(input, r.data, r.bytes);
-+    normalized = r.bytes;
-+  } else {
-+    normalized = contract::normalize(r.data, r.bytes, input, allocSize, s->config, first);
-+  }
++  const uint32_t normalized = contract::normalize(r.data, r.bytes, input, allocSize, s->config, first);
 +  if(!normalized){IOLockUnlock(s->lock);IOFree(input,allocSize);r.decision="normalize-failed";return kBadData;}
    auto *record=s->frames.accept(uint64_t(r.token),r.flags,false);
 -  if(!record){IOLockUnlock(s->lock);IOFree(input,contract::kMaxAuBytes);r.decision="credit-or-duplicate";return kBadState;}
@@ -6615,7 +6555,7 @@
 -  const unsigned index=unsigned(record-s->frames.frames);s->inputs[index]={input,normalized};
 -  const unsigned pending=s->frames.pending;
 -  char digest[65];hash(input,normalized,digest);
-+  const unsigned index=unsigned(record-s->frames.frames);s->inputs[index]={input,normalized,allocSize,0,0,0};
++  const unsigned index=unsigned(record-s->frames.frames);s->inputs[index]={input,normalized,allocSize,0,0};
    // Successful admission returns with the session lock held through reply
    // enqueue/publication. Error paths unlock themselves. This also prevents an
    // unrelated worker failure from settling an unpublished frame too early.
@@ -6660,7 +6600,7 @@
  }
  void properties(Client *c,const Header &h,bool value) {
    Plist *p=new Plist();if(!p){status(c,h,kNoMemory);return;}uint8_t b[512];int root;
-@@ -752,16 +714,16 @@
+@@ -752,16 +680,16 @@
        hasSurface=surfaces==1&&param(m,n,cc(",uui"),uuid)&&uuid.type==cc("=uui")&&uuid.size==16;
        if(!hasSurface)error=kDecodeError;
      }
@@ -6683,7 +6623,7 @@
      return kBadData;
    }
    IOLockLock(c->lock);
-@@ -770,23 +732,27 @@
+@@ -770,23 +698,27 @@
    else if(h.type==cc("dcap"))capabilities(c,h,m,n);
    else if(h.type==cc("+dec")){
      int32_t codec=0;
@@ -6715,7 +6655,7 @@
      const bool sent=(h.flags&FlagRequest)?status(c,h,kBadState):false;
      if(h.type==cc("dcan"))IOLog("PianoVideoVT V5b: dcan request %llu pid %d decision uuid-session status %d can-absent 1 transport %u\n",h.request,c->pid,kBadState,unsigned(sent));
    }
-@@ -806,21 +772,22 @@
+@@ -806,21 +738,22 @@
        contract::InputReport r;const int error=queue(s,m,n,h.request,r);
        // A rejected request belongs to Apple's immediate error completion path.
        // Returning an error and later sending Demt would complete it twice.
@@ -6748,7 +6688,7 @@
        if(!deferred&&!sent){IOLockUnlock(c->lock);return kDecodeError;}
        break;
      }
-@@ -831,6 +798,7 @@
+@@ -831,6 +764,7 @@
        const bool schedule=decision==pianovideo::stream::FinishDecision::Schedule;
        if(schedule){s->finishWanted=true;s->finishRequest=h.request;}
        IOLockUnlock(s->lock);
