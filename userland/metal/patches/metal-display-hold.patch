@@ -1,0 +1,50 @@
+SPDX-License-Identifier: MIT
+
+--- a/NativeBridgeMetalFrontend.mm	2026-12-06 09:05:59.289047809 +0800
++++ b/NativeBridgeMetalFrontend.mm	2026-12-06 09:05:59.306209437 +0800
+@@ -3420,12 +3420,41 @@
+  uint64_t out=0;size_t size=sizeof out;
+  return gCall(gConnection,gSelector,in,sizeof in,&out,&size)==0?out:0;
+ }
+-static bool available() { return false; }
+-// Only a display thread's commits (com.apple.coreanimation.display.*: the frame its swap shows next); the render server's other
+-// work waits as Metal says.
++static bool available() {
++ static const bool ok=[]{
++  if(!encodeThreadOn() || !isRenderServer() || access("/private/var/ngpu/debug/no-display-hold",F_OK)==0)return false;
++  void *iokit=dlopen("/System/Library/Frameworks/IOKit.framework/IOKit",RTLD_NOW|RTLD_LOCAL);if(!iokit)return false;
++  auto matching=(CFMutableDictionaryRef (*)(const char *))dlsym(iokit,"IOServiceMatching");
++  auto service=(unsigned (*)(unsigned,CFDictionaryRef))dlsym(iokit,"IOServiceGetMatchingService");
++  auto open=(int (*)(unsigned,unsigned,uint32_t,unsigned *))dlsym(iokit,"IOServiceOpen");
++  auto close=(int (*)(unsigned))dlsym(iokit,"IOServiceClose");
++  auto release=(int (*)(unsigned))dlsym(iokit,"IOObjectRelease");
++  gCall=(CallFn)dlsym(iokit,"IOConnectCallStructMethod");
++  if(!matching || !service || !open || !close || !release || !gCall)return false;
++  // Lightweight handoff-only connection (NativeAdrenoHandoffOpenType = 0x4148): takes no GPU VM slot.
++  const unsigned accelerator=service(0,matching("AGXAccelerator"));if(!accelerator)return false;
++  const int status=open(accelerator,mach_task_self(),0x4148u,&gConnection);release(accelerator);
++  if(status)return false;
++  const uint32_t probe[2]={0x4e544e4cu,0xffffffffu};
++  for(gSelector=0;gSelector<256;gSelector++)if(gCall(gConnection,gSelector,probe,sizeof probe,nullptr,nullptr)==0)break;
++  if(gSelector==256){close(gConnection);gConnection=0;return false;}
++  const uint64_t ticket=call(0);   // a kernel without holds refuses the op
++  if(!ticket){close(gConnection);gConnection=0;return false;}
++  call(ticket);
++  NSLog(@"native-metal: commits return before submission (display holds)");
++  return true;
++ }();
++ return ok;
++}
++// Only a display thread's commits (iPadOS com.apple.coreanimation.display.*, macOS WindowServer ws_main_thread / main thread);
++// the render server's other work waits as Metal says.
+ static bool displayThread() {
+  static thread_local int answer=-1;
+- if(answer<0){char name[64]={};pthread_getname_np(pthread_self(),name,sizeof name);answer=!strncmp(name,"com.apple.coreanimation.display.",32);}
++ if(answer<0){
++  char name[64]={};pthread_getname_np(pthread_self(),name,sizeof name);
++  answer=!strncmp(name,"com.apple.coreanimation.display.",32) ||
++         (kMacOS && (!strncmp(name,"ws_main_thread",14) || pthread_main_np()!=0));
++ }
+  return answer;
+ }
+ static uint64_t take() {return displayThread() && available()?call(0):0;}
