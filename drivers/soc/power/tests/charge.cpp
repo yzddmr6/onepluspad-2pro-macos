@@ -230,6 +230,18 @@ int main() {
         s.f.battery.capacity = 7499; s.tick(); assert(s.find(ChgEn, 1, at) >= 0);
         assert(s.find(Pdo, 5000) < 0 && s.count(Pdo) == 1 && s.m.raised(s.f));
     }
+    { // Linux qcom_battmgr end-threshold range 55..100 % (0 and 100 = unlimited).
+        assert(ChargeModel::validLimit(0));
+        assert(!ChargeModel::validLimit(1) && !ChargeModel::validLimit(50) && !ChargeModel::validLimit(54));
+        assert(ChargeModel::validLimit(55) && ChargeModel::validLimit(80) && ChargeModel::validLimit(99));
+        assert(ChargeModel::validLimit(100) && !ChargeModel::validLimit(101));
+        Sim lo; lo.dcp(); lo.f.limit = 55;
+        lo.f.battery.capacity = 5500; lo.tick(); assert(lo.m.held && lo.lastEnable() == 0);
+        lo.f.battery.capacity = 5000; lo.tick(); assert(lo.m.held && lo.lastEnable() == 0);
+        lo.f.battery.capacity = 4999; lo.tick(); assert(!lo.m.held && lo.lastEnable() == 1);
+        Sim hi; hi.dcp(); hi.f.limit = 100;
+        hi.f.battery.capacity = 10000; hi.tick(); assert(!hi.m.held && hi.lastEnable() == 1);
+    }
     { // The 48 h charge time stops while held and starts over on resume.
         Sim s; s.dcp(); s.f.battery.ma = 800; s.run(47 * 3600000ull);
         assert(s.lastEnable() == 1);

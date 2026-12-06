@@ -8,6 +8,9 @@ struct Contact {
     uint16_t x, y;
     uint8_t flags;
     bool down() const { return flags & 2; }
+    // Linux drivers/input/keyboard/oneplus-pogo-keyboard.c (pogo_kb_report_touchpad):
+    // bit 0 is set for a confident finger (MT_TOOL_FINGER) and cleared for a palm (MT_TOOL_PALM).
+    bool palm() const { return (flags & 3) == 2; }
 };
 struct Contacts {
     static constexpr unsigned slotCount = 5;

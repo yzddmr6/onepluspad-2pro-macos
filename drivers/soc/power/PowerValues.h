@@ -16,20 +16,93 @@ struct ChargeView {
     // 0 before they deliver, and the adapter's rating (a SUPERVOOC model's,
     // or the PPS APDO's highest voltage times the source limit), 0 when not
     // known.
-    bool pump = false;
+    bool pump = false, pps = false, qc = false;
     uint32_t pumpMv = 0, pumpMa = 0, pumpW = 0;
 };
+enum class AdapterKind : uint8_t {
+    None, UsbHost, UsbCdp, Dedicated, QuickCharge, TypeC, UsbPd, UsbPdPps, Supervooc
+};
+struct UsbHvcEntry {
+    uint32_t maxMv, maxMa;
+};
+static constexpr unsigned kMaxHvcEntries = 7;
+
+// USB Power Delivery 3.0 specification section 6.4.1.2 (Source_Capabilities):
+// decode fixed (00b), variable (10b) and PPS APDO (1100b) PDOs into HVC entries,
+// mapping the 1-based RDO object position to the compressed output index.
+inline unsigned decodeUsbHvcMenu(const uint32_t *pdos, unsigned count,
+                                 UsbHvcEntry out[kMaxHvcEntries],
+                                 uint32_t selectedObject = 0, uint32_t *selectedIndex = nullptr) {
+    unsigned n = 0;
+    if (selectedIndex) *selectedIndex = 0;
+    if (!pdos) return 0;
+    for (unsigned i = 0; i < count && i < kMaxHvcEntries; ++i) {
+        const uint32_t pdo = pdos[i];
+        uint32_t mv = 0, ma = 0;
+        if ((pdo >> 30) == 0u) {
+            mv = ((pdo >> 10) & 0x3ffu) * 50u;
+            ma = (pdo & 0x3ffu) * 10u;
+        } else if ((pdo >> 30) == 2u) {
+            mv = ((pdo >> 20) & 0x3ffu) * 50u;
+            ma = (pdo & 0x3ffu) * 10u;
+        } else if ((pdo >> 28) == 0xcu) {
+            mv = ((pdo >> 17) & 0xffu) * 100u;
+            ma = (pdo & 0x7fu) * 50u;
+        }
+        if (mv && ma) {
+            if (selectedIndex && selectedObject == i + 1u) *selectedIndex = n;
+            out[n++] = {mv, ma};
+        }
+    }
+    return n;
+}
+
+inline const char *adapterDescription(AdapterKind k) {
+    switch (k) {
+    case AdapterKind::UsbHost: return "USB";
+    case AdapterKind::UsbCdp: return "USB CDP";
+    case AdapterKind::Dedicated: return "USB Charger";
+    case AdapterKind::QuickCharge: return "Quick Charge";
+    case AdapterKind::TypeC: return "USB-C";
+    case AdapterKind::UsbPd: return "USB-C PD";
+    case AdapterKind::UsbPdPps: return "USB-C PD PPS";
+    case AdapterKind::Supervooc: return "SUPERVOOC";
+    case AdapterKind::None: default: return "";
+    }
+}
+
+inline AdapterKind classifyAdapter(bool online, bool pump, bool pps, bool raised, bool qc,
+                                   bool pdContract, uint32_t usbAdapterType) {
+    if (!online) return AdapterKind::None;
+    if (pump && pps) return AdapterKind::UsbPdPps;
+    if (pump) return AdapterKind::Supervooc;
+    if (raised && qc) return AdapterKind::QuickCharge;
+    if (raised || pdContract) return AdapterKind::UsbPd;
+    if (usbAdapterType == 1) return AdapterKind::UsbHost;
+    if (usbAdapterType == 3) return AdapterKind::UsbCdp;
+    if (usbAdapterType == 2 || usbAdapterType == 9 ||
+        (usbAdapterType >= 0x80 && usbAdapterType <= 0x82))
+        return AdapterKind::Dedicated;
+    return AdapterKind::TypeC;
+}
 struct PowerValues {
     int64_t percent, fullMah, designMah, rawMah, voltageMv;
     int amperageMa;
     bool valid, online, charging, full, contractKnown;
     unsigned toEmpty, toFull;
     uint32_t mv, ma, watts;
+    AdapterKind adapterKind;
+    unsigned hvcCount;
+    uint32_t hvcIndex;
+    UsbHvcEntry hvcMenu[kMaxHvcEntries];
 };
-inline unsigned minutes(int64_t mah, int64_t ma) {
-    if (mah <= 0 || ma <= 0) return 65535;
-    const int64_t m = mah * 60 / ma;
-    return m > 65534 ? 65534 : unsigned(m);
+// Convert ADSP BATT_TTE_AVG / BATT_TTF_AVG (seconds, negative = unavailable;
+// Linux drivers/power/supply/qcom_battmgr.c, BatteryBattmgr.c) to macOS
+// AvgTimeToEmpty / AvgTimeToFull minutes (65535 = unknown, max 65534).
+inline unsigned firmwareMinutes(bool has, int32_t seconds) {
+    if (!has || seconds <= 0) return 65535;
+    const uint64_t m = (uint64_t(seconds) + 30u) / 60u;
+    return m == 0 ? 1u : m > 65534u ? 65534u : unsigned(m);
 }
 
 // The low battery, as macOS acts on it. powerd warns at 10 % and again at 2 % (kSocThresholdEarly and

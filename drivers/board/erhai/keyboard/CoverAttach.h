@@ -29,4 +29,22 @@ struct AttachState {
         return true;
     }
 };
+
+// Remembers an explicit user touchpad toggle-off (0x3b/0x0c) across cover sleep/wake cycles;
+// cleared on physical disconnect so a newly attached cover defaults to enabled.
+struct TouchpadPolicy {
+    bool userDisabled = false;
+
+    void onDisconnect() { userDisabled = false; }
+
+    // 0x3b/0x0c reports come from the cover's physical touchpad toggle key (1 = disabled, 0 = enabled).
+    void onUserToggle(int disabledState) {
+        if (disabledState == 0 || disabledState == 1)
+            userDisabled = (disabledState == 1);
+    }
+
+    bool shouldAutoEnable(bool knownAwake, bool alreadySent) const {
+        return knownAwake && !alreadySent && !userDisabled;
+    }
+};
 }

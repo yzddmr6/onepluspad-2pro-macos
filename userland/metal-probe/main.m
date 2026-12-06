@@ -201,7 +201,7 @@ static void validateInstalledCode(NSString *kind, NSString *path)
 
 static void validateInstalledBundle(void)
 {
-    NSString *path = @"/Library/GPUBundles/NativeAdrenoMetal.bundle";
+    NSString *path = @"/System/Library/Extensions/NativeAdrenoMetal.bundle";
     fprintf(stderr, "METAL-PACKAGE begin domain=system\n");
     validateInstalledCode(@"bundle", path);
     NSString *binary = [NSBundle bundleWithPath:path].executablePath;
@@ -236,7 +236,7 @@ static void inspect(io_service_t service)
         fprintf(stderr, "METAL-PROBE unexpected plugin name, skipping manual load\n");
         return;
     }
-    for (NSString *dir in @[@"/Library/GPUBundles", @"/System/Library/Extensions"]) {
+    for (NSString *dir in @[@"/System/Library/Extensions", @"/Library/GPUBundles"]) {
         NSString *path = [dir stringByAppendingPathComponent:[name stringByAppendingPathExtension:@"bundle"]];
         struct stat st;
         if (stat(path.fileSystemRepresentation, &st) < 0) {

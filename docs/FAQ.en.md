@@ -94,7 +94,7 @@ Only what had to change:
 | Automatic login as `erhai`, administrator | On | Same as above |
 | SecureToken for the account | Not enabled | The tablet has no Apple security chip; with it enabled the password cannot be changed |
 | Lock delay | One extra system profile setting | Without a security chip the system locks the moment the screen turns off; with this setting, locking follows the native delay |
-| Background services watchdogd, PerfPowerServices, audiomxd, AppSSODaemon, cryptexd, apsd, msrpc.* | Off | The hardware or services they need are not on this tablet; left on they only keep failing |
+| Background services watchdogd, PerfPowerServices, AppSSODaemon, cryptexd, apsd, msrpc.* | Off | The hardware or services they need are not on this tablet; left on they only keep failing |
 
 The wallpaper, screen saver, password on wake and Spotlight are the same as on native macOS. Security differences are described in [security](../SECURITY.en.md).
 

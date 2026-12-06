@@ -145,6 +145,7 @@ struct Trackpad {
     Features features{0, true};
     erhaiwire::Contacts raw, delivered;
     bool resync;
+    bool palmBlocked;
 
     template<class Send>
     bool deliver(const erhaiwire::Contacts &next, Send send) {
@@ -156,6 +157,7 @@ struct Trackpad {
     template<class Send>
     void release(Send send) {
         raw = {};
+        palmBlocked = false;
         if (delivered.occupied()) deliver(delivered.released(), send);
         else resync = false;
     }
@@ -163,7 +165,24 @@ struct Trackpad {
     template<class Send>
     void publish(const erhaiwire::Contacts &next, Send send) {
         if (resync && delivered.occupied() && !deliver(delivered.released(), send)) return;
-        deliver(next, send);
+        if (palmBlocked) {
+            if (!next.occupied()) palmBlocked = false;
+            return;
+        }
+        // Mirror TouchNative.h: a followed finger that turns palm cancels every active touch
+        // until all contacts lift; a resting palm that was never followed is ignored.
+        for (unsigned i = 0; i < erhaiwire::Contacts::slotCount; ++i) {
+            if (next.slots[i].palm() && delivered.slots[i].down()) {
+                deliver(delivered.released(), send);
+                palmBlocked = next.occupied();
+                return;
+            }
+        }
+        erhaiwire::Contacts filtered = next;
+        for (auto &s : filtered.slots)
+            if (s.palm()) s.flags = 0;
+        if (!filtered.occupied() && !delivered.occupied()) return;
+        deliver(filtered, send);
     }
 };
 }

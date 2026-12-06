@@ -61,7 +61,11 @@ struct ChargeModel {
     bool otgVbus = false;             // the boost as last acknowledged
     bool otgMaTried = false;          // the current limit was written (a refusal is not retried, as in Linux)
 
-    static bool validLimit(unsigned n) { return n == 0 || n == 80; }
+    // Linux drivers/power/supply/qcom_battmgr.c (CHARGE_CTRL_END_THR_MIN..MAX,
+    // CHARGE_CTRL_DELTA_SOC, qcom_battmgr_charge_limited): 55..100 % end threshold
+    // with 5 % hysteresis; 0 or 100 means unlimited (charge to full).
+    static constexpr unsigned kLimitMin = 55, kLimitMax = 100, kLimitDelta = 5;
+    static bool validLimit(unsigned n) { return n == 0 || (n >= kLimitMin && n <= kLimitMax); }
     bool full() const { return online && cell.phase == Cell::Full; }
     bool raised(const Facts &f) const { return online && supply.raisedPath() && supply.risen(f); }
     // The input is changing: a 9 V request taken while VBUS is not there
@@ -153,8 +157,8 @@ struct ChargeModel {
         ppsCaps(f, s);
         if (hold) { publish(now); return {}; }
         if (f.battery.known)
-            held = validLimit(f.limit) && f.limit &&
-                (f.battery.capacity >= f.limit * 100 || (held && f.battery.capacity >= (f.limit - 5) * 100));
+            held = validLimit(f.limit) && f.limit && f.limit < kLimitMax &&
+                (f.battery.capacity >= f.limit * 100 || (held && f.battery.capacity >= (f.limit - kLimitDelta) * 100));
         // The pump path decides on the cell state before this sample, and
         // the cell supervisor stands aside while a pump session runs or
         // closes (pd_update, then buck_tick; serial_stop keeps serial_probe

@@ -72,14 +72,29 @@ version)
     umount /run/esp
     ;;
 clear-boot-state)
+    # linux-sm8750 923afcd8b90b, arch/arm64/mm/{mmap,mmu}.c: /dev/mem read/write
+    # reject the no-map CVP mailbox, while BusyBox devmem uses O_SYNC mmap.
+    off=0
+    while [ "$off" -lt 4096 ]; do
+        devmem $((MAILBOX_BASE + off)) 64 0
+        off=$((off + 8))
+    done
     rm -f /sys/fs/pstore/* 2>/dev/null || :
-    dd if=/dev/zero of=/dev/mem bs=4096 count=1 seek=$((MAILBOX_BASE / 4096)) conv=notrunc status=none
     ;;
 check-default-boot)
-    printf 'MAILBOX_B64='
-    dd if=/dev/mem bs=4096 count=1 skip=$((MAILBOX_BASE / 4096)) status=none | base64 | tr -d '\n'
-    echo
-    echo CONSOLE
+    # The serial channel merges stderr and stdout. Finish the read before
+    # printing the header so a failed read still leaves an empty mailbox field.
+    mailbox=
+    if words=$(
+        off=0
+        while [ "$off" -lt 4096 ]; do
+            devmem $((MAILBOX_BASE + off)) 64 || exit 1
+            off=$((off + 8))
+        done
+    ); then
+        mailbox=$(printf '%s' "$words" | tr '\n' ' ')
+    fi
+    printf 'MAILBOX_U64=%s\nCONSOLE\n' "$mailbox"
     cat /sys/fs/pstore/console-ramoops* 2>/dev/null || :
     ;;
 *) echo 'Unknown installer operation' >&2; exit 1 ;;

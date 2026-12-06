@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Offline acceptance: real geometry, complete unified boot-manager transactions across all four layouts, no physical device IO."""
 import argparse
-import base64
 import contextlib
 from dataclasses import replace
 import hashlib
@@ -249,8 +248,14 @@ class FakeSerial:
             self.pstore_console = ''
             return ''
         if command == 'installer-device check-default-boot':
-            b64 = base64.b64encode(self.mailbox).decode('ascii') if self.mailbox is not None else 'bad!'
-            return f'MAILBOX_B64={b64}\nCONSOLE\n{self.pstore_console}'
+            if self.mailbox is not None:
+                words = ' '.join(
+                    f'0x{int.from_bytes(self.mailbox[i:i + 8], "little"):016X}'
+                    for i in range(0, len(self.mailbox), 8)
+                )
+            else:
+                words = 'bad!'
+            return f'MAILBOX_U64={words}\nCONSOLE\n{self.pstore_console}'
         test = re.fullmatch(r'if \[ -f (\S+) \]; then echo present; fi', command)
         if test:
             return 'present' if test[1] in self.files else ''
@@ -366,6 +371,58 @@ class FakeFastboot:
 
     def flash(self, name, path):
         self.run('-S', '256M', 'flash', name, str(path))
+
+
+class MailboxReport(unittest.TestCase):
+    def test_device_mailbox_commands(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base = 0x9cb00000
+            page = bytes(range(256)) * 16
+            (root / 'page').write_bytes(page)
+            (root / 'board').write_text(f'MAILBOX_BASE={base:#x}\n')
+            (root / 'pstore').mkdir()
+            console = root / 'pstore/console-ramoops-0'
+            console.write_text('trial boot\n')
+            helper = root / 'devmem'
+            helper.write_text(
+                '#!/bin/sh\n'
+                'test "$2" = 64 || exit 2\n'
+                'test -f page || { echo "devmem: open /dev/mem failed" >&2; exit 1; }\n'
+                f'off=$(($1 - {base}))\n'
+                'test "$off" -ge 0 -a "$off" -lt 4096 -a $((off % 8)) -eq 0 || exit 2\n'
+                'if [ "$#" -eq 2 ]; then\n'
+                '    printf "0x%s\\n" "$(od -An -tx8 -j "$off" -N 8 page | tr -d " \\n")"\n'
+                'elif [ "$#" -eq 3 ] && [ "$3" = 0 ]; then\n'
+                '    dd if=/dev/zero of=page bs=8 count=1 seek=$((off / 8)) conv=notrunc status=none\n'
+                'else exit 2; fi\n'
+            )
+            helper.chmod(0o755)
+            script = (REPO / 'boot/installer/device').read_text()
+            script = script.replace('/etc/installer-board', 'board').replace('/sys/fs/pstore', 'pstore')
+
+            def run(command):
+                return subprocess.run(['sh', '-c', script, 'installer-device', command], cwd=root,
+                                      env={**os.environ, 'PATH': directory + ':' + os.environ['PATH']},
+                                      capture_output=True)
+
+            report = run('check-default-boot')
+            self.assertEqual(report.returncode, 0, report.stderr)
+            text = report.stdout.decode()
+            self.assertEqual(main.parse_mailbox_u64(text), page)
+            self.assertEqual(text.partition('\nCONSOLE\n')[2], 'trial boot\n')
+
+            (root / 'page').unlink()
+            failed = run('check-default-boot')
+            self.assertEqual(failed.stdout, b'MAILBOX_U64=\nCONSOLE\ntrial boot\n')
+            self.assertIn(b'devmem:', failed.stderr)
+            self.assertNotEqual(run('clear-boot-state').returncode, 0)
+            self.assertTrue(console.exists())
+
+            (root / 'page').write_bytes(page)
+            self.assertEqual(run('clear-boot-state').returncode, 0)
+            self.assertEqual((root / 'page').read_bytes(), b'\x00' * 4096)
+            self.assertFalse(console.exists())
 
 
 class Acceptance(unittest.TestCase):

@@ -18,9 +18,14 @@ inline PowerValues mapPower(const PbmState &b, const PianoChargeContract &c, con
     p.full = p.online && (view.supervised ? view.full : v[PbmStatus] == 4 || p.percent >= 100);
     p.charging = p.online && !p.full && view.enabled && (view.holding ||
         (-int64_t(v[PbmCurrent]) > 0 && (view.supervised || view.pump || v[PbmStatus] == 1)));
-    p.toEmpty = p.amperageMa < 0 ? minutes(p.rawMah, -int64_t(p.amperageMa)) : 65535;
-    p.toFull = p.charging && p.fullMah > p.rawMah ? minutes(p.fullMah - p.rawMah, p.amperageMa) : 65535;
+    p.toEmpty = p.amperageMa < 0 ? firmwareMinutes(pagani_bm_has(&b, PbmTimeToEmpty), v[PbmTimeToEmpty]) : 65535;
+    p.toFull = p.charging ? firmwareMinutes(pagani_bm_has(&b, PbmTimeToFull), v[PbmTimeToFull]) : 65535;
     p.contractKnown = p.online && piano_contract_fresh(&c, now);
+    p.adapterKind = classifyAdapter(p.online, view.pump, view.pps, view.raised, view.qc,
+        p.contractKnown && c.pd, pagani_bm_has(&b, PbmUsbAdapter) ? uint32_t(v[PbmUsbAdapter]) : 0u);
+    if (p.contractKnown && c.pdos) {
+        p.hvcCount = decodeUsbHvcMenu(c.source_pdo, c.pdos, p.hvcMenu, c.object, &p.hvcIndex);
+    }
     if (p.online && view.pump && view.pumpMv && view.pumpMa) {
         p.mv = view.pumpMv; p.ma = view.pumpMa;
         p.watts = view.pumpW ? view.pumpW : (uint64_t(p.mv) * p.ma + 500000ULL) / 1000000ULL;

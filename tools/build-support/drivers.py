@@ -293,7 +293,7 @@ def usb_host():
             files.extractall(stage, filter='data')
         for name in ('erhai-usb-host.patch', 'erhai-usb-host-loan.patch', 'session-lifecycle.patch', 'nub-interrupt.patch',
                      'host-role.patch', '../patches/usb-shared.patch', 'smmu-dram.patch',
-                     'dock-power.patch', 'stack-a2-match.patch', 'handoff-cancel.patch'):
+                     'dock-power.patch', 'stack-a2-match.patch', 'handoff-cancel.patch', 'lpm-ucsi-wake.patch'):
             run('patch', '--batch', '--fuzz=0', '-p1', '-d', stage, '-i', host / name)
         pkg = stage / 'package'
         compile_driver('PianoUsbHost', [pkg / 'PianoUsbHost/PianoUsbHost.cpp'],
@@ -379,7 +379,8 @@ def platform_standin():
                    PACKAGE / 'PianoUsbHostStandIn/PianoUsbHostStandIn.cpp',
                    DRIVERS / 'common/smmu/Sm8750SmmuLock.cpp',
                    DRIVERS / 'common/platform/SepManagerStandIn.cpp',
-                   DRIVERS / 'common/platform/KeyStoreStandIn.cpp'])
+                   DRIVERS / 'common/platform/KeyStoreStandIn.cpp',
+                   DRIVERS / 'common/platform/DiagnosticDataReadOnly.cpp'])
     # AppleCredentialManager's library for the Secure Enclave this SoC lacks (SepManagerStandIn.cpp),
     # and the system-keybag-only AppleKeyStore service needed for bluetoothd link-key persistence.
     descriptor = OUTPUT / 'ARMPlatformStandIn.json'
@@ -393,6 +394,8 @@ def platform_standin():
         'IOResourceMatch': 'IOKit',
         'IOUserClientClass': 'AppleKeyStoreUserClient',
     }
+    local = json.loads((DRIVERS / 'common/platform/ARMPlatformStandIn.json').read_text())
+    spec['personalities'].update(local['personalities'])
     descriptor.write_text(json.dumps(spec, indent=2) + '\n')
 
 
@@ -424,8 +427,9 @@ def bluetooth_driver():
     with tarfile.open(archive) as files:
         files.extractall(stage, filter='data')
     archive.unlink()
-    run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
-        '-i', DRIVERS / 'soc/bluetooth/erhai-bluetooth.patch')
+    for bt_patch in ('erhai-bluetooth.patch', 'se6-irq-fifo.patch'):
+        run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
+            '-i', DRIVERS / 'soc/bluetooth' / bt_patch)
     board_header = Path('/build/bluetooth/ErhaiWifiBoard.h')
     run(sys.executable, DRIVERS / 'soc/wifi/board-header.py', PROJECT / 'boards/erhai/board.toml', board_header)
     bt = stage / 'package/PianoBluetooth'
