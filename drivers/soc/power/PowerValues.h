@@ -96,10 +96,13 @@ struct PowerValues {
     uint32_t hvcIndex;
     UsbHvcEntry hvcMenu[kMaxHvcEntries];
 };
-inline unsigned minutes(int64_t mah, int64_t ma) {
-    if (mah <= 0 || ma <= 0) return 65535;
-    const int64_t m = mah * 60 / ma;
-    return m > 65534 ? 65534 : unsigned(m);
+// Convert ADSP BATT_TTE_AVG / BATT_TTF_AVG (seconds, negative = unavailable;
+// Linux drivers/power/supply/qcom_battmgr.c, BatteryBattmgr.c) to macOS
+// AvgTimeToEmpty / AvgTimeToFull minutes (65535 = unknown, max 65534).
+inline unsigned firmwareMinutes(bool has, int32_t seconds) {
+    if (!has || seconds <= 0) return 65535;
+    const uint64_t m = (uint64_t(seconds) + 30u) / 60u;
+    return m == 0 ? 1u : m > 65534u ? 65534u : unsigned(m);
 }
 
 // The low battery, as macOS acts on it. powerd warns at 10 % and again at 2 % (kSocThresholdEarly and
