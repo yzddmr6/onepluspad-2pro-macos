@@ -457,7 +457,7 @@ index 5e3973e..925c142 100644
      if (p.rawHave > fObserved) {
        fRxDecoder.feed(gStream + fObserved, p.rawHave - fObserved, [&](uint8_t type, const uint8_t *packet, size_t bytes) {
          if (!packet) return;
-@@ -1163,43 +1243,82 @@ void PianoBluetooth::pump()
+@@ -1163,43 +1243,83 @@ void PianoBluetooth::pump()
            }
          }
          if (type == kH4Event && bytes >= 3 && packet[0] == 0x3e && (packet[2] == 2 || packet[2] == 0x0d)) ++fLeReports;
@@ -488,6 +488,7 @@ index 5e3973e..925c142 100644
 +  if (!attached) {
 +    qbt_transport_finish_close();
 +  } else {
++    fShim->tick(qbt_bt_uptime_ms());
 +    const bool lemask = qbt_bt_lemask == 1;
 +    size_t budget = QBT_TTY_FIFO_BYTES;
 +    while (budget > 0) {
@@ -561,7 +562,7 @@ index 5e3973e..925c142 100644
    }
    if (nowUs() >= fNextStats) {
      fNextStats = nowUs() + 5000000;
-@@ -1207,6 +1326,15 @@ void PianoBluetooth::pump()
+@@ -1207,6 +1327,15 @@ void PianoBluetooth::pump()
      setProperty("piano-bt-h4-tx-bytes", p.txBytes, 64);
      setProperty("piano-bt-h4-completions", fCompletions, 64);
      setProperty("piano-bt-h4-le-reports", fLeReports, 64);
@@ -577,7 +578,7 @@ index 5e3973e..925c142 100644
      setProperty("piano-bt-h4-backpressure", p.backpressurePolls, 64);
      const auto &framing = fRxDecoder.stats();
      setProperty("piano-bt-h4-resyncs", framing.resyncs, 64);
-@@ -1399,8 +1527,16 @@ void PianoBluetooth::run()
+@@ -1399,8 +1528,16 @@ void PianoBluetooth::run()
    IOLockLock(fLock);
    fWant = !fSuspended;
    for (;;) {
@@ -595,7 +596,7 @@ index 5e3973e..925c142 100644
      if (fWant) {
        fWant = false;
        if (qbt_bt_trace_enabled) note("bt-reset-phase: hardware bring-up begin");
-@@ -1433,7 +1569,12 @@ void PianoBluetooth::quiesce(const char *why)
+@@ -1433,7 +1570,12 @@ void PianoBluetooth::quiesce(const char *why)
    fObserved = 0;
    fBootError = ENETDOWN;
    fSuspended = true;
@@ -609,7 +610,7 @@ index 5e3973e..925c142 100644
    __atomic_store_n(&gAbort, false, __ATOMIC_RELEASE);
    IOLockUnlock(fLock);
    note("%s: the radio is off (%s; BT_EN low, the UART stopped, the clock votes and the rails let go; rails state %#x)", why,
-@@ -1452,6 +1593,7 @@ IOReturn PianoBluetooth::setPowerState(unsigned long state, IOService *)
+@@ -1452,6 +1594,7 @@ IOReturn PianoBluetooth::setPowerState(unsigned long state, IOService *)
      fSuspended = false;
      fWant = true;
      fBootError = EAGAIN;
