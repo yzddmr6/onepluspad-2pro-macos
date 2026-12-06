@@ -735,6 +735,7 @@ def collection(output, inputs, persistent):
 def kernel_version():
     root = REPO / 'kernel/patches/xnu-12377.121.6'
     meta = {k: PIN[k] for k in ('builder', 'container', 'cltools', 'kdk', 'sdk', 'mac17j_segments')}
+    meta['sdam_poll_offset'] = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())['sleep']['sdam_poll_offset']
     state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
     paths = [
         REPO / 'pins/kernel.lock.toml',

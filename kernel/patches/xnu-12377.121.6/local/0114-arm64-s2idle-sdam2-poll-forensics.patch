@@ -1,0 +1,289 @@
+From dcd00c45d0037bacd167dcd27dd43be7087146a1 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 22:43:15 +0800
+Subject: [PATCH] arm64: record s2idle elapsed time and poll count in PMIC
+ SDAM2
+
+Extract piano_sdam2_probe() and piano_sdam2_write() in machine_routines.c so
+IRQ-masked s2idle can write 8-byte little-endian (elapsed_s, poll_count)
+forensics to PMK8550 SDAM2 at PIANO_SLEEP_SDAM_OFFSET (default 0x68 from
+boards/erhai/board.toml) on entry, every 10 s Gunyah WDT feed, and exit.
+Align the s2idle watchdog ping cadence from 5 s to 10 s to match
+GH_WDT_SET_TIME(30000, 32000) and piano_wdt_tick.
+
+Co-Authored-By: Gemini 4 Neon <noreply@google.com>
+---
+ osfmk/arm64/machine_routines.c | 93 +++++++++++++++++++++++++++++-----
+ osfmk/arm64/piano_pm.c         | 56 ++++++++++++++++----
+ osfmk/arm64/piano_pm.h         |  3 ++
+ 3 files changed, 130 insertions(+), 22 deletions(-)
+
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index f87eb1e..161792e 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1124,35 +1124,102 @@ piano_spmi_wait(volatile uint32_t *status)
+ 	return false;
+ }
+ 
+-static int
+-piano_set_restart_reason(uint8_t reason, const char *who)
++static volatile uint32_t *piano_sdam2_obsv, *piano_sdam2_chnl;
++static uint32_t piano_sdam2_apid;
++static bool piano_sdam2_probed, piano_sdam2_ready;
++
++int
++piano_sdam2_probe(void)
+ {
+-	volatile uint32_t *core = (volatile uint32_t *)ml_io_map(SPMI_CORE, 0x3000);
+-	volatile uint32_t *cnfg = (volatile uint32_t *)ml_io_map(SPMI_CNFG, 0x1000);
++	if (piano_sdam2_probed) {
++		return piano_sdam2_ready ? 0 : -1;
++	}
++	piano_sdam2_probed = true;
++	const volatile uint32_t *core = (const volatile uint32_t *)io_map(
++	    SPMI_CORE, 0x3000, VM_WIMG_IO, VM_PROT_READ, true);
++	const volatile uint32_t *cnfg = (const volatile uint32_t *)io_map(
++	    SPMI_CNFG, 0x1000, VM_WIMG_IO, VM_PROT_READ, true);
+ 	if (core == NULL || cnfg == NULL) {
++		if (cnfg != NULL) ml_io_unmap((vm_offset_t)(uintptr_t)cnfg, 0x1000);
++		if (core != NULL) ml_io_unmap((vm_offset_t)(uintptr_t)core, 0x3000);
+ 		return -1;
+ 	}
+ 	uint32_t version = core[0], count = core[1] & 0x7ff;
+-	if ((version >> 28) != 7 || count == 0 || count > 1024) {
+-		return -2;
+-	}
+ 	uint32_t apid = count;
+-	for (uint32_t i = 0; i < count; i++) {
+-		uint32_t map = core[(0x2000 >> 2) + i];
+-		if (map != 0 && ((map >> 8) & 0xfff) == SDAM_PPID && (cnfg[i] & 7) == 0) {
+-			apid = i;
+-			break;
++	if ((version >> 28) == 7 && count != 0 && count <= 1024) {
++		for (uint32_t i = 0; i < count; i++) {
++			uint32_t map = core[(0x2000 >> 2) + i];
++			if (map != 0 && ((map >> 8) & 0xfff) == SDAM_PPID && (cnfg[i] & 7) == 0) {
++				apid = i;
++				break;
++			}
+ 		}
+ 	}
++	ml_io_unmap((vm_offset_t)(uintptr_t)cnfg, 0x1000);
++	ml_io_unmap((vm_offset_t)(uintptr_t)core, 0x3000);
++	if ((version >> 28) != 7 || count == 0 || count > 1024) {
++		return -2;
++	}
+ 	if (apid == count) {
+ 		return -3;
+ 	}
+ 	vm_offset_t obsv_page = ml_io_map((SPMI_OBSV + 0x20ULL * apid) & ~0xfffULL, 0x1000);
+-	volatile uint32_t *obsv = (volatile uint32_t *)(obsv_page + ((0x20ULL * apid) & 0xfff));
+ 	volatile uint32_t *chnl = (volatile uint32_t *)ml_io_map(SPMI_CHNL + 0x1000ULL * apid, 0x1000);
+ 	if (obsv_page == 0 || chnl == NULL) {
+ 		return -4;
+ 	}
++	piano_sdam2_apid = apid;
++	piano_sdam2_obsv = (volatile uint32_t *)(obsv_page + ((0x20ULL * apid) & 0xfff));
++	piano_sdam2_chnl = chnl;
++	piano_sdam2_ready = true;
++	return 0;
++}
++
++bool
++piano_sdam2_write(uint8_t offset, const uint8_t *buf, unsigned len)
++{
++	/* Linux drivers/nvmem/qcom-spmi-sdam.c: nvmem cells live in SDAM offsets 0x40..0x7f. */
++	if (buf == NULL || len == 0u || len > 8u || offset < 0x40u || (uint32_t)offset + len > 0x80u) {
++		return false;
++	}
++	if (!piano_sdam2_probed && !piano_sdam2_ready) {
++		(void)piano_sdam2_probe();
++	}
++	if (!piano_sdam2_ready || piano_sdam2_chnl == NULL) {
++		return false;
++	}
++	uint32_t lo = 0u, hi = 0u;
++	for (unsigned b = 0u; b < len; b++) {
++		if (b < 4u) {
++			lo |= (uint32_t)buf[b] << (8u * b);
++		} else {
++			hi |= (uint32_t)buf[b] << (8u * (b - 4u));
++		}
++	}
++	boolean_t istate = ml_set_interrupts_enabled(FALSE);
++	simple_lock(&piano_spmi_lock, LCK_GRP_NULL);
++	piano_sdam2_chnl[4] = lo;
++	if (len > 4u) {
++		piano_sdam2_chnl[5] = hi;
++	}
++	__builtin_arm_dsb(DSB_SY);
++	piano_sdam2_chnl[0] = (0u << 27) | ((uint32_t)offset << 4) | (len - 1u);
++	bool ok = piano_spmi_wait(&piano_sdam2_chnl[2]);
++	simple_unlock(&piano_spmi_lock);
++	ml_set_interrupts_enabled(istate);
++	return ok;
++}
++
++static int
++piano_set_restart_reason(uint8_t reason, const char *who)
++{
++	int err = piano_sdam2_probe();
++	if (err != 0) {
++		return err;
++	}
++	volatile uint32_t *obsv = piano_sdam2_obsv;
++	volatile uint32_t *chnl = piano_sdam2_chnl;
++	uint32_t apid = piano_sdam2_apid;
+ 	simple_lock(&piano_spmi_lock, LCK_GRP_NULL);
+ 	obsv[0] = (1u << 27) | (SDAM_REASON << 4);             /* read 1 byte */
+ 	if (!piano_spmi_wait(&obsv[2])) {
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index ae5bad8..c13a213 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -64,6 +64,11 @@
+ #include <arm64/piano_rpmh.h>
+ #include <arm64/piano_pdc.h>
+ 
++/* drivers/nvmem/qcom-spmi-sdam.c: PMK8550 SDAM2 (0x40..0x7f); default 0x68 from boards/erhai/board.toml. */
++#ifndef PIANO_SLEEP_SDAM_OFFSET
++#define PIANO_SLEEP_SDAM_OFFSET 0x68u
++#endif
++
+ extern kern_return_t armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *),
+     void *context, uint32_t *readback, uint64_t *router);
+ extern kern_return_t armcpu_spi_set_enabled(uint32_t intid, bool enabled);
+@@ -1800,6 +1805,8 @@ piano_sleep_hw_setup(void)
+ 			}
+ 		}
+ 	}
++	/* Pre-map SPMI SDAM2 channel while VM/MMU allocation is still legal (before s2idle masks IRQs). */
++	(void)piano_sdam2_probe();
+ 	printf("piano-sleep: wake sources: PON APID %d (ee0 %d), RTC r/a APID %d/%d (ee0 %d), cover gpio%u IO %#x, "
+ 	    "keyboard gpio%u INTR_CFG %#x, Type-C APID %d, PDC v%#x (%s, spi hall:%d spmi:%d)\n",
+ 	    piano_pon_apid, piano_pon_chnl != NULL ? 1 : 0, piano_rtc_read_apid, piano_rtc_alarm_apid,
+@@ -2272,35 +2279,60 @@ piano_handle_spmi_irq(void)
+ 	return PIANO_WAKE_IRQ;
+ }
+ 
++static void
++piano_sdam2_write_forensics(uint32_t elapsed_s, uint32_t poll_count)
++{
++	const uint8_t buf[8] = {
++		(uint8_t)(elapsed_s & 0xffu),
++		(uint8_t)((elapsed_s >> 8) & 0xffu),
++		(uint8_t)((elapsed_s >> 16) & 0xffu),
++		(uint8_t)((elapsed_s >> 24) & 0xffu),
++		(uint8_t)(poll_count & 0xffu),
++		(uint8_t)((poll_count >> 8) & 0xffu),
++		(uint8_t)((poll_count >> 16) & 0xffu),
++		(uint8_t)((poll_count >> 24) & 0xffu),
++	};
++	/* drivers/nvmem/qcom-spmi-sdam.c: persist (elapsed_s, poll_count) in PMK8550 SDAM2 before WDT reset. */
++	(void)piano_sdam2_write((uint8_t)PIANO_SLEEP_SDAM_OFFSET, buf, (unsigned)sizeof(buf));
++}
++
+ static int
+ piano_s2idle_loop(struct piano_pm_wake *b, cpu_data_t *cdp, struct piano_idle_cpu *pc, int level, uint64_t start, bool *ipi)
+ {
+ 	const uint64_t frq = __builtin_arm_rsr64("CNTFRQ_EL0");
++	/* drivers/base/power/main.c / machine_routines.c: GH_WDT_SET_TIME(30000, 32000) -> 10 s feed margin (matches piano_wdt_tick). */
+ 	const uint64_t poll = frq / 1000 * piano_sleep_poll_ms;
+-	const uint64_t wdt_ticks = 5u * frq;
++	const uint64_t wdt_ticks = 10u * frq;
+ 	const uint64_t limit = (uint64_t)piano_sleep_max_s * frq;
+ 	uint64_t poll_abs = 0;
+ 	nanoseconds_to_absolutetime((uint64_t)piano_sleep_poll_ms * NSEC_PER_MSEC, &poll_abs);
++	/* machine_routines.c: Gunyah WDT bark 30 s / bite 32 s -> 10 s idle feed cadence. */
+ 	uint64_t wdt_abs = 0;
+-	nanoseconds_to_absolutetime(5u * NSEC_PER_SEC, &wdt_abs);
++	nanoseconds_to_absolutetime(10u * NSEC_PER_SEC, &wdt_abs);
+ 	const bool need_fast_poll = (b->src & (PIANO_SRC_KEYBOARD | PIANO_SRC_USB | PIANO_SRC_VOLUME_DOWN)) != 0u ||
+ 	    ((b->src & PIANO_SRC_POWER) != 0u && !piano_pdc_pon_armed) ||
+ 	    ((b->src & PIANO_SRC_LID) != 0u && !piano_pdc_hall_armed);
+ 	uint64_t pinged = start;
++	int reason = 0;
+ 	piano_sleep_last_polls = piano_sleep_last_spurious = piano_sleep_last_ipis = 0;
++	piano_sdam2_write_forensics(0u, 0u);
+ 	for (;;) {
+ 		int r = piano_wake_poll(b);
+ 		if (r != 0) {
+-			return r;
++			reason = r;
++			break;
+ 		}
+ 		uint64_t now = piano_counter();
+ 		if (limit != 0 && now - start >= limit) {
+-			return PIANO_WAKE_TIMER;
++			reason = PIANO_WAKE_TIMER;
++			break;
+ 		}
+ 		if (now - pinged >= wdt_ticks) {
+ 			piano_wdt_ping();
+ 			pinged = now;
++			piano_sdam2_write_forensics((uint32_t)((now - start) / frq), (uint32_t)piano_sleep_last_polls);
+ 		}
++		/* PDC-armed wakeups idle until the 10 s Gunyah WDT feed instead of polling every 100 ms. */
+ 		uint64_t step_ticks = need_fast_poll ? poll : wdt_ticks - (now - pinged);
+ 		uint64_t step_abs = need_fast_poll ? poll_abs : wdt_abs;
+ 		if (limit != 0 && now - start + step_ticks > limit) {
+@@ -2323,19 +2355,24 @@ piano_s2idle_loop(struct piano_pm_wake *b, cpu_data_t *cdp, struct piano_idle_cp
+ 		} else if (id == PIANO_PDC_HALL_INTID && piano_pdc_hall_armed) {
+ 			int wr = piano_handle_hall_irq();
+ 			if (wr != 0) {
+-				return wr;
++				reason = wr;
++				break;
+ 			}
+ 		} else if (id == PIANO_PDC_SPMI_INTID && (piano_pdc_pon_armed || piano_pdc_rtc_armed)) {
+ 			int wr = piano_handle_spmi_irq();
+ 			if (wr == PIANO_WAKE_IRQ) {
+ 				piano_sleep_last_irq = id;
+ 			}
+-			return wr;
++			reason = wr;
++			break;
+ 		} else {
+ 			piano_sleep_last_irq = id;
+-			return PIANO_WAKE_IRQ;
++			reason = PIANO_WAKE_IRQ;
++			break;
+ 		}
+ 	}
++	piano_sdam2_write_forensics((uint32_t)((piano_counter() - start) / frq), (uint32_t)piano_sleep_last_polls);
++	return reason;
+ }
+ 
+ /* After a power key wake: until the key is up (at most 3 s), so that PianoInput sees no press and macOS no sleep request. */
+@@ -2802,10 +2839,11 @@ piano_sleep_format(char *buf, size_t len)
+ 	}
+ 	if (n < len) {
+ 		piano_append_fmt(&n, len, snprintf(buf + n, len - n,
+-		    "; pdc v%#x (%s, spi hall:%d spmi:%d, irqs hall:%u pon:%u rtc:%u foreign:%u)",
++		    "; pdc v%#x (%s, spi hall:%d spmi:%d, irqs hall:%u pon:%u rtc:%u foreign:%u); sdam2 %#x (%s)",
+ 		    piano_pdc_version, piano_pdc_ok ? "v3.2+" : "off",
+ 		    piano_pdc_hall_attached ? 1 : 0, piano_pdc_spmi_attached ? 1 : 0,
+-		    piano_pdc_hall_irqs, piano_pdc_pon_irqs, piano_pdc_rtc_irqs, piano_pdc_foreign_spmi));
++		    piano_pdc_hall_irqs, piano_pdc_pon_irqs, piano_pdc_rtc_irqs, piano_pdc_foreign_spmi,
++		    (unsigned)PIANO_SLEEP_SDAM_OFFSET, piano_sdam2_probe() == 0 ? "ready" : "off"));
+ 	}
+ 	if (n < len) {
+ 		piano_append_fmt(&n, len, snprintf(buf + n, len - n, "\n"));
+diff --git a/osfmk/arm64/piano_pm.h b/osfmk/arm64/piano_pm.h
+index 66c6c8a..8e5275d 100644
+--- a/osfmk/arm64/piano_pm.h
++++ b/osfmk/arm64/piano_pm.h
+@@ -83,6 +83,9 @@ int piano_restart_started(void);
+ /* k27 0069: piano-psci-halt, PE_halt_restart through PSCI; machdep.piano_psci_halt (get 0/1; set 0 done, -1/-2/-3 refused). */
+ int piano_psci_halt_get(void);
+ int piano_psci_halt_set(int on);
++/* Pre-mapped SPMI EE0 write to PMK8550 SDAM2 nvmem (0x40..0x7f, defined once in machine_routines.c). */
++int piano_sdam2_probe(void);
++bool piano_sdam2_write(uint8_t offset, const uint8_t *buf, unsigned len);
+ __END_DECLS
+ 
+ #define PIANO_WAKE_NONE         0
+-- 
+2.43.0
+

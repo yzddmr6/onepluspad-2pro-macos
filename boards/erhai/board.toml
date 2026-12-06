@@ -381,6 +381,8 @@ hall_active_low = true
 # Off until the open reading is confirmed on the device; then on by default.
 lid_enabled = true
 kbd_gpio = 96
+# pmk8550_sdam_2 nvmem 0x40..0x7f (pmk8550.dtsi): 0x48 reboot_reason, 0x60..0x67 boot-mailbox, 0x68..0x6f s2idle elapsed_s+poll_count.
+sdam_poll_offset = 0x68
 
 [video]
 carveout_base = 0x9c300000
