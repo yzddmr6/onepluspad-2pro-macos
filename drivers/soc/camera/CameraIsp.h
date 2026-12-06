@@ -37,6 +37,17 @@ static inline uint8_t pianoSrgb8(float v)
   return (uint8_t)(s * 255.f + 0.5f);
 }
 
+// pianoSrgb8 sampled at i / kPianoSrgbSteps; nearest-entry lookup stays within one code of pianoSrgb8.
+enum { kPianoSrgbSteps = 4095 };
+static inline void pianoSrgbTable(uint8_t lut[kPianoSrgbSteps + 1])
+{
+  for (uint32_t i = 0; i <= kPianoSrgbSteps; ++i) lut[i] = pianoSrgb8((float)i / (float)kPianoSrgbSteps);
+}
+static inline uint32_t pianoSrgbIndex(float v)  // NaN and negatives map to 0, >= 1 to kPianoSrgbSteps.
+{
+  return !(v > 0.f) ? 0 : v >= 1.f ? kPianoSrgbSteps : (uint32_t)(v * (float)kPianoSrgbSteps + 0.5f);
+}
+
 typedef struct {
   uint32_t width, height;
   size_t samples;  // elements in each output, with three channels per pixel
@@ -120,8 +131,11 @@ static inline int pianoIsp(const uint8_t *raw, size_t rawBytes, uint32_t width, 
     }
   float k = 0.92f * 1023.f / (float)(p99 + 1);
   st->digital = k < 1.f ? 1.f : k > 16.f ? 16.f : k;
+  uint8_t lut[kPianoSrgbSteps + 1];
+  pianoSrgbTable(lut);
   for (uint64_t i = 0; i < n; ++i)
-    for (int ch = 0; ch < 3; ++ch) rgb[i * 3 + ch] = pianoSrgb8(work[i * 3 + ch] * st->gain[ch] * st->digital / full);
+    for (int ch = 0; ch < 3; ++ch)
+      rgb[i * 3 + ch] = lut[pianoSrgbIndex(work[i * 3 + ch] * st->gain[ch] * st->digital / full)];
   st->width = ow;
   st->height = oh;
   return 0;
