@@ -81,4 +81,36 @@ struct InputReport {
         }
     }
 };
+
+// Keeps consecutive MT2 report timestamps strictly monotonic even when Contacts::update
+// splits a same-slot transition into two frames within the same millisecond.
+struct FrameClock {
+    bool started = false;
+    uint64_t lastMs = 0;
+
+    void reset() {
+        started = false;
+        lastMs = 0;
+    }
+
+    uint64_t next(uint64_t elapsedMs) {
+        if (!started) {
+            started = true;
+            lastMs = elapsedMs;
+            return lastMs;
+        }
+        lastMs = elapsedMs > lastMs ? elapsedMs : lastMs + 1;
+        return lastMs;
+    }
+};
+
+// Cover heartbeat (0x2f sub=5) stuck-contact release guard: matches ErhaiKeyboard.cpp's 500 ms
+// RX inactivity window (commit b24c691, oneplus-pogo-keyboard.c) so brief drag/pinch pauses survive.
+constexpr uint64_t kHeartbeatReleaseIdleMs = 500;
+
+inline bool shouldReleaseOnHeartbeat(const erhaiwire::Contacts &delivered,
+                                     uint64_t lastTouchMs, uint64_t nowMs) {
+    if (!delivered.occupied() || (delivered.buttons & 3)) return false;
+    return nowMs >= lastTouchMs + kHeartbeatReleaseIdleMs;
+}
 }

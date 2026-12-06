@@ -30,6 +30,11 @@ fn_consumer = usages(layout['fn_consumer'], 0x01, 0x3ff)
 for key in fn_consumer.values():
     if key > 0xff:
         raise SystemExit(f'keyboard.layout fn_consumer target {key:#x} is not a keyboard usage')
+consumer_keys = usages(layout['consumer_keys'], 0x01, 0x3ff)
+for key in consumer_keys.values():
+    if key > 0xff:
+        raise SystemExit(f'keyboard.layout consumer_keys target {key:#x} is not a keyboard usage')
+consumer_map = usages(layout['consumer_map'], 0x01, 0x3ff)
 
 lines = ['// SPDX-License-Identifier: BSD-2-Clause-Patent', '#pragma once', '#include <stdint.h>',
          'namespace erhaiboard {']
@@ -41,4 +46,8 @@ lines.append('constexpr uint8_t fn_keys[][2] = {' +
              ', '.join(f'{{{k:#x}, {v:#x}}}' for k, v in sorted(fn_keys.items())) + '};')
 lines.append('constexpr uint16_t fn_consumer[][2] = {' +
              ', '.join(f'{{{k:#x}, {v:#x}}}' for k, v in sorted(fn_consumer.items())) + '};')
+lines.append('constexpr uint16_t consumer_keys[][2] = {' +
+             ', '.join(f'{{{k:#x}, {v:#x}}}' for k, v in sorted(consumer_keys.items())) + '};')
+lines.append('constexpr uint16_t consumer_map[][2] = {' +
+             ', '.join(f'{{{k:#x}, {v:#x}}}' for k, v in sorted(consumer_map.items())) + '};')
 Path(sys.argv[2]).write_text('\n'.join([*lines, '}', '']))

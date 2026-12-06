@@ -60,7 +60,8 @@ struct Session {
     erhaiwire::Parser parser;
     erhaiwire::KeyState keys;
     bool hallClosed;
-    uint64_t touchEpoch;
+    uint64_t touchEpoch, lastTouchRx;
+    erhaimt::FrameClock touchClock;
     unsigned featureGets, featureSets, featureFailures;
     uint8_t lastKeys[9],lastMedia[5];
     Pending pending;
@@ -87,6 +88,7 @@ struct Session {
     unsigned touchpadChanges,touchpadReports,heartbeatLength;
     bool touchpadOnSent;
     erhaiwire::AttachState attach;
+    erhaiwire::ControlPolicy controlPolicy;
 };
 Session session;
 Session &coverSession() { return session; }
@@ -321,6 +323,8 @@ void counts() {
     auto state=[&](const char *name,int v){if(v>=0)count(name,unsigned(v));else session.owner->removeProperty(name);};
     state("CoverTouchpadDisabled",session.touchpadState);state("CoverTouchpadDisabledAtSync",session.touchpadAtSync);
     count("CoverTouchpadStateChanges",session.touchpadChanges);count("CoverTouchpadStatusReports",session.touchpadReports);
+    count("ControlHandshakeAttempts",session.controlPolicy.attempts);
+    session.owner->setProperty("UserDisabledTouchpad",session.controlPolicy.userDisabledTouchpad?kOSBooleanTrue:kOSBooleanFalse);
     count("CoverHeartbeatLength",session.heartbeatLength);
     count("TouchpadCrcErrors",session.parser.touchCrcErrors);count("TouchpadBadTrailers",session.parser.touchBadTail);
     count("TouchpadOfflineFrames",session.touchOffline);count("TouchpadRejectedFrames",session.touchRejected);
@@ -374,8 +378,10 @@ void deliverKey(const uint8_t *data,unsigned length) {
 bool deliverTouch(const erhaiwire::Contacts &last, const erhaiwire::Contacts &now) {
     auto *h = devices[1];
     if (!h) return false;
+    const uint64_t nowMs = erhaiuart::milliseconds();
+    const uint64_t elapsed = session.touchClock.next(nowMs >= session.touchEpoch ? nowMs - session.touchEpoch : 0);
     erhaimt::InputReport r;
-    r.encode(last, now, surface, erhaiuart::milliseconds() - session.touchEpoch);
+    r.encode(last, now, surface, elapsed);
     h->input->setLength(r.length);
     if (h->input->writeBytes(0, r.bytes, r.length) != r.length ||
         h->handleReport(h->input) != kIOReturnSuccess) {
@@ -464,6 +470,8 @@ bool publishHids() {
             h->input = IOBufferMemoryDescriptor::withCapacity(sizeof(erhaimt::InputReport::bytes),kIODirectionNone);
             if (!h->featureLock || !h->input) {h->release(); removeHids(); return false;}
             session.touchEpoch = erhaiuart::milliseconds();
+            session.touchClock.reset();
+            session.lastTouchRx = 0;
         }
         // The removable trackpad follows 613's TrackpadEmbedded=false and
         // DefaultMultitouchProperties["MT Built-In"]=false.
@@ -510,7 +518,7 @@ void frame(const uint8_t *f) {
         } else {
             ++session.generalFrames;
             const int v=erhaiwire::touchpadStatus(d,n);
-            if(v>=0){++session.touchpadReports;touchpad(v);}
+            if(v>=0){++session.touchpadReports;session.controlPolicy.onUserTouchpadToggle(v);touchpad(v);}
         }
         const bool lcdState=cmd==0x3b && n==4 && d[0]==2 && d[1]==2;
         if(lcdState && d[2]==0 && d[3]==1)++session.awakeFrames;
@@ -552,7 +560,8 @@ void frame(const uint8_t *f) {
                     session.changed=r;session.awaitChange=false;
                 }
             }
-            releaseTouch();
+            if (devices[1] && erhaimt::shouldReleaseOnHeartbeat(devices[1]->pad.delivered, session.lastTouchRx, session.lastRx))
+                releaseTouch();
         }
         return;
     }
@@ -564,7 +573,7 @@ void frame(const uint8_t *f) {
         auto publish = [](const erhaiwire::Contacts &next) {
             devices[1]->pad.publish(next, deliverTouch);
         };
-        if (devices[1]->pad.raw.update(d, n, publish)) ++session.touchPackets;
+        if (devices[1]->pad.raw.update(d, n, publish)) { ++session.touchPackets; session.lastTouchRx = session.lastRx; }
         else {
             ++session.touchRejected;session.rejectedTouchLength=n;
             memcpy(session.rejectedTouch,d,n);
@@ -805,7 +814,7 @@ void worker(void *,wait_result_t) {
     unsigned lows=0,highs=0;
     uint64_t seenLeds=0;
     bool recheck=false,lastSense=false,senseKnown=false;
-    bool powered=false,handshakeAttempted=false;
+    bool powered=false;
     uint64_t poweredAt=0,lastStats=0,lastLed=0,rxBefore=0,nextSample=0;
     phase("waiting for unpowered attach sense");
     for(;;) {
@@ -832,7 +841,7 @@ void worker(void *,wait_result_t) {
             IOLog("ErhaiKeyboard: hall %s\n",hall?"open":"closed");
         }
         if(erhaicharger::refresh(session.charger)){
-            handshakeAttempted=false;
+            session.controlPolicy.resetHandshake();
             clearControls(session.charger.ready?"waiting for cover sync":"waiting for ADSP charger domain");
             session.owner->setProperty("ChargerReady",session.charger.ready?kOSBooleanTrue:kOSBooleanFalse);
             count("ChargerStateSequence",session.charger.sequence);count("ChargerGeneration",session.charger.generation);
@@ -854,6 +863,7 @@ void worker(void *,wait_result_t) {
                     if(session.online){
                         removeHids();
                         setCoverAttached(false);
+                        session.controlPolicy.onDisconnect();
                         clearControls("disconnected");
                     }
                 }
@@ -865,7 +875,7 @@ void worker(void *,wait_result_t) {
                 session.pending={};session.lastRx=poweredAt=erhaiuart::milliseconds();rxBefore=session.rxBytes;
                 session.powerOn=poweredAt;session.lastCommand=0;
                 session.touchpadState=session.touchpadAtSync=-1;
-                handshakeAttempted=false;powered=true;
+                session.controlPolicy.resetHandshake();powered=true;
                 erhaiuart::power(true);session.owner->setProperty("CoverSupplyEnabled",kOSBooleanTrue);phase("powered, receiving sync");
                 continue;
             }
@@ -874,13 +884,17 @@ void worker(void *,wait_result_t) {
         syncTouchMode();
         drain();now=erhaiuart::milliseconds();
         if(session.restarted){
-            session.restarted=false;handshakeAttempted=false;clearControls("waiting for ADSP charger domain");
+            session.restarted=false;session.controlPolicy.resetHandshake();clearControls("waiting for ADSP charger domain");
         }
-        if(session.synced && !handshakeAttempted && session.charger.ready){
-            handshakeAttempted=true;
-            clearControls("querying cover");queryControls();
+        const bool controlComplete=session.knownVersion && session.knownAwake;
+        if(session.controlPolicy.shouldQuery(session.synced,session.charger.ready,controlComplete,now)){
+            if(session.controlPolicy.attempts==0)clearControls("querying cover");
+            queryControls();
+            const bool done=session.knownVersion && session.knownAwake;
+            now=erhaiuart::milliseconds();
+            session.controlPolicy.noteQueryResult(done,now);
             lastLed=0;
-            counts();now=erhaiuart::milliseconds();
+            counts();
         }
         if(session.online && session.charger.ready && !session.restarted){
             const uint64_t request=capsRequest();
@@ -889,13 +903,15 @@ void worker(void *,wait_result_t) {
             if(generation!=seenLeds || (session.heartbeat && session.capsSeen!=caps && now-lastLed>=1000)){
                 if(leds(generation,caps,generation!=seenLeds)){seenLeds=generation;lastLed=now;}
             }
-            // A confirmed awake exchange proves the line carries host frames.
-            if(session.knownAwake && !session.touchpadOnSent){switchTouchpadOn();counts();}
+            // A confirmed awake exchange proves the line carries host frames; respect an explicit user disable.
+            if(session.controlPolicy.shouldAutoEnableTouchpad(session.knownAwake,session.touchpadOnSent)){
+                switchTouchpadOn();counts();
+            }
         }
         now=erhaiuart::milliseconds();
         if(now-poweredAt>=2000 && now-session.lastRx>=500){
             if(session.online)removeHids();
-            setCoverAttached(false);clearControls("disconnected");
+            setCoverAttached(false);session.controlPolicy.onDisconnect();clearControls("disconnected");
             erhaiuart::power(false);session.owner->setProperty("CoverSupplyEnabled",kOSBooleanFalse);
             if(!erhaiuart::stop()){phase("DMA quiescence unconfirmed");counts();return;}
             powered=false;recheck=true;senseKnown=false;highs=lows=0;

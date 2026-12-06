@@ -110,11 +110,16 @@ int main() {
         assert(keys(o,0,{0x29}) && consumer(o)==0);
         boot(s,0,{});
         assert(keys(media(s,0),0,{}));
-        // Private consumer usages without Fn.
+        // Private consumer usages without Fn (sourced from [keyboard.layout] consumer_map).
         assert(consumer(media(s,0x38e))==0x19e);             // AL Terminal Lock
         assert(consumer(media(s,0x393))==0x221);             // AC Search
-        assert(consumer(media(s,0x394))==0x232);             // AC View Toggle
-        assert(keys(media(s,0x390),0,{0x90}));               // LANG1
+        o=media(s,0x394);
+        assert(consumer(o)==0x29f && keys(o,0,{}));          // AC Desktop Show All Windows (Mission Control)
+        o=media(s,0x390);
+        assert(consumer(o)==0x29d && keys(o,0,{}));          // AC Next Keyboard Layout Select (Globe)
+        // Two native top-row consumer keys pressed simultaneously keep both mapped usages.
+        o=media(s,0x394,0x390);
+        assert(consumer(o,0)==0x29f && consumer(o,1)==0x29d && keys(o,0,{}));
         assert(keys(media(s,0),0,{}));
     }
     // Dev-only inject parser accepts raw cmd 1 (8 bytes) and cmd 2 (4 bytes), rejects malformed input.

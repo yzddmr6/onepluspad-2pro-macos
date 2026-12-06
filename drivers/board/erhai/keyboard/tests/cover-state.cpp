@@ -82,5 +82,48 @@ int main() {
     assert(attach.setOverride(1) && attach.consumeChange() && attach.published);
     assert(attach.setOverride(-1) && attach.consumeChange() && !attach.published);
 
+    // Bounded awake/version handshake retry and user touchpad-toggle persistence across sleep/wake.
+    erhaiwire::ControlPolicy policy{};
+    assert(!policy.shouldQuery(false, true, false, 1000));
+    assert(!policy.shouldQuery(true, false, false, 1000));
+    assert(policy.shouldQuery(true, true, false, 1000));
+    // Attempt 1 times out: wait 500 ms before attempt 2.
+    policy.noteQueryResult(false, 1000);
+    assert(policy.attempts == 1);
+    assert(!policy.shouldQuery(true, true, false, 1499));
+    assert(policy.shouldQuery(true, true, false, 1500));
+    // Attempt 2 times out: wait 500 ms before attempt 3.
+    policy.noteQueryResult(false, 1500);
+    assert(policy.attempts == 2);
+    assert(!policy.shouldQuery(true, true, false, 1999));
+    assert(policy.shouldQuery(true, true, false, 2000));
+    // Attempt 3 succeeds: no further retries.
+    policy.noteQueryResult(true, 2000);
+    assert(!policy.shouldQuery(true, true, true, 3000));
+    // Three consecutive failures stop retrying (bounded, no infinite poll).
+    policy.resetHandshake();
+    for (uint64_t t = 5000; t < 6500; t += 500) {
+        assert(policy.shouldQuery(true, true, false, t));
+        policy.noteQueryResult(false, t);
+    }
+    assert(policy.attempts == erhaiwire::ControlPolicy::maxAttempts);
+    assert(!policy.shouldQuery(true, true, false, 99999));
+    // Default wake auto-enables touchpad once knownAwake is confirmed.
+    assert(policy.shouldAutoEnableTouchpad(true, false));
+    assert(!policy.shouldAutoEnableTouchpad(true, true));
+    assert(!policy.shouldAutoEnableTouchpad(false, false));
+    // User toggles touchpad off (0x3b/0x0c state=1): persists across sleep/wake handshake reset.
+    policy.onUserTouchpadToggle(1);
+    assert(policy.userDisabledTouchpad);
+    policy.resetHandshake();
+    assert(!policy.shouldAutoEnableTouchpad(true, false));
+    // User toggles touchpad back on (state=0): auto-enable allowed again.
+    policy.onUserTouchpadToggle(0);
+    assert(!policy.userDisabledTouchpad && policy.shouldAutoEnableTouchpad(true, false));
+    // Physical disconnect clears remembered disable state for the next cover attachment.
+    policy.onUserTouchpadToggle(1);
+    policy.onDisconnect();
+    assert(!policy.userDisabledTouchpad && policy.attempts == 0 && policy.shouldAutoEnableTouchpad(true, false));
+
     puts("cover state PASS");
 }

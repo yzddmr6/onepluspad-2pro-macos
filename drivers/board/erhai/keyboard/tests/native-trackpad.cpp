@@ -265,6 +265,49 @@ static void lifecycle() {
     assert(input.delivered.occupied() && !input.resync);
 }
 
+static void clockAndHeartbeat() {
+    // FrameClock guarantees strictly increasing timestamps across split frames in the same millisecond
+    // and never moves backward, while catching up cleanly once real elapsed time advances.
+    FrameClock clk{};
+    assert(clk.next(0) == 0);
+    assert(clk.next(0) == 1);      // same-ms split frame gets +1 ms
+    assert(clk.next(0) == 2);
+    assert(clk.next(10) == 10);    // real clock catches up without drift
+    assert(clk.next(9) == 11);     // non-monotonic source never steps backward
+    clk.reset();
+    assert(clk.next(5) == 5);
+
+    // Split packet from Contacts::update through FrameClock produces strictly increasing MT2 timestamps.
+    Contacts raw{}, last{};
+    raw.slots[0] = {100, 100, 2};
+    last = raw;
+    clk.reset();
+    std::vector<unsigned> timestamps;
+    const std::vector<uint8_t> split = {0x00,0,0,0,0, 0x02,120,0,130,0, 2,0};
+    assert(raw.update(split.data(), split.size(), [&](const Contacts &now) {
+        InputReport r{};
+        const uint64_t ts = clk.next(42);
+        r.encode(last, now, cover, ts);
+        timestamps.push_back(bits(r.bytes + 9, 3, 21));
+        last = now;
+    }));
+    assert(timestamps.size() == 2 && timestamps[0] == 42 && timestamps[1] == 43);
+
+    // Heartbeat guard protects active pauses (e.g. three-finger drag / pinch) within 500 ms and any active button.
+    Contacts active{};
+    active.slots[0] = {500, 500, 2};
+    active.slots[1] = {700, 500, 2};
+    active.slots[2] = {900, 500, 2};
+    assert(!shouldReleaseOnHeartbeat(Contacts{}, 1000, 5000));      // nothing occupied
+    assert(!shouldReleaseOnHeartbeat(active, 1000, 1000));          // 0 ms idle
+    assert(!shouldReleaseOnHeartbeat(active, 1000, 1499));          // 499 ms idle: keep drag alive
+    assert(shouldReleaseOnHeartbeat(active, 1000, 1500));           // 500 ms idle, no button: stuck-contact release
+    active.buttons = 1;
+    assert(!shouldReleaseOnHeartbeat(active, 1000, 5000));          // mechanical click held: never release
+    active.buttons = 0;
+    assert(!shouldReleaseOnHeartbeat(active, 2000, 1500));          // clock behind lastTouchMs: safe no-release
+}
+
 int main() {
     static_assert(Surface::hundredthsOfMillimetre(1,3) == 33);
     static_assert(Surface::hundredthsOfMillimetre(2,3) == 67);
@@ -273,5 +316,6 @@ int main() {
     features();
     surfaceCorners();
     descriptor();
+    clockAndHeartbeat();
     puts("MT2 five-slot input, USB descriptor, feature handshake and bounds PASS");
 }
