@@ -1,0 +1,43 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+Applies after handoff-cancel.patch on lenzhang/UniXNU-xiaomipad8pro 3365412ecd7bfe63fd7a7c83e309a25c8bec6119.
+Disable SM8750 USB 2.0 hardware LPM via UsbHostControllerUSB2LPMPolicy=0 and
+switch UCSI observation in portManager() from 1 s polling to ErhaiPower wakeups.
+
+diff --git a/package/PianoUsbHost/PianoUsbHost.cpp b/package/PianoUsbHost/PianoUsbHost.cpp
+--- a/package/PianoUsbHost/PianoUsbHost.cpp
++++ b/package/PianoUsbHost/PianoUsbHost.cpp
+@@ -1213,6 +1213,8 @@ bool appleUp()
+     stage(-31, "the nub could not be made or attached");
+     return false;
+   }
++  // sm8750.dtsi snps,usb2-lpm-disable (XHCI_HW_LPM_DISABLE): keep AppleUSBXHCI off USB 2.0 hardware LPM.
++  gNub->setProperty("UsbHostControllerUSB2LPMPolicy", uint64_t(0), 32);
+   note("nub: %s attached to the platform expert (memory %#llx + %#x, interrupt 0 = %s)", gNub->getName(), (unsigned long long)kXhci,
+        kXhciBytes, gArgs.irq ? "SPI 133 through ArmCpu, polled if PianoDwc3 has it" : "polled (piano-usbhost-irq=0)");
+   char what[160] = "nub only (piano-usbhost-attach=0)";
+@@ -1456,6 +1458,8 @@ bool rxPop(RelayMessage &out)
+   IOSimpleLockUnlock(gRx.lock);
+   return any;
+ }
++extern "C" bool piano_usbc_wake_attach(void (*wake)(void *), void *ctx);
++void usbcWake(void *) { gPortWake.kick(); }
+ // PianoPower's port events (PianoAdspContract.h): each port notification as received (at most its first 32 bytes, the whole of it).
+ void portEvent(void *, const PianoPortEvent *e)
+ {
+@@ -1778,6 +1782,7 @@ void portManager(IOService *self)
+     // must never consume a controller loan or erase its own failure evidence.
+     if (!controllerClassPresent()) { stage(-40, "A2 class unavailable before release"); return; }
+   }
++  if (ucsiOn) piano_usbc_wake_attach(usbcWake, nullptr);
+   if (gArgs.handoff && bootArg("piano-usbhost-test-loan", 0)) registerLoanSysctl();
+   PianoUsbcObservation previous = {};
+   if (gArgs.uor) note("ucsi: SET_UOR disabled: PianoPower owns the mailbox");
+@@ -1887,7 +1892,7 @@ void portManager(IOService *self)
+       gLive.nextPoll = nowMs() + gArgs.period;
+     }
+     // Sleep until woken or the next deadline (none: no timer at all).
+-    uint64_t deadline = ucsiOn ? nowMs() + 1000 : 0;
++    uint64_t deadline = 0;
+     const auto earliest = [&deadline](uint64_t t) { if (t && (!deadline || t < deadline)) deadline = t; };
+     earliest(rs.deadline());
+     if (gLive.active) { earliest(gLive.nextPoll); earliest(gLoan.deadline); }
