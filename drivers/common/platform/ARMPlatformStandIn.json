@@ -1,5 +1,14 @@
 {
   "name": "ARMPlatformStandIn",
   "bundle": "com.unixnu.driver.ARMPlatformStandIn",
-  "copyright": "Copyright © 2026 Leo Zhang; Copyright © 2026 UniXNU-droidvm contributors; Copyright © 2026 NativeKeyStoreEvents contributors"
+  "copyright": "Copyright © 2026 Leo Zhang; Copyright © 2026 UniXNU-droidvm contributors; Copyright © 2026 NativeKeyStoreEvents contributors",
+  "personalities": {
+    "Erhai read-only SysCfg": {
+      "CFBundleIdentifier": "com.unixnu.driver.ARMPlatformStandIn",
+      "IOClass": "AppleDiagnosticDataAccessReadOnly",
+      "IOProviderClass": "IOPlatformDevice",
+      "IONameMatch": "chosen",
+      "IOMatchCategory": "AppleDiagnosticDataAccessReadOnly"
+    }
+  }
 }
