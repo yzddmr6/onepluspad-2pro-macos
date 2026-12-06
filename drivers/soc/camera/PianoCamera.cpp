@@ -460,20 +460,12 @@ int mmLevel(void *, unsigned r, uint32_t vlvl, uint32_t *hlvl) { return r < 2 ? 
 int mmSend(void *, const PianoMmCmd *cmds, unsigned n)
 {
   if (!mapRsc()) return -19;
-  uint32_t waits = 0;
-  const uint32_t held = __atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE);
-  if (held) note("rsc: the DRV-2 lock is held by %#x; waiting (at most 2 s)", held);
-  if (!lockAcquire(&sm8750_rpmh_drv2_owner, &waits, 200000)) {
-    note("rsc: the DRV-2 lock stayed held by %#x for 2 s: the shared votes not sent", __atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE));
-    return -16;
-  }
   RpmhCmd c[3];
   for (unsigned i = 0; i < n && i < 3; ++i) c[i] = {cmds[i].addr, cmds[i].data};
   VrmResult res;
   const int rc = rpmhSend(gRsc, gRscIo, c, n, res);
-  lockRelease(&sm8750_rpmh_drv2_owner);
-  note("rsc: shared votes: %u command(s) (%#x=%#x%s) through TCS %d %s after %u ms", n, c[0].addr, c[0].data, n > 1 ? ", ..." : "", res.tcs,
-       res.done ? "completed" : rc == -16 ? "NOT sent (no idle TCS)" : "NOT completed (left in flight, not used again)", res.waited);
+  note("rsc: shared votes: %u command(s) (%#x=%#x%s) via piano_rpmh_write_batch %s (rc %d)", n, c[0].addr, c[0].data,
+       n > 1 ? ", ..." : "", rc == 0 ? "completed" : rc == -16 ? "NOT sent (busy)" : "NOT completed", rc);
   return rc;
 }
 void mmSleep(void *, uint32_t ms) { IOSleep(ms); }
@@ -735,17 +727,8 @@ class Ops {
       note("rsc: %s: no RPMh address (or no DRV-2 mapping), nothing sent", kRails[rail].cmdDb);
       return -19;
     }
-    uint32_t waits = 0;
-    const uint32_t held = __atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE);
-    if (held) note("rsc: the DRV-2 lock is held by %#x; waiting (at most 2 s)", held);
-    if (!lockAcquire(&sm8750_rpmh_drv2_owner, &waits, 200000)) {
-      note("rsc: the DRV-2 lock stayed held by %#x for 2 s: %s not voted", __atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE),
-           kRails[rail].cmdDb);
-      return -16;
-    }
     VrmResult res;
     const int rc = vrmSend(gRsc, gRscIo, base, cmds, n, res);
-    lockRelease(&sm8750_rpmh_drv2_owner);
     char line[120] = {};
     size_t at = 0;
     for (unsigned i = 0; i < n && at < sizeof line - 24; ++i) {

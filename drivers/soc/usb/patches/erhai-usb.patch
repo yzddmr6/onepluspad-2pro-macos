@@ -1,4 +1,5 @@
 diff --git a/package/PianoDwc3/PianoDwc3.cpp b/package/PianoDwc3/PianoDwc3.cpp
+index 426aa74..4ce7ded 100644
 --- a/package/PianoDwc3/PianoDwc3.cpp
 +++ b/package/PianoDwc3/PianoDwc3.cpp
 @@ -17,12 +17,9 @@
@@ -25,7 +26,7 @@ diff --git a/package/PianoDwc3/PianoDwc3.cpp b/package/PianoDwc3/PianoDwc3.cpp
  #include "HidInput.h"
  #include "HidDescriptors.h"   // package/PianoKeyboard: the keyboard (+ consumer) and pointer report descriptors, shared
  #include "UsbNet.h"           // the network function's macOS side (PianoUsbNet.cpp)
-@@ -126,7 +124,6 @@
+@@ -126,7 +124,6 @@ struct Args {
    uint32_t netFifo;   // piano-usb-net-fifo: 1 (default) the TX FIFO plan for the endpoints in use, 0 keep the sizes the reset left
    uint32_t irq;       // piano-usb-irq=1: the core's interrupt (SPI 133) wakes the USB thread (default 0: polled, adaptive)
    uint32_t idle;      // piano-usb-idle: 1 (default) the adaptive wait (UsbIdle.h), 0 the old loop (1 ms after every quiet pass)
@@ -33,7 +34,7 @@ diff --git a/package/PianoDwc3/PianoDwc3.cpp b/package/PianoDwc3/PianoDwc3.cpp
    uint32_t handoff;   // piano-usb-handoff=1: PianoUsbHost may borrow the controller for host mode (UsbHandoff.h; default 0)
    cold::Mode cold;    // piano-usb-cold=0|1|auto: the inherited state only, always the cold start, or by the inherited state (default)
    bool coldKnown;     // false: piano-usb-cold had a value other than 0, 1, auto (then auto)
-@@ -164,7 +161,6 @@
+@@ -164,7 +161,6 @@ void readArgs()
    gArgs.netFifo = bootArg("piano-usb-net-fifo", 1);
    gArgs.irq = bootArg("piano-usb-irq", 0);
    gArgs.idle = bootArg("piano-usb-idle", 1);
@@ -41,20 +42,20 @@ diff --git a/package/PianoDwc3/PianoDwc3.cpp b/package/PianoDwc3/PianoDwc3.cpp
    gArgs.handoff = bootArg("piano-usb-handoff", 0);
    if (!gArgs.idle) gArgs.irq = 0;   // the old loop is the old loop
    char text[16] = {};
-@@ -456,6 +452,12 @@
-         gLog.cap = uint32_t((bytes - 256) / 11);
+@@ -457,6 +453,12 @@ void logInit()
          gLog.startWord = 4;
          gLog.sizeWord = 5;
-+        gLog.ok = true;
+         gLog.ok = true;
 +      } else if (sig == 0x43474244u) {   // "DBGC": Linux-compatible retained console ring
 +        gLog.data = reinterpret_cast<const volatile uint8_t *>(gLog.map.va + 12);
 +        gLog.cap = uint32_t(bytes - 12);
 +        gLog.startWord = 1;
 +        gLog.sizeWord = 2;
-         gLog.ok = true;
++        gLog.ok = true;
        } else if (sig == 0x42474244u) {   // "DBGB"
          gLog.data = reinterpret_cast<const volatile uint8_t *>(gLog.map.va + 12);
-@@ -1225,11 +1227,6 @@
+         gLog.cap = uint32_t((bytes - 16) / 11);
+@@ -1225,11 +1227,6 @@ bool identitySetup()
    while (!(rd32(gDwc.va + dwc3::DSTS) & dwc3::DSTS_DEVCTRLHLT) && waited++ < 1000) IODelay(100);
    if (!(rd32(gDwc.va + dwc3::DSTS) & dwc3::DSTS_DEVCTRLHLT)) { note("usb-a2b domain: device halt failed; no SMMU writes"); return fail(); }
    gIdentityQuiesced = true;
@@ -66,7 +67,7 @@ diff --git a/package/PianoDwc3/PianoDwc3.cpp b/package/PianoDwc3/PianoDwc3.cpp
    gIdentityTable = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
        IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous), 4096, 0x0000000ffffff000ull);
    if (!gIdentityTable || gIdentityTable->prepare() != kIOReturnSuccess) return fail();
-@@ -1242,37 +1239,80 @@
+@@ -1242,37 +1239,80 @@ bool identitySetup()
    for (unsigned off = 0; off < 4096; off += 64) __asm__ volatile("dc civac, %0" :: "r"(reinterpret_cast<uint8_t *>(table) + off) : "memory");
    dsb();
    const auto wr = [](uint32_t o, uint32_t v) { wr32(gSmmu.va + o, v); dsb(); };
@@ -164,7 +165,83 @@ diff --git a/package/PianoDwc3/PianoDwc3.cpp b/package/PianoDwc3/PianoDwc3.cpp
    return failure == nullptr;
  }
  
-@@ -1681,7 +1721,7 @@
+@@ -1403,9 +1443,6 @@ void lockGive(volatile uint32_t *word)
+ // again), with the DRV-2 lock word held around it.
+ uint32_t gRailAddr[cold::kRails];
+ bool gCmdDbTried, gCmdDbOk;
+-Region gRsc;
+-pianobt::Rsc gRscState;
+-bool gRscMapped;
+ 
+ bool coldCmdDb()
+ {
+@@ -1439,52 +1476,26 @@ bool coldCmdDb()
+   return gCmdDbOk;
+ }
+ 
+-uint32_t coldRscRd(void *, uint32_t off) { return rd32(gRsc.va + pianohw::kRscTcsBlock + off); }
+-void coldRscWr(void *, uint32_t off, uint32_t v)
+-{
+-  wr32(gRsc.va + pianohw::kRscTcsBlock + off, v);
+-  dsb();
+-}
+-void coldRscSleep(void *, unsigned ms) { IOSleep(ms); }
+-void coldRscDelay(void *, unsigned us) { IODelay(us); }   // BtRpmh.h's poll under the DRV-2 lock: busy, never a sleep (P17)
+-
+-bool coldRsc()
+-{
+-  if (gRscMapped) return true;
+-  if (!mapRegion(gRsc, pianohw::kRscDrv2, pianohw::kRscDrv2Bytes)) {
+-    note("cold: rsc: cannot map apps DRV-2 (%#llx): no rail can be voted", (unsigned long long)pianohw::kRscDrv2);
+-    return false;
+-  }
+-  const uint32_t id = rd32(gRsc.va);
+-  gRscState.layout = pianokeyboard::rscLayout(id);
+-  gRscMapped = true;
+-  note("cold: rsc: apps DRV-2 id %#x (version %u.%u), TCS block +%#x", id, (id >> 16) & 0xff, (id >> 8) & 0xff, pianohw::kRscTcsBlock);
+-  return true;
+-}
+-
+ // One rail: enable = mode 7 (high power), the set point, enable 1 (PianoKeyboard's order); else enable 0 only (the test hook).
++struct piano_rpmh_cmd { uint32_t addr; uint32_t data; uint32_t wait; };
++extern "C" int piano_rpmh_write_batch(uint32_t state, const struct piano_rpmh_cmd *cmds, uint32_t count);
++
+ int coldRailVote(unsigned i, uint16_t mv, bool enable)
+ {
+   if (i >= cold::kRails) return -22;
+   if (!coldCmdDb() && !gRailAddr[i]) return -19;
+-  if (!gRailAddr[i] || !coldRsc()) return -19;
++  if (!gRailAddr[i]) return -19;
+   const PianoWcnVrmCmd on[3] = {{PianoWcnVrmMode, PianoWcnVrmModeNpm}, {PianoWcnVrmVoltage, mv}, {PianoWcnVrmEnable, 1}};
+   const PianoWcnVrmCmd off[1] = {{PianoWcnVrmEnable, 0}};
+-  uint32_t waits = 0;
+-  const uint32_t held = __atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE);
+-  if (held) note("cold: rsc: the DRV-2 lock is held by %#x: waiting (at most 2 s)", held);
+-  if (!lockTake(&sm8750_rpmh_drv2_owner, 200000, &waits)) {
+-    note("cold: rsc: the DRV-2 lock stayed held by %#x for 2 s: %s not voted", __atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE),
+-         cold::kRailTable[i].cmdDb);
+-    return -16;
+-  }
+-  pianobt::VrmResult res;
+-  const pianobt::RscIo io = {nullptr, coldRscRd, coldRscWr, coldRscSleep, coldRscDelay};
+-  const int rc = pianobt::vrmSend(gRscState, io, gRailAddr[i], enable ? on : off, enable ? 3 : 1, res);
+-  lockGive(&sm8750_rpmh_drv2_owner);
+-  note("cold: rsc: %s (%#x) %s: TCS %d %s after %u us (status %#x %#x %#x; DRV-2 lock after %u waits of 10 us)", cold::kRailTable[i].cmdDb,
+-       gRailAddr[i], enable ? "mode 7, set point, enable 1" : "enable 0", res.tcs, res.done ? "completed" : rc == -16 ? "NOT sent (no idle TCS)" :
+-       "NOT completed (left in flight, not used again)", res.waitedUs, res.status[0], res.status[1], res.status[2], waits);
++  const PianoWcnVrmCmd *src = enable ? on : off;
++  const unsigned cnt = enable ? 3 : 1;
++  piano_rpmh_cmd batch[3];
++  for (unsigned k = 0; k < cnt; ++k) batch[k] = {gRailAddr[i] + src[k].reg, src[k].value, 1u};
++  const int kr = piano_rpmh_write_batch(0u, batch, cnt);
++  const int rc = kr == 0 ? 0 : kr == 6 ? -16 : kr == 49 ? -60 : -5;
++  note("cold: rsc: %s (%#x) %s via piano_rpmh_write_batch: %s (kr %d)", cold::kRailTable[i].cmdDb,
++       gRailAddr[i], enable ? "mode 7, set point, enable 1" : "enable 0",
++       rc == 0 ? "completed" : rc == -16 ? "NOT sent (busy)" : "NOT completed", kr);
+   return rc;
+ }
+ 
+@@ -1681,7 +1692,7 @@ bool coldDecide(uint32_t sim)
  uint32_t gLastDsts = ~0u;
  
  // coldStart: UsbCold.h's c1..c5 first (power, stop, rails, repeater, M31 PHY), instead of trusting what the firmware left.
@@ -173,7 +250,7 @@ diff --git a/package/PianoDwc3/PianoDwc3.cpp b/package/PianoDwc3/PianoDwc3.cpp
  {
    using namespace dwc3;
    using namespace pianohw;
-@@ -1730,7 +1770,7 @@
+@@ -1730,7 +1741,7 @@ bool takeover(bool coldStart)
    if (!gGadget.halt(100)) note("no halt within 100 ms (DSTS %08x): continuing with the soft reset", gHal.rd(DSTS));
    stage(13, "takeover: DMA memory");
    if (!dmaAlloc()) { stage(-13, "takeover: DMA memory"); return false; }
@@ -182,7 +259,7 @@ diff --git a/package/PianoDwc3/PianoDwc3.cpp b/package/PianoDwc3/PianoDwc3.cpp
      stage(14, "takeover: M31 eUSB2 PHY init");
      phyInit();
    }
-@@ -1789,7 +1829,10 @@
+@@ -1789,7 +1800,10 @@ bool takeover(bool coldStart)
    if (!sessionValid()) note("QSCRATCH readback differs (continuing)");
    stage(19, "takeover: run");
    // From here on the host may be enumerating: notes only through the note thread.
@@ -194,7 +271,7 @@ diff --git a/package/PianoDwc3/PianoDwc3.cpp b/package/PianoDwc3/PianoDwc3.cpp
    piano_dwc3_stage = 20;
    gHal.note("stage 20 running: DCFG %08x DCTL %08x DSTS %08x GEVNTCOUNT %08x; waiting for the Mac (VID:PID %04x:%04x)", gHal.rd(DCFG),
              gHal.rd(DCTL), gHal.rd(DSTS), gHal.rd(GEVNTCOUNT), kVendor, gArgs.pid);
-@@ -1837,8 +1880,7 @@
+@@ -1837,8 +1851,7 @@ void usbStatus()
            "%u header steps back ignored; /dev/pianousb %s\n", !gLog.ok ? "none" : gLog.msgbuf ? "msgbuf" : "pstore", gLog.cap,
            (unsigned long long)lc.written, (unsigned long long)lc.sent, (unsigned long long)lc.behind(), lc.sessions,
            (unsigned long long)lc.lost, lc.laps, lc.backSteps, gDevNode ? "present" : "absent");
@@ -204,7 +281,7 @@ diff --git a/package/PianoDwc3/PianoDwc3.cpp b/package/PianoDwc3/PianoDwc3.cpp
    cprintf("wait: %s, tier %s; SPI 133: %s, %llu handled, %llu strays, %u missed\n",
            !gArgs.idle ? "1 ms loop (piano-usb-idle=0)" : gIrqMode ? "interrupt" : "polled, adaptive", tierName(gTier),
            gIrqLine.up ? (gIrqLine.tripped ? "disabled (storm)" : "attached") : "not attached", (unsigned long long)gIrqLine.count(),
-@@ -1906,6 +1948,30 @@
+@@ -1906,6 +1919,30 @@ void irqOff(const char *why)
  
  // The USB thread's side of a system sleep, at the top of each pass: carries out an off or an on asked by setPowerState (UsbSleep.h)
  // and writes what QSCRATCH writes were recorded once awake and clocked. Returns whether the pass may touch the core.
@@ -235,7 +312,7 @@ diff --git a/package/PianoDwc3/PianoDwc3.cpp b/package/PianoDwc3/PianoDwc3.cpp
  bool sleepStep()
  {
    using namespace dwc3;
-@@ -1916,60 +1982,52 @@
+@@ -1916,60 +1953,52 @@ bool sleepStep()
      const SleepOff o = gSleep.off(true, gGadget.configured(), gIrqMode);
      const uint32_t n = gSleep.sleeps();
      IOLockUnlock(gSleepLock);
@@ -285,7 +362,6 @@ diff --git a/package/PianoDwc3/PianoDwc3.cpp b/package/PianoDwc3/PianoDwc3.cpp
 -      if (!ok) gHal.note("DSTS %08x DCTL %08x", gHal.rd(DSTS), gHal.rd(DCTL));
 -    } else {
 -      gHal.note("wake %u: the glue clocked; %s", n, gGadget.configured() ? "kept: the console goes on" : "polling again");
--    }
 +    gSnpsId = 0;
 +    // Reuse the existing DMA allocation and SMMU domain; never allocate another
 +    // identity table on resume or overwrite another client's stream mapping.
@@ -295,16 +371,9 @@ diff --git a/package/PianoDwc3/PianoDwc3.cpp b/package/PianoDwc3/PianoDwc3.cpp
 +    if (gResumeReady) {
 +      replayQscratch();
 +      gResumeReady = takeover(false, true);
-+    }
-+    if (!gResumeReady) {
-+      IOLockLock(gSleepLock);
-+      gSleep.restoreFailed();
-+      IOLockUnlock(gSleepLock);
-+    }
-+    gHal.note("wake %u: USB restore %s; clocks %u repeater %u PHY %u domain %u; new enumeration required",
-+              n, gResumeReady ? "ready" : "failed", powered, restored.rptInit, restored.phyInit, domain);
-     IOLockLock(gSleepLock);
-   }
+     }
+-    IOLockLock(gSleepLock);
+-  }
 -  // QSCRATCH writes recorded while asleep or unclocked (a takeover cut by a sleep): written once awake with the glue clocked.
 -  uint32_t offset[UsbSleep::kRecorded], value[UsbSleep::kRecorded];
 -  unsigned replay = 0;
@@ -313,9 +382,16 @@ diff --git a/package/PianoDwc3/PianoDwc3.cpp b/package/PianoDwc3/PianoDwc3.cpp
 -    for (unsigned i = 0; i < replay; ++i) {
 -      offset[i] = gSleep.recordedOffset(i);
 -      value[i] = gSleep.recordedValue(i);
--    }
++    if (!gResumeReady) {
++      IOLockLock(gSleepLock);
++      gSleep.restoreFailed();
++      IOLockUnlock(gSleepLock);
+     }
 -    gSleep.replayed();
--  }
++    gHal.note("wake %u: USB restore %s; clocks %u repeater %u PHY %u domain %u; new enumeration required",
++              n, gResumeReady ? "ready" : "failed", powered, restored.rptInit, restored.phyInit, domain);
++    IOLockLock(gSleepLock);
+   }
 -  const bool usable = gSleep.coreUsable();
 +  const bool usable = gResumeReady && gSleep.coreUsable();
    IOLockUnlock(gSleepLock);
@@ -328,7 +404,7 @@ diff --git a/package/PianoDwc3/PianoDwc3.cpp b/package/PianoDwc3/PianoDwc3.cpp
    return usable;
  }
  
-@@ -2574,7 +2632,7 @@
+@@ -2574,7 +2603,7 @@ bool PianoDwc3::start(IOService *provider)
    setProperty("piano-usb", gArgs.level, 32);
    gLock = IOLockAlloc();
    gSleepLock = IOLockAlloc();   // the sleep guard: QSCRATCH writes (the takeover, a monitor poke) and setPowerState
@@ -337,7 +413,7 @@ diff --git a/package/PianoDwc3/PianoDwc3.cpp b/package/PianoDwc3/PianoDwc3.cpp
    if (!gLock || !gSleepLock) return false;
    stage(1, "probe: GCC and TCSR (read only)");
    if (!probeClocks()) { stage(-1, "probe: GCC map"); return true; }
-@@ -2668,16 +2726,12 @@
+@@ -2668,16 +2697,12 @@ bool PianoDwc3::start(IOService *provider)
    }
    if (kernel_thread_start(usbThread, nullptr, &thread) != KERN_SUCCESS) { stage(-8, "USB thread"); return true; }
    thread_deallocate(thread);
