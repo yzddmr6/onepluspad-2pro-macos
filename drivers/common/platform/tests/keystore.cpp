@@ -62,18 +62,50 @@ int main()
     auto *service = new AppleKeyStore;
     assert(service->start(nullptr) && service->publications == 1);
 
-    MockTask loginOrApfs{true, {}};
+    MockTask apfsOrRoot{true, {}};
+    MockTask loginwindowRoot{true, {"com.apple.keystore.console", "com.apple.keystore.stash.access"}};
+    MockTask loginwindowSession{false, {"com.apple.keystore.console", "com.apple.keystore.stash.access"}};
+    MockTask keybagd{true, {"com.apple.keystore.filevault", "com.apple.keystore.stash.access"}};
+    MockTask opendirectoryd{true, {"com.apple.keystore.filevault", "com.apple.keystore.domain.select"}};
     MockTask userSecd{false, {"com.apple.keystore.access-keychain-keys"}};
-    MockTask userBt{false, {"com.apple.BluetoothServices"}};
+    MockTask sharingd{false, {"com.apple.private.airdrop.client", "com.apple.keystore.device"}};
+    MockTask rapportd{false, {"com.apple.sharing.airdrop.service", "com.apple.bluetooth.system"}};
+    MockTask shareSheetUI{false, {}};
     MockTask bluetoothd{true, {"com.apple.BluetoothServices"}};
     MockTask systemSecd{true, {"com.apple.keystore.access-keychain-keys"}};
 
-    // Closed boundary: loginwindow/opendirectoryd/keybagd/apfs and non-root secd receive kIOReturnNotReady.
-    for (MockTask *caller : {&loginOrApfs, &userSecd, &userBt}) {
+    // Closed boundary: loginwindow (root or UID 501), opendirectoryd, keybagd, and unentitled root (APFS) stay denied.
+    for (MockTask *caller : {&apfsOrRoot, &loginwindowRoot, &loginwindowSession, &keybagd, &opendirectoryd}) {
         IOUserClient *out = reinterpret_cast<IOUserClient *>(1);
         assert(service->newUserClient(caller, caller, 0, nullptr, &out) == kIOReturnNotReady && !out);
         out = reinterpret_cast<IOUserClient *>(1);
         assert(service->newUserClient(caller, caller, 0, &out) == kIOReturnNotReady && !out);
+    }
+
+    // Non-root session services and UI (sharingd, rapportd, ShareSheetUI) can query FirstUnlock state, never wrap/unwrap.
+    for (MockTask *caller : {&sharingd, &rapportd, &shareSheetUI}) {
+        IOUserClient *c = nullptr;
+        assert(service->newUserClient(caller, caller, 0, nullptr, &c) == kIOReturnSuccess && c);
+        uint64_t bag0 = 0, outScalar = 0;
+        IOExternalMethodArguments lockArgs{&bag0, 1, &outScalar, 1};
+        assert(c->externalMethod(7, &lockArgs) == kIOReturnSuccess && outScalar == 4);
+        uint64_t wrapIn[2] = {0, 7}, wrapOut = 0;
+        uint8_t key[16]{1}, blob[32]{};
+        IOExternalMethodArguments w{wrapIn, 2, &wrapOut, 1, blob, sizeof(blob), nullptr, 0, key, sizeof(key)};
+        assert(c->externalMethod(10, &w) == kIOReturnNotPermitted);
+        assert(c->clientClose() == kIOReturnSuccess && c->terminated);
+        c->release();
+    }
+
+    // Session secd (non-root + access-keychain-keys) can wrap/unwrap system bag (-3/0) and stays blocked on user bags.
+    {
+        IOUserClient *c = nullptr;
+        assert(service->newUserClient(&userSecd, &userSecd, 0, nullptr, &c) == kIOReturnSuccess && c);
+        uint64_t userBag = static_cast<uint64_t>(static_cast<int64_t>(-2)), outScalar = 0;
+        IOExternalMethodArguments badLock{&userBag, 1, &outScalar, 1};
+        assert(c->externalMethod(7, &badLock) == kAksError);
+        assert(c->clientClose() == kIOReturnSuccess && c->terminated);
+        c->release();
     }
     assert(service->newUserClient(nullptr, &systemSecd, 0, nullptr, nullptr) == kIOReturnNotReady);
 

@@ -2,10 +2,11 @@
 // Copyright (c) 2026, NativeKeyStoreEvents contributors. All rights reserved.
 //
 // System-keybag-only AppleKeyStore service adapted from UniXNU/AppleKeyStoreState (pins/keystore.lock.toml).
-// Provides only the device/system keybag (handles 0 and -3) so root secd can wrap/unwrap bluetoothd's
-// kSecAttrSysBound=1 link keys across reboots using a key derived from /chosen/unique-chip-id. User keybags,
-// non-root sessions (user/501 secd), loginwindow, opendirectoryd, keybagd and APFS receive kIOReturnNotReady on open
-// or kAksError (0xe00002bc) on selectors, keeping the same missing-service behaviour as when no AppleKeyStore exists.
+// Provides only the device/system keybag (handles 0 and -3) using a key derived from /chosen/unique-chip-id so
+// system and session secd can wrap/unwrap system-bag keys (bluetoothd link keys, AirDrop/Rapport identity metadata),
+// while bluetoothd and non-root session services/UI (sharingd, rapportd, ShareSheetUI) can query read-only
+// system-bag FirstUnlock state. User keybags and loginwindow, opendirectoryd, keybagd, and APFS still receive
+// kIOReturnNotReady on open or kAksError (0xe00002bc) on selectors.
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOService.h>
@@ -335,10 +336,19 @@ class AppleKeyStore final : public IOService {
     {
         if (out)
             *out = nullptr;
-        if (!out || !task || IOUserClient::clientHasPrivilege(security, kIOClientPrivilegeAdministrator) != kIOReturnSuccess)
+        if (!out || !task)
             return kIOReturnNotReady;
+        if (hasEntitlement(task, "com.apple.keystore.console") ||
+            hasEntitlement(task, "com.apple.keystore.filevault") ||
+            hasEntitlement(task, "com.apple.keystore.stash.access") ||
+            hasEntitlement(task, "com.apple.keystore.domain.select"))
+            return kIOReturnNotReady;
+        const bool isAdmin =
+            IOUserClient::clientHasPrivilege(security, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
         const bool canAccessKeys = hasEntitlement(task, "com.apple.keystore.access-keychain-keys");
-        if (!canAccessKeys && !hasEntitlement(task, "com.apple.BluetoothServices"))
+        const bool canReadState =
+            !isAdmin || hasEntitlement(task, "com.apple.BluetoothServices");
+        if (!canAccessKeys && !canReadState)
             return kIOReturnNotReady;
         AppleKeyStoreUserClient *client = new AppleKeyStoreUserClient;
         if (!client)
