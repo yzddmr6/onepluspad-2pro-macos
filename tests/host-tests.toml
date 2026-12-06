@@ -200,6 +200,11 @@ paths = ["drivers/soc/power/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power/pump -Idrivers/soc/power drivers/soc/power/pump/tests/session.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "pump-usbss"
+paths = ["drivers/soc/power/pump/", "drivers/soc/dp/Wcd9390.h"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power/pump -Idrivers/soc/dp drivers/soc/power/pump/tests/usbss.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "sensors-lifecycle"
 paths = ["drivers/soc/sensors/", "pins/sensors.lock.toml"]
 needs = ["BUILD"]
