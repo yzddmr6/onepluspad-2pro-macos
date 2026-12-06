@@ -291,6 +291,8 @@ static void sample(uint64_t now) {
     view.online = m.online && !m.unpowered(clock);
     view.holding = m.holdSince && !m.unpowered(clock);
     view.pump = m.online && (m.supply.path == Supply::Pump || m.supply.path == Supply::Pps);
+    view.pps = m.online && m.supply.path == Supply::Pps;
+    view.qc = m.online && m.supply.path == Supply::Qc9;
     if (view.pump) {
         IOLockLock(runtime.lock);
         view.pumpMv = pumpLink.power.vbusMv; view.pumpMa = pumpLink.power.ibusMa; view.pumpW = pumpLink.power.ratedW;

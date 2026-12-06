@@ -10,6 +10,7 @@
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/clock.h>
 #include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSSymbol.h>
 #include <pexpert/pexpert.h>
@@ -23,6 +24,7 @@ class AppleSmartBattery : public IOPMPowerSource {
     OSDeclareDefaultStructors(AppleSmartBattery)
     AppleSmartBatteryPack *pack = nullptr;
     erhaipower::Reserve reserveState;
+    erhaipower::TelemetryFilter smoother;
     erhaipower::ReserveView reported = {true, false, false, 65535};
     void property(const char *name, OSObject *value) {
         const OSSymbol *key = OSSymbol::withCString(name);
@@ -39,20 +41,61 @@ class AppleSmartBattery : public IOPMPowerSource {
         if (n) { dict->setObject(name, n); n->release(); }
     }
 public:
+    static uint32_t familyCode(erhaipower::AdapterKind k) {
+        switch (k) {
+        case erhaipower::AdapterKind::UsbHost: return kIOPSFamilyCodeUSBHost;
+        case erhaipower::AdapterKind::UsbCdp: return kIOPSFamilyCodeUSBChargingPortDownstream;
+        case erhaipower::AdapterKind::Dedicated:
+        case erhaipower::AdapterKind::QuickCharge: return kIOPSFamilyCodeUSBChargingPortDedicated;
+        case erhaipower::AdapterKind::Supervooc: return kIOPSFamilyCodeUSBCBrick;
+        case erhaipower::AdapterKind::UsbPd:
+        case erhaipower::AdapterKind::UsbPdPps: return kIOPSFamilyCodeUSBCPD;
+        case erhaipower::AdapterKind::TypeC: return kIOPSFamilyCodeUSBCTypeC;
+        case erhaipower::AdapterKind::None: default: return kIOPSFamilyCodeDisconnected;
+        }
+    }
     void adapter(const erhaipower::PowerValues &p) {
-        OSDictionary *details = OSDictionary::withCapacity(6);
+        OSDictionary *details = OSDictionary::withCapacity(10);
         if (!details) return;
         if (p.online) {
-            adapterNumber(details, kIOPMPSAdapterDetailsFamilyKey, 0xe0004009u);
+            adapterNumber(details, kIOPMPSAdapterDetailsFamilyKey, familyCode(p.adapterKind));
             adapterNumber(details, kIOPMPSAdapterDetailsVoltage, p.mv);
             adapterNumber(details, kIOPMPSAdapterDetailsAmperageKey, p.ma);
             adapterNumber(details, kIOPMPSAdapterDetailsWattsKey, p.watts);
+            adapterNumber(details, kIOPMPSAdapterDetailsPMUConfigurationKey, p.ma);
             adapterNumber(details, kIOPMPSAdapterDetailsIDKey, 0);
             details->setObject("IsWireless", kOSBooleanFalse);
+            const char *desc = erhaipower::adapterDescription(p.adapterKind);
+            if (desc && desc[0]) {
+                if (OSString *s = OSString::withCString(desc)) {
+                    details->setObject(kIOPMPSAdapterDetailsDescriptionKey, s);
+                    s->release();
+                }
+            }
+            if (p.hvcCount) {
+                if (OSArray *menu = OSArray::withCapacity(p.hvcCount)) {
+                    for (unsigned i = 0; i < p.hvcCount; ++i) {
+                        if (OSDictionary *entry = OSDictionary::withCapacity(3)) {
+                            adapterNumber(entry, "Index", i);
+                            adapterNumber(entry, "MaxCurrent", p.hvcMenu[i].maxMa);
+                            adapterNumber(entry, "MaxVoltage", p.hvcMenu[i].maxMv);
+                            menu->setObject(entry);
+                            entry->release();
+                        }
+                    }
+                    details->setObject("UsbHvcMenu", menu);
+                    adapterNumber(details, "UsbHvcHvcIndex", p.hvcIndex);
+                    menu->release();
+                }
+            }
         }
         property("AdapterContractKnown", p.contractKnown ? kOSBooleanTrue : kOSBooleanFalse);
         property(kIOPMPSAdapterDetailsKey, details);
-        property("AppleRawAdapterDetails", details);
+        if (OSArray *raw = OSArray::withCapacity(p.online ? 1 : 0)) {
+            if (p.online) raw->setObject(details);
+            property("AppleRawAdapterDetails", raw);
+            raw->release();
+        }
         details->release();
     }
     void apply(const PbmState &b, const PianoChargeContract &c, const erhaipower::ChargeView &view, uint64_t now) {
@@ -74,6 +117,9 @@ public:
         const bool online = p.online;
         const int64_t net = -(int64_t)v[PbmCurrent];
         const bool charging = p.charging;
+        const auto sm = smoother.update(p, now);
+        p.toEmpty = sm.toEmpty;
+        p.toFull = sm.toFull;
         setBatteryInstalled(v[PbmPresent] != 0);
         const auto r = erhaipower::reserve(reserveState, p, now);
         setExternalConnected(r.external);
@@ -90,13 +136,22 @@ public:
         setCurrentCapacity((unsigned)p.percent);
         setMaxCapacity(100);
         setVoltage(v[PbmVoltage] / 1000);
-        setAmperage((int)(net / 1000));
+        setAmperage(sm.avgMa);
         number("InstantAmperage", net / 1000);
+        number(kIOPMPSInvalidWakeSecondsKey, 30);
         number("Temperature", v[PbmTemperature]);
-        if (OSDictionary *batteryData = OSDictionary::withCapacity(3)) {
+        if (OSDictionary *batteryData = OSDictionary::withCapacity(11)) {
             adapterNumber(batteryData, "Temperature", (uint32_t)v[PbmTemperature]);
+            adapterNumber(batteryData, "VirtualTemperature", (uint32_t)v[PbmTemperature]);
             adapterNumber(batteryData, "Voltage", (uint32_t)(v[PbmVoltage] / 1000));
             adapterNumber(batteryData, "StateOfCharge", (uint32_t)p.percent);
+            adapterNumber(batteryData, "DesignCapacity", (uint32_t)(v[PbmDesign] / 1000));
+            adapterNumber(batteryData, "FullChargeCapacity", (uint32_t)(v[PbmFull] / 1000));
+            adapterNumber(batteryData, "RemainingCapacity", (uint32_t)(v[PbmChargeCounter] / 1000));
+            adapterNumber(batteryData, "NominalChargeCapacity", (uint32_t)(v[PbmFull] / 1000));
+            adapterNumber(batteryData, "AppleRawCurrentCapacity", (uint32_t)(v[PbmChargeCounter] / 1000));
+            adapterNumber(batteryData, "AppleRawMaxCapacity", (uint32_t)(v[PbmFull] / 1000));
+            adapterNumber(batteryData, "AvgTimeToEmpty", p.toEmpty);
             property("BatteryData", batteryData);
             if (pack) {
                 pack->setProperty("BatteryData", batteryData);
@@ -130,6 +185,7 @@ public:
             if (IOPMrootDomain *root = getPMRootDomain()) root->receivePowerNotification(kIOPMPowerEmergency);
     }
     void stale() {
+        smoother = {};
         property("TelemetryValid", kOSBooleanFalse);
         adapter({});
         updateStatus();
