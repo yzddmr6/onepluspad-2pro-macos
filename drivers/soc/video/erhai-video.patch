@@ -673,15 +673,17 @@
    }
    if(rc){owner->error=rc;nativeSnapshot(*owner,false);}
    note("V9j eager-session input-ready session %08x status %d elapsed-us %llu before-dsta-reply 1 ETB %u",
-@@ -853,39 +1080,60 @@
+@@ -853,39 +1080,62 @@
  extern "C" int piano_video_native_submit(uint32_t sid, const uint8_t *bytes, uint32_t size, uint64_t token,
                                           const codec::Config *format)
  {
 -  codec::Picture picture;
 -  if (!piano_video_native_ready() || !format || size > session::kInputBytes ||
 -      !codec::nativeAdmitted(*format) || !codec::normalized(bytes,size,*format,&picture)) return -22;
++  codec::Picture pic;
 +  if (!piano_video_native_ready() || !format || !codec::nativeAdmitted(*format) ||
-+      !codec::normalized(bytes, size, *format)) return -22;
++      !codec::normalized(bytes, size, *format, &pic)) return -22;
++  const bool expectNoShow = format->isAv1() && !pic.showFrame;
    IOLockLock(gNativeLock);
 -  const bool ours=gNativeState.owns(sid);
 +  const bool ours = gNativeState.owns(sid);
@@ -706,7 +708,7 @@
 +      size > owner->core.layout.inputBytes()) return -22;
 +  int rc = 0;
 +  if (!owner->tx.r.etb) {
-+    if (!owner->tx.nativeInput(sid, bytes, size, token)) return -22;
++    if (!owner->tx.nativeInput(sid, bytes, size, token, expectNoShow)) return -22;
 +    const uint64_t inputUs = nowUs();
 +    rc = owner->tx.transaction();
 +    note("V11 native first-input session %08x status %d elapsed-us %llu output-ready %u",
@@ -714,7 +716,7 @@
 +    if (!rc) { IOLockLock(gNativeLock); gNativeState.start(sid); IOLockUnlock(gNativeLock); }
 +    if (rc) { owner->error = rc; nativeSnapshot(*owner, false); }
 +  } else {
-+    rc = owner->tx.streamSubmit(bytes, size, token);
++    rc = owner->tx.streamSubmit(bytes, size, token, expectNoShow);
 +  }
    return rc;
  }
@@ -753,7 +755,7 @@
    auto *b=o.core.layout.find(session::Raw,f.index);
    if(!b||b->queued||b->pendingRelease||b->readonly||o.loans[f.index])return kErrHfi;
    auto *loan=IOSubMemoryDescriptor::withSubRange(o.core.hw.arenaMem,b->off,b->size,kIODirectionInOut);
-@@ -894,10 +1142,10 @@
+@@ -894,10 +1144,10 @@
    frame->memory=loan;frame->cpu=o.core.dma.arena+b->off;frame->length=b->size;
    frame->iova=b->iova();frame->token=f.token;frame->index=f.index;
    const auto &l=o.core.layout;const auto &psc=o.tx.psc;
@@ -768,7 +770,7 @@
    const uint32_t pixelBytes=o.config.depth==10?2:1;
    frame->layout.width=o.config.s.width;frame->layout.height=o.config.s.height;
    frame->layout.codedWidth=width;frame->layout.codedHeight=height;
-@@ -911,8 +1159,13 @@
+@@ -911,8 +1161,13 @@
  }
  extern "C" int piano_video_native_frame_release(uint32_t sid,native::Frame *frame)
  {
@@ -783,7 +785,7 @@
    if(o.loans[frame->index]!=frame->memory)return -22;
    const auto index=frame->index;const auto token=frame->token;
    o.loans[index]->release();o.loans[index]=nullptr;*frame=native::Frame{};
-@@ -958,21 +1211,48 @@
+@@ -958,21 +1213,48 @@
    int rc = 0;
    bool held = false;
    if (owner) {
@@ -836,7 +838,7 @@
        note("V9c cycle end reason %s session %08x status %d",rc?"native-failure":"healthy-session-close",sid,rc);
      held = owner->core.dmaHeld;
      gPreviousNative=owner->tx.observation();gPreviousNative.closeRc=rc;
-@@ -982,8 +1262,19 @@
+@@ -982,8 +1264,19 @@
           owner->tx.r.decoded, unsigned(owner->tx.r.drainAck), unsigned(owner->tx.r.last), unsigned(owner->tx.r.stopRaw),
           unsigned(owner->tx.r.stopInput), unsigned(owner->tx.r.closed), owner->core.teardownRc, unsigned(held),
           unsigned(owner->core.watchdogSeen != 0), owner->core.rep.fsr);
@@ -858,7 +860,7 @@
    } else note("V5 native close session %08x result 0 no-input 1 firmware-open %u DMA 0", sid,unsigned(gBringup.firstHfi));
    IOLockLock(gNativeLock);
    // Boot backing stays wired in both cases. Only quarantine poisons the lease.
-@@ -992,6 +1283,54 @@
+@@ -992,6 +1285,54 @@
    return rc;
  }
  
@@ -913,7 +915,7 @@
  // ------------------------------------------------------------------------------------------------------------ the service
  class PianoVideo : public IOService {
    OSDeclareDefaultStructors(PianoVideo)
-@@ -1009,8 +1348,7 @@
+@@ -1009,8 +1350,7 @@
  IOService *PianoVideo::probe(IOService *provider, SInt32 *score)
  {
    readArgs();
@@ -923,7 +925,7 @@
    return IOService::probe(provider, score);
  }
  
-@@ -1022,15 +1360,16 @@
+@@ -1022,15 +1362,16 @@
      if (!gNativeLock) return false;
      gVideoService=this;
      gBringup.dma.session = true;
@@ -947,7 +949,7 @@
      note("V6c completion disposition AVC-known NOSHOW40 ancillary-ignored finish-sticky");
      note("V6f first-timeout snapshot armed passive console IORegistry before-cleanup");
      note("V8 bounded AVC High geometry1920x1080 aperture256 Ncap16 scratch4");
-@@ -1103,6 +1442,8 @@
+@@ -1103,6 +1444,8 @@
    SmmuSurvey m;
    if (gArgs.smmu) {
      stage(4, gArgs.smmu >= 2 ? "SMMU streams 0x1940-0x194f and their banks (read only)" : "SMMU streams 0x1940-0x194f (global pages, read only)");
@@ -1880,13 +1882,14 @@
  // the write index before the doorbell.
  #pragma once
  #include <stdint.h>
-@@ -20,6 +20,14 @@
+@@ -20,6 +20,15 @@
  namespace pianovideo {
  namespace hfi {
  
 +// Session codec IDs, flags, and properties from Linux iris_hfi_gen2_defines.h.
 +constexpr uint32_t kHfiCodecDecodeAvc = 1, kHfiCodecDecodeHevc = 3, kHfiCodecDecodeVp9 = 5, kHfiCodecDecodeAv1 = 7;
 +constexpr uint32_t kHfiPictureNoshow = 0x00000040;
++constexpr uint32_t kHfiPictureS = 0x00000080;
 +constexpr uint32_t kHfiPropNoOutput = 0x0300016a, kHfiPropWorstCompressionRatio = 0x03000174,
 +                   kHfiPropWorstComplexityFactor = 0x03000175, kHfiPropAv1FilmGrainPresent = 0x03000180,
 +                   kHfiPropAv1SuperBlockEnabled = 0x03000181, kHfiPropAv1OpPoint = 0x03000182,
@@ -1895,7 +1898,7 @@
  // --------------------------------------------------------------------------------------------------------- the queue table
  constexpr uint32_t kTblVersion = 0, kTblSize = 4, kTblQhdr0Offset = 8, kTblQhdrSize = 12, kTblNumQ = 16, kTblNumActiveQ = 20,
                     kTblDeviceAddr = 24, kTblName = 32, kTblQhdr = 288, kQhdrBytes = 56, kNumQ = 3;
-@@ -32,7 +40,7 @@
+@@ -32,7 +41,7 @@
  static_assert(qbase(3) <= kSfrOffset, "the SFR after the queues");
  
  struct Mem {
@@ -1904,7 +1907,7 @@
    uint32_t iova = kIovaBase;         // the core's view of byte 0
    uint32_t ld(uint32_t off) const { return uc[off / 4]; }
    void st(uint32_t off, uint32_t v) { uc[off / 4] = v; }
-@@ -102,13 +110,19 @@
+@@ -102,13 +111,19 @@
  template <class Barrier>
  int read(Mem &m, unsigned q, uint32_t *out, uint32_t cap, uint32_t *bytes, Barrier barrier)
  {
@@ -2119,7 +2122,7 @@
    }
    bool supported() const
    {
-@@ -112,9 +129,10 @@
+@@ -112,14 +129,16 @@
    Result r;
    Psc psc;
    bool openSent = false, inputStarted = false, rawStarted = false, drainSent = false, closeSent = false, cleanup = false;
@@ -2132,7 +2135,13 @@
    uint64_t deadline = 0;
    uint32_t sessionId = kSessionId;
    uint64_t token = kTimestamp;
-@@ -129,12 +147,48 @@
+   const uint8_t *accessUnit = kAccessUnit;
+   uint32_t accessUnitBytes = sizeof kAccessUnit;
++  bool inputExpectNoShow = false;
+   bool checkGolden = true;
+   bool streaming = false;
+   // The original single-picture ladder verifies a sentinel and dumps packets.
+@@ -129,12 +148,48 @@
    uint32_t expectedDepth = 8, expectedTier = 0;
    uint32_t activeWidth = 320, activeHeight = 240;
    Psc initialPsc;
@@ -2186,7 +2195,7 @@
    // An alternate firmware coded/crop representation is allowed only when it
    // describes the same active picture and fits every already reserved buffer.
    bool pscGeometry() const {
-@@ -143,48 +197,35 @@
+@@ -143,48 +198,35 @@
      if (!w || !h || ((w|h|left|top|right|bottom)&1) || left+right>=w || top+bottom>=h ||
          w-left-right!=activeWidth || h-top-bottom!=activeHeight) return false;
      if (!layout.general) return psc.resolution==0x014000f0 && !psc.crop[0] && !psc.crop[1];
@@ -2259,7 +2268,7 @@
      return true;
    }
    stream::Ledger ledger;
-@@ -202,25 +243,29 @@
+@@ -202,27 +244,32 @@
      for(unsigned i=0;i<layout.used;++i){const auto &b=layout.buf[i];s.queued+=b.queued;s.releasing+=b.pendingRelease;s.readonly+=b.readonly;}
      return s;
    }
@@ -2294,14 +2303,19 @@
    }
    // The first AU may arrive after metadata-only input preparation. It cannot
    // change an opened session's identity or replace already submitted input.
-   bool nativeInput(uint32_t sid, const uint8_t *bytes, uint32_t size, uint64_t callerToken)
+-  bool nativeInput(uint32_t sid, const uint8_t *bytes, uint32_t size, uint64_t callerToken)
++  bool nativeInput(uint32_t sid, const uint8_t *bytes, uint32_t size, uint64_t callerToken, bool expectNoShow = false)
    {
 -    if (r.error || cleanup || r.etb || !sid || !bytes || !size || size > kInputBytes ||
 +    if (r.error || cleanup || r.etb || !sid || !bytes || !size || size > layout.inputBytes() ||
          (openSent && (sid != sessionId || !inputStarted || r.stage != Input))) return false;
-     sessionId = sid; token = callerToken; accessUnit = bytes; accessUnitBytes = size; checkGolden = false;
+-    sessionId = sid; token = callerToken; accessUnit = bytes; accessUnitBytes = size; checkGolden = false;
++    sessionId = sid; token = callerToken; accessUnit = bytes; accessUnitBytes = size;
++    inputExpectNoShow = expectNoShow; checkGolden = false;
      return true;
-@@ -234,6 +279,10 @@
+   }
+   void stage(Stage s)
+@@ -234,6 +281,10 @@
    int fail(int code, uint32_t type = 0, uint32_t flags = 0, uint32_t port = 0, uint32_t id = 0, uint32_t header = 0)
    {
      ++errorSerial;
@@ -2312,7 +2326,7 @@
      if (!r.error) {
        r.error = code;
        r.failedStage = r.stage;
-@@ -252,8 +301,10 @@
+@@ -252,8 +303,10 @@
    int tx(uint32_t type, uint32_t flags, uint32_t port, uint32_t payload, const uint32_t *data = nullptr, unsigned words = 0,
           bool systemOpen = false)
    {
@@ -2324,7 +2338,7 @@
      hfi::begin(o.tx, systemOpen ? 0 : sessionId, o.ids);
      hfi::add(o.tx, type, flags, payload, data, words, o.ids, port);
      // Keep the reviewed OPB/output-START proof without formatting every command
-@@ -263,7 +314,11 @@
+@@ -263,7 +316,11 @@
                o.tx[13], type, port, flags, payload, words);
      if(streaming&&history)history->commands.add(o.tx,o.tx[0],o.hw.nowUs());
      const int rc = o.send(o.tx[0], "V4-session");
@@ -2337,7 +2351,7 @@
    }
    int property(uint32_t id, uint32_t value, uint32_t port, uint32_t payload = 1)
    {
-@@ -278,12 +333,18 @@
+@@ -278,12 +335,18 @@
    }
    int subscribe(unsigned port, bool properties)
    {
@@ -2360,7 +2374,7 @@
      } else
        for (unsigned i = 0; i < pscCount(); ++i)
          if(pscField(i))v[count++] = pscId(i);
-@@ -303,8 +364,9 @@
+@@ -303,8 +366,9 @@
        b.queued = true;
        b.released = false;
      }
@@ -2372,7 +2386,7 @@
      const int rc = tx(Buffers, release ? 3u : 1u, b.port, 5, v, 16);
      if (rc) {
        if (release)
-@@ -366,41 +428,54 @@
+@@ -366,41 +430,54 @@
    {
      if(streaming&&history)history->messages.add(b,bytes,o.hw.nowUs());
      const uint32_t before = errorSerial;
@@ -2435,7 +2449,7 @@
          fail(kErrHfi, p[1], p[2], p[4], p[5], b[2]);
      }
      for (unsigned pass = 0; pass < 4; ++pass)
-@@ -408,7 +483,7 @@
+@@ -408,7 +485,7 @@
          const uint32_t *p = b + at / 4;
          const uint32_t type = p[1], flags = p[2], port = p[4];
          if (pass == 0) {
@@ -2444,7 +2458,7 @@
              fail(kErrHfi, type, flags, port, p[5], b[2]);
            continue;
          }
-@@ -420,6 +495,8 @@
+@@ -420,6 +497,8 @@
          if (qualificationTrace()) o.hw.note("V4 RX pass %u stage %u session %08x header %u packet %u type %08x port %u flags %08x bytes %u", pass, r.stage, b[1],
                    b[2], p[5], type, port, flags, p[0]);
          if (pass == 1) {
@@ -2453,7 +2467,7 @@
            if (type == 0x06000001 || type == 0x06000002 || type == 0x06000004) {
              frameError = true;
              fail(kErrHfi, type, flags, port, p[5], b[2]);
-@@ -437,8 +514,12 @@
+@@ -437,8 +516,12 @@
          } else if (pass == 2) {
            if (flags & 2)
              continue;
@@ -2467,7 +2481,7 @@
              continue;
            }
            if (hasPsc && port == 1) {
-@@ -481,6 +562,12 @@
+@@ -481,6 +564,12 @@
                  case 10:
                    psc.tier = p[8];
                    break;
@@ -2480,7 +2494,7 @@
                  }
                }
            }
-@@ -490,16 +577,21 @@
+@@ -490,16 +579,21 @@
            if (r.error && !cleanup)
              continue;
            if (type == Settings) {
@@ -2507,7 +2521,7 @@
              ++r.psc;
              o.hw.note("V4 PSC FIRST_IPSC 1 input-pause 1 returned %08x N %u", psc.returned, psc.n);
              for (unsigned i = 1; i < pscCount(); ++i)
-@@ -509,6 +601,8 @@
+@@ -509,6 +603,8 @@
            } else if (type == Buffers)
              completion(p, b[2]);
            else if (type == Drain) {
@@ -2516,7 +2530,7 @@
              if (!drainSent || port != 1 || !(flags & 1))
                fail(kErrHfi, type, flags, port, p[5], b[2]);
              else {
-@@ -516,7 +610,14 @@
+@@ -516,7 +612,14 @@
                o.hw.note("V4 drain ACK success 1");
              }
            } else if (type == Stop) {
@@ -2532,7 +2546,7 @@
                fail(kErrHfi, type, flags, port, p[5], b[2]);
              else {
                if (port == 2)
-@@ -527,7 +628,7 @@
+@@ -527,7 +630,7 @@
                o.hw.note("V4 STOP port %u success 1", port);
              }
            } else if (type == Close) {
@@ -2541,7 +2555,7 @@
                fail(kErrHfi, type, flags, port, p[5], b[2]);
              else {
                r.closed = true;
-@@ -537,14 +638,15 @@
+@@ -537,14 +640,15 @@
            // OPEN/START/RESUME and subscriptions have no mandatory standalone ACK in the reference protocol.
          }
        }
@@ -2561,7 +2575,7 @@
      Buffer *b = layout.find(v[0], v[1]);
      if (!b || !b->queued || b->port != p[4] || v[2] != b->iova() || v[3] || v[4] || v[5] > b->size || v[6] > b->size ||
          v[7] > b->size - v[6]) {
-@@ -553,7 +655,7 @@
+@@ -553,7 +657,7 @@
      }
  
      if (b->pendingRelease) {
@@ -2570,7 +2584,7 @@
          fail(kErrHfi, Buffers);
          return;
        }
-@@ -566,17 +668,36 @@
+@@ -566,17 +670,36 @@
        return;
      }
      if (v[10] & 1) {
@@ -2610,7 +2624,7 @@
          return;
        }
        if (++r.ebd != 1) {
-@@ -597,6 +718,8 @@
+@@ -597,6 +720,8 @@
      }
      b->queued = false;
      ++r.rawReturns;
@@ -2619,17 +2633,42 @@
      if (v[10] & 0x20000000) {
        fail(kErrHfi, Buffers);
        return;
-@@ -609,7 +732,8 @@
+@@ -609,26 +734,67 @@
        r.last = true;
        o.hw.note("V4 drain LAST raw index %u empty %u", b->index, unsigned(!v[7]));
      }
 -    const bool noShow = streaming && layout.hevc && (picture & 0x40);
 +    const bool isAvc = !layout.general || layout.codec == caps::CodecId::Avc;
++    const bool isVp9OrAv1 = layout.general && (layout.codec == caps::CodecId::Vp9 || layout.codec == caps::CodecId::Av1);
 +    const bool noShow = streaming && !isAvc && (picture & hfi::kHfiPictureNoshow);
      if (!v[7] && !noShow) {
-       if (!(v[10] & 0x10000000) && !cleanup)
+-      if (!(v[10] & 0x10000000) && !cleanup)
++      if (v[10] & 0x10000000)
++        return;
++      if (streaming && !cleanup) {
++        const uint64_t returnedToken = uint64_t(v[8]) | (uint64_t(v[9]) << 32);
++        const auto *rec = ledger.find(returnedToken);
++        if (!rawStarted || v[6] || b->readonly || frameError) {
++          fail(kErrHfi, Buffers, p[2], p[4], p[5], header); return;
++        }
++        if (isVp9OrAv1 && rec && (rec->flags & stream::kFlagNoShow)) {
++          if (outputCount == stream::Credits || !ledger.picture(returnedToken, b->index)) {
++            fail(kErrHfi, Buffers, p[2], p[4], p[5], header); return;
++          }
++          outputs[(outputHead + outputCount) % stream::Credits] = {returnedToken, b->index, 0};
++          ++outputCount; ++r.decoded;
++          deadline = o.hw.nowUs() + 5000000;
++          return;
++        }
++        // Streaming non-LAST empty RAW without NOSHOW (iris_hfi_gen2_response.c:393-396): recycle buffer.
++        if (!(r.drainAck && r.last) && buffer(*b)) return;
++        deadline = o.hw.nowUs() + 5000000;
++        return;
++      }
++      if (!cleanup)
          fail(kErrHfi, Buffers);
-@@ -618,17 +742,24 @@
+       return;
+     }
      if (streaming) {
        if (cleanup) return; // cancellation never delivers a late success
        const uint64_t returnedToken = uint64_t(v[8]) | (uint64_t(v[9]) << 32);
@@ -2637,18 +2676,28 @@
 -      // token and a RAW return; pass a NULL image disposition to the consumer.
 -      const bool kind = (picture & (layout.hevc ? 0x3fu : 15u)) || noShow;
 -      if (!rawStarted || v[6] || (!noShow && v[7] < layout.rawBytes()) || b->readonly || frameError || !kind || (!layout.hevc && (picture & 0x40)) ||
-+      const bool isVp9OrAv1 = layout.general && (layout.codec == caps::CodecId::Vp9 || layout.codec == caps::CodecId::Av1);
 +      if (isVp9OrAv1 && noShow) {
-+        // Hidden VP9/AV1 frame (HFI_GEN2_PICTURE_NOSHOW -> V4L2_BUF_FLAG_ERROR in iris_hfi_gen2_response.c:104):
-+        // drop and re-queue the RAW buffer immediately while keeping the caller's token for the shown FBD.
-+        if (!rawStarted || v[6] || b->readonly || frameError || !ledger.find(returnedToken)) {
++        const auto *rec = ledger.find(returnedToken);
++        if (!rawStarted || v[6] || b->readonly || frameError || !rec) {
 +          fail(kErrHfi, Buffers, p[2], p[4], p[5], header); return;
 +        }
++        if (rec->flags & stream::kFlagNoShow) {
++          if (outputCount == stream::Credits || !ledger.picture(returnedToken, b->index)) {
++            fail(kErrHfi, Buffers, p[2], p[4], p[5], header); return;
++          }
++          outputs[(outputHead + outputCount) % stream::Credits] = {returnedToken, b->index, 0};
++          ++outputCount; ++r.decoded;
++          deadline = o.hw.nowUs() + 5000000;
++          return;
++        }
++        // Hidden VP9/AV1 frame (HFI_GEN2_PICTURE_NOSHOW -> V4L2_BUF_FLAG_ERROR in iris_hfi_gen2_response.c:104):
++        // drop and re-queue the RAW buffer immediately while keeping the caller's token for the shown FBD.
 +        if (!(r.drainAck && r.last) && buffer(*b)) return;
 +        deadline = o.hw.nowUs() + 5000000;
 +        return;
 +      }
-+      const bool kind = (picture & (!isAvc ? (0x3fu | hfi::kHfiPictureNoshow) : 15u)) || noShow;
++      const bool showExisting = isVp9OrAv1 && !picture && v[7] >= layout.rawBytes();
++      const bool kind = (picture & (!isAvc ? (0x3fu | hfi::kHfiPictureNoshow | hfi::kHfiPictureS) : 15u)) || noShow || showExisting;
 +      if (!rawStarted || v[6] || (!noShow && v[7] < layout.rawBytes()) || b->readonly || frameError || !kind || (isAvc && (picture & hfi::kHfiPictureNoshow)) ||
            outputCount == stream::Credits || !ledger.picture(returnedToken,b->index)) {
          fail(kErrHfi, Buffers, p[2], p[4], p[5], header); return;
@@ -2660,7 +2709,7 @@
        return;
      }
      if (cleanup || !rawStarted || v[6] || v[8] != uint32_t(token) || v[9] != uint32_t(token >> 32) || frameError || !(picture & 1) || (picture & 0x40) ||
-@@ -660,6 +791,7 @@
+@@ -660,6 +826,7 @@
        if (read == 1)
          break;
        if (read) {
@@ -2668,7 +2717,7 @@
          fail(kErrHfi);
          rc = kErrHfi;
          break;
-@@ -698,7 +830,8 @@
+@@ -698,7 +865,8 @@
        const int rc = pump();
        if (rc && (!cleanup || failClosedCleanup))
          return rc;
@@ -2678,7 +2727,7 @@
        if (done())
          return 0;
        if (o.hw.nowUs() >= until)
-@@ -713,16 +846,21 @@
+@@ -713,16 +881,21 @@
    }
    int scratch(unsigned set, unsigned n)
    {
@@ -2707,7 +2756,7 @@
      return 0;
    }
    // Format/layout-only control path. No AU, frame credit or output port is
-@@ -739,21 +877,38 @@
+@@ -739,21 +912,38 @@
      openSent = true;
      if (consumed())
        return r.error;
@@ -2729,13 +2778,13 @@
 +        const uint32_t c0 = layout.general ? 0u : psc.crop[0];
 +        const uint32_t c1 = layout.general ? 0u : psc.crop[1];
 +        if (pair(pscId(i), c0, c1, 1))
-+          return r.error;
+           return r.error;
+-      } else if (property(pscId(i), psc.value(i), 1, (i == 7 || i == 8 || i == 10) ? 9 : i == 9 ? 10 : 1))
 +      } else {
 +        const uint32_t payloadType = (i == 7 || i == 8 || i == 10 || i == 11 || i == 12) ? 9u : i == 9 ? 10u : 1u;
 +        const uint32_t val = (i == 1 && layout.general) ? ((kDefaultWidth << 16) | kDefaultHeight) : psc.value(i);
 +        if (property(pscId(i), val, 1, payloadType))
-           return r.error;
--      } else if (property(pscId(i), psc.value(i), 1, (i == 7 || i == 8 || i == 10) ? 9 : i == 9 ? 10 : 1))
++          return r.error;
 +      }
 +    }
 +    if (layout.general && layout.codec == caps::CodecId::Av1) {
@@ -2753,16 +2802,16 @@
          subscribe(1, false) || subscribe(1, true))
        return r.error;
      stage(Input);
-@@ -779,7 +934,7 @@
+@@ -779,7 +969,7 @@
      for (unsigned i = 0; i < accessUnitBytes; ++i)
        o.dma.arena[input.off + i] = accessUnit[i];
      o.hw.barrier();
 -    if (streaming && (!ledger.accept(token) || !ledger.submit(token,0))) return fail(kErrHfi);
-+    if (streaming && (!ledger.accept(token) || !ledger.submit(token, 0))) return fail(kErrHfi);
++    if (streaming && (!ledger.accept(token, inputExpectNoShow ? (1u | stream::kFlagNoShow) : 1u) || !ledger.submit(token, 0))) return fail(kErrHfi);
      ++r.etb;
      stage(FirstPsc); // RX may arrive immediately after ETB; the next pump sees this phase
      if (buffer(input, false, accessUnitBytes) || wait([this] { return r.psc == 1; }))
-@@ -791,9 +946,10 @@
+@@ -791,9 +981,10 @@
          pair(0x03000104, (rawPixelStride()<<16)|rawScanlines(), (rawPixelStride()<<16)|((rawScanlines()/2+15)&~15u), 2))
        return r.error;
      for (unsigned i = 0; i < layout.scratchCount(); ++i)
@@ -2776,7 +2825,7 @@
        return r.error;
      const uint32_t cause = Settings;
      if (tx(Resume, 3, 1, 1, &cause, 1) || subscribe(2, false))
-@@ -812,15 +968,13 @@
+@@ -812,15 +1003,13 @@
      rawStarted = true;
      if (tx(Start, 3, 2, 0) || consumed())
        return r.error;
@@ -2796,7 +2845,7 @@
        if (streaming && layout.general) { o.hw.barrier(); if (buffer(b)) return r.error; continue; }
        for (unsigned j = 0; j < layout.rawBytes(); ++j)
          o.dma.arena[b.off + j] = 0xa5;
-@@ -836,36 +990,36 @@
+@@ -836,36 +1025,36 @@
      }
      if (streaming) {
        accessUnit = nullptr; accessUnitBytes = 0;
@@ -2816,8 +2865,9 @@
                unsigned(r.drainAck), unsigned(r.last), psc.n);
      return 0;
    }
-   int streamSubmit(const uint8_t *bytes, uint32_t size, uint64_t t) {
+-  int streamSubmit(const uint8_t *bytes, uint32_t size, uint64_t t) {
 -    if (!streaming || !rawStarted || cleanup || r.error || !bytes || !size || size > (1u<<20)) return -22;
++  int streamSubmit(const uint8_t *bytes, uint32_t size, uint64_t t, bool expectNoShow = false) {
 +    if (!streaming || !rawStarted || cleanup || r.error || !bytes || !size || size > layout.inputBytes()) return -22;
      if (ledger.paused) {
        const uint32_t cause=Drain;
@@ -2830,7 +2880,7 @@
      const int index=ledger.freeInput();
      if(index<0 || ledger.pending==stream::Credits)return 1; // back-pressure, no mutation
 -    if(!ledger.accept(t)||!ledger.submit(t,unsigned(index)))return fail(kErrHfi);
-+    if(!ledger.accept(t) || !ledger.submit(t, unsigned(index)))return fail(kErrHfi);
++    if(!ledger.accept(t, expectNoShow ? (1u | stream::kFlagNoShow) : 1u) || !ledger.submit(t, unsigned(index)))return fail(kErrHfi);
      Buffer &b=*layout.find(Bitstream,unsigned(index));
      if(b.queued||b.readonly||b.pendingRelease)return fail(kErrHfi);
      for(unsigned i=0;i<size;++i)o.dma.arena[b.off+i]=bytes[i];
@@ -2840,7 +2890,7 @@
      return buffer(b,false,size);
    }
    bool popOutput(OutputFrame &f) {
-@@ -875,8 +1029,7 @@
+@@ -875,8 +1064,7 @@
      if(!streaming||!ledger.release(index,t)||!ledger.retire(t))return fail(kErrHfi);
      Buffer *b=layout.find(Raw,index);
      if(!b||b->queued||b->readonly||b->pendingRelease)return fail(kErrHfi);
@@ -2850,7 +2900,7 @@
      return 0;
    }
    int beginDrain() {
-@@ -899,19 +1052,25 @@
+@@ -899,19 +1087,25 @@
      if(!ledger.drainReady()||!f||f->phase!=stream::Phase::Submitted)return -22;
      return ledger.retire(t)?0:-22;
    }
@@ -2879,7 +2929,7 @@
        stage(StopRaw);
        stopPending = 2;
        int got = tx(Stop, 7, 2, 0);
-@@ -919,9 +1078,10 @@
+@@ -919,9 +1113,10 @@
          got = wait([this] { return r.stopRaw; });
        if (got && !rc)
          rc = got;
@@ -2892,7 +2942,7 @@
        stage(StopInput);
        stopPending = 1;
        int got = tx(Stop, 7, 1, 0);
-@@ -929,9 +1089,10 @@
+@@ -929,9 +1124,10 @@
          got = wait([this] { return r.stopInput; });
        if (got && !rc)
          rc = got;
@@ -2905,7 +2955,7 @@
        stage(Closing);
        closeSent = true;
        int got = tx(Close, 7, 0, 0);
-@@ -939,15 +1100,22 @@
+@@ -939,15 +1135,22 @@
          got = wait([this] { return r.closed; });
        if (got && !rc)
          rc = got;
@@ -3151,7 +3201,15 @@
    ops.hw.note("smmu: stale FSR raw %08x fault-bits %08x format %u valid %u", fsr, fsr & kFsrFaults, (fsr >> 9) & 3,
 --- a/package/PianoVideo/VideoStreamState.h
 +++ b/package/PianoVideo/VideoStreamState.h
-@@ -51,9 +51,9 @@
+@@ -9,6 +9,7 @@
+ // The next request can reserve a credit but stays Admitting until its reply;
+ // selector3 must return so the earlier frames' guest replies remain routable.
+ constexpr unsigned PublishedWindow = 4;
++constexpr uint32_t kFlagNoShow = 2u;
+ enum class FinishDecision { Schedule, Failed, BadState };
+ inline FinishDecision finishDecision(bool started, bool invalidating, bool failed, bool running, bool stopping, bool pending) {
+   // A decoder error ends native work, but the PV session still owns its error
+@@ -51,9 +52,9 @@
    Record frames[Credits] = {};
    bool inputOwned[Inputs] = {}, rawHeld[Raws] = {};
    uint64_t inputToken[Inputs] = {}, rawToken[Raws] = {};
@@ -3162,7 +3220,7 @@
    bool draining = false, ack = false, last = false, paused = false, stopped = false;
    Record *find(uint64_t t) { for(auto &f:frames) if(f.phase!=Phase::Free && f.token==t)return &f; return nullptr; }
    unsigned published() const {
-@@ -86,7 +86,15 @@
+@@ -86,7 +87,15 @@
      Record *f=find(t);if(stopped||!f||(f->phase!=Phase::Queued&&f->phase!=Phase::SyncQueued)||i>=Inputs||inputOwned[i])return false;
      inputOwned[i]=true;inputToken[i]=t;if(inputUses[i]++)++inputReuse;f->phase=Phase::Submitted;return true;
    }
@@ -3818,6 +3876,73 @@
    std::cout << "HEVC_UNIT_PASS main8=1 main10=1 WPP_B_RPS=1 malformed_rejected=1 config_bytes=" << sizeof(c::Config) << "\n";
  }
  static void corpus(const char *configPath, const char *samplesPath) {
+@@ -114,4 +116,65 @@
+     << " width=" << cfg.s.width << " height=" << cfg.s.height << " depth=" << cfg.depth << " profile=" << cfg.s.profile << " level=" << cfg.s.level
+     << " tier=" << cfg.hfiTier() << " RPS=" << cfg.hevc.s.numRps << " WPP=" << cfg.hevc.p.wpp << " dpb=" << cfg.s.maxDpb << " reorder=" << cfg.s.maxReorder << "\n";
+ }
+-int main(int argc, char **argv) { unit(); if (argc == 3) corpus(argv[1], argv[2]); else assert(argc == 1); }
++static void x265Tests() {
++  Fixture f; c::Config cfg; assert(c::parseHevc(f.hvcc.data(), f.hvcc.size(), cfg));
++  const auto buildSei = [](uint8_t nal1, uint8_t payloadType, const Bytes &payload, bool badTrail = false) {
++    Bytes nal{78, nal1, payloadType};
++    size_t left = payload.size();
++    while (left >= 255) { nal.push_back(255); left -= 255; }
++    nal.push_back(uint8_t(left));
++    nal.insert(nal.end(), payload.begin(), payload.end());
++    nal.push_back(badTrail ? 0xc0 : 0x80);
++    return nal;
++  };
++  const auto withArray = [](const Bytes &base, uint8_t arrayType, const Bytes &nal, uint16_t count = 1) {
++    Bytes out = base; out[22] = uint8_t(out[22] + 1);
++    out.push_back(arrayType); out.push_back(uint8_t(count >> 8)); out.push_back(uint8_t(count & 255));
++    out.push_back(uint8_t(nal.size() >> 8)); out.push_back(uint8_t(nal.size() & 255));
++    out.insert(out.end(), nal.begin(), nal.end());
++    return out;
++  };
++  const Bytes uuid{0x2c, 0xa2, 0xde, 0x09, 0xb5, 0x17, 0x47, 0xdb, 0xbb, 0x55, 0xa4, 0xfe, 0x7f, 0xc2, 0xfc, 0x4e};
++  // Exact 2,437-byte x265 hvcC sample from bigshezhang PR #86.
++  {
++    const std::string hdr = "x265 (build 210)[macOS][clang 16][64 bit] 8bit - H.265/HEVC codec - options: ";
++    Bytes payload2437 = uuid; payload2437.insert(payload2437.end(), hdr.begin(), hdr.end());
++    Bytes hvcc2437;
++    while ((hvcc2437 = withArray(f.hvcc, 39, buildSei(1, 5, payload2437))).size() < 2437) payload2437.push_back('a');
++    assert(hvcc2437.size() == 2437);
++    c::Config parsed2437; assert(c::parseHevc(hvcc2437.data(), hvcc2437.size(), parsed2437));
++    assert(parsed2437.same(cfg) && parsed2437.parameterBytes() == cfg.parameterBytes());
++    assert(parsed2437.s.width == 1920 && parsed2437.s.height == 1080 && parsed2437.depth == 8);
++    assert(parsed2437.hfiProfile() == cfg.hfiProfile() && parsed2437.hfiLevel() == cfg.hfiLevel());
++    for (size_t cut = 0; cut < hvcc2437.size(); ++cut) {
++      c::Config bad; assert(!c::parseHevc(hvcc2437.data(), cut, bad) && !bad.valid());
++    }
++  }
++  // Declarative SEI array exceeding old 3 * MaxParameter + 256 cap succeeds; per-NALU bounds still apply.
++  {
++    const std::string info = "x265 (build 210)[Linux][GCC 13.2.0][64 bit] 10bit - H.265/HEVC codec - " + std::string(3 * h::MaxParameter + 512, 'a');
++    Bytes payload = uuid; payload.insert(payload.end(), info.begin(), info.end());
++    const Bytes large = withArray(f.hvcc, 39, buildSei(1, 5, payload));
++    assert(large.size() > 3 * h::MaxParameter + 256);
++    c::Config parsedLarge; assert(c::parseHevc(large.data(), large.size(), parsedLarge));
++    assert(parsedLarge.same(cfg) && parsedLarge.parameterBytes() == cfg.parameterBytes());
++  }
++  // Oversized VPS/SPS/PPS (> MaxParameter) still rejected.
++  {
++    Bytes hugeSps = f.sps;
++    hugeSps.resize(h::MaxParameter + 1, 0);
++    Bytes badHvcc(f.hvcc.begin(), f.hvcc.begin() + 23);
++    badHvcc[22] = 3;
++    auto pushSet = [&](uint8_t type, const Bytes &nal) {
++      badHvcc.push_back(type); badHvcc.push_back(0); badHvcc.push_back(1);
++      badHvcc.push_back(uint8_t(nal.size() >> 8)); badHvcc.push_back(uint8_t(nal.size() & 255));
++      badHvcc.insert(badHvcc.end(), nal.begin(), nal.end());
++    };
++    pushSet(32, f.vps);
++    pushSet(33, hugeSps);
++    pushSet(34, f.pps);
++    c::Config bad;
++    assert(!c::parseHevc(badHvcc.data(), badHvcc.size(), bad) && !bad.valid());
++  }
++}
++int main(int argc, char **argv) { unit(); x265Tests(); if (argc == 3) corpus(argv[1], argv[2]); else assert(argc == 1); }
 --- a/package/PianoVideo/tests/session_host.cpp
 +++ b/package/PianoVideo/tests/session_host.cpp
 @@ -82,8 +82,10 @@
@@ -3983,7 +4108,7 @@
    rejected.streaming=true;rejected.activeWidth=320;rejected.activeHeight=256;
    rejected.r.stage=FirstPsc;rejected.deadline=UINT64_MAX;
    bad.reply({Peer::packet(Settings,0,1,0),Peer::packet(0x03000103,0,1,1,{0x01400100}),
-@@ -575,13 +579,116 @@
+@@ -575,13 +579,168 @@
      Peer::packet(0x03000124,0,1,1,{6}),Peer::packet(0x03000107,0,1,9,{0}),
      Peer::packet(0x03000108,0,1,9,{4}),Peer::packet(kHevcTier,0,1,9,{0})},rejected.sessionId);
    CHECK(rejected.pump()==kErrHfi && rejected.r.psc==0);
@@ -4085,17 +4210,69 @@
 +    std::vector<uint32_t> noshowBuf = {Raw, 0, bRaw->iova(), 0, 0, bRaw->size, 0, 0, uint32_t(av1Tok), uint32_t(av1Tok >> 32), 0, 0, 0, 0, 0, 0};
 +    p.reply({Peer::packet(0x01000009, 0, 2, 5, noshowBuf), Peer::packet(0x03000162, 0, 2, 1, {hfi::kHfiPictureNoshow})}, tx.sessionId);
 +    CHECK(tx.pump() == 0 && bRaw->queued && tx.outputCount == 0 && tx.ledger.find(av1Tok));
++    // Streaming non-LAST empty RAW without NOSHOW recycles RAW and preserves pending token.
++    auto emptyBuf = noshowBuf; emptyBuf[8] = 0; emptyBuf[9] = 0;
++    p.reply({Peer::packet(0x01000009, 0, 2, 5, emptyBuf), Peer::packet(0x03000162, 0, 2, 1, {0})}, tx.sessionId);
++    CHECK(tx.pump() == 0 && bRaw->queued && tx.outputCount == 0 && tx.ledger.find(av1Tok));
 +    auto shownBuf = noshowBuf; shownBuf[7] = layout.rawBytes(); bRaw->queued = true;
 +    p.reply({Peer::packet(0x01000009, 0, 2, 5, shownBuf), Peer::packet(0x03000162, 0, 2, 1, {1})}, tx.sessionId);
 +    CHECK(tx.pump() == 0 && tx.outputCount == 1);
 +    SelfTest<Peer>::OutputFrame out;
 +    CHECK(tx.popOutput(out) && out.token == av1Tok && out.index == 0);
-+    CHECK(tx.releaseOutput(out.index, out.token) == 0);
++    CHECK(tx.releaseOutput(out.index, out.token) == 0 && tx.ledger.ebd(0));
++
++    // AV1 hidden-frame-only TU (kFlagNoShow) retires cleanly as null-image output on NOSHOW or empty RAW.
++    for (uint32_t picKind : {hfi::kHfiPictureNoshow, 0u}) {
++      const uint64_t hiddenTok = 100001 + picKind;
++      CHECK(tx.ledger.accept(hiddenTok, 1u | stream::kFlagNoShow) && tx.ledger.submit(hiddenTok, 0));
++      bRaw->queued = true;
++      std::vector<uint32_t> hiddenBuf = {Raw, 0, bRaw->iova(), 0, 0, bRaw->size, 0, 0, uint32_t(hiddenTok), uint32_t(hiddenTok >> 32), 0, 0, 0, 0, 0, 0};
++      p.reply({Peer::packet(0x01000009, 0, 2, 5, hiddenBuf), Peer::packet(0x03000162, 0, 2, 1, {picKind})}, tx.sessionId);
++      CHECK(tx.pump() == 0 && tx.outputCount == 1);
++      CHECK(tx.popOutput(out) && out.token == hiddenTok && out.index == 0 && out.bytes == 0);
++      CHECK(tx.releaseOutput(out.index, out.token) == 0 && tx.ledger.ebd(0) && !tx.ledger.find(hiddenTok));
++    }
++
++    // AV1 HFI_PICTURE_S (0x80) and show_existing_frame (picture == 0 with full RAW) both complete cleanly.
++    for (uint32_t picKind : {hfi::kHfiPictureS, 0u}) {
++      const uint64_t picTok = 200001 + picKind;
++      CHECK(tx.ledger.accept(picTok) && tx.ledger.submit(picTok, 0));
++      bRaw->queued = true;
++      std::vector<uint32_t> fullBuf = {Raw, 0, bRaw->iova(), 0, 0, bRaw->size, 0, layout.rawBytes(), uint32_t(picTok), uint32_t(picTok >> 32), 0, 0, 0, 0, 0, 0};
++      p.reply({Peer::packet(0x01000009, 0, 2, 5, fullBuf), Peer::packet(0x03000162, 0, 2, 1, {picKind})}, tx.sessionId);
++      CHECK(tx.pump() == 0 && tx.outputCount == 1);
++      CHECK(tx.popOutput(out) && out.token == picTok && out.index == 0 && out.bytes == layout.rawBytes());
++      CHECK(tx.releaseOutput(out.index, out.token) == 0 && tx.ledger.ebd(0));
++    }
 +  }
++}
++static void hevcSPictureAndEmptyRawTests() {
++  Peer p; p.hevc = true; p.depth = 8; p.hevcPicture = hfi::kHfiPictureS; p.firmwareMinimum = 4;
++  CHECK(p.hg.configure(caps::CodecId::Hevc, 320, 256, 8));
++  Layout layout; CHECK(layout.initCodec(caps::CodecId::Hevc, 320, 256, 8));
++  p.expectedInputCap = layout.inputBytes();
++  SelfTest<Peer> tx(p, layout);
++  tx.streaming = true; tx.activeWidth = 320; tx.activeHeight = 256; tx.expectedDepth = 8;
++  tx.expectedProfile = 0; tx.expectedLevel = 4; tx.expectedTier = 0;
++  tx.psc.resolution = 0x01400100; tx.psc.depth = 0x00080008; tx.psc.profile = 0;
++  tx.psc.level = 4; tx.psc.tier = 0; tx.initialPsc = tx.psc;
++  tx.sessionId = 0x5635abcd; tx.checkGolden = false; tx.accessUnit = nullptr; tx.accessUnitBytes = 0;
++  CHECK(tx.prepareInput() == 0 && tx.nativeInput(0x5635abcd, kAccessUnit, sizeof kAccessUnit, kTimestamp));
++  CHECK(tx.transaction() == 0 && tx.pump() == 0);
++  SelfTest<Peer>::OutputFrame out;
++  CHECK(tx.popOutput(out) && out.token == kTimestamp && out.bytes == p.hg.raw);
++  CHECK(tx.releaseOutput(out.index, out.token) == 0);
++  // Non-LAST empty RAW without NOSHOW recycles RAW on HEVC as well.
++  auto *bRaw = layout.find(Raw, 0); bRaw->queued = true;
++  std::vector<uint32_t> emptyBuf = {Raw, 0, bRaw->iova(), 0, 0, bRaw->size, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
++  p.reply({Peer::packet(0x01000009, 0, 2, 5, emptyBuf), Peer::packet(0x03000162, 0, 2, 1, {0})}, tx.sessionId);
++  CHECK(tx.pump() == 0 && bRaw->queued && tx.outputCount == 0);
++  CHECK(tx.shutdown() == 0);
 +}
  int main()
  {
    hevcProtocolTests();
++  hevcSPictureAndEmptyRawTests();
    generalGeometryTests();
 +  vp9AndAv1SessionTests();
    nativeTests();
@@ -4332,8 +4509,8 @@
 +      }();
 +      Atom fdsc{cc("fdsc"), sampleBody.data(), uint32_t(sampleBody.size())};
 +      CHECK(vtcontract::sampleFormat(fdsc, vp9Cfg));
-+    }
-+  }
+     }
+   }
 +  // AV1 av1C + configOBUs prepend check + OBU walker.
 +  {
 +    const uint8_t seqObu[5] = {0x0a, 0x03, 0x11, 0x22, 0x33}; // OBU_SEQUENCE_HEADER (type=1), has_size=1, size=3
@@ -4372,7 +4549,7 @@
 +      Plist pl;
 +      const int k = pl.string("EnableHardwareAcceleratedVideoDecoder"), v = pl.boolean(true);
 +      w.plist(cc(",fop"), pl, pl.dict(&k, &v, 1));
-     }
++    }
 +    std::vector<uint8_t> sbuf;
 +    appendAtom(sbuf, cc("sbuf"), sbufBody.data(), uint32_t(sbufBody.size()));
 +    std::vector<uint8_t> req(head, head + w.size());
@@ -4490,7 +4667,7 @@
 +    auto req = wrapDfrm(body, 1, true, false);
 +    vtcontract::InputReport r;
 +    CHECK(!vtcontract::inputRequest(req.data(), uint32_t(req.size()), r, &avcCfg) && !strcmp(r.decision, "protected-sample"));
-   }
++  }
  }
  int main() {
 -  streamTests();hevcContractTests();capabilitiesTests();
@@ -4498,6 +4675,132 @@
    uint8_t sample[252], au[287];
    vtwire::put32(sample,248); memcpy(sample+4,session::kAccessUnit+38,248);
    CHECK(vtcontract::sample(sample,sizeof sample));
+@@ -332,5 +568,125 @@
+   uint8_t plist[48]={};memcpy(plist,"bplist00",8);plist[8]=0x5f;plist[9]=0x1f;plist[16]=8;
+   plist[22]=1;plist[23]=1;vtwire::put64(plist+24,1);vtwire::put64(plist+32,0);vtwire::put64(plist+40,16);
+   char name[96];CHECK(!vtwire::plistString(plist,sizeof plist,name,sizeof name));
++
++  // Bare strk (with/without NUL), bare datv, reject corrupt bplist00 / bad strk / unknown key atom,
++  // plus AV1 Picture::showFrame propagation.
++  {
++    using namespace vtwire;
++    const auto s2 = makeSps(), p2 = makePps();
++    const auto conf2 = avcc(s2, p2);
++    codec::Config avc2; CHECK(codec::parseAvc(conf2.data(), uint32_t(conf2.size()), avc2));
++    auto buildBareFdsc = [](const char *strkBytes, uint32_t strkLen, uint32_t keyTag,
++                            const uint8_t *datvBytes, uint32_t datvLen,
++                            uint32_t fourcc = cc("avc1"), uint32_t w = 320, uint32_t h = 240) {
++      std::vector<uint8_t> kvBody, keyv, sdeaDict, sdeaKv, outerDict, extn, fdsc;
++      appendAtom(kvBody, keyTag, strkBytes, strkLen);
++      appendAtom(kvBody, cc("datv"), datvBytes, datvLen);
++      appendAtom(keyv, cc("keyv"), kvBody.data(), uint32_t(kvBody.size()));
++      appendAtom(sdeaDict, cc("dict"), keyv.data(), uint32_t(keyv.size()));
++      const uint16_t sIdx = 49;
++      appendAtom(sdeaKv, cc("idxk"), &sIdx, 2);
++      sdeaKv.insert(sdeaKv.end(), sdeaDict.begin(), sdeaDict.end());
++      std::vector<uint8_t> topKeyv;
++      appendAtom(topKeyv, cc("keyv"), sdeaKv.data(), uint32_t(sdeaKv.size()));
++      appendAtom(outerDict, cc("dict"), topKeyv.data(), uint32_t(topKeyv.size()));
++      appendAtom(extn, cc("extn"), outerDict.data(), uint32_t(outerDict.size()));
++      const uint32_t md = cc("vide"), dims[2] = {w, h};
++      appendAtom(fdsc, cc("mdia"), &md, 4);
++      appendAtom(fdsc, cc("codc"), &fourcc, 4);
++      appendAtom(fdsc, cc("vdim"), dims, 8);
++      fdsc.insert(fdsc.end(), extn.begin(), extn.end());
++      return fdsc;
++    };
++    // Bare strk without NUL + bare datv, plus an unrelated idxk=0xffffu entry that must not trip otherIdx
++    {
++      std::vector<uint8_t> kvBody, keyv, extraKv, sdeaDict, sdeaKv, outerDict, extn, fdsc;
++      appendAtom(kvBody, cc("strk"), "avcC", 4);
++      appendAtom(kvBody, cc("datv"), conf2.data(), uint32_t(conf2.size()));
++      appendAtom(keyv, cc("keyv"), kvBody.data(), uint32_t(kvBody.size()));
++      const uint16_t sentinelIdx = 0xffffu;
++      const uint32_t sentinelVal = 1;
++      appendAtom(extraKv, cc("idxk"), &sentinelIdx, 2);
++      appendAtom(extraKv, cc("datv"), &sentinelVal, 4);
++      std::vector<uint8_t> both = keyv;
++      appendAtom(both, cc("keyv"), extraKv.data(), uint32_t(extraKv.size()));
++      appendAtom(sdeaDict, cc("dict"), both.data(), uint32_t(both.size()));
++      const uint16_t sIdx = 49;
++      appendAtom(sdeaKv, cc("idxk"), &sIdx, 2);
++      sdeaKv.insert(sdeaKv.end(), sdeaDict.begin(), sdeaDict.end());
++      std::vector<uint8_t> topKeyv;
++      appendAtom(topKeyv, cc("keyv"), sdeaKv.data(), uint32_t(sdeaKv.size()));
++      appendAtom(outerDict, cc("dict"), topKeyv.data(), uint32_t(topKeyv.size()));
++      appendAtom(extn, cc("extn"), outerDict.data(), uint32_t(outerDict.size()));
++      const uint32_t md = cc("vide"), fourccAvc = cc("avc1"), dims[2] = {320, 240};
++      appendAtom(fdsc, cc("mdia"), &md, 4);
++      appendAtom(fdsc, cc("codc"), &fourccAvc, 4);
++      appendAtom(fdsc, cc("vdim"), dims, 8);
++      fdsc.insert(fdsc.end(), extn.begin(), extn.end());
++      Atom a{cc("fdsc"), fdsc.data(), uint32_t(fdsc.size())};
++      CHECK(vtcontract::sampleFormat(a, avc2));
++    }
++    // Bare strk with trailing NUL + bare datv
++    {
++      auto body = buildBareFdsc("avcC", 5, cc("strk"), conf2.data(), uint32_t(conf2.size()));
++      Atom fdsc{cc("fdsc"), body.data(), uint32_t(body.size())};
++      CHECK(vtcontract::sampleFormat(fdsc, avc2));
++    }
++    // Reject corrupt bplist00 datv
++    {
++      std::vector<uint8_t> badBplist = {'b', 'p', 'l', 'i', 's', 't', '0', '0', 1, 2, 3};
++      auto body = buildBareFdsc("avcC", 4, cc("strk"), badBplist.data(), uint32_t(badBplist.size()));
++      Atom fdsc{cc("fdsc"), body.data(), uint32_t(body.size())};
++      CHECK(!vtcontract::sampleFormat(fdsc, avc2));
++    }
++    // Reject NUL-only strk, embedded-NUL strk, and unknown key atom type
++    {
++      const char nulOnly[1] = {0};
++      const char embNul[6] = {'a', 0, 'v', 'c', 'C', 0};
++      for (auto &bad : {buildBareFdsc(nulOnly, 1, cc("strk"), conf2.data(), uint32_t(conf2.size())),
++                        buildBareFdsc(embNul, sizeof embNul, cc("strk"), conf2.data(), uint32_t(conf2.size())),
++                        buildBareFdsc("avcC", 4, cc("badk"), conf2.data(), uint32_t(conf2.size()))}) {
++        Atom fdsc{cc("fdsc"), bad.data(), uint32_t(bad.size())};
++        CHECK(!vtcontract::sampleFormat(fdsc, avc2));
++      }
++    }
++    // VP9 idxk fallback path with bare datv + non-matching idxk 0xffff check
++    {
++      const uint8_t vpcc[12] = {1, 0, 0, 0, 0, 51, 0x82, 1, 1, 1, 0, 0};
++      codec::Config vp9Cfg; CHECK(codec::parseVp9(vpcc, sizeof vpcc, 1920, 1080, vp9Cfg));
++      const uint16_t idx = 115;
++      auto body = buildBareFdsc(reinterpret_cast<const char *>(&idx), 2, cc("idxk"), vpcc, sizeof vpcc, cc("vp09"), 1920, 1080);
++      Atom fdsc{cc("fdsc"), body.data(), uint32_t(body.size())};
++      CHECK(vtcontract::sampleFormat(fdsc, vp9Cfg));
++      const uint16_t idxMax = 0xffffu;
++      auto bodyMax = buildBareFdsc(reinterpret_cast<const char *>(&idxMax), 2, cc("idxk"), vpcc, sizeof vpcc, cc("vp09"), 1920, 1080);
++      // 0xffff idxk on primary lookup is ignored; idxk fallback loop still checks it as non-avc/hvc/sinf.
++      Atom fdscMax{cc("fdsc"), bodyMax.data(), uint32_t(bodyMax.size())};
++      CHECK(vtcontract::sampleFormat(fdscMax, vp9Cfg));
++    }
++    // AV1 Picture::showFrame cases
++    {
++      const uint8_t seqNorm[5] = {0x0a, 0x03, 0x00, 0x22, 0x33};
++      const uint8_t av1cNorm[9] = {0x81, 0x0d, 0x0c, 0x00, seqNorm[0], seqNorm[1], seqNorm[2], seqNorm[3], seqNorm[4]};
++      codec::Config av1Norm; CHECK(codec::parseAv1(av1cNorm, sizeof av1cNorm, 1920, 1080, av1Norm));
++      codec::Picture p;
++      const uint8_t hiddenObu[4] = {0x32, 0x02, 0x00, 0x00}; // show_existing=0, frame_type=0, show_frame=0
++      CHECK(codec::accessUnit(hiddenObu, sizeof hiddenObu, av1Norm, &p) && p.idr && !p.showFrame);
++      CHECK(codec::normalized(hiddenObu, sizeof hiddenObu, av1Norm, &p) && !p.showFrame);
++      // Compound TU: hidden OBU + shown OBU -> showFrame=true
++      const uint8_t shownObu[4] = {0x32, 0x02, 0x30, 0x00}; // frame_type=1, show_frame=1
++      uint8_t compound[8]; memcpy(compound, hiddenObu, 4); memcpy(compound + 4, shownObu, 4);
++      CHECK(codec::accessUnit(compound, sizeof compound, av1Norm, &p) && p.idr && p.showFrame);
++      // show_existing_frame=1 -> showFrame=true
++      const uint8_t showExist[4] = {0x1a, 0x02, 0x80, 0x00}; // OBU_FRAME_HEADER, b0=0x80
++      CHECK(codec::accessUnit(showExist, sizeof showExist, av1Norm, &p) && p.showFrame);
++      // reduced_still_picture_header=1 -> showFrame=true, idr=true even when b0 has 0xff
++      const uint8_t seqStill[5] = {0x0a, 0x03, 0x18, 0x22, 0x33}; // bit 3 set (0x08)
++      const uint8_t av1cStill[9] = {0x81, 0x0d, 0x0c, 0x00, seqStill[0], seqStill[1], seqStill[2], seqStill[3], seqStill[4]};
++      codec::Config av1Still; CHECK(codec::parseAv1(av1cStill, sizeof av1cStill, 1920, 1080, av1Still));
++      const uint8_t stillFrame[4] = {0x32, 0x02, 0xff, 0x00};
++      CHECK(codec::accessUnit(stillFrame, sizeof stillFrame, av1Still, &p) && p.idr && p.showFrame);
++    }
++  }
+   if(failures)return 1;std::puts("PianoVideo V9 contract: AVC regression HEVC fdsc index112/string profiles metadata sync flags protection DRC layout PASS");return 0;
+ }
 --- a/package/PianoVideo/tests/vt_surface_host.cpp
 +++ b/package/PianoVideo/tests/vt_surface_host.cpp
 @@ -50,21 +50,26 @@
@@ -4667,7 +4970,7 @@
    copyTest(false);copyTest(true);
 --- a/package/PianoVideo/vt/PianoVideoAV1.h
 +++ b/package/PianoVideo/vt/PianoVideoAV1.h
-@@ -0,0 +1,145 @@
+@@ -0,0 +1,159 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Copyright (c) 2026 Leo Zhang.
 +// Bounded AV1 Main (Profile 0, 8/10-bit 4:2:0) av1C configuration and OBU Temporal Unit
@@ -4691,6 +4994,7 @@
 +  uint32_t profile = 0, level = 0, tier = 0, bitDepth = 8;
 +  uint32_t color = 0x14000003u;
 +  uint32_t maxDpb = 11;
++  bool reducedStill = false;
 +
 +  bool valid() const { return av1c[0] == 0x81 && caps::dimensionsSupported(width, height); }
 +  bool same(const Config &c) const {
@@ -4708,11 +5012,14 @@
 +  bool hasSeqHdr = false;
 +  bool hasFrame = false;
 +  bool hasKeyframe = false;
++  bool showFrame = false;
++  bool reducedStill = false;
 +};
 +
-+inline bool walkObus(const uint8_t *p, uint32_t n, ObuWalk *out = nullptr) {
++inline bool walkObus(const uint8_t *p, uint32_t n, ObuWalk *out = nullptr, bool initReducedStill = false) {
 +  if (!p || !n || n > MaxAu) return false;
 +  ObuWalk w;
++  w.reducedStill = initReducedStill;
 +  uint32_t at = 0;
 +  while (at < n) {
 +    const uint8_t hdr = p[at++];
@@ -4735,15 +5042,23 @@
 +      shift += 7;
 +    }
 +    if (!done || obuSize > n - at) return false;
-+    if (type == 1u) w.hasSeqHdr = true;
-+    else if (type == 3u || type == 6u) {
++    if (type == 1u) {
++      w.hasSeqHdr = true;
++      if (obuSize > 0) w.reducedStill = (p[at] & 0x08u) != 0;
++    } else if (type == 3u || type == 6u || type == 4u) {
 +      w.hasFrame = true;
-+      if (obuSize > 0 && !(p[at] & 0xe0u)) {
-+        // Quick keyframe indicator when show_existing_frame=0 and frame_type=KEY (0)
++      if (w.reducedStill) {
 +        w.hasKeyframe = true;
++        w.showFrame = true;
++      } else if (obuSize > 0) {
++        const uint8_t b0 = p[at];
++        if (b0 & 0x80u) {
++          w.showFrame = true; // show_existing_frame == 1
++        } else {
++          if (!(b0 & 0x60u)) w.hasKeyframe = true; // frame_type == KEY_FRAME (0)
++          if (b0 & 0x10u) w.showFrame = true;      // show_frame == 1
++        }
 +      }
-+    } else if (type == 4u) {
-+      w.hasFrame = true;
 +    }
 +    at += uint32_t(obuSize);
 +  }
@@ -4774,7 +5089,8 @@
 +  if (twelveBit || monochrome || !subX || !subY) return false; // 8/10-bit 4:2:0 only
 +  const uint32_t obuBytes = n - 4u;
 +  if (obuBytes > MaxConfigObus) return false;
-+  if (obuBytes && !walkObus(p + 4, obuBytes)) return false;
++  ObuWalk cw;
++  if (obuBytes && !walkObus(p + 4, obuBytes, &cw)) return false;
 +  memcpy(c.av1c, p, 4);
 +  if (obuBytes) memcpy(c.configObus, p + 4, obuBytes);
 +  c.configObusBytes = obuBytes;
@@ -4787,13 +5103,14 @@
 +  c.tier = tier;
 +  c.bitDepth = highBitDepth ? 10u : 8u;
 +  c.maxDpb = 11u;
++  c.reducedStill = cw.reducedStill;
 +  return true;
 +}
 +
 +inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, ObuWalk *walk = nullptr) {
 +  if (!c.valid()) return false;
 +  ObuWalk w;
-+  if (!walkObus(p, n, &w)) return false;
++  if (!walkObus(p, n, &w, c.reducedStill)) return false;
 +  if (walk) *walk = w;
 +  return w.hasFrame || w.hasSeqHdr;
 +}
@@ -5322,6 +5639,7 @@
 +  c.s.pocBits = s.pocBits;
 +  return true;
  }
+-struct Picture { bool idr = false, reference = false; uint32_t nalType = 0, temporalId = 0; };
 +
 +inline bool parseVp9(const uint8_t *p, uint32_t n, uint32_t width, uint32_t height, Config &c) {
 +  memset(&c, 0, sizeof(c));
@@ -5371,7 +5689,7 @@
 +  }
 +}
 +
- struct Picture { bool idr = false, reference = false; uint32_t nalType = 0, temporalId = 0; };
++struct Picture { bool idr = false, reference = false, showFrame = true; uint32_t nalType = 0, temporalId = 0; };
 +
  inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr) {
    Picture out;
@@ -5402,7 +5720,7 @@
 +  case CodecId::Av1: {
 +    av1::ObuWalk w;
 +    if (!av1::accessUnit(p, n, c.av1, &w)) return false;
-+    out.idr = w.hasKeyframe; out.reference = true;
++    out.idr = w.hasKeyframe; out.reference = true; out.showFrame = !w.hasFrame || w.showFrame;
 +    break;
 +  }
 +  default:
@@ -5441,7 +5759,7 @@
 +  case CodecId::Av1: {
 +    av1::ObuWalk w;
 +    if (!av1::normalized(p, n, c.av1, &w)) return false;
-+    out.idr = w.hasKeyframe; out.reference = true;
++    out.idr = w.hasKeyframe; out.reference = true; out.showFrame = !w.hasFrame || w.showFrame;
 +    break;
 +  }
 +  default:
@@ -5545,7 +5863,7 @@
    // complete parameter/RPS store on the 16 KiB kernel stack with some compilers.
    memset(&c, 0, sizeof(c)); c.s.color = 0x14000003;
 -  if (!p || n < 23 || n > 3 * MaxParameter + 38 || p[0] != 1 || (p[13] & 0xf0) != 0xf0 ||
-+  if (!p || n < 23 || n > 3 * MaxParameter + 256 || p[0] != 1 || (p[13] & 0xf0) != 0xf0 ||
++  if (!p || n < 23 || p[0] != 1 || (p[13] & 0xf0) != 0xf0 ||
        (p[15] & 0xfc) != 0xfc || (p[16] & 0xfc) != 0xfc || (p[17] & 0xf8) != 0xf8 ||
 -      (p[18] & 0xf8) != 0xf8 || (p[21] & 3) != 3 || p[22] != 3) return false;
 +      (p[18] & 0xf8) != 0xf8 || (p[21] & 3) != 3 || p[22] < 3) return false;
@@ -6006,20 +6324,40 @@
  }
  inline uint32_t completionInfo(uint32_t flags,bool image,int error) {return (flags&1)|((image&&!error)?0u:2u);}
  inline bool atoms(const uint8_t *p, uint32_t n) {
-@@ -134,9 +153,9 @@
+@@ -132,11 +151,20 @@
+     bool match=false;
+     if (key.type==vtwire::cc("idxk")) {
        if (key.size!=2) return false;
-       match=(uint32_t(key.body[0])|(uint32_t(key.body[1])<<8))==index;
+-      match=(uint32_t(key.body[0])|(uint32_t(key.body[1])<<8))==index;
++      match = index != 0xffffu && (uint32_t(key.body[0])|(uint32_t(key.body[1])<<8))==index;
      } else if (key.type==vtwire::cc("strk")) {
 -      char text[128];if(!vtwire::plistString(key.body,key.size,text,sizeof text))return false;
 -      match=!strcmp(text,name);
 -    } else return false;
 +      char text[128];
-+      if(vtwire::plistString(key.body,key.size,text,sizeof text))match=!strcmp(text,name);
++      if (vtwire::plistString(key.body,key.size,text,sizeof text)) {
++        match=!strcmp(text,name);
++      } else {
++        uint32_t len = key.size;
++        if (len && !key.body[len - 1]) --len;
++        if (len && len < sizeof text && !memchr(key.body, 0, len))
++          match = (strlen(name) == len && !memcmp(key.body, name, len));
++      }
++    } else {
++      return false;
 +    }
      if (match) { if(present)*present=true;if(found)return false;found=true;out=value; }
    }
    return found;
-@@ -159,7 +178,8 @@
+@@ -156,10 +184,16 @@
+   if(length>UINT32_MAX || length!=table-at)return false;
+   bytes=p+at;count=uint32_t(length);return true;
+ }
++inline bool unwrapDatv(const uint8_t *p,uint32_t n,const uint8_t *&bytes,uint32_t &count) {
++  if (!p || !n) return false;
++  if (n >= 8 && !memcmp(p,"bplist00",8)) return plistData(p,n,bytes,count);
++  bytes=p;count=n;return true;
++}
  inline bool sampleFormat(const vtwire::Atom &fdsc,const codec::Config &cfg) {
    using namespace vtwire; Atom media,codec,dimensions,extensions,dictionary,description,configuration;
    auto le32=[](const uint8_t *p){uint32_t v;memcpy(&v,p,4);return v;};
@@ -6029,7 +6367,7 @@
        !unique(fdsc.body,fdsc.size,cc("codc"),codec) || codec.size!=4 || le32(codec.body)!=cfg.format() ||
        !unique(fdsc.body,fdsc.size,cc("vdim"),dimensions) || dimensions.size!=8 || le32(dimensions.body)!=cfg.s.width || le32(dimensions.body+4)!=cfg.s.height ||
        !unique(fdsc.body,fdsc.size,cc("extn"),extensions) || !unique(extensions.body,extensions.size,cc("dict"),dictionary))return false;
-@@ -167,14 +187,51 @@
+@@ -167,14 +201,51 @@
    dictionaryEntry(dictionary.body,dictionary.size,101,"CommonEncryptionProtected",protection,&protectedData);
    dictionaryEntry(dictionary.body,dictionary.size,102,"CommonEncryptionTrackEncryptionBox",protection,&protectedData);
    dictionaryEntry(dictionary.body,dictionary.size,103,"CommonEncryptionOriginalFormat",protection,&protectedData);
@@ -6053,7 +6391,7 @@
 +  const uint16_t primaryIdx = cfg.isAvc() ? 105 : cfg.isHevc() ? 112 : 0xffffu;
 +  if (dictionaryEntry(description.body,description.size,primaryIdx,info->configAtomStr,configuration) && configuration.type==cc("datv")) {
 +    const uint8_t *p=nullptr;uint32_t n=0;
-+    if (!plistData(configuration.body,configuration.size,p,n)) return false;
++    if (!unwrapDatv(configuration.body,configuration.size,p,n)) return false;
 +    codec::Config *incoming = new codec::Config();
 +    if (!incoming) return false;
 +    const bool ok = codec::parseConfig(cfg.format(),p,n,cfg.s.width,cfg.s.height,*incoming) && cfg.same(*incoming);
@@ -6076,7 +6414,7 @@
 +    const uint16_t idx = uint16_t(key.body[0]) | (uint16_t(key.body[1]) << 8);
 +    if (idx == 105 || idx == 109 || idx == 112) continue;
 +    const uint8_t *p = nullptr; uint32_t n = 0;
-+    if (plistData(val.body, val.size, p, n) &&
++    if (unwrapDatv(val.body, val.size, p, n) &&
 +        codec::parseConfig(cfg.format(), p, n, cfg.s.width, cfg.s.height, *incoming) &&
 +        cfg.same(*incoming)) {
 +      if (matched) { delete incoming; return false; }
@@ -6088,7 +6426,7 @@
  }
  struct InputReport {
    int64_t token = 0;
-@@ -192,12 +249,10 @@
+@@ -192,12 +263,10 @@
    if (cfg) {
      if (!vtwire::param(m,n,vtwire::cc(",frm"),p) || p.type != vtwire::cc("=s64") || p.size != 8) { r.transportReject = true; return false; }
      r.decision = "decode-flags";
@@ -6105,7 +6443,7 @@
    }
    r.decision = "sample-parameter";
    if (!vtwire::param(m,n,vtwire::cc(",sbf"),p)) return false;
-@@ -206,31 +261,32 @@
+@@ -206,31 +275,32 @@
    r.decision = "sbuf-layout";
    if (!unique(p.value,p.size,vtwire::cc("sbuf"),sbuf)) return false;
    r.decision = "sdat-layout";
@@ -6159,7 +6497,7 @@
      r.decision = "sample-not-qualified";
      if (!codec::accessUnit(r.data,r.bytes,*cfg,&r.picture)) return false;
    } else if (!sample(r.data,r.bytes)) return false;
-@@ -267,23 +323,30 @@
+@@ -267,23 +337,30 @@
    r.decision = "extension-layout";
    if (!imageExtensions(d.extensions, d.extensionsSize, r.atomBytes, r.terminalZero)) return false;
    r.decision = "codec";
@@ -6200,7 +6538,7 @@
    Atom colr;
    if(find(d.extensions,r.atomBytes,cc("colr"),colr)) {
      if(!unique(d.extensions,r.atomBytes,cc("colr"),colr)||colr.size<10)return false;
-@@ -295,7 +358,11 @@
+@@ -295,7 +372,11 @@
  // Keep the optional result's large parser record off callers that already
  // supplied storage. Kernel paths always provide their heap/session object.
  __attribute__((noinline)) inline bool formatUnstored(const vtwire::ImageDescription &d,FormatReport *report) {
@@ -6213,7 +6551,7 @@
  }
  inline bool format(const vtwire::ImageDescription &d, FormatReport *report = nullptr, codec::Config *config = nullptr) {
    return config?formatParsed(d,report,*config):formatUnstored(d,report);
-@@ -325,12 +392,14 @@
+@@ -325,12 +406,14 @@
    return rows && width && stride >= width && offset <= size && width <= size-offset && rows-1 <= (size-offset-width)/stride;
  }
  inline bool layout(const native::Layout &l, uint64_t length) {
@@ -6234,7 +6572,7 @@
      !((l.codedWidth|l.codedHeight|l.cropLeft|l.cropTop)&1) &&
      l.cropLeft <= l.codedWidth-l.width && l.cropTop <= l.codedHeight-l.height &&
      l.stride == expectedStride && l.scanlines == ((l.codedHeight+31)&~31u) &&
-@@ -348,7 +417,7 @@
+@@ -348,7 +431,7 @@
  };
  inline bool surface(const Surface &s, uint32_t width = 320, uint32_t height = 240, uint32_t format = vtwire::cc("420v")) {
    const bool ten=format==vtwire::cc("x420");const uint64_t rowBytes=uint64_t(width)*(ten?2:1);
