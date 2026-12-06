@@ -958,59 +958,59 @@
    }
 --- a/package/PianoVideo/VideoArena.h
 +++ b/package/PianoVideo/VideoArena.h
-@@ -13,34 +13,42 @@
+@@ -12,35 +12,29 @@
+ {
    const uint32_t arenaBytes = layout.arenaBytes();
    if (!backingBytes) backingBytes = arenaBytes;
-   const unsigned tablePages = vsmmu::sessionTablePages(backingBytes);
+-  const unsigned tablePages = vsmmu::sessionTablePages(backingBytes);
 -  if (!t.cpu || !pages || (t.pa & 4095) || !tablePages || t.pageCount != tablePages ||
 -      !arenaBytes || layout.bytes > arenaBytes || arenaBytes > backingBytes)
-+  if (!t.cpu || !pages || (t.pa & 4095) || !tablePages || t.pageCount < tablePages ||
-+      t.pageCount > vsmmu::kMaxSessionTablePages || !arenaBytes || layout.bytes > arenaBytes || arenaBytes > backingBytes)
++  if (!t.cpu || !pages || (t.pa & 4095) || !t.usedPages || t.usedPages > t.pageCount ||
++      !arenaBytes || layout.bytes > arenaBytes || arenaBytes > backingBytes ||
++      (backingBytes & 4095u) || backingBytes > kArenaBytes ||
++      t.pageCount < vsmmu::tablePagesForRange(kIovaBase, uint64_t(kArenaBase) + backingBytes))
      return false;
 -  const unsigned arenaTables = t.pageCount - vsmmu::kTablePages;
 -  const unsigned arenaPages = arenaTables * 512;
-+  const unsigned totalTables = t.pageCount - vsmmu::kTablePages;
-+  const unsigned activeTables = tablePages - vsmmu::kTablePages;
-+  const unsigned activePages = activeTables * 512;
-+  const unsigned totalPages = totalTables * 512;
-   uint64_t *l2 = t.cpu + 512;
-   static_assert(((kArenaBase >> 21) & 511u) + kArenaBytes / (2 * 1024 * 1024) <= 512, "arena fits one L2");
+-  uint64_t *l2 = t.cpu + 512;
+-  static_assert(((kArenaBase >> 21) & 511u) + kArenaBytes / (2 * 1024 * 1024) <= 512, "arena fits one L2");
 -  static_assert(vsmmu::kSessionTablePages == 4 + kAvcArenaBytes / (2 * 1024 * 1024), "AVC arena L3 table coverage");
 -  static_assert(vsmmu::kMaxSessionTablePages == 4 + kArenaBytes / (2 * 1024 * 1024), "HEVC arena L3 table coverage");
 -  for (unsigned i = 0; i < arenaPages; ++i)
 -    if (layout.mapped(i) && ((pages[i] & 4095) || pages[i] < kXnuDramBase || pages[i] >= kXnuDramEnd))
-+  static_assert(vsmmu::kMaxSessionTablePages == 4 + kArenaBytes / (2 * 1024 * 1024), "max arena L3 table coverage");
++  const unsigned activePages = backingBytes / 4096u;
++  static_assert(uint64_t(kArenaBase) + kArenaBytes == kIovaLimit, "arena ends at Iris dma_mask");
 +  for (unsigned i = 0; i < activePages; ++i)
 +    if (layout.mapped(i) && ((pages[i] & 4095) || !managedPage(pages[i])))
        return false;
-   // A resident core keeps the UC mappings and L2 links. Each changed leaf
-   // either becomes invalid or maps the same reserved PA for that slot.
+-  // A resident core keeps the UC mappings and L2 links. Each changed leaf
+-  // either becomes invalid or maps the same reserved PA for that slot.
 -  for (unsigned i = 0; i < arenaTables; ++i) {
-+  for (unsigned i = 0; i < totalTables; ++i) {
-     auto &link = l2[((kArenaBase >> 21) & 511u) + i];
-     const uint64_t want = vsmmu::tableDesc(t.pa + (vsmmu::kTablePages + i) * 4096);
-     if (link != want) link = want;
-   }
+-    auto &link = l2[((kArenaBase >> 21) & 511u) + i];
+-    const uint64_t want = vsmmu::tableDesc(t.pa + (vsmmu::kTablePages + i) * 4096);
+-    if (link != want) link = want;
+-  }
 -  for (unsigned i = 0; i < arenaPages; ++i) {
-+  for (unsigned i = 0; i < totalPages; ++i) {
-     auto &leaf = t.cpu[vsmmu::kTablePages * 512 + i];
+-    auto &leaf = t.cpu[vsmmu::kTablePages * 512 + i];
 -    const uint64_t want = layout.mapped(i) ? vsmmu::pageDesc(pages[i]) : 0;
-+    const uint64_t want = (i < activePages && layout.mapped(i)) ? vsmmu::pageDesc(pages[i]) : 0;
-     if (leaf != want) leaf = want;
-   }
+-    if (leaf != want) leaf = want;
+-  }
 -  for (unsigned i = 0; i < arenaPages; ++i)
+-    if (vsmmu::walk(t, kArenaBase + 4096 * i) != (layout.mapped(i) ? pages[i] : 0))
++  vsmmu::unmap(t, kArenaBase, kArenaPages);
 +  for (unsigned i = 0; i < activePages; ++i)
-     if (vsmmu::walk(t, kArenaBase + 4096 * i) != (layout.mapped(i) ? pages[i] : 0))
++    if (layout.mapped(i) && !vsmmu::map(t, kArenaBase + 4096u * i, pages[i]))
        return false;
 -  return vsmmu::walk(t, kArenaBase + 4096 * arenaPages) == 0;
-+  return vsmmu::walk(t, kArenaBase + 4096 * activePages) == 0;
++  for (unsigned i = 0; i < activePages; ++i)
++    if (vsmmu::walk(t, kArenaBase + 4096u * i) != (layout.mapped(i) ? pages[i] : 0))
++      return false;
++  return vsmmu::walk(t, kArenaBase + 4096u * activePages) == 0;
 +}
 +
 +inline void clearArena(vsmmu::Tables &t)
 +{
-+  if (!t.cpu || t.pageCount <= vsmmu::kTablePages || t.pageCount > vsmmu::kMaxSessionTablePages) return;
-+  const unsigned totalPages = (t.pageCount - vsmmu::kTablePages) * 512;
-+  for (unsigned i = 0; i < totalPages; ++i) t.cpu[vsmmu::kTablePages * 512 + i] = 0;
++  vsmmu::unmap(t, kArenaBase, kArenaPages);
  }
  } // namespace session
  } // namespace pianovideo
@@ -1148,7 +1148,7 @@
    }
    bool mapArena()
    {
-@@ -555,18 +574,39 @@
+@@ -555,40 +574,49 @@
      ++watchdogSamples;
      if (watchdogSeen) return kErrWatchdog;
      if (const int rc = checkFault()) return rc;
@@ -1162,9 +1162,8 @@
 -    if (!vsmmu::tlbSync(ops, plan.cb()) || !vsmmu::globalSync(ops)) return kErrSmmu;
 +    if (!mapArena()) { session::clearArena(tables); hw.barrier(); hw.dmaFreeArena(dma); return kErrSmmu; }
 +    hw.barrier();
-+    if (!withSmmuLock([&] {
-+      return vsmmu::tlbSync(ops, plan.cb()) && vsmmu::globalSync(ops);
-+    }, false)) return kErrSmmu;
++    // Stage-1 arena PTE updates invalidate only this context bank (Linux arm_smmu_tlb_sync_context).
++    if (!vsmmu::tlbSync(ops, plan.cb())) return kErrSmmu;
      return checkFault();
    }
 +  int releaseResidentSession()
@@ -1172,9 +1171,7 @@
 +    if (!dma.arena) return kOk;
 +    session::clearArena(tables);
 +    hw.barrier();
-+    if (!withSmmuLock([&] {
-+      return vsmmu::tlbSync(ops, plan.cb()) && vsmmu::globalSync(ops);
-+    }, false)) {
++    if (!vsmmu::tlbSync(ops, plan.cb())) {
 +      quarantineReason = kErrSmmu;
 +      return kErrSmmu;
 +    }
@@ -1183,17 +1180,14 @@
 +  }
    int smmuSetup()
    {
-     hw.stage(kStepSmmuPlan, "SMMU: two free groups and a free bank for 0x1940/0x1947");
+-    hw.stage(kStepSmmuPlan, "SMMU: two free groups and a free bank for 0x1940/0x1947");
 -    plan = vsmmu::plan([this](uint32_t off) { return ops.rd(kSmmu + off); });
-+    vsmmu::Plan busy;
-+    busy.error = "Apps SMMU busy";
-+    plan = withSmmuLock([&] {
-+      return vsmmu::plan([this](uint32_t off) { return ops.rd(kSmmu + off); });
-+    }, busy);
-     hw.note("smmu: idr0 %08x idr1 %08x idr2 %08x scr0 %08x: %u groups (%u free), %u banks; groups %d/%d bank %d PASize %u%s%s", plan.idr0,
-             plan.idr1, plan.idr2, plan.scr0, plan.groups, plan.freeGroups, plan.banks, int(plan.group[0]), int(plan.group[1]),
-             int(plan.bank), plan.pasize, plan.error ? ": " : "", plan.error ? plan.error : "");
-@@ -576,19 +616,21 @@
+-    hw.note("smmu: idr0 %08x idr1 %08x idr2 %08x scr0 %08x: %u groups (%u free), %u banks; groups %d/%d bank %d PASize %u%s%s", plan.idr0,
+-            plan.idr1, plan.idr2, plan.scr0, plan.groups, plan.freeGroups, plan.banks, int(plan.group[0]), int(plan.group[1]),
+-            int(plan.bank), plan.pasize, plan.error ? ": " : "", plan.error ? plan.error : "");
+-    if (plan.error) return smmuFail(kStepSmmuPlan, kErrSmmu);
+-    bankTrace("planned");
+     hw.stage(kStepSmmuTables, "the UC region's memory and our table");
      dma.session = opt.level >= 5;
      if (dma.session && !prepareLayout()) return smmuFail(kStepSmmuTables, kErrNoMemory);
      if (!dmaHeld) {
@@ -1218,7 +1212,24 @@
      for (unsigned i = 0; i < vsmmu::kWindowPages; ++i) {   // the self-check: every page of the window as the SMMU will walk it
        const uint64_t want = i < vsmmu::kUcPages ? dma.pages[i] : dma.scratch;
        if (vsmmu::walk(tables, kIovaBase + 4096 * i + 0x10) != want + 0x10) {
-@@ -670,7 +712,8 @@
+@@ -625,9 +653,16 @@
+     return kOk;
+   }
+ 
++  // The caller holds the Apps SMMU lock through bank selection, apply and partial rollback.
+   int smmuApply()
+   {
+     if (!domainPowerReady()) return smmuFail(kStepSmmuRoute, kErrSmmu);
++    hw.stage(kStepSmmuPlan, "SMMU: two free groups and a free bank for 0x1940/0x1947");
++    plan = vsmmu::plan([this](uint32_t off) { return ops.rd(kSmmu + off); });
++    hw.note("smmu: idr0 %08x idr1 %08x idr2 %08x scr0 %08x: %u groups (%u free), %u banks; groups %d/%d bank %d PASize %u%s%s", plan.idr0,
++            plan.idr1, plan.idr2, plan.scr0, plan.groups, plan.freeGroups, plan.banks, int(plan.group[0]), int(plan.group[1]),
++            int(plan.bank), plan.pasize, plan.error ? ": " : "", plan.error ? plan.error : "");
++    if (plan.error) return smmuFail(kStepSmmuPlan, kErrSmmu);
+     hw.stage(kStepSmmuRoute, "SMMU: the bank, then the two streams through it");
+     bankTrace("before-apply");
+     if (const char *why = vsmmu::apply(plan, tables.pa, ops, routed)) {
+@@ -670,7 +705,8 @@
        ++dbgChecks;
        const int rc = hfi::read(mem, hfi::kDbgq, rx, sizeof rx, &bytes, [this] { hw.barrier(); });
        if (rc == 1) return;
@@ -1228,7 +1239,7 @@
        if (rc || !hfi::debugText(rx, bytes, line, sizeof line)) { ++dbgErrors; continue; }
        ++rep.debugLines;
        if (rep.debugLines <= 32 || rep.debugLines % 64 == 0) hw.note("fw: %s", line);
-@@ -879,10 +922,19 @@
+@@ -879,10 +915,20 @@
      powerTrace();
      if (rc) return v3fail(pst.failedStep, rc);
      coreTrace("after-power");
@@ -1236,7 +1247,7 @@
 -    phase("S1-apply", rc);
 -    if (rc) return v3fail(rep.failedStep, rc);
 -    if ((rc = firmware.load())) return v3fail(fst.failedStep, rc);
-+    // Keep partial programming and its rollback in the same ownership interval.
++    // A bank found before DMA or power setup could already be owned by another driver.
 +    bool entered = false;
 +    rc = withSmmuLock([&] {
 +      entered = true;
@@ -1244,7 +1255,8 @@
 +      phase("S1-apply", applyRc);
 +      return applyRc ? v3fail(rep.failedStep, applyRc, true) : kOk;
 +    }, int(kErrSmmu));
-+    if (rc) return entered ? rc : v3fail(kStepSmmuRoute, rc);
++    if (!entered) hw.note("smmu: Apps SMMU busy");
++    if (rc) return entered ? rc : v3fail(kStepSmmuPlan, rc);
 +    if ((rc = firmware.load())) {
 +      pst.pasUnloaded = true;
 +      return v3fail(fst.failedStep, rc);
@@ -1260,7 +1272,7 @@
 -// Bounded VPU35 AVC/HEVC layouts, from the size facts at the upstream pin in UPSTREAM.
 -// The default layout preserves the 320x240 qualification; an explicit geometry
 -// selects the separate NV12 mode with at most sixteen reference pictures.
-+// Dynamic VPU 3.5 session buffer layout for SM8750 (AVC, HEVC, VP9, AV1) up to 1020 MiB.
++// Dynamic VPU 3.5 session buffer layout for SM8750 (AVC, HEVC, VP9, AV1) up to kIovaLimit.
  #pragma once
  #include <stdint.h>
  #include "VideoHw.h"
@@ -1269,7 +1281,7 @@
  {
  constexpr uint32_t kArenaBase = kIovaBase + kUcRegionBytes;
 -constexpr uint32_t kAvcArenaBytes = 256 * 1024 * 1024, kArenaBytes = 768 * 1024 * 1024;
-+constexpr uint32_t kAvcArenaBytes = 256 * 1024 * 1024, kArenaBytes = 1020 * 1024 * 1024;
++constexpr uint32_t kAvcArenaBytes = 256 * 1024 * 1024, kArenaBytes = uint32_t(kIovaLimit - kArenaBase);
  constexpr unsigned kArenaPages = kArenaBytes / 4096, kMaxN = 64, kSlots = 141;
  constexpr uint32_t kInputBytes = 7077888, kRawBytes = 147456, kDpbBytes = 155648, kUvOffset = 98304;
  constexpr uint32_t comvBytes(unsigned n) { return 43008 * n + 512; }
@@ -2939,18 +2951,34 @@
      p.error = "the SMMU's output size does not reach XNU's RAM";
      return p;
    }
-@@ -151,8 +155,7 @@
+@@ -149,44 +153,129 @@
+ }
+ 
  // --------------------------------------------------------------------------------------------------------------- the table
- // Four 4 KiB pages, physically contiguous: L1, L2, then two L3 tables covering [kIovaBase, kIovaBase + 4 MiB).
- constexpr unsigned kTablePages = 4, kWindowPages = kUcRegionBytes / 4096, kUcPages = kUcBytes / 4096;
+-// Four 4 KiB pages, physically contiguous: L1, L2, then two L3 tables covering [kIovaBase, kIovaBase + 4 MiB).
+-constexpr unsigned kTablePages = 4, kWindowPages = kUcRegionBytes / 4096, kUcPages = kUcBytes / 4096;
 -constexpr unsigned kSessionTablePages = 132;
 -constexpr unsigned kMaxSessionTablePages = 388;
-+constexpr unsigned kMaxSessionTablePages = 514;
- // The session aperture starts after the two UC L3 tables and must stay in
- // their L2. Zero rejects unsupported sizes before any table is allocated.
- constexpr unsigned sessionTablePages(uint32_t arenaBytes)
-@@ -163,11 +166,12 @@
+-// The session aperture starts after the two UC L3 tables and must stay in
+-// their L2. Zero rejects unsupported sizes before any table is allocated.
+-constexpr unsigned sessionTablePages(uint32_t arenaBytes)
+-{
+-  return !arenaBytes || (arenaBytes & ((2 * 1024 * 1024) - 1)) ||
+-    arenaBytes > (kMaxSessionTablePages - kTablePages) * (2 * 1024 * 1024) ? 0 :
+-    kTablePages + arenaBytes / (2 * 1024 * 1024);
++// Pre-allocated page-table pool sized from the IOVA range it covers: L1 + L2 + L3 tables for
++// [kIovaBase, kIovaBase + kUcRegionBytes) (4 pages) or [kIovaBase, kIovaLimit) (771 pages).
++constexpr uint64_t kL1Span = 1ull << 30, kL2Span = 1ull << 21;
++constexpr unsigned tablePagesForRange(uint64_t start, uint64_t end)
++{
++  if (end <= start) return 1u;
++  const uint64_t firstL1 = start >> 30, lastL1 = (end - 1u) >> 30;
++  const uint64_t firstL2 = start >> 21, lastL2 = (end - 1u) >> 21;
++  return unsigned(1u + (lastL1 - firstL1 + 1u) + (lastL2 - firstL2 + 1u));
  }
++constexpr unsigned kTablePages = tablePagesForRange(kIovaBase, uint64_t(kIovaBase) + kUcRegionBytes);
++constexpr unsigned kWindowPages = kUcRegionBytes / 4096, kUcPages = kUcBytes / 4096;
++constexpr unsigned kMaxSessionTablePages = tablePagesForRange(kIovaBase, kIovaLimit);
  static_assert(kWindowPages == 2 * 512, "two level-3 tables");
  constexpr uint64_t kOutMask = 0x0000fffffffff000ull;
 -constexpr uint64_t kDescTable = 3, kDescPage = 3, kAf = 1ull << 10, kShOuter = 2ull << 8, kApRw = 1ull << 6;
@@ -2964,19 +2992,120 @@
 +  uint64_t *cpu = nullptr;   // pageCount x 512 descriptors, ordered with dsb before coherent SMMU walks
    uint64_t pa = 0;           // of page 0; 4 KiB aligned, all table pages contiguous
    unsigned pageCount = kTablePages;
++  unsigned usedPages = 0;
  };
-@@ -177,8 +181,8 @@
++inline uint64_t *tablePtr(const Tables &t, uint64_t pa)
++{
++  if (!t.cpu || (pa & 0xfff) || pa < t.pa) return nullptr;
++  const uint64_t off = pa - t.pa;
++  const uint64_t idx = off >> 12;
++  if (idx >= t.pageCount) return nullptr;
++  return t.cpu + idx * 512;
++}
++inline bool allocTable(Tables &t, uint64_t &outPa, uint64_t *&outCpu)
++{
++  if (!t.cpu || t.usedPages >= t.pageCount) return false;
++  const unsigned idx = t.usedPages++;
++  outPa = t.pa + uint64_t(idx) * 4096ull;
++  outCpu = t.cpu + idx * 512;
++  for (unsigned i = 0; i < 512; ++i) outCpu[i] = 0;
++  return true;
++}
++inline bool reset(Tables &t)
++{
++  if (!t.cpu || (t.pa & 0xfff) || !t.pageCount) return false;
++  for (unsigned i = 0; i < t.pageCount * 512; ++i) t.cpu[i] = 0;
++  t.usedPages = 1;
++  return true;
++}
++inline bool map(Tables &t, uint32_t iova, uint64_t pa)
++{
++  if (!t.cpu || (t.pa & 0xfff) || (iova & 0xfff) || (pa & 0xfff) || !managedPage(pa) ||
++      !t.usedPages || t.usedPages > t.pageCount)
++    return false;
++  uint64_t *l1 = t.cpu;
++  const unsigned i1 = iova >> 30;
++  uint64_t *l2 = nullptr;
++  if ((l1[i1] & 3) != kDescTable) {
++    uint64_t l2Pa = 0;
++    if (!allocTable(t, l2Pa, l2)) return false;
++    l1[i1] = tableDesc(l2Pa);
++  } else {
++    l2 = tablePtr(t, l1[i1] & kOutMask);
++    if (!l2) return false;
++  }
++  const unsigned i2 = (iova >> 21) & 511u;
++  uint64_t *l3 = nullptr;
++  if ((l2[i2] & 3) != kDescTable) {
++    uint64_t l3Pa = 0;
++    if (!allocTable(t, l3Pa, l3)) return false;
++    l2[i2] = tableDesc(l3Pa);
++  } else {
++    l3 = tablePtr(t, l2[i2] & kOutMask);
++    if (!l3) return false;
++  }
++  l3[(iova >> 12) & 511u] = pageDesc(pa);
++  return true;
++}
++inline void unmap(Tables &t, uint32_t iova, unsigned count)
++{
++  if (!t.cpu || (t.pa & 0xfff) || (iova & 0xfff) || !count || !t.usedPages || t.usedPages > t.pageCount)
++    return;
++  uint64_t cur = iova;
++  uint64_t end = uint64_t(iova) + uint64_t(count) * 4096ull;
++  if (end > (1ull << 32)) end = 1ull << 32;
++  while (cur < end) {
++    const uint64_t d1 = t.cpu[cur >> 30];
++    if ((d1 & 3) != kDescTable) {
++      cur = (cur + kL1Span) & ~(kL1Span - 1u);
++      continue;
++    }
++    uint64_t *l2 = tablePtr(t, d1 & kOutMask);
++    if (!l2) {
++      cur = (cur + kL1Span) & ~(kL1Span - 1u);
++      continue;
++    }
++    const uint64_t d2 = l2[(cur >> 21) & 511u];
++    if ((d2 & 3) != kDescTable) {
++      cur = (cur + kL2Span) & ~(kL2Span - 1u);
++      continue;
++    }
++    uint64_t *l3 = tablePtr(t, d2 & kOutMask);
++    if (!l3) {
++      cur = (cur + kL2Span) & ~(kL2Span - 1u);
++      continue;
++    }
++    uint64_t nextL2 = (cur + kL2Span) & ~(kL2Span - 1u);
++    if (nextL2 > end) nextL2 = end;
++    while (cur < nextL2) {
++      l3[(cur >> 12) & 511u] = 0;
++      cur += 4096ull;
++    }
++  }
++}
+ // pages: the UC region's kUcPages physical 4 KiB pages; scratch: a zeroed 4 KiB page for the rest of the window. False when a page
+ // is not a 4 KiB-aligned page of XNU's RAM.
+ inline bool build(Tables &t, const uint64_t *pages, unsigned count, uint64_t scratch)
  {
    if (!t.cpu || (t.pa & 0xfff) || count != kUcPages) return false;
-   for (unsigned i = 0; i < count; ++i)
+-  for (unsigned i = 0; i < count; ++i)
 -    if ((pages[i] & 0xfff) || pages[i] < kXnuDramBase || pages[i] >= kXnuDramEnd) return false;
 -  if ((scratch & 0xfff) || scratch < kXnuDramBase || scratch >= kXnuDramEnd) return false;
-+    if ((pages[i] & 0xfff) || !managedPage(pages[i])) return false;
-+  if ((scratch & 0xfff) || !managedPage(scratch)) return false;
    if (t.pageCount < kTablePages || t.pageCount > kMaxSessionTablePages) return false;
-   for (unsigned i = 0; i < t.pageCount * 512; ++i) t.cpu[i] = 0;
-   uint64_t *l1 = t.cpu, *l2 = t.cpu + 512, *l3 = t.cpu + 1024;
-@@ -307,7 +311,7 @@
+-  for (unsigned i = 0; i < t.pageCount * 512; ++i) t.cpu[i] = 0;
+-  uint64_t *l1 = t.cpu, *l2 = t.cpu + 512, *l3 = t.cpu + 1024;
+-  l1[kIovaBase >> 30] = tableDesc(t.pa + 4096);
+-  const unsigned l2i = (kIovaBase >> 21) & 511u;
+-  l2[l2i] = tableDesc(t.pa + 2 * 4096);
+-  l2[l2i + 1] = tableDesc(t.pa + 3 * 4096);
+-  for (unsigned i = 0; i < kWindowPages; ++i) l3[i] = pageDesc(i < count ? pages[i] : scratch);
++  if (!reset(t)) return false;
++  for (unsigned i = 0; i < kWindowPages; ++i)
++    if (!map(t, kIovaBase + 4096u * i, i < count ? pages[i] : scratch)) return false;
+   return true;
+ }
+ // The translation our table gives an IOVA (the SMMU's walk over the CPU's view): 0 when it faults.
+@@ -307,7 +396,7 @@
    const char *conflict = available(p, ops);
    uint64_t before = 0, after = 0;
    if (!conflict) conflict = owners(p, ops, before);
@@ -2985,7 +3114,7 @@
                p.asid, (unsigned long long)before);
    if (conflict) return conflict;
    const uint32_t cb = p.cb();
-@@ -317,13 +321,13 @@
+@@ -317,13 +406,13 @@
    ops.wr(kSmmu + cba2rOffset(p.bank), kCba2rVa64, "smmu CBA2R: VA64");
    ops.wr(kSmmu + cbarOffset(p.bank), kCbarStage1, "smmu CBAR: stage 1, stage 2 bypass");
    ops.wr(kSmmu + cb + kTcr2, tcr2For(p.pasize), "smmu bank TCR2: PASize, SEP upstream");
@@ -3033,7 +3162,24 @@
      f->phase=Phase::Picture;rawHeld[i]=true;rawToken[i]=t;if(rawUses[i]++)++rawReuse;return true;
 --- a/package/PianoVideo/tests/bringup_host.cpp
 +++ b/package/PianoVideo/tests/bringup_host.cpp
-@@ -627,7 +627,7 @@
+@@ -174,7 +174,7 @@
+   std::vector<std::string> lines, events, violations;
+   std::vector<int> stages;
+   Faults f;
+-  unsigned writes = 0, reads = 0, cleans = 0;
++  unsigned writes = 0, reads = 0, cleans = 0, smmuWrites = 0;
+   void note(const char *fmt, ...) __attribute__((format(printf, 2, 3)))
+   {
+     char b[600];
+@@ -560,6 +560,7 @@
+   }
+   void smmuWr(uint32_t o, uint32_t v)
+   {
++    ++smmuWrites;
+     if (!ctrlOn() || !codecOn() || mm1 != kBcmMm1On) violation("SMMU write/TLB without video power and NoC");
+     if (o >= 0x1000 && o < 0x1000 + 4 * 83 && ((v >> 16) & 3) != 1) violation("unsupported CBAR type restored");
+     if (o >= 0xc00 && o < 0xc00 + 4 * 100) {
+@@ -627,7 +628,7 @@
        d = phys64((d & vsmmu::kOutMask) + 8 * ((iova >> 12) & 511));
        if ((d & 3) != 3) return faultAt(1u << 1);
        if (!(d & vsmmu::kAf)) return faultAt(1u << 2);
@@ -3042,13 +3188,22 @@
        *pa = (d & vsmmu::kOutMask) | (iova & 0xfff);
        return true;
      }
-@@ -659,11 +659,11 @@
+@@ -639,6 +640,7 @@
+   std::vector<uint8_t> uc, scratchPage, sessionArena;
+   std::vector<uint64_t> tableMem, sessionPa;
+   unsigned dmaAllocs = 0, dmaFrees = 0;
++  void (*duringDmaAlloc)(Model &) = nullptr;
+   uint8_t *physPtr(uint64_t pa)
+   {
+     auto it = phys.find(pa & ~0xfffull);
+@@ -659,11 +661,12 @@
    }
    bool dmaAlloc(Dma &d)
    {
 -    if (f.dmaFail) return false;
 +    if (f.dmaFail || d.uc || d.tables || d.arena) return false;
      ++dmaAllocs;
++    if (duringDmaAlloc) duringDmaAlloc(*this);
      uc.assign(kUcBytes, 0);
      scratchPage.assign(4096, 0);
 -    const unsigned tablePages = d.session ? vsmmu::kSessionTablePages : vsmmu::kTablePages;
@@ -3056,7 +3211,7 @@
      tableMem.assign(tablePages * 512, 0x5a5a5a5a5a5a5a5aull);
      for (unsigned i = 0; i < vsmmu::kUcPages; ++i) {
        d.pages[i] = 0x8d0000000ull + uint64_t((i * 389u) % 773u) * 0x1000;   // scattered, unique
-@@ -674,19 +674,35 @@
+@@ -674,27 +677,45 @@
      d.tablesPa = 0x8e1000000ull;
      for (unsigned i = 0; i < tablePages; ++i) phys[d.tablesPa + 4096 * i] = reinterpret_cast<uint8_t *>(tableMem.data()) + 4096 * i;
      d.tables = tableMem.data();
@@ -3102,7 +3257,20 @@
    void dmaFree(Dma &d)
    {
      if (fw.authed) violation("DMA freed before PAS quiesce");
-@@ -1384,7 +1400,7 @@
+     if (f.tlbStuck) violation("DMA freed after unconfirmed TLB sync");
+     for (unsigned g = 0; g < 100; ++g) {
+-      const uint32_t smr = R(kSmmu + vsmmu::smrOffset(g));
+-      if ((smr & 0x80000000u) && (vsmmu::covers(smr, kStreamFirst) || vsmmu::covers(smr, kStreamSecond)))
+-        violation("DMA freed with a video stream still routed");
++      const uint32_t match = vsmmu::smrOffset(g), route = vsmmu::s2crOffset(g);
++      const uint32_t smr = R(kSmmu + match);
++      if ((smr & 0x80000000u) && (vsmmu::covers(smr, kStreamFirst) || vsmmu::covers(smr, kStreamSecond)) &&
++          (smr != groupsFound[match] || R(kSmmu + route) != groupsFound[route]))
++        violation("DMA freed with a video stream still routed by this driver");
+     }
+     event("dma free");
+     ++dmaFrees;
+@@ -1384,7 +1405,7 @@
      Run x(3);
      x.m->f.noFile = true;
      CHECK(x.go() == kErrFwFile && x.b->rep.failedStep == kStepFwFile && x.m->calls.empty() && x.m->allOff());
@@ -3111,7 +3279,51 @@
    }
  }
  
-@@ -1620,7 +1636,7 @@
+@@ -1468,6 +1489,26 @@
+   CHECK(m.logged("TBI 60 tolerated 60") && m.logged("FSR raw 00000400 fault-bits 00000000 format 2 valid 0"));
+ }
+ 
++static void testV3BankClaimDuringDma()
++{
++  Run x(4);
++  x.o.unload = true;
++  constexpr uint32_t usbBank = 81, usbGroup = 2, usbCb = (128 + usbBank) * 4096, usbTtbr = 0x1234u << 12;
++  x.m->R(kSmmu + usbCb + vsmmu::kSctlr) = 0;
++  x.m->duringDmaAlloc = [](Model &m) {
++    m.R(kSmmu + usbCb + vsmmu::kTtbr0Lo) = usbTtbr;
++    m.R(kSmmu + usbCb + vsmmu::kSctlr) = 1;
++    m.R(kSmmu + vsmmu::s2crOffset(usbGroup)) = usbBank;
++    m.R(kSmmu + vsmmu::smrOffset(usbGroup)) = (1u << 31) | 0xa0u;
++    m.groupsFound = m.snapshotSmmu();
++  };
++  CHECK(x.go() == kOk && x.b->firstHfi && x.b->plan.bank == 80);
++  CHECK(x.m->count("scm init") == 1 && x.m->dmaFrees == 1);
++  CHECK(x.m->R(kSmmu + usbCb + vsmmu::kTtbr0Lo) == usbTtbr);
++  released(*x.m, x.b->plan);
++  quiet(*x.m, "USB bank claim during video DMA allocation");
++}
++
+ static void testV3EvidenceFailures()
+ {
+   // Do not turn INIT-only into "CPU never started", or discard the partial evidence on a version timeout.
+@@ -1592,7 +1633,6 @@
+       for (unsigned b = 0; b < 83; ++b) x.m->R(kSmmu + (128 + b) * 4096) = 1;
+       x.m->groupsFound = x.m->snapshotSmmu();
+     }
+-    const unsigned writesBefore = x.m->writes;
+     const int rc = x.go();
+     if (rc != c.error || x.b->rep.failedStep != c.step)
+       std::printf("  case %s: rc %d (%s) step %d\n", c.name, rc, errorName(rc), x.b->rep.failedStep);
+@@ -1603,7 +1643,7 @@
+     CHECK(x.b->dmaHeld == m.f.tlbStuck);
+     if (!m.f.tlbStuck && x.b->plan.bank != ~0u && m.dmaAllocs) released(m, x.b->plan);
+     else if (!m.f.tlbStuck) CHECK(m.snapshotSmmu() == m.groupsFound);
+-    if (c.step == kStepSmmuPlan) CHECK(m.writes == writesBefore);   // refused before any write
++    if (c.step == kStepSmmuPlan) CHECK(m.smmuWrites == 0);   // refused before programming the SMMU
+     if (c.step >= kStepCtrlStatus) CHECK(m.count("scm shutdown") == 1);
+     if (c.step < kStepCtrlStatus) CHECK(m.count("scm init") == 0 || c.step == kStepPasAuth);
+     if (!m.f.tlbStuck) quiet(m, c.name);
+@@ -1620,7 +1660,7 @@
      const uint8_t *db=x.m->cmdDb(&bytes);
      x.b->opt=x.o; x.b->res=rpmh::resources(db,bytes);
      CHECK(x.b->smmuSetup()==0 && x.b->on()==0 && x.b->smmuApply()==0 && x.b->firmware.load()==0 && x.b->bootCore()==0);
@@ -3120,7 +3332,7 @@
      for (unsigned i=0;i<session::kArenaPages;++i) if (x.b->layout.mapped(i)) {
        uint64_t pa=0;
        CHECK(x.m->translate(kStreamFirst,session::kArenaBase+4096*i,&pa) && pa==x.b->dma.arenaPages[i]);
-@@ -1645,7 +1661,7 @@
+@@ -1645,7 +1685,7 @@
      Run x(6);
      CHECK(x.go() == kOk && x.b->firstHfi && x.b->rep.version);
      CHECK(x.b->dmaHeld && x.b->dma.session && x.b->pst.on && x.m->fw.authed);
@@ -3129,7 +3341,7 @@
      CHECK(x.m->fw.session == 0 && x.b->v4.etb == 0 && x.b->rep.collapses == 0); // no autonomous session
      if (kind == 1) x.m->f.scmFail = "shutdown";
      if (kind == 2) x.m->f.tlbStuck = true;
-@@ -1656,6 +1672,18 @@
+@@ -1656,6 +1696,21 @@
      if (!kind) CHECK(x.m->allOff() && !x.m->fw.authed);
      quiet(*x.m, "V5 demand owner teardown");
    }
@@ -3137,18 +3349,21 @@
 +  {
 +    Run x(6);
 +    CHECK(x.go() == kOk && x.b->firstHfi);
++    const unsigned globalSyncsAfterBoot = x.m->count("smmu global-sync");
 +    CHECK(x.b->releaseResidentSession() == kOk && x.b->dma.arena == nullptr);
 +    x.b->codec = caps::CodecId::Vp9; x.b->avcWidth = 1920; x.b->avcHeight = 1088; x.b->bitdepth = 8;
 +    CHECK(x.b->prepareResidentSession() == kOk && x.b->dma.arena != nullptr);
++    CHECK(x.m->count("smmu global-sync") == globalSyncsAfterBoot);
 +    x.m->f.tlbStuck = true;
 +    CHECK(x.b->releaseResidentSession() == kErrSmmu && x.b->dma.arena != nullptr && x.b->quarantineReason == kErrSmmu);
 +    x.m->f.tlbStuck = false;
 +    CHECK(x.b->releaseResidentSession() == kOk && x.b->dma.arena == nullptr);
++    CHECK(x.m->count("smmu global-sync") == globalSyncsAfterBoot);
 +  }
  }
  
  static void testNativeQuarantine()
-@@ -1686,6 +1714,8 @@
+@@ -1686,6 +1741,8 @@
    // With SEP 0 in TCR2 (what a bank left as found could hold), the model's hypervisor family faults every IOVA with bit 31 set: the
    // firmware would never see the queue table. Ours has SEP 7 (testV3 runs through it); here a bank with SEP 0 faults, FSR says so.
    CHECK(vsmmu::tcr2For(2) == (2u | 7u << 15));
@@ -3157,6 +3372,37 @@
    Model m;
    uint64_t pa = 0;
    m.R(kSmmu + vsmmu::smrOffset(10)) = 0x80001940;
+@@ -1856,6 +1913,22 @@
+   CHECK(vsmmu::walk(t, kIovaBase - 4) == 0 && vsmmu::walk(t, 0x10000000) == 0);
+   pages[3] = 0x80000000ull;
+   CHECK(!vsmmu::build(t, pages.data(), vsmmu::kUcPages, 0x8e0000000ull));
++  // Generic L1->L2->L3 map/unmap across L1[2] and L1[3] up to kIovaLimit - 4096, plus pool exhaustion.
++  std::vector<uint64_t> fullMem(vsmmu::kMaxSessionTablePages * 512);
++  vsmmu::Tables full{fullMem.data(), 0x8e1000000ull, vsmmu::kMaxSessionTablePages};
++  pages[3] = 0x900006000ull;
++  CHECK(vsmmu::build(full, pages.data(), vsmmu::kUcPages, 0x8e0000000ull) && full.usedPages == vsmmu::kTablePages);
++  CHECK(vsmmu::map(full, 0xbffff000u, 0x910000000ull));
++  CHECK(vsmmu::map(full, 0xc0000000u, 0x910001000ull));
++  CHECK(vsmmu::map(full, uint32_t(kIovaLimit - 4096u), 0x910002000ull));
++  CHECK(vsmmu::walk(full, 0xbffff010u) == 0x910000010ull && vsmmu::walk(full, 0xc0000020u) == 0x910001020ull);
++  CHECK(vsmmu::walk(full, uint32_t(kIovaLimit - 4096u)) == 0x910002000ull);
++  vsmmu::unmap(full, 0xbffff000u, 2);
++  CHECK(!vsmmu::walk(full, 0xbffff000u) && !vsmmu::walk(full, 0xc0000000u));
++  CHECK(vsmmu::walk(full, uint32_t(kIovaLimit - 4096u)) == 0x910002000ull);
++  vsmmu::Tables tiny{fullMem.data(), 0x8e1000000ull, vsmmu::kTablePages};
++  CHECK(vsmmu::build(tiny, pages.data(), vsmmu::kUcPages, 0x8e0000000ull));
++  CHECK(!vsmmu::map(tiny, 0xc0000000u, 0x910001000ull));
+ }
+ 
+ static void testPoweredVerdict()
+@@ -1948,6 +2021,7 @@
+   testV2Refusals();
+   testV2ScmFailures();
+   testV3();
++  testV3BankClaimDuringDma();
+   testV3EvidenceFailures();
+   testV3PlatformLifecycle();
+   testV3SteadyState();
 --- a/package/PianoVideo/tests/geometry_host.cpp
 +++ b/package/PianoVideo/tests/geometry_host.cpp
 @@ -1,7 +1,6 @@
@@ -3187,18 +3433,21 @@
    std::vector<uint64_t> words(tableCount * 512), pages(pageCount), uc(vsmmu::kUcPages);
    for (unsigned i = 0; i < pages.size(); ++i)
      pages[i] = kXnuDramBase + 0x100000000ull + uint64_t((i * 149u) % pageCount) * 4096;
-@@ -81,185 +77,136 @@
+@@ -80,186 +76,142 @@
+   CHECK(mapped && unmapped >= l.used * 4);
    CHECK(vsmmu::walk(t, kArenaBase - 1) == kXnuDramBase + 0x3000fff);
    CHECK(!vsmmu::walk(t, kArenaBase + l.arenaBytes()));
-   CHECK(!vsmmu::walk(t, 0xc0000000));
+-  CHECK(!vsmmu::walk(t, 0xc0000000));
 -  // Every dynamic L3 page is backed by exactly the expected table page.
-   for (unsigned i = 0; i < tableCount - 4; ++i)
-     CHECK(words[512 + ((kArenaBase >> 21) & 511u) + i] == vsmmu::tableDesc(t.pa + (4 + i) * 4096));
+-  for (unsigned i = 0; i < tableCount - 4; ++i)
+-    CHECK(words[512 + ((kArenaBase >> 21) & 511u) + i] == vsmmu::tableDesc(t.pa + (4 + i) * 4096));
 -  CHECK(!buildArena(t, l, nullptr));
 -  const unsigned savedCount = t.pageCount;
 -  t.pageCount = savedCount + 1;
 -  CHECK(!buildArena(t, l, pages.data()));
 -  t.pageCount = savedCount;
++  CHECK(!vsmmu::walk(t, uint32_t(kIovaLimit)));
++  CHECK(t.usedPages <= t.pageCount);
    const unsigned last = (l.buf[l.used - 1].off + l.buf[l.used - 1].capacity - 1) / 4096;
 -  const uint64_t saved = pages[last];
 -  for (uint64_t bad : {saved + 1, kXnuDramBase - 4096, kXnuDramEnd}) {
@@ -3246,13 +3495,14 @@
 -  CHECK(kAvcArenaBytes == 256 * 1024 * 1024 && kArenaBytes == 768 * 1024 * 1024);
 -  CHECK(kArenaPages == 196608 && vsmmu::kSessionTablePages == 132 && vsmmu::kMaxSessionTablePages == 388);
 -  CHECK(vsmmu::sessionTablePages(kAvcArenaBytes) == 132 && vsmmu::sessionTablePages(kArenaBytes) == 388);
-+  CHECK(kArenaBytes == 1020u * 1024u * 1024u);
-+  CHECK(vsmmu::kMaxSessionTablePages == 514);
-+  CHECK(vsmmu::sessionTablePages(kAvcArenaBytes) == 132 && vsmmu::sessionTablePages(kArenaBytes) == 514);
-   CHECK(!vsmmu::sessionTablePages(0) && !vsmmu::sessionTablePages(1));
-   CHECK(!vsmmu::sessionTablePages(kArenaBytes + 2 * 1024 * 1024) && !vsmmu::sessionTablePages(UINT32_MAX));
+-  CHECK(!vsmmu::sessionTablePages(0) && !vsmmu::sessionTablePages(1));
+-  CHECK(!vsmmu::sessionTablePages(kArenaBytes + 2 * 1024 * 1024) && !vsmmu::sessionTablePages(UINT32_MAX));
 -  CHECK(kArenaBase + kArenaBytes == 0xb0400000);
-+  CHECK(kArenaBase + kArenaBytes == 0xc0000000u);
++  CHECK(kArenaBase + kArenaBytes == kIovaLimit);
++  CHECK(vsmmu::kTablePages == 4);
++  CHECK(vsmmu::kMaxSessionTablePages == 771);
++  CHECK(vsmmu::tablePagesForRange(kIovaBase, uint64_t(kIovaBase) + kAvcArenaBytes + kUcRegionBytes) == 132);
++  CHECK(vsmmu::tablePagesForRange(kIovaBase, kIovaLimit) == 771);
    for (const auto &v : hevcVectors) {
      Layout l;
 -    CHECK(l.initHevc(v.w, v.h, v.depth));
@@ -3346,7 +3596,7 @@
 +    verifyArena(l);
    }
 -  for (bool hevc : {false,true}) {
-+  // 4K HEVC Main10 uses the same AVC/HEVC rule (fits up to N=16, clamping to N=15 with Partial in 1020 MiB).
++  // 4K HEVC Main10 fits up to N=16 within kIovaLimit.
 +  {
      Layout l;
 -    l.hevc = hevc;
@@ -3363,7 +3613,7 @@
 -    l.bytes = 0; l.used = kSlots;
 -    CHECK(!l.add(Raw,1,4096,2) && l.used == kSlots && !l.bytes);
 +    CHECK(l.initCodec(caps::CodecId::Hevc, 3840, 2176, 10));
-+    CHECK(l.codec == caps::CodecId::Hevc && l.dpbCount == 15 && l.rawCount == 15);
++    CHECK(l.codec == caps::CodecId::Hevc && l.dpbCount == 16);
 +    CHECK(l.find(Partial, 0) && l.arenaBytes() <= kArenaBytes);
 +    verifyLayout(l);
 +  }
@@ -3394,14 +3644,21 @@
 +      verifyArena(l);
 +    }
 +  }
-+  // 8K VP9 (floor 9 DPB) and 8K AV1 (floor 11 DPB) with Partial exceed 1020 MiB and reject cleanly at prepare.
++  // Layouts exceeding kIovaLimit reject cleanly at prepare; verify L1[2]/L1[3] mapping up to kIovaLimit - 4096.
 +  {
-+    Layout lVp9_8k;
-+    CHECK(!lVp9_8k.initCodec(caps::CodecId::Vp9, 7680, 4320, 8));
-+    CHECK(!lVp9_8k.general && !lVp9_8k.used);
-+    Layout lAv1_8k;
-+    CHECK(!lAv1_8k.initCodec(caps::CodecId::Av1, 7680, 4320, 8));
-+    CHECK(!lAv1_8k.general && !lAv1_8k.used);
++    Layout lTooLarge;
++    CHECK(!lTooLarge.initCodec(caps::CodecId::Hevc, 8192, 4352, 10, 16));
++    CHECK(!lTooLarge.general && !lTooLarge.used);
++    std::vector<uint64_t> words(vsmmu::kMaxSessionTablePages * 512), uc(vsmmu::kUcPages);
++    for (unsigned i = 0; i < uc.size(); ++i) uc[i] = kXnuDramBase + 0x1000000 + uint64_t(i) * 4096;
++    vsmmu::Tables t{words.data(), kXnuDramBase + 0x2000000, vsmmu::kMaxSessionTablePages};
++    CHECK(vsmmu::build(t, uc.data(), unsigned(uc.size()), kXnuDramBase + 0x3000000));
++    const uint32_t hiIova = uint32_t(kIovaLimit - 4096u);
++    CHECK(vsmmu::map(t, hiIova, kXnuDramBase + 0x4000000));
++    CHECK(vsmmu::walk(t, hiIova) == kXnuDramBase + 0x4000000);
++    CHECK(!vsmmu::walk(t, uint32_t(kIovaLimit)));
++    vsmmu::unmap(t, hiIova, 1);
++    CHECK(!vsmmu::walk(t, hiIova));
    }
  }
  int main() {
