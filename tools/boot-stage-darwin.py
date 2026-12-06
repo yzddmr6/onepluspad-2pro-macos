@@ -156,7 +156,8 @@ def main():
 
     # The firmware has no BDS: the last a priori driver (UniXNULaunchDxe.c) starts UniXNU.efi, so only the protocols
     # the application and its Darwin loader use are dispatched: no variables, RTC or capsules. tools/uefi-ufs-stage.py
-    # adds the ESP drivers before the launcher.
+    # adds the ESP drivers before the launcher. ConSplitterDxe gives the system table the console handles UEFI 2.10
+    # section 4.3 requires even with no active console; the buttons driver after it connects to it.
     mods = [
         "MdeModulePkg/Universal/PCD/Dxe/Pcd.inf",
         "MdeModulePkg/Core/RuntimeDxe/RuntimeDxe.inf",
@@ -167,6 +168,7 @@ def main():
         "MdeModulePkg/Universal/ResetSystemRuntimeDxe/ResetSystemRuntimeDxe.inf",
         "MdeModulePkg/Universal/DevicePathDxe/DevicePathDxe.inf",
         "SiliciumPkg/Drivers/SimpleFbDxe/SimpleFbDxe.inf",
+        "MdeModulePkg/Universal/Console/ConSplitterDxe/ConSplitterDxe.inf",
         "erhaiPkg/BootManager/ErhaiButtonsDxe.inf",
         "erhaiPkg/BootManager/UniXNULaunchDxe.inf",
     ]

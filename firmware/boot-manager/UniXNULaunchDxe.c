@@ -22,6 +22,7 @@
 #include <Library/DxeServicesLib.h>
 #include <Library/HobLib.h>
 #include <Library/MemoryAllocationLib.h>
+#include <Library/PcdLib.h>
 #include <Library/PrintLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/UefiRuntimeServicesTableLib.h>
@@ -85,6 +86,20 @@ STATIC VOID Note(CONST CHAR8 *Format, ...)
     AsciiVSPrint(Line, LINE_CHARS, Format, Args);
     VA_END(Args);
     Log(Line);
+}
+
+// MdeModulePkg/Universal/BdsDxe/BdsEntry.c sets the vendor string in a firmware with BDS; here the launcher is
+// in its place. Linux reads it without a check: drivers/firmware/efi/efi.c efi_systab_report_header().
+STATIC VOID PublishFirmwareVendor(EFI_SYSTEM_TABLE *SystemTable)
+{
+    CONST CHAR16 *Vendor = PcdGetPtr(PcdFirmwareVendor);
+    SystemTable->FirmwareVendor = AllocateRuntimeCopyPool(StrSize(Vendor), Vendor);
+    if (SystemTable->FirmwareVendor == NULL) {
+        Log("No memory for the firmware vendor string");
+        return;
+    }
+    SystemTable->Hdr.CRC32 = 0;
+    gBS->CalculateCrc32(&SystemTable->Hdr, SystemTable->Hdr.HeaderSize, &SystemTable->Hdr.CRC32);
 }
 
 STATIC VOID NoteLauncherAttemptOnce(VOID)
@@ -259,11 +274,11 @@ STATIC VOID Stop(BOOLEAN HoldOnPage)
 
 EFI_STATUS EFIAPI UniXNULaunchEntry(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
 {
-    (VOID)SystemTable;
     VOID *Hob = GetFirstGuidHob(&gSiliciumEntryArgHobGuid);
     if (Hob != NULL && GET_GUID_HOB_DATA_SIZE(Hob) >= sizeof(UINT64)) {
         mBox = (VOID *)(UINTN)*(UINT64 *)GET_GUID_HOB_DATA(Hob);
     }
+    PublishFirmwareVendor(SystemTable);
 
     struct stage0_record Guard;
     stage0_record_zero(&Guard);
