@@ -1,6 +1,14 @@
 --- a/package/PianoPower/PianoAdsp.cpp
 +++ b/package/PianoPower/PianoAdsp.cpp
-@@ -47,8 +47,8 @@
+@@ -37,6 +37,7 @@
+ #include <IOKit/IOBufferMemoryDescriptor.h>
+ #include <IOKit/IODeviceMemory.h>
+ #include <kern/thread.h>
++#include <kern/sched_prim.h>
+ #include <kern/clock.h>
+ #include <sys/errno.h>
+ #include <pexpert/pexpert.h>
+@@ -47,8 +48,13 @@
  #define PIANO_SCM_LOCK_KERNEL 1
  #include <PianoScmLock.h>
  extern "C" {
@@ -8,10 +16,15 @@
 -void piano_a830_llcc_island4_run(bool ownsStart);
 +boolean_t pmap_valid_address(uint64_t addr);
 +void erhai_adsp_charger_transport_lost(void);
++void erhai_adsp_publish_irq(bool attached, uint32_t spi);
++// Resolve ArmCpu SPI exports as direct kernel imports (same pattern as PianoVideo and PianoA830).
++IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
++                           uint32_t *readback, uint64_t *router);
++IOReturn armcpu_spi_set_enabled(uint32_t intid, bool enabled);
  #include "QcomGlink.h"
  #include "QcomMdt.h"
  #include "QcomQmp.h"
-@@ -58,6 +58,7 @@
+@@ -58,17 +64,25 @@
  #include "Sm8750Scm.h"
  #include "PianoAdsp.h"
  #include "AdspHealth.h"
@@ -19,7 +32,15 @@
  }
  
  namespace {
-@@ -66,9 +67,11 @@
+-// IPCC (the inter-processor doorbells; UniXNU-sheng QcomScm.h): a doorbell id is client << 16 | signal.
+-constexpr uint32_t kIpccSend = 0x0c, kIpccRecvId = 0x10, kIpccRecvEnable = 0x14, kIpccRecvClear = 0x1c, kIpccNone = 0xffffffffu;
++// IPCC (inter-processor doorbells; Linux drivers/mailbox/qcom-ipcc.c): a doorbell id is client << 16 | signal.
++constexpr uint32_t kIpccConfig = 0x08, kIpccClearOnRecvRd = 1u << 0;
++constexpr uint32_t kIpccSend = 0x0c, kIpccRecvId = 0x10;
++constexpr uint32_t kIpccRecvEnable = 0x14, kIpccRecvDisable = 0x18, kIpccRecvClear = 0x1c;
++constexpr uint32_t kIpccNone = 0xffffffffu;
++// sm8750.dtsi ipcc: mailbox@406000, interrupts = <GIC_SPI 229 IRQ_TYPE_LEVEL_HIGH> (INTID 261).
++constexpr uint32_t kIpccSpi = 229u, kIpccIntid = kIpccSpi + 32u;
  constexpr uint32_t kClientAop = 0, kClientLpass = 3, kSignalGlinkQmp = 0, kSignalSmp2p = 2;
  constexpr uint32_t ipccId(uint32_t client, uint32_t signal) { return client << 16 | (signal & 0xffff); }
  
@@ -34,8 +55,13 @@
  constexpr uint32_t kPasAdsp = 1, kPasDtb = 36, kRemotePid = 2, kItemIn = 443, kItemOut = 429, kItemCrash = 423;
  constexpr uint32_t kItemGlinkDesc = 478, kItemGlinkTx = 479, kItemGlinkRx = 480, kGlinkFifo = 0x4000;
  constexpr uint32_t kFatal = 1u << 0, kReady = 1u << 1, kHandover = 1u << 2;
-@@ -81,7 +84,7 @@
- constexpr uint32_t kReplySliceMs = 1, kReplyFastMs = 100, kReplyTrackMs = 2000, kReplyReportMs = 30000;
+@@ -77,11 +91,10 @@
+ constexpr unsigned kClients = PIANO_ADSP_CHANNELS, kQueue = 16;
+ static_assert(kClients <= QCOM_GLINK_MAX_CHANNELS, "a GLINK channel per client slot");
+ constexpr uint32_t kSlowCallbackMs = 20;
+-constexpr uint32_t kBringUpSliceMs = 2, kSteadySliceMs = 20;
+-constexpr uint32_t kReplySliceMs = 1, kReplyFastMs = 100, kReplyTrackMs = 2000, kReplyReportMs = 30000;
++constexpr uint32_t kReplyTrackMs = 2000;
  
  struct Knobs {uint32_t delay, stop, qmp, rpmh, trace, map, loadFirst;};
 -Knobs gKnobs = {30, 0, 1, 1, 1, 0, 0};
@@ -43,7 +69,7 @@
  int gCurrent;   // the step begun last
  
  struct Window {IOMemoryMap *map; volatile uint8_t *va;};
-@@ -111,7 +114,7 @@
+@@ -111,7 +124,7 @@
      va_start(ap, fmt);
      vsnprintf(line, sizeof line, fmt, ap);
      va_end(ap);
@@ -52,7 +78,7 @@
  }
  void stage(int value) {gStage = value; say("step %d done: %s", value, piano_adsp_stage_name(value));}
  void fail(int step, int error) {
-@@ -129,7 +132,6 @@
+@@ -129,7 +142,6 @@
      }
      gCurrent = step;
      say("step %d (%s): begin%s%s", step, piano_adsp_stage_name(step), detail[0] ? ": " : "", detail);
@@ -60,7 +86,27 @@
      return true;
  }
  void note(const char *prefix, const char *text) {
-@@ -220,6 +222,13 @@
+@@ -150,8 +162,8 @@
+ bool gGlinkStarted;
+ QcomRscLayout gLayout;
+ volatile uint32_t gPending;
+-uint32_t gSliceMs = kBringUpSliceMs;
+ bool gDoorbellsOn;
++volatile uint64_t gIrqCount, gIrqWakeups, gIrqFallbackTimeouts;
+ // Observation bookkeeping only: no reader takes the owner lock, wakes it or changes a protocol decision.
+ uint32_t gObserveEpoch, gObservePolls, gObserveReads, gObserveRecv, gObserveLastRecv = kIpccNone;
+ uint32_t gObserveClears, gObserveLastClear = kIpccNone, gObserveSends, gObserveLastSend, gObserveEnabled;
+@@ -209,8 +221,7 @@
+ // These records observe successful publishes and matching receives; they never change a packet or a client's timeout/decision.
+ struct ReplyWait {PianoAdspChannel *channel; uint32_t token, port, opcode, answer; uint64_t sent;};
+ ReplyWait gReplyWait[kQueue];
+-uint32_t gReplyHistogram[kReplyTrackMs + 1], gReplyCount, gReplyMax, gReplyExpired, gReplyOverflow;
+-uint64_t gReplyTotal, gReplyReportAt;
++uint32_t gReplyExpired, gReplyOverflow;
+ uint32_t replyWord(const uint8_t *p) {
+     return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
+ }
+@@ -220,6 +231,13 @@
      header = ((w >> 4) & 15u) * 4; size = w >> 8;
      return !(w & 15u) && header >= 24 && header <= size && size <= length;
  }
@@ -74,21 +120,55 @@
  void replySent(PianoAdspChannel *c, const uint8_t *data, uint32_t length) {
      uint32_t header, size;
      if (strcmp(c->name, "adsp_apps") || !replyHeader(data, length, header, size) ||
-@@ -268,7 +277,12 @@
+@@ -255,50 +273,42 @@
+         } else if (opcode != r.answer || size - header < 4) continue;
+         const uint64_t elapsed = nowMs() - r.sent;
+         r.channel = nullptr;
+-        if (elapsed >= kReplyTrackMs) {++gReplyExpired; return;}
+-        const uint32_t ms = (uint32_t)elapsed;
+-        ++gReplyHistogram[ms]; ++gReplyCount; ++gReplyTotal;
+-        if (ms > gReplyMax) gReplyMax = ms;
++        if (elapsed >= kReplyTrackMs) ++gReplyExpired;
+         return;
+     }
+ }
+-uint32_t replyPollSlice(uint64_t now) {
+-    unsigned pending = 0;
+-    bool fast = false;
++uint32_t expireAndNextReplyMs(uint64_t now) {
++    uint32_t nearest = UINT32_MAX;
      for (auto &r : gReplyWait) {
          if (!r.channel) continue;
          const uint64_t elapsed = now - r.sent;
 -        if (elapsed >= kReplyTrackMs) {r.channel = nullptr; ++gReplyExpired; continue;}
+-        ++pending;
+-        fast |= elapsed < kReplyFastMs;
+-    }
+-    if (now - gReplyReportAt >= kReplyReportMs) {
+-        uint32_t median = 0, n = 0;
+-        if (gReplyCount) for (; median < kReplyTrackMs; ++median) {
+-            n += gReplyHistogram[median];
+-            if (n > gReplyCount / 2) break; // upper median, exact integer-ms histogram
 +        if (elapsed >= kReplyTrackMs) {
 +            const uint32_t op = r.opcode, tok = r.token, pt = r.port;
 +            r.channel = nullptr; ++gReplyExpired;
 +            logReplyExpiredDiag(op, tok, pt);
 +            continue;
-+        }
-         ++pending;
-         fast |= elapsed < kReplyFastMs;
+         }
+-        say("[aud-adsp1:pending-reply-1ms] replies %u total %llu median-ms %u max-ms %u pending %u expired %u overflow %u slice-ms %u bound-ms %u idle-ms %u",
+-            gReplyCount, (unsigned long long)gReplyTotal, median, gReplyMax, pending, gReplyExpired, gReplyOverflow,
+-            kReplySliceMs, kReplyFastMs, kSteadySliceMs);
+-        bzero(gReplyHistogram, sizeof gReplyHistogram);
+-        gReplyCount = gReplyMax = gReplyExpired = gReplyOverflow = 0;
+-        gReplyReportAt = now;
++        const uint32_t left = uint32_t(kReplyTrackMs - elapsed);
++        if (left < nearest) nearest = left;
      }
-@@ -292,13 +306,17 @@
+-    return fast ? kReplySliceMs : kSteadySliceMs;
++    return nearest;
+ }
+ void linkChanged() {__atomic_store_n(&gLinkGeneration, gLinkTrack.generation, __ATOMIC_RELEASE);}
+ 
  // Observation only, enabled by the existing level-4 sensor mode. Start at its first 514, not at an assumed local port number.
  // Each boundary has 64 records per port; edge doorbells have 64 records per direction. No payload/calibration values are printed.
  bool gTraceEnabled;
@@ -108,7 +188,7 @@
          cmd == QCOM_GLINK_RX_INTENT_REQ ? "intent-req" : "intent-ack", (unsigned long long)nowMs(),
          c ? c->name : "unknown", c ? c->lcid : 0, rcid, size, c ? c->intent_size : 0, granted, reason);
  }
-@@ -342,7 +360,7 @@
+@@ -342,7 +352,7 @@
      if (n >= kTraceCap) return;
      ++n;
      // Bypass say's 200-byte stage buffer: all boundary fields must survive in the early console capture.
@@ -117,17 +197,118 @@
          "txn=%d qmi=%d msg=%d sns=%d owner=%u op=%u confirm=%u wh=%u th=%u tt=%u rh=%u rt=%u len=%u end=%llu read=%llu rc=%d\n",
          name, port ? "pmic" : "light", id, (unsigned long long)nowMs(), n, h.version, h.type, h.src_node, h.src_port,
          h.dst_node, h.dst_port, h.size, bytes, h.txn, h.qmi_type, h.msg, h.sns, h.owner, h.op, h.confirm, before,
-@@ -395,6 +413,9 @@
+@@ -373,10 +383,37 @@
+ 
+ void wake(uint32_t bits) {
+     __atomic_fetch_or(&gPending, bits, __ATOMIC_RELEASE);
+-    thread_wakeup((event_t)&gPending);
++    thread_wakeup_prim((event_t)(uintptr_t)&gPending, FALSE, THREAD_AWAKENED);
+ }
+ 
+-// ---- doorbells, polled: acknowledge, record ----
++// Primary interrupt context (ArmCpu.cpp, before EOI): must not allocate, sleep or log.
++// Mirrors Linux qcom_ipcc_irq_fn() (drivers/mailbox/qcom-ipcc.c): read RECV_ID, clear via
++// RECV_SIGNAL_CLEAR, classify by client/signal and wake the receive thread.
++void ipccPrimaryIrq(void *) {
++    if (!gIpcc.va) return;
++    __atomic_fetch_add(&gIrqCount, 1u, __ATOMIC_RELAXED);
++    uint32_t bits = 0;
++    for (;;) {
++        const uint32_t id = rd(gIpcc, kIpccRecvId);
++        if (id == kIpccNone) break;
++        if (id == ipccId(kClientLpass, kSignalSmp2p)) bits |= kEvSmp2p;
++        else if (id == ipccId(kClientLpass, kSignalGlinkQmp)) bits |= kEvGlink;
++        else if (id == ipccId(kClientAop, kSignalGlinkQmp)) bits |= kEvAop;
++        else wr(gIpcc, kIpccRecvDisable, id); // mask unexpected firmware-enabled signal
++        wr(gIpcc, kIpccRecvClear, id);
++    }
++    if (bits) {
++        __atomic_fetch_add(&gDoorbells, 1u, __ATOMIC_RELAXED);
++        wake(bits);
++    }
++}
++
++bool glinkRxPending() {
++    return gGlinkStarted && gGlink.rx.data && !gGlink.broken &&
++           *gGlink.rx.head != *gGlink.rx.tail && *gGlink.rx.head != gLastRxHead;
++}
++
++// Fallback hardware check used only when a bounded deadline expires without an interrupt.
+ uint32_t pollHardware() {
+     ++gObservePolls;
+     traceConsume();
+@@ -394,27 +431,55 @@
+             else if (id == ipccId(kClientLpass, kSignalGlinkQmp)) bits |= kEvGlink;
              else if (id == ipccId(kClientAop, kSignalGlinkQmp)) bits |= kEvAop;
          }
-         if (bits) gDoorbells = gDoorbells + 1;
-+        if (gGlinkStarted && gGlink.rx.data && !gGlink.broken &&
-+            *gGlink.rx.head != *gGlink.rx.tail && *gGlink.rx.head != gLastRxHead)
-+            bits |= kEvGlink;
+-        if (bits) gDoorbells = gDoorbells + 1;
++        if (bits) __atomic_fetch_add(&gDoorbells, 1u, __ATOMIC_RELAXED);
++        if (glinkRxPending()) bits |= kEvGlink;
      }
      return bits;
  }
-@@ -529,17 +550,9 @@
+ 
+-// Waits for an event up to ms milliseconds, looking at the doorbells every slice; returns the event bits (0: the deadline passed).
++// Blocks until IPCC SPI 229 or a client send wakes this thread; ms == 0 waits without a timer
++// unless a tracked control command has a pending reply deadline.
+ uint32_t waitEvents(uint32_t ms) {
+-    uint64_t deadline;
+-    clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
+-    for (;;) {
+-        uint32_t bits = __atomic_exchange_n(&gPending, 0, __ATOMIC_ACQ_REL) | pollHardware();
+-        // Observe on the existing polling cadence; do not add service/QRTR ticks or alter event deadlines.
+-        if (gGlinkStarted) intentSummary();
+-        if (bits) return bits;
+-        if (mach_absolute_time() >= deadline) return 0;
+-        const uint32_t slice = gSliceMs == kSteadySliceMs ? replyPollSlice(nowMs()) : gSliceMs;
+-        assert_wait_timeout((event_t)&gPending, THREAD_UNINT, slice < ms ? slice : ms, kMillisecondScale);
+-        bits = __atomic_exchange_n(&gPending, 0, __ATOMIC_ACQ_REL);
+-        if (bits) {clear_wait(current_thread(), THREAD_AWAKENED); return bits;}
+-        thread_block(THREAD_CONTINUE_NULL);
++    if (gGlinkStarted) intentSummary();
++    const uint32_t replyLeft = expireAndNextReplyMs(nowMs());
++    uint32_t waitMs = ms;
++    if (replyLeft != UINT32_MAX && (!waitMs || replyLeft < waitMs)) waitMs = replyLeft;
++
++    uint32_t bits = __atomic_exchange_n(&gPending, 0, __ATOMIC_ACQ_REL);
++    if (glinkRxPending()) bits |= kEvGlink;
++    if (bits) return bits;
++
++    if (waitMs) {
++        uint64_t deadline;
++        clock_interval_to_deadline(waitMs, kMillisecondScale, &deadline);
++        assert_wait_deadline((event_t)(uintptr_t)&gPending, THREAD_UNINT, deadline);
++    } else {
++        assert_wait((event_t)(uintptr_t)&gPending, THREAD_UNINT);
+     }
++    bits = __atomic_exchange_n(&gPending, 0, __ATOMIC_ACQ_REL);
++    if (glinkRxPending()) bits |= kEvGlink;
++    if (bits) {
++        clear_wait(current_thread(), THREAD_AWAKENED);
++        return bits;
++    }
++    const wait_result_t r = thread_block(THREAD_CONTINUE_NULL);
++    bits = __atomic_exchange_n(&gPending, 0, __ATOMIC_ACQ_REL);
++    if (glinkRxPending()) bits |= kEvGlink;
++    if (r == THREAD_AWAKENED || bits) {
++        __atomic_fetch_add(&gIrqWakeups, 1u, __ATOMIC_RELAXED);
++        return bits;
++    }
++    // Bounded deadline expired without an interrupt: count once, inspect IPCC/GLINK once,
++    // and remain interrupt-driven.
++    const uint64_t n = __atomic_add_fetch(&gIrqFallbackTimeouts, 1u, __ATOMIC_RELAXED);
++    bits = pollHardware();
++    if ((n & (n - 1)) == 0)
++        say("irq: timeout fallback #%llu (bits %#x irqs %llu wakeups %llu)",
++            (unsigned long long)n, bits,
++            (unsigned long long)__atomic_load_n(&gIrqCount, __ATOMIC_RELAXED),
++            (unsigned long long)__atomic_load_n(&gIrqWakeups, __ATOMIC_RELAXED));
++    expireAndNextReplyMs(nowMs());
++    return bits ? bits : (kEvAop | kEvSmp2p | kEvGlink);
+ }
+ 
+ void ipccWrite(uint32_t at, uint32_t value, const char *what) {
+@@ -529,17 +594,9 @@
  QcomRpmhResource gLcx, gLmx;
  bool gVoted;
  
@@ -146,7 +327,7 @@
  bool gTcsStuck[kActiveTcs];
  
  // The DRV-2 owner word of PianoA830 (package/PianoA830/adreno830/platform/sm8750/Sm8750Rpmh.h §4.3.4): one 32-bit word, 0 = free,
-@@ -566,77 +579,81 @@
+@@ -566,77 +623,81 @@
  void drv2Release() {__atomic_store_n(&sm8750_rpmh_drv2_owner, 0, __ATOMIC_RELEASE);}
  
  uint32_t rscRead(uint64_t at) {return rd(gRsc, kRscTcs + at);}
@@ -295,7 +476,7 @@
  }
  
  // Every vote of ours runs with PianoA830's DRV-2 owner word held, so a GPU vote cannot be programming the same TCS.
-@@ -649,7 +666,9 @@
+@@ -649,7 +710,9 @@
          return -16;
      }
      if (waits) say("rsc: DRV-2 lock taken after %u waits of %u us", waits, kDrv2StepUs);
@@ -306,7 +487,7 @@
      drv2Release();
      return rc;
  }
-@@ -740,23 +759,6 @@
+@@ -740,23 +803,6 @@
  const char *carveoutCacheName() {
      return gKnobs.map == 1 ? "Device-nGnRE" : gKnobs.map == 2 ? "Device-nGnRnE" : "write-combined (Normal non-cacheable)";
  }
@@ -330,7 +511,7 @@
  // Stores of 8 aligned bytes (bytes at the ends), no memcpy/bzero: the copy works on every mapping type and uses no DC ZVA.
  void copyOut(volatile uint8_t *to, const uint8_t *from, uint64_t n) {
      while (n && (reinterpret_cast<uintptr_t>(to) & 7)) {*to++ = *from++; --n;}
-@@ -817,9 +819,15 @@
+@@ -817,9 +863,15 @@
      char what[64];
      uint64_t phys = 0;
      int rc;
@@ -347,7 +528,7 @@
      stage(firstStep);
      if (gKnobs.loadFirst) {   // piano-power-load-first: the segments before init_image and mem_setup
          if (!begin(firstStep + 3, name)) return 1;
-@@ -841,7 +849,7 @@
+@@ -841,7 +893,7 @@
      }
      if (!gKnobs.loadFirst) {
          if (!begin(firstStep + 3, name)) return 1;
@@ -356,7 +537,7 @@
          if ((rc = loadSegments(image, base, size))) return rc;
          stage(firstStep + 3);
      }
-@@ -875,6 +883,7 @@
+@@ -875,6 +927,7 @@
      gSlave = value;
      gSlaveBits = (int32_t)value;
      if ((changed & value & kFatal)) {
@@ -364,7 +545,7 @@
          // Every DSP crash puts the charger back on its defaults (Ubuntu #3: a sensor-framework loop restarted the ADSP about 8
          // times a minute; natively nothing serves the sensors' files). Nothing here restarts it: the count and the reason are logged.
          gRestarts = gRestarts + 1;
-@@ -890,6 +899,20 @@
+@@ -890,6 +943,20 @@
          if (gVoted) {vote(0, 0, "proxy votes off at handover"); gVoted = false;}
      }
  }
@@ -385,7 +566,7 @@
  
  void applyClients();
  void pumpSends();
-@@ -907,11 +930,15 @@
+@@ -907,11 +974,15 @@
      const bool agreed = gGlink.version_agreed;
      traceConsume();
      qcom_glink_poll(&gGlink);
@@ -402,16 +583,18 @@
      }
      pumpSends();
      const uint32_t retired = gGlink.done_retried + gGlink.reply_retried;
-@@ -938,7 +965,7 @@
+@@ -937,8 +1008,8 @@
+ }
  void service(uint32_t bits) {
      ObserveWrite observing;
-     if (bits & kEvAop) qcom_qmp_step(&gQmp);
+-    if (bits & kEvAop) qcom_qmp_step(&gQmp);
 -    if (bits & (kEvSmp2p | kEvGlink)) serviceSmp2p();
++    if ((bits & kEvAop) && gQmp.ram) qcom_qmp_step(&gQmp);
 +    if (bits & (kEvSmp2p | kEvGlink | kEvSend)) serviceSmp2p();
      if (bits & (kEvGlink | kEvSend)) {applyClients(); serviceGlink();}
      piano_qrtr_poll();   // server changes a client's open asked for (PianoQrtr.c)
  }
-@@ -1015,6 +1042,22 @@
+@@ -1015,6 +1086,22 @@
              const uint32_t head = m->trace_id ? *gGlink.tx.head : 0, tail = gTraceTail;
              const uint64_t read = gTraceRead;
              const int rc = qcom_glink_send(&gGlink, c.glink, m->data, m->length);
@@ -434,8 +617,40 @@
              if (m->trace_id) {
                  const AdspTraceHeader h = atrHeader(m->data, m->length, !strcmp(c.name, "IPCRTR"), false);
                  const int port = tracePort(&c, h, false);
-@@ -1054,9 +1097,6 @@
+@@ -1046,17 +1133,37 @@
+ }
+ 
+ // ---- the bring-up ----
+-void enableDoorbells() {
++bool enableDoorbells() {
+     const uint32_t enable[3] = {ipccId(kClientLpass, kSignalSmp2p), ipccId(kClientLpass, kSignalGlinkQmp), ipccId(kClientAop, kSignalGlinkQmp)};
+     static const char *const kNames[3] = {"RECV_ENABLE LPASS SMP2P", "RECV_ENABLE LPASS GLINK", "RECV_ENABLE AOP QMP"};
++    // Mirror Linux qcom_ipcc_probe(): disable clear-on-read so clears are explicit via RECV_SIGNAL_CLEAR.
++    const uint32_t cfg = rd(gIpcc, kIpccConfig);
++    if (cfg & kIpccClearOnRecvRd) wr(gIpcc, kIpccConfig, cfg & ~kIpccClearOnRecvRd);
++    // Mask our signals and drain any stale boot-era pending doorbells before attaching level-high SPI 229.
++    for (unsigned i = 0; i < 3; ++i) wr(gIpcc, kIpccRecvDisable, enable[i]);
++    for (unsigned n = 0; n < 32; ++n) {
++        const uint32_t id = rd(gIpcc, kIpccRecvId);
++        if (id == kIpccNone) break;
++        if (id != enable[0] && id != enable[1] && id != enable[2]) wr(gIpcc, kIpccRecvDisable, id);
++        wr(gIpcc, kIpccRecvClear, id);
++    }
++    uint32_t readback = 0;
++    uint64_t router = 0;
++    const IOReturn rc = armcpu_spi_attach(kIpccIntid, false, ipccPrimaryIrq, nullptr, &readback, &router);
++    // Group 1 (bit 0), enabled (bit 1), level-triggered (bit 2 == 0).
++    if (rc != kIOReturnSuccess || (readback & 0x7u) != 0x3u) {
++        if (rc == kIOReturnSuccess) armcpu_spi_set_enabled(kIpccIntid, false);
++        say("irq: SPI %u (INTID %u) attach failed rc %#x readback %#x", kIpccSpi, kIpccIntid, unsigned(rc), readback);
++        erhai_adsp_publish_irq(false, kIpccSpi);
++        return false;
++    }
+     for (unsigned i = 0; i < 3; ++i) ipccWrite(kIpccRecvEnable, enable[i], kNames[i]);
+     gObserveEnabled = 7; // only records the existing three enable strobes, never a mask readback
      gDoorbellsOn = true;
++    erhai_adsp_publish_irq(true, kIpccSpi);
++    return true;
  }
  
 -// The firmware comes from the device's own firmware partition ("modem:", modem_a then modem_b, read in place; piano keeps adsp.mdt and
@@ -444,7 +659,7 @@
  int openPair(Image &dtb, Image &adsp, const char *source, char *path, size_t size) {
      const bool modem = !strcmp(source, "modem:");
      snprintf(path, size, modem ? "%sadsp_dtb" : "%s/adsp_dtb.mbn", source);
-@@ -1089,21 +1129,6 @@
+@@ -1089,21 +1196,6 @@
  }
  
  bool start() {
@@ -466,7 +681,22 @@
      char dir[80] = "";
      const bool chosen = PE_parse_boot_argn("piano-power-fw", dir, sizeof dir) && dir[0];
      char path[112];
-@@ -1233,21 +1258,16 @@
+@@ -1128,12 +1220,12 @@
+     if (!begin(PianoAdspDoorbells, "IPCC 0x406000: receive LPASS SMP2P/GLINK and AOP, ring LPASS SMP2P")) {
+         release(dtb); release(adsp); return false;
+     }
+-    enableDoorbells();
++    if (!enableDoorbells()) {fail(PianoAdspDoorbells, -5); release(dtb); release(adsp); return false;}
+     ipccWrite(kIpccSend, ipccId(kClientLpass, kSignalSmp2p), "SEND LPASS SMP2P");
+     stage(PianoAdspDoorbells);
+ 
+     if (gKnobs.qmp) {
+-        if (!begin(PianoAdspLoadState, "AOSS QMP 0xc300000 (polled): open, then {class: image, res: load_state, name: adsp, val: on}")) {
++        if (!begin(PianoAdspLoadState, "AOSS QMP 0xc300000: open, then {class: image, res: load_state, name: adsp, val: on}")) {
+             release(dtb); release(adsp); return false;
+         }
+         qcom_qmp_init(&gQmp, reinterpret_cast<volatile uint32_t *>(gAoss.va), 0x400, kickAop, nullptr);
+@@ -1233,21 +1325,16 @@
      gGlink.dynamic_intents = gIntentGrant == 1;
      gGlink.intent_alloc = allocIntent;
      gGlink.intent_free = freeIntent;
@@ -491,7 +721,20 @@
      __atomic_store_n(&gThread, current_thread(), __ATOMIC_RELEASE);
      if (!gStage) {
          if (!mapAll()) {fail(PianoAdspMapped, gError); return;}
-@@ -1271,11 +1291,31 @@
+@@ -1261,21 +1348,46 @@
+         IOSleep(gKnobs.delay * 1000);
+     }
+     if (!start() || !startGlink()) return;
+-    gSliceMs = kSteadySliceMs;
+-    // From here on the thread only answers doorbells and client sends; while a send waits for an intent or FIFO room it looks again
+-    // every second.
++    // Interrupt-driven loop: wait without a periodic poll timer unless a TX retry or tracked
++    // control reply carries a bounded deadline.
+     for (;;) {
+         bool pending = gGlinkStarted && gGlink.retry_pending;
+         for (unsigned i = 0; i < gClientCount; ++i) pending |= gClients[i].count != 0;
+-        service(waitEvents(pending ? 1000 : 3600u * 1000u) | (pending ? kEvSend : 0));
++        service(waitEvents(pending ? 1000 : 0) | (pending ? kEvSend : 0));
      }
  }
  
@@ -501,6 +744,12 @@
  bool gStarted;
  }  // namespace
  
++extern "C" void erhai_adsp_irq_counters(uint64_t *irqs, uint64_t *wakeups, uint64_t *fallbacks) {
++    if (irqs) *irqs = __atomic_load_n(&gIrqCount, __ATOMIC_RELAXED);
++    if (wakeups) *wakeups = __atomic_load_n(&gIrqWakeups, __ATOMIC_RELAXED);
++    if (fallbacks) *fallbacks = __atomic_load_n(&gIrqFallbackTimeouts, __ATOMIC_RELAXED);
++}
++
 +extern "C" int erhai_adsp_vrm_enable(const char *resource, uint32_t millivolts) {
 +    if (!resource) return -22;
 +    auto *db = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
@@ -524,7 +773,7 @@
  extern "C" int piano_adsp_survey(PianoAdspSurvey *out) {
      if (!mapAll()) {*out = {}; out->mapped = gError; out->slave = -1; return -1;}
      if (!gStage) gStage = PianoAdspMapped;
-@@ -1346,7 +1386,11 @@
+@@ -1346,7 +1458,11 @@
          }
      }
      c->count++;
@@ -536,7 +785,7 @@
      wake(kEvSend);
      return 0;
  }
-@@ -1400,24 +1444,8 @@
+@@ -1400,24 +1516,8 @@
      gStarted = true;
      gScmLock = IOLockAlloc();
      if (!clientLock() || !gScmLock) {fail(PianoAdspMapped, -12); return;}

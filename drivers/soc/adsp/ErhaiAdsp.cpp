@@ -41,6 +41,14 @@ extern "C" void erhai_adsp_charger_domain(uint32_t state,uint32_t generation) {
 extern "C" void erhai_adsp_charger_transport_lost() {
     erhai_adsp_charger_domain(0,domainGeneration);
 }
+extern "C" void erhai_adsp_publish_irq(bool attached,uint32_t spi) {
+    if(!owner) return;
+    OSDictionary *d=OSDictionary::withCapacity(2);
+    bool ok=d && d->setObject("Attached",attached?kOSBooleanTrue:kOSBooleanFalse) &&
+        number(d,"Spi",spi,32) && owner->setProperty("ErhaiAdspIrq",d);
+    if(d)d->release();
+    if(!ok)owner->removeProperty("ErhaiAdspIrq");
+}
 
 class ErhaiAdsp : public IOService {
     OSDeclareDefaultStructors(ErhaiAdsp);

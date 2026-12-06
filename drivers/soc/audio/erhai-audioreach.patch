@@ -359,3 +359,262 @@
  
  /* Each builder writes one complete GPR packet into out (capacity bytes) and returns its size, or 0 when it does not fit.
   * port: the GPR port the answers come back to; token: echoed in the answer. */
+--- a/package/PianoAudio/AudioPcm.h	2026-12-06 13:00:30.474705441 +0800
++++ b/package/PianoAudio/AudioPcm.h	2026-12-06 13:01:26.141830651 +0800
+@@ -16,6 +16,13 @@
+ extern "C" {
+ #endif
+ 
++typedef struct PianoOutputSink {
++    void *context;
++    void (*ready)(void *context, uint64_t anchor_host_time);
++    void (*stopped)(void *context, int failed);
++    uint32_t (*pull)(void *context, int16_t *stereo, uint32_t frames, uint64_t host_time);
++} PianoOutputSink;
++
+ typedef struct PianoPcmTransport {
+     const char *name;
+     void *context;
+@@ -31,6 +38,8 @@
+     /* Independent digital input level/mute, applied after FIFO read and before
+      * delivery to the mapped HAL ring. Does not change VA gain or clocks. */
+     void (*input_control)(void *context, int level_percent, int mute);
++    /* Optional single-clock output consumer driven by hardware/DSP period completions; null keeps the host timer loop. */
++    void (*bind_output)(void *context, const PianoOutputSink *sink);
+ } PianoPcmTransport;
+ 
+ typedef struct {
+--- a/package/PianoAudio/PianoAudioDevice.cpp	2026-12-06 13:00:30.478705228 +0800
++++ b/package/PianoAudio/PianoAudioDevice.cpp	2026-12-06 13:01:26.151830149 +0800
+@@ -152,7 +152,13 @@
+     IOLock *lock;
+     thread_t engine;
+     bool running, stopping, powerParked, reanchor;
++    bool pacedOutput = false, starting = false, startCancel = false;
++    int startResult = 0;
+     uint64_t startTime;
++    uint64_t pacedDone = 0, pacedPeriods = 0, pacedSoundPeriods = 0;
++    uint64_t anchorSample = 0, anchorHost = 0, wrapPeriodTicks = 0, maxStepTicks = 0;
++    int64_t wrapMinOffset = 0;
++    bool wrapHasSample = false;
+     uint32_t seed;
+     int32_t hogOwner = -1;
+     uint32_t timingMode = PIANO_AUDIO_TIMING_LEGACY;
+@@ -171,6 +177,14 @@
+     OSArray *controls() const;
+     IOReturn setProperties(OSObject *properties) override;
+     IOReturn apply(OSObject *properties, IORegistryEntry *client);
++    static void outputReadyThunk(void *ctx, uint64_t hostTime) { static_cast<PianoAudioDevice *>(ctx)->outputReady(hostTime); }
++    static void outputStoppedThunk(void *ctx, int failed) { static_cast<PianoAudioDevice *>(ctx)->outputStopped(failed); }
++    static uint32_t outputPullThunk(void *ctx, int16_t *stereo, uint32_t count, uint64_t hostTime) {
++        return static_cast<PianoAudioDevice *>(ctx)->pullOutput(stereo, count, hostTime);
++    }
++    void outputReady(uint64_t anchorHostTime);
++    void outputStopped(int failed);
++    uint32_t pullOutput(int16_t *stereo, uint32_t count, uint64_t hostTime);
+     static void engineMain(void *, wait_result_t);
+     void run();
+ };
+@@ -187,8 +201,9 @@
+         auto *d=__atomic_load_n(&gPowerDevices[i],__ATOMIC_ACQUIRE);
+         if (!d) continue;
+         IOLockLock(d->lock);
++        if (sleep && d->starting) IOLockWakeup(d->lock,&d->startResult,false);
+         uint64_t deadline; clock_interval_to_deadline(250,kMillisecondScale,&deadline);
+-        while (sleep && d->running && !d->powerParked) {
++        while (sleep && d->running && !d->pacedOutput && !d->powerParked) {
+             if (IOLockSleepDeadline(d->lock,&d->powerParked,deadline,THREAD_UNINT)==THREAD_TIMED_OUT) {
+                 if (d->running && !d->powerParked) {IOLockUnlock(d->lock); return -1;}
+                 break;
+@@ -409,6 +424,13 @@
+ 
+ bool PianoAudioDevice::start(IOService *provider) {
+     if (!super::start(provider)) return false;
++    if (!isInput && gTransport && gTransport->bind_output) {
++        pacedOutput = true;
++        wrapPeriodTicks = absolute(PIANO_AUDIO_ZERO_TIME_PERIOD);
++        nanoseconds_to_absolutetime(250000ULL, &maxStepTicks);
++        const PianoOutputSink sink = { this, outputReadyThunk, outputStoppedThunk, outputPullThunk };
++        gTransport->bind_output(gTransport->context, &sink);
++    }
+     publish(this);
+     setProperty("IOUserClientClass", "PianoAudioUserClient");
+     registerService();
+@@ -464,6 +486,41 @@
+ 
+ IOReturn PianoAudioDevice::startIO() {
+     IOLockLock(lock);
++    if (pacedOutput) {
++        while (starting || stopping) {
++            void *ev = starting ? static_cast<void *>(&starting) : static_cast<void *>(&stopping);
++            IOLockSleep(lock, ev, THREAD_UNINT);
++        }
++        if (running) { IOLockUnlock(lock); return kIOReturnSuccess; }
++        reanchor = false; powerParked = false;
++        startCancel = false; startResult = 0; starting = true;
++        timingMode = selectedTimingMode();
++        const TimingProfile &tp = timingProfile(timingMode);
++        bzero(ring->getBytesNoCopy(), tp.ringFrames * 2u * channels());
++        pacedDone = pacedPeriods = pacedSoundPeriods = 0;
++        wrapHasSample = false; wrapMinOffset = 0;
++        transportSet(true, true);
++        uint64_t deadline;
++        clock_interval_to_deadline(2000, kMillisecondScale, &deadline);
++        while (startResult == 0 && !startCancel && !__atomic_load_n(&gDeviceSleep, __ATOMIC_ACQUIRE)) {
++            if (IOLockSleepDeadline(lock, &startResult, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) break;
++        }
++        const bool ok = (startResult > 0) && !startCancel && !__atomic_load_n(&gDeviceSleep, __ATOMIC_ACQUIRE);
++        if (ok) {
++            running = true;
++            setProperty("is running", kOSBooleanTrue);
++            IOLog("PianoAudio: HAL ring: output paced ring %u io-ring %u zero %u safety %u seed %u\n",
++                  tp.ringFrames, tp.ioBufferFrames, tp.zeroTimePeriod, tp.safetyOffset, seed);
++        } else {
++            running = false;
++            transportSet(true, false);
++            IOLog("PianoAudio: output paced StartIO failed result %d cancel %d\n", startResult, startCancel ? 1 : 0);
++        }
++        starting = false;
++        IOLockWakeup(lock, &starting, false);
++        IOLockUnlock(lock);
++        return ok ? kIOReturnSuccess : (startCancel ? kIOReturnAborted : kIOReturnNotReady);
++    }
+     if (!running) {
+         while (stopping) IOLockSleep(lock, &stopping, THREAD_UNINT);
+         reanchor=false; powerParked=false;
+@@ -491,6 +548,27 @@
+ 
+ IOReturn PianoAudioDevice::stopIO() {
+     IOLockLock(lock);
++    if (pacedOutput) {
++        if (starting) {
++            startCancel = true;
++            IOLockWakeup(lock, &startResult, false);
++            while (starting) IOLockSleep(lock, &starting, THREAD_UNINT);
++        }
++        if (running) {
++            running = false;
++            setProperty("is running", kOSBooleanFalse);
++            const uint64_t periodsSnap = pacedPeriods, soundSnap = pacedSoundPeriods, doneSnap = pacedDone;
++            const uint64_t writeEndSnap = status()->writeEnd;
++            transportSet(true, false);
++            IOLockUnlock(lock);
++            IOLog("PianoAudio: HAL ring read: output paced periods %llu with sound %llu frames %llu write-end %llu\n",
++                  (unsigned long long)periodsSnap, (unsigned long long)soundSnap,
++                  (unsigned long long)doneSnap, (unsigned long long)writeEndSnap);
++            return kIOReturnSuccess;
++        }
++        IOLockUnlock(lock);
++        return kIOReturnSuccess;
++    }
+     if (running) {
+         running = false; stopping = true;
+         IOLockWakeup(lock,&gDeviceSleep,false);
+@@ -502,6 +580,96 @@
+     return kIOReturnSuccess;
+ }
+ 
++void PianoAudioDevice::outputReady(uint64_t anchorHostTime) {
++    IOLockLock(lock);
++    if (starting && !startCancel && !__atomic_load_n(&gDeviceSleep, __ATOMIC_ACQUIRE)) {
++        startTime = anchorHostTime;
++        anchorSample = 0;
++        anchorHost = anchorHostTime;
++        pacedDone = pacedPeriods = pacedSoundPeriods = 0;
++        wrapHasSample = false; wrapMinOffset = 0;
++        EngineStatus *s = status();
++        s->sampleTime = 0; s->hostTime = anchorHostTime; s->writeEnd = 0;
++        __asm__ volatile("dmb ish" ::: "memory");
++        s->seed = ++seed;
++        __asm__ volatile("dmb ish" ::: "memory");
++        running = true;
++        startResult = 1;
++        IOLockWakeup(lock, &startResult, false);
++    }
++    IOLockUnlock(lock);
++}
++
++void PianoAudioDevice::outputStopped(int) {
++    IOLockLock(lock);
++    if (starting && startResult == 0) {
++        startResult = -1;
++        IOLockWakeup(lock, &startResult, false);
++    }
++    IOLockUnlock(lock);
++}
++
++uint32_t PianoAudioDevice::pullOutput(int16_t *stereo, uint32_t count, uint64_t hostTime) {
++    IOLockLock(lock);
++    if (!running || __atomic_load_n(&gDeviceSleep, __ATOMIC_ACQUIRE)) {
++        IOLockUnlock(lock);
++        return 0;
++    }
++    const TimingProfile &tp = timingProfile(timingMode);
++    if (reanchor) {
++        pacedDone = 0;
++        anchorSample = 0;
++        anchorHost = hostTime;
++        startTime = hostTime;
++        wrapHasSample = false; wrapMinOffset = 0;
++        EngineStatus *s = status();
++        s->sampleTime = 0; s->hostTime = hostTime; s->writeEnd = 0;
++        __asm__ volatile("dmb ish" ::: "memory");
++        s->seed = ++seed;
++        __asm__ volatile("dmb ish" ::: "memory");
++        reanchor = false;
++        IOLockUnlock(lock);
++        return 0;
++    }
++    int16_t *buffer = static_cast<int16_t *>(ring->getBytesNoCopy());
++    const uint32_t ch = OutputChannels;
++    piano_audio_copy_from_ring(stereo, buffer, tp.ringFrames, uint32_t(pacedDone % tp.ringFrames), count, ch);
++    int any = 0;
++    for (uint32_t i = 0; i < count * ch; ++i) any |= stereo[i];
++    if (any) ++pacedSoundPeriods;
++    piano_audio_zero_ring(buffer, tp.ringFrames, uint32_t(pacedDone % tp.ringFrames), count, ch);
++    const uint64_t before = pacedDone;
++    pacedDone += count;
++    ++pacedPeriods;
++    // Track minimum completion latency relative to the published anchor across each zero-timestamp wrap.
++    const uint64_t expected = anchorHost + absolute(pacedDone - anchorSample);
++    const int64_t offset = int64_t(hostTime - expected);
++    if (!wrapHasSample || offset < wrapMinOffset) {
++        wrapMinOffset = offset;
++        wrapHasSample = true;
++    }
++    if (before / tp.zeroTimePeriod != pacedDone / tp.zeroTimePeriod) {
++        const uint64_t anchor = (pacedDone / tp.zeroTimePeriod) * tp.zeroTimePeriod;
++        int64_t adjust = wrapMinOffset / 4;
++        const int64_t cap = int64_t(maxStepTicks);
++        if (adjust > cap) adjust = cap;
++        else if (adjust < -cap) adjust = -cap;
++        const uint64_t nextHost = uint64_t(int64_t(anchorHost + wrapPeriodTicks) + adjust);
++        anchorSample = anchor;
++        anchorHost = nextHost;
++        wrapHasSample = false; wrapMinOffset = 0;
++        EngineStatus *s = status();
++        s->hostTime = nextHost;
++        __asm__ volatile("dmb ish" ::: "memory");
++        s->sampleTime = anchor;
++        __asm__ volatile("dmb ish" ::: "memory");
++    }
++    piano_audio_dev_played = piano_audio_dev_played + count;
++    piano_audio_dev_periods = piano_audio_dev_periods + 1;
++    IOLockUnlock(lock);
++    return count;
++}
++
+ void PianoAudioDevice::engineMain(void *self, wait_result_t) { static_cast<PianoAudioDevice *>(self)->run(); }
+ 
+ // One period per pass, on the device's own clock: period n ends at startTime + n periods. The speaker device hands the period the
+--- a/package/PianoAudio/AudioPcm.c	2026-12-06 13:04:24.290564803 +0800
++++ b/package/PianoAudio/AudioPcm.c	2026-12-06 13:04:24.292564717 +0800
+@@ -26,7 +26,7 @@
+     return 0;
+ }
+ 
+-static const PianoPcmTransport kNull = {"null", 0, 0, 0, null_running, null_play, null_capture, 0, 0};
++static const PianoPcmTransport kNull = {"null", 0, 0, 0, null_running, null_play, null_capture, 0, 0, 0};
+ 
+ const PianoPcmTransport *piano_pcm_null(void) {return &kNull;}
+ 

@@ -26,10 +26,13 @@ struct Mmio {
         asm volatile("str %w0, [%1]\n dsb sy" :: "r"(value), "r"(base + offset) : "memory");
     }
 };
-inline uint64_t nowMs() {
+inline uint64_t nowNs() {
     uint64_t ns;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-    return ns / 1000000;
+    return ns;
+}
+inline uint64_t nowMs() {
+    return nowNs() / 1000000;
 }
 constexpr unsigned pcmBytes = 128 * 1024, pcmIova = 0x40000000;
 constexpr unsigned pcmDirectionBytes = pcmBytes / 2;
