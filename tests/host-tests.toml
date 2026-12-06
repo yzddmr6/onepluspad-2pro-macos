@@ -260,6 +260,11 @@ c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 '''
 
 [[test]]
+name = "usb-host-stack-a2-manifest"
+paths = ["drivers/soc/usb/host/stack-a2-match.patch", "drivers/soc/usb/host/stack-a2-audio-nic.patch", "drivers/soc/usb/host/tests/test_stack_a2_manifest.py", "kernel/config/desktop-kc-keep.txt"]
+run = "python3 drivers/soc/usb/host/tests/test_stack_a2_manifest.py"
+
+[[test]]
 name = "usb-host-lifecycle"
 paths = ["drivers/soc/usb/host/", "pins/usb-host.lock.toml"]
 needs = ["BUILD"]
