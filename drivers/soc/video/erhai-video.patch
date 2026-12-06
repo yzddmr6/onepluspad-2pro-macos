@@ -1608,6 +1608,66 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
    // Mutations cover every bit of independently constructed parameter/slice
    // syntax. Accepted variants must still satisfy the allocation and complete
    // normalization contract; ASan/UBSan watch every rejected parse as well.
+@@ -114,4 +111,58 @@
+     << " width=" << cfg.s.width << " height=" << cfg.s.height << " depth=" << cfg.depth << " profile=" << cfg.s.profile << " level=" << cfg.s.level
+     << " tier=" << cfg.hfiTier() << " RPS=" << cfg.hevc.s.numRps << " WPP=" << cfg.hevc.p.wpp << " dpb=" << cfg.s.maxDpb << " reorder=" << cfg.s.maxReorder << "\n";
+ }
+-int main(int argc, char **argv) { unit(); if (argc == 3) corpus(argv[1], argv[2]); else assert(argc == 1); }
++static void x265Tests() {
++  Fixture f; c::Config cfg; assert(c::parseHevc(f.hvcc.data(), f.hvcc.size(), cfg));
++  const auto buildSei = [](uint8_t nal1, uint8_t payloadType, const Bytes &payload, bool badTrail = false) {
++    Bytes nal{78, nal1, payloadType};
++    size_t left = payload.size();
++    while (left >= 255) { nal.push_back(255); left -= 255; }
++    nal.push_back(uint8_t(left));
++    nal.insert(nal.end(), payload.begin(), payload.end());
++    nal.push_back(badTrail ? 0xc0 : 0x80);
++    return nal;
++  };
++  const auto withArray = [](const Bytes &base, uint8_t arrayType, const Bytes &nal, uint16_t count = 1) {
++    Bytes out = base; out[22] = uint8_t(out[22] + 1);
++    out.push_back(arrayType); out.push_back(uint8_t(count >> 8)); out.push_back(uint8_t(count & 255));
++    out.push_back(uint8_t(nal.size() >> 8)); out.push_back(uint8_t(nal.size() & 255));
++    out.insert(out.end(), nal.begin(), nal.end());
++    return out;
++  };
++  const Bytes uuid{0x2c, 0xa2, 0xde, 0x09, 0xb5, 0x17, 0x47, 0xdb, 0xbb, 0x55, 0xa4, 0xfe, 0x7f, 0xc2, 0xfc, 0x4e};
++  // Exact 2,437-byte hvcC (matching real x265 1080p60 HEVC MP4 metadata length)
++  {
++    const std::string hdr = "x265 (build 210)[macOS][clang 16][64 bit] 8bit - H.265/HEVC codec - options: ";
++    Bytes payload2437 = uuid; payload2437.insert(payload2437.end(), hdr.begin(), hdr.end());
++    Bytes hvcc2437;
++    while ((hvcc2437 = withArray(f.hvcc, 39, buildSei(1, 5, payload2437))).size() < 2437) payload2437.push_back('a');
++    assert(hvcc2437.size() == 2437);
++    c::Config parsed2437; assert(c::parseHevc(hvcc2437.data(), hvcc2437.size(), parsed2437));
++    assert(parsed2437.same(cfg) && parsed2437.parameterBytes() == cfg.parameterBytes());
++  }
++  const std::string info = "x265 (build 210)[Linux][GCC 13.2.0][64 bit] 10bit - H.265/HEVC codec - " + std::string(260, 'a');
++  Bytes payload = uuid; payload.insert(payload.end(), info.begin(), info.end());
++  const Bytes sei = buildSei(1, 5, payload);
++  const Bytes hvcc4 = withArray(f.hvcc, 39, sei);
++  c::Config withSei; assert(c::parseHevc(hvcc4.data(), hvcc4.size(), withSei));
++  assert(withSei.same(cfg) && withSei.parameterBytes() == cfg.parameterBytes());
++  for (size_t cut = 0; cut < hvcc4.size(); ++cut) { c::Config bad; assert(!c::parseHevc(hvcc4.data(), cut, bad) && !bad.valid()); }
++  Bytes badUuid = payload; badUuid[0] ^= 1;
++  c::Config bad;
++  Bytes v = withArray(f.hvcc, 39, buildSei(1, 5, badUuid)); assert(!c::parseHevc(v.data(), v.size(), bad));
++  v = withArray(f.hvcc, 39, buildSei(1, 137, payload)); assert(!c::parseHevc(v.data(), v.size(), bad)); // display SEI
++  v = withArray(f.hvcc, 39, buildSei(2, 5, payload)); assert(!c::parseHevc(v.data(), v.size(), bad));   // temporalId != 0
++  v = withArray(f.hvcc, 39, buildSei(1, 5, payload, true)); assert(!c::parseHevc(v.data(), v.size(), bad)); // bad trailing bits
++  Bytes extraMsg = sei; extraMsg.pop_back(); extraMsg.insert(extraMsg.end(), {5, 1, 0, 0x80});
++  v = withArray(f.hvcc, 39, extraMsg); assert(!c::parseHevc(v.data(), v.size(), bad));
++  Bytes nonAscii = payload; nonAscii.back() = 0x1f;
++  v = withArray(f.hvcc, 39, buildSei(1, 5, nonAscii)); assert(!c::parseHevc(v.data(), v.size(), bad));
++  Bytes badPrefix = uuid; const std::string wrong = "x264 (build 1)"; badPrefix.insert(badPrefix.end(), wrong.begin(), wrong.end());
++  v = withArray(f.hvcc, 39, buildSei(1, 5, badPrefix)); assert(!c::parseHevc(v.data(), v.size(), bad));
++  v = withArray(f.hvcc, 40, sei); assert(!c::parseHevc(v.data(), v.size(), bad)); // suffix SEI array
++  v = withArray(hvcc4, 39, sei); assert(!c::parseHevc(v.data(), v.size(), bad));  // duplicate 5th array
++  v = withArray(f.hvcc, 39, sei, 2); assert(!c::parseHevc(v.data(), v.size(), bad)); // numNalus != 1
++  Bytes huge = uuid; huge.insert(huge.end(), info.begin(), info.end()); huge.resize(3 * h::MaxParameter + 40, 'b');
++  v = withArray(f.hvcc, 39, buildSei(1, 5, huge)); assert(!c::parseHevc(v.data(), v.size(), bad));
++}
++int main(int argc, char **argv) { unit(); x265Tests(); if (argc == 3) corpus(argv[1], argv[2]); else assert(argc == 1); }
 --- a/package/PianoVideo/tests/session_host.cpp
 +++ b/package/PianoVideo/tests/session_host.cpp
 @@ -555,15 +555,17 @@
@@ -2146,7 +2206,63 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
    if (v.type >= 32 && v.type <= 37)
      if (v.temporalId) return false;
    return true;
-@@ -356,111 +352,22 @@
+@@ -334,15 +330,51 @@
+   memset(&c, 0, sizeof(c)); c.s.color = 0x14000003;
+   if (!p || n < 23 || n > 3 * MaxParameter + 38 || p[0] != 1 || (p[13] & 0xf0) != 0xf0 ||
+       (p[15] & 0xfc) != 0xfc || (p[16] & 0xfc) != 0xfc || (p[17] & 0xf8) != 0xf8 ||
+-      (p[18] & 0xf8) != 0xf8 || (p[21] & 3) != 3 || p[22] != 3) return false;
++      (p[18] & 0xf8) != 0xf8 || (p[21] & 3) != 3 || (p[22] != 3 && p[22] != 4)) return false;
++  // ISO/IEC 14496-15 §8.3.3.1.2 permits declarative SEI arrays in hvcC. Recognize
++  // only x265's non-picture user_data_unregistered (H.265 Annex D payloadType 5,
++  // UUID from x265 SEIuserDataUnregistered::m_uuid_iso_iec_11578), and never
++  // include those bytes in firmware parameter-set normalization.
++  const auto x265EncoderInfo = [](const uint8_t *sei, uint32_t len) -> bool {
++    Nal h;
++    if (!header(sei, len, h) || h.type != 39 || h.temporalId || !ebsp(sei, len)) return false;
++    Bits b{sei + 2, len - 2};
++    if (b.read(8) != 5) return false;
++    uint32_t bytes = 0, part;
++    do {
++      part = b.read(8);
++      bytes += part;
++      if (!b.good || bytes >= b.n - b.byte) return false;
++    } while (part == 255);
++    constexpr uint8_t uuid[] = {
++      0x2c, 0xa2, 0xde, 0x09, 0xb5, 0x17, 0x47, 0xdb, 0xbb, 0x55, 0xa4, 0xfe, 0x7f, 0xc2, 0xfc, 0x4e
++    };
++    constexpr char prefix[] = "x265 (build ";
++    if (bytes < sizeof(uuid) + sizeof(prefix)) return false;
++    for (uint8_t value : uuid) if (b.read(8) != value) return false;
++    for (unsigned i = 0; i < sizeof(prefix) - 1; ++i) if (b.read(8) != uint8_t(prefix[i])) return false;
++    for (unsigned i = sizeof(uuid) + sizeof(prefix) - 1; i < bytes; ++i) {
++      const uint32_t value = b.read(8);
++      if (!b.good || value < 32 || value > 126) return false;
++    }
++    return b.end(); // exactly this message, followed by rbsp_trailing_bits
++  };
+   uint32_t at = 23; const uint8_t *sets[3] = {}; uint32_t lengths[3] = {};
++  bool haveEncoderInfo = false;
+   for (uint32_t i = 0; i < p[22]; ++i) {
+     if (n - at < 5 || (p[at] & 0x40)) return false;
+     const uint32_t type = p[at++] & 63;
+-    if (type < 32 || type > 34 || sets[type - 32] || p[at] || p[at + 1] != 1) return false;
++    if (p[at] || p[at + 1] != 1) return false;
+     at += 2; const uint32_t bytes = uint32_t(p[at]) * 256 + p[at + 1]; at += 2;
+-    if (!bytes || bytes > MaxParameter || bytes > n - at) return false;
+-    sets[type - 32] = p + at; lengths[type - 32] = bytes; at += bytes;
++    if (!bytes || bytes > n - at) return false;
++    if (type == 39) {
++      if (haveEncoderInfo || !x265EncoderInfo(p + at, bytes)) return false;
++      haveEncoderInfo = true;
++    } else {
++      if (type < 32 || type > 34 || sets[type - 32] || bytes > MaxParameter) return false;
++      sets[type - 32] = p + at; lengths[type - 32] = bytes;
++    }
++    at += bytes;
+   }
+   if (at != n || !sets[0] || !sets[1] || !sets[2] || !vps(sets[0], lengths[0], c.v) ||
+       !sps(sets[1], lengths[1], c.v, c.s) || !pps(sets[2], lengths[2], c.s, c.p)) return false;
+@@ -356,111 +388,22 @@
    c.vpsBytes = lengths[0]; c.spsBytes = lengths[1]; c.ppsBytes = lengths[2]; return true;
  }
  struct Picture {
@@ -2269,7 +2385,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
      uint32_t length;
      if (annexB) {
        if (p[at] || p[at + 1] || p[at + 2] || p[at + 3] != 1) return false;
-@@ -469,26 +376,14 @@
+@@ -469,26 +412,14 @@
        if (end + 4 > n) end = n; length = end - begin;
      } else length = uint32_t(p[at]) << 24 | uint32_t(p[at + 1]) << 16 | uint32_t(p[at + 2]) << 8 | p[at + 3];
      at += 4; Nal h;
