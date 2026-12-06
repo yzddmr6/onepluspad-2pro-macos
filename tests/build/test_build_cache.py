@@ -782,6 +782,27 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertFalse((dest / 'junk.tmp').exists())
         self.assertEqual((dest / 'keep/cached').read_text(), 'stay')
 
+    def test_board_adt_product_sub_product_type(self):
+        kc_mod = runpy.run_path(str(REPO / 'tools/boot-build-kc.py'))
+        sys.path.insert(0, str(REPO / 'boot/adt'))
+        try:
+            from unixnu.devicetree import platform_node
+        finally:
+            sys.path.pop(0)
+        board_file = REPO / 'boards/erhai/board.toml'
+        for persistent in (False, True):
+            id_out = self.root / f'board-identity-{int(persistent)}.toml'
+            with patch.dict(os.environ, {'PROJECT_REVISION': '000000000000'}):
+                kc_mod['write_identity_with_tail'](board_file, id_out, None, persistent=persistent)
+            cfg = tomllib.loads(id_out.read_text())
+            model = cfg['adt']['root']['string']['model']
+            product_str = cfg['adt']['product']['string']
+            self.assertEqual(product_str['sub-product-type'], model)
+            self.assertEqual(product_str['fdr-product-type'], model)
+            encoded = platform_node('product', cfg['adt']['product'])
+            self.assertIn(b'sub-product-type\0', encoded)
+            self.assertIn(model.encode('ascii') + b'\0', encoded)
+
 
 if __name__ == '__main__':
     unittest.main()
