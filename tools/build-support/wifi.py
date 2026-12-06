@@ -32,8 +32,8 @@ def stage(output, tree, kernel):
     work = output / 'wifi'
     work.mkdir(exist_ok=True)
     destination = work / ('kernel-source' if kernel else 'user-source')
-    patch = KEXT / 'erhai-wifi.patch' if kernel else SERVICES / 'erhai-interface.patch'
-    version = LOCK['source']['commit'] + hashlib.sha256(patch.read_bytes()).hexdigest()
+    patches = [KEXT / 'erhai-wifi.patch', KEXT / 'wifi-sleep-pcie-gdsc.patch'] if kernel else [SERVICES / 'erhai-interface.patch']
+    version = LOCK['source']['commit'] + ''.join(hashlib.sha256(p.read_bytes()).hexdigest() for p in patches)
     stamp = destination / '.source-version'
     if stamp.is_file() and stamp.read_text() == version:
         return destination
@@ -49,7 +49,8 @@ def stage(output, tree, kernel):
             subprocess.run(['tar', '-xf', '-', '-C', root], stdin=git.stdout, check=True)
             if git.wait():
                 raise RuntimeError('Exporting the pinned Wi-Fi source failed')
-        subprocess.run(['patch', '--batch', '--fuzz=0', '-p1', '-i', patch], cwd=root, check=True)
+        for patch in patches:
+            subprocess.run(['patch', '--batch', '--fuzz=0', '-p1', '-i', patch], cwd=root, check=True)
         (root / '.source-version').write_text(version)
         if destination.exists():
             shutil.rmtree(destination)
