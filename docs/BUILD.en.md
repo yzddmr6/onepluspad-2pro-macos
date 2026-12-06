@@ -146,6 +146,10 @@ tools/build wifi --persistent-data --inputs /path/to/inputs --output /path/to/bu
 
 This produces `kernelcollection-persistent.bin`, `wifi/install.tar` and `wifi/wifi.trustcache`. The merged trust cache retains the original modules and trusts all four new Mach-O executables. Use it with the matching kernel collection and existing Data seed. Default Wi‑Fi boot arguments live in [`tools/build`](../tools/build), with `piano-wifi-country=<country code>` derived from the desktop's system region (`CN` for Simplified Chinese). The controls and join helper look up the BSD interface published by PianoWifi80211.
 
+With the matching kernel collection, `machdep.piano_wifi_phy` sets the PHY ceiling for the next association. Level 3 enables 5 GHz HE80 and level 4 enables contiguous HE160. Changing the level as root triggers reassociation. Inspect `piano-wifi-he-firmware` and the scan entry’s `he` with `ioreg -rc PianoWifi -l`, then read `sysctl -n machdep.piano_wifi_datapath`. Associated WMI modes 18 and 20 indicate HE80 and HE160. On channel 44, HE160 reports `center1=5210 center2=5250` for the primary 80 MHz and the full 160 MHz channel. Compare deltas in `no_buffer`, `ring_full`, `family_drops`, `completions` and `ready_repoll` across the same transfer.
+
+If HE is skipped, read `piano-wifi-ext-diag` and `piano-wifi-ext2-diag` from the same IORegistry entry. They report the received payload lengths, top-level tag/length pairs and decoder results. The EXT diagnostic also identifies the capability mode, PHY bitmap and number of 5 GHz candidates. In `piano-wifi-he-firmware`, `range5` and `hal_range5` give the selected PHY’s raw MAC/PHY and HAL frequency bounds in MHz. The OSData properties `piano-wifi-ext-raw` and `piano-wifi-ext2-raw` contain the complete respective WMI payloads.
+
 Install the tar on macOS as root with `/usr/bin/tar -xpf /path/to/install.tar -C /`. It adds 16 Wi-Fi files to Data. Launchd loads the jobs on the next boot with the matching kernel collection and trust cache. For a running system already using that pair, register the new jobs with:
 
 ```sh

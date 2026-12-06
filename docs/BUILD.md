@@ -146,6 +146,10 @@ tools/build wifi --persistent-data --inputs /path/to/inputs --output /path/to/bu
 
 产物为 `kernelcollection-persistent.bin`、`wifi/install.tar` 和 `wifi/wifi.trustcache`。合并后的信任缓存保留原有模块，加入四个 Mach-O 程序的 CDHash。打包时使用这一套内核集合与信任缓存，并沿用原 Data 种子。默认 Wi‑Fi 启动参数以 [`tools/build`](../tools/build) 为准，其中 `piano-wifi-country=<国家码>` 随桌面系统地区设置（简体中文为 `CN`）。桌面开关及入网程序从 PianoWifi80211 查询实际 BSD 接口名。
 
+在匹配的内核集合上，`machdep.piano_wifi_phy` 是下次关联的 PHY 上限。档位 3 允许 5 GHz HE80，档位 4 允许连续 HE160。以 root 修改会触发重新关联。用 `ioreg -rc PianoWifi -l` 查看 `piano-wifi-he-firmware` 和扫描条目的 `he`，再读 `sysctl -n machdep.piano_wifi_datapath`。关联后的 WMI 模式 18 表示 HE80，20 表示 HE160。信道 44 上 HE160 的 `center1=5210 center2=5250` 分别对应主 80 MHz 和整段 160 MHz 的中心。比较同一传输窗口的 `no_buffer`、`ring_full`、`family_drops`、`completions` 和 `ready_repoll` 增量。
+
+若 HE 被跳过，读取同一 IORegistry 节点的 `piano-wifi-ext-diag` 和 `piano-wifi-ext2-diag`，可见实际负载长度、顶层 tag/长度和解码结果。EXT 诊断还给出能力模式、PHY 位图与 5 GHz 候选数。在 `piano-wifi-he-firmware` 中，`range5` 和 `hal_range5` 分别是所选 PHY 的 MAC/PHY 与 HAL 原始频率上下界，单位为 MHz。OSData 属性 `piano-wifi-ext-raw` 和 `piano-wifi-ext2-raw` 分别保留完整的 WMI 负载。
+
 在 macOS 上以 root 执行 `/usr/bin/tar -xpf /path/to/install.tar -C /`，将 16 个 Wi-Fi 文件装入 Data。下次用匹配内核集合及信任缓存启动时，launchd 自动加载服务。若当前系统已经使用这套内核集合及信任缓存，解包后可直接注册：
 
 ```sh

@@ -103,6 +103,31 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 '''
 
 [[test]]
+name = "wifi-datapath"
+paths = ["drivers/soc/wifi/", "pins/wifi.lock.toml"]
+needs = ["BUILD"]
+run = '''
+c=$(python3 -c 'import tomllib; print(tomllib.load(open("pins/wifi.lock.toml","rb"))["source"]["commit"])')
+git -C "$BUILD/wifi-upstream" archive "$c" package/PianoWifi package/include | tar -x -C "$OUT"
+patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/wifi/erhai-wifi.patch"
+python3 drivers/soc/wifi/board-header.py boards/erhai/board.toml "$OUT/ErhaiWifiBoard.h"
+wifi="$OUT/package/PianoWifi"
+python3 drivers/soc/wifi/tests/driver_host.py "$wifi" "$OUT"
+cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -c "$wifi/WifiQrtr.c" -o "$OUT/qrtr.o"
+for test in drivers/soc/wifi/tests/*.cpp "$wifi"/tests/*_host.cpp; do
+  set --
+  case "$test" in */qmi_host.cpp) set -- "$OUT/qrtr.o" ;; esac
+  c++ -std=c++20 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" -I"$wifi" "$test" "$@" -o "$OUT/t"
+  "$OUT/t"
+  if [[ $test == */registration_host.cpp ]]; then
+    for scenario in lock-failure scan-only tx-only one-scan-entry one-tx-slot two-tx-slots; do "$OUT/t" "$scenario"; done
+  fi
+done
+c++ -std=c++20 -Wall -Wextra -Werror -pthread -fsanitize=thread -I"$OUT" -I"$wifi" drivers/soc/wifi/tests/driver_host.cpp -o "$OUT/driver-tsan"
+"$OUT/driver-tsan"
+'''
+
+[[test]]
 name = "camera"
 paths = ["drivers/soc/camera/", "boards/erhai/board.toml", "pins/camera.lock.toml"]
 needs = ["BUILD"]
