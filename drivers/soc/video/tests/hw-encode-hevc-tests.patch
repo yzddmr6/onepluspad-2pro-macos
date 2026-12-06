@@ -1,0 +1,489 @@
+diff --git a/package/PianoVideo/tests/enc_host.cpp b/package/PianoVideo/tests/enc_host.cpp
+index cfcb553f766b4cb5b5b3ce29e9f3f42b663e5360..eeeeea8f1d0c13d333de51b245a4c2b8eee91745 100644
+--- a/package/PianoVideo/tests/enc_host.cpp
++++ b/package/PianoVideo/tests/enc_host.cpp
+@@ -97,8 +97,25 @@ void testGeometryAndArena()
+       const uint32_t arpGuard = arp->off + ((arp->capacity + 16383u) & ~16383u);
+       assert(vsmmu::walk(t, kArenaBase + arpGuard) == 0);
+     }
++
++    // Verify HEVC 8-bit Main (LCU=32) fits inside the same 256 MiB SMMU arena.
++    assert(g.configure(c.w, c.h, c.stage1, c.cq, true));
++    assert(g.hevc && g.codedWidth == ((c.w + 31u) & ~31u) && g.codedHeight == ((c.h + 31u) & ~31u));
++    Layout hLayout;
++    assert(populateEncLayout(hLayout, g));
++    assert(hLayout.used == 14 && hLayout.bytes <= kAvcArenaBytes && hLayout.arenaBytes() == kAvcArenaBytes);
++    if (c.w == 3840 && c.h == 2160 && !c.stage1 && !c.cq) {
++      vsmmu::Tables t;
++      t.cpu = tableMem.data(); t.pa = tablePa; t.pageCount = tablePages;
++      assert(vsmmu::build(t, ucPages.data(), vsmmu::kUcPages, scratchPa));
++      assert(buildArena(t, hLayout, backingPages.data(), kAvcArenaBytes));
++      std::printf("enc_host: HEVC 4K8 S2 arena %.2f MiB (bin=%u comv=%u nonComv=%u line=%u dpb=%u)\n",
++                  double(hLayout.bytes) / (1024.0 * 1024.0), g.bin, g.comv, g.nonComv, g.line, g.dpb);
++    }
+   }
+-  std::printf("enc_host: geometry & 256 MiB SMMU arena PASS (%zu configs)\n", sizeof(cases) / sizeof(cases[0]));
++  assert(g.configure(3840, 2160, false, true, true));
++  { Layout over; assert(!populateEncLayout(over, g)); }
++  std::printf("enc_host: geometry & 256 MiB SMMU arena PASS (%zu AVC+HEVC configs)\n", sizeof(cases) / sizeof(cases[0]));
+ }
+ 
+ struct RecordedPkt {
+@@ -338,6 +355,54 @@ void testScriptedEncodeSession(bool expectInvalidate)
+   assert(owner.seen[beforeStop + 2].type == enc_hfi::kCmdClose && owner.seen[beforeStop + 2].port == enc_hfi::kPortNone);
+ }
+ 
++void testScriptedHevcSession()
++{
++  MockOwner<MockHwCached> owner;
++  Layout layout;
++  EncSession<MockOwner<MockHwCached>> enc(owner, layout);
++
++  EncParams p;
++  p.hevc = true;
++  p.width = 320;
++  p.height = 240;
++  p.fps = 30;
++  p.bitrate = 4000000;
++  p.profile = 0; // HEVC Main (8-bit)
++  p.level = 4;   // HEVC Level 3.1 (PianoVideoHEVC.h level(93))
++  p.tier = 0;    // Main tier
++  p.rateControl = 0;
++  p.gopFrames = 59;
++  p.stage1 = false;
++
++  assert(enc.start(0x56360010u, p) == 0);
++  assert(enc.stats.opened && enc.stats.started && enc.geom.hevc);
++
++  // HEVC invariants: CODEC=4, PROFILE=0, LEVEL=5, TIER=0, and NO CABAC_SESSION.
++  bool sawCodec4 = false, sawTier0 = false, sawCabac = false;
++  for (const auto &pkt : owner.seen) {
++    assert(pkt.type != 0x03000168u && pkt.type != 0x0100000bu);
++    if (pkt.type == enc_hfi::kPropCodec && pkt.words.size() == 1 && pkt.words[0] == enc_hfi::kCodecEncodeHevc)
++      sawCodec4 = true;
++    if (pkt.type == enc_hfi::kPropTier && pkt.port == enc_hfi::kPortBitstream &&
++        pkt.words.size() == 1 && pkt.words[0] == 0)
++      sawTier0 = true;
++    if (pkt.type == enc_hfi::kPropCabacSession) sawCabac = true;
++  }
++  assert(sawCodec4 && sawTier0 && !sawCabac);
++
++  uint32_t idx = 0, cap = 0; uint8_t *dst = nullptr;
++  assert(enc.acquireInput(idx, dst, cap) == 0);
++  memset(dst, 0x33, enc.geom.raw);
++  assert(enc.submitInput(idx, 2000, true) == 0);
++  assert(enc.pump() == 0);
++  EncOutput out;
++  assert(enc.popOutput(out) && out.bytes == 64 && out.token == 2000);
++  assert(enc.releaseOutput(out.index) == 0);
++  assert(enc.shutdown() == 0);
++  assert(enc.stats.stopRawAck && enc.stats.stopBsAck && enc.stats.closeAck);
++  std::printf("enc_host: scripted HEVC session (CODEC=4, TIER=0, no CABAC) PASS\n");
++}
++
+ void testBackpressureAndErrorPaths()
+ {
+   // 1. Backpressure when all 4 RAW slots are occupied + abortInput releases slot.
+@@ -430,6 +495,7 @@ int main()
+   testGeometryAndArena();
+   testScriptedEncodeSession<MockHw<false>>(false);
+   testScriptedEncodeSession<MockHwCached>(true);
++  testScriptedHevcSession();
+   testBackpressureAndErrorPaths();
+   std::printf("enc_host: ALL PASS\n");
+   return 0;
+diff --git a/package/PianoVideo/tests/vt_enc_host.cpp b/package/PianoVideo/tests/vt_enc_host.cpp
+index 986538414e5ed2fd55e229ba18ea088032599c13..81c4f6e9abfe05fb40acfa7eb4e15146963fa01f 100644
+--- a/package/PianoVideo/tests/vt_enc_host.cpp
++++ b/package/PianoVideo/tests/vt_enc_host.cpp
+@@ -13,8 +13,10 @@
+ #include <vector>
+ #include "vt/PianoVideoVTEncoder.h"
+ #include "vt/PianoVideoAVC.h"
++#include "vt/PianoVideoHEVC.h"
+ #include "vt/PianoVideoCodec.h"
+ #include "vt/PianoVideoVTContract.h"
++#include "HEVCFixture.h"
+ 
+ using namespace vtwire;
+ using namespace pianovideo;
+@@ -258,6 +260,142 @@ void testAnnexBAndAvccAndSbuf()
+   std::printf("vt_enc_host: Annex-B -> AVCC, avcC & sbuf PASS\n");
+ }
+ 
++void testHevcSettingsAnnexBHvcCAndSbuf()
++{
++  // 1. HEVC encs inventory entry ('hvc1', "HEVC", VTRating=400).
++  {
++    Plist p;
++    const int entry = inventoryEntry(p, true);
++    uint8_t buf[512];
++    const uint32_t n = p.write(entry, buf, sizeof buf);
++    assert(n > 0);
++    PlistView pv;
++    assert(pv.parse(buf, n));
++    bool sawId = false, sawCodec = false, sawName = false, sawRating = false;
++    assert(pv.forEachDict(pv.topObject, [&](const char *k, uint64_t v) {
++      char s[96] = {};
++      int64_t iv = 0;
++      if (!strcmp(k, "CMClassImplementationID") && pv.asString(v, s, sizeof s) && !strcmp(s, kHevcEncoderId)) sawId = true;
++      if (!strcmp(k, "VTCodecName") && pv.asString(v, s, sizeof s) && !strcmp(s, "HEVC")) sawName = true;
++      if (!strcmp(k, "VTCodecType") && pv.asInt(v, iv) && uint32_t(iv) == cc("hvc1")) sawCodec = true;
++      if (!strcmp(k, "VTRating") && pv.asInt(v, iv) && iv == 400) sawRating = true;
++      return true;
++    }));
++    assert(sawId && sawCodec && sawName && sawRating);
++  }
++
++  // 2. HEVC settings & auto-level matching PianoVideoHEVC.h level().
++  {
++    EncSettings st;
++    st.configureCodec(true);
++    st.width = 3840; st.height = 2160; st.fps = 60;
++    auto hp = st.toHfiParams();
++    assert(hp.hevc && hp.profile == 0 && hp.tier == 0 && hp.level == pianovideo::hevc::level(153));
++    assert(EncSettings::autoHevcLevel(1280, 720, 30) == pianovideo::hevc::level(93));
++    assert(EncSettings::autoHevcLevel(1920, 1080, 30) == pianovideo::hevc::level(120));
++    assert(EncSettings::autoHevcLevel(1920, 1080, 60) == pianovideo::hevc::level(123));
++    assert(EncSettings::autoHevcLevel(3840, 2160, 30) == pianovideo::hevc::level(150));
++
++    auto setStr = [&](const char *k, const char *val) {
++      Plist p; uint8_t b[256]; const uint32_t n = p.write(p.string(val), b, sizeof b);
++      PlistView pv; assert(pv.parse(b, n));
++      return st.applyProperty(k, pv, pv.topObject);
++    };
++    assert(setStr("H264EntropyMode", "CABAC") == -12900);
++    assert(setStr("ProfileLevel", "HEVC_Main10_AutoLevel") == -12902);
++    assert(setStr("ProfileLevel", "HEVC_Main_4_1") == 0);
++    assert(st.toHfiParams().level == pianovideo::hevc::level(123));
++    Plist cp; int outNode = -1;
++    assert(st.copyProperty("H264EntropyMode", true, cp, outNode) == -12900);
++  }
++
++  // 3. Real HEVC Annex-B (AUD + VPS + SPS + PPS + Filler + IDR_W_RADL) -> HVCC + hvcC,
++  //    reverse-verified through PianoVideoHEVC.h::config() & accessUnit() AND vtcontract::sampleFormat()!
++  {
++    hevcfixture::Fixture fx(8, true, 1920, 1080, 120);
++    const auto idrSlice = fx.slice(19, 2); // IDR_W_RADL
++    const auto pSlice = fx.slice(1, 1);    // TRAIL_R
++    const auto craSlice = fx.slice(21, 2); // CRA_NUT
++
++    std::vector<uint8_t> annexb;
++    auto putSc = [&](const uint8_t *nal, size_t len) {
++      annexb.insert(annexb.end(), {0, 0, 0, 1});
++      annexb.insert(annexb.end(), nal, nal + len);
++    };
++    const uint8_t aud[] = {0x46, 0x01, 0x10};    // AUD (type 35) -> must be dropped
++    const uint8_t filler[] = {0x4c, 0x01, 0xff}; // FD (type 38) -> must be dropped
++    putSc(aud, sizeof aud);
++    putSc(fx.vps.data(), fx.vps.size());
++    putSc(fx.sps.data(), fx.sps.size());
++    putSc(fx.pps.data(), fx.pps.size());
++    putSc(filler, sizeof filler);
++    putSc(idrSlice.data(), idrSlice.size());
++
++    HevcParamSets ps;
++    uint8_t hvcc[4096];
++    uint32_t hvccLen = 0;
++    bool isSync = false, psUpd = false;
++    assert(convertHevcAnnexBToHvcc(annexb.data(), uint32_t(annexb.size()),
++                                   hvcc, sizeof hvcc, hvccLen, ps, isSync, psUpd));
++    assert(isSync && psUpd && ps.valid());
++    hevcfixture::Bytes expectedHvcc;
++    hevcfixture::append(expectedHvcc, idrSlice);
++    assert(hvccLen == expectedHvcc.size() && memcmp(hvcc, expectedHvcc.data(), hvccLen) == 0);
++
++    uint8_t hvcC[kMaxHvcC];
++    const uint32_t hvcCLen = buildHvcC(ps, hvcC, sizeof hvcC);
++    assert(hvcCLen == fx.hvcc.size());
++    assert(memcmp(hvcC, fx.hvcc.data(), hvcCLen) == 0);
++
++    // Reverse-validate through existing PianoVideoHEVC.h admission parser!
++    pianovideo::hevc::Config cfg;
++    assert(pianovideo::hevc::config(hvcC, hvcCLen, cfg));
++    assert(cfg.s.width == 1920 && cfg.s.height == 1080 && cfg.s.depth == 8);
++    assert(cfg.hfiProfile() == 0 && cfg.hfiTier() == 0 && cfg.hfiLevel() == 5);
++    pianovideo::hevc::Picture pic;
++    assert(pianovideo::hevc::accessUnit(hvcc, hvccLen, cfg, &pic) && pic.idr);
++
++    // Serialize HEVC IDR sbuf and reverse-validate through vtcontract::sampleFormat()!
++    codec::Config decodedCfg;
++    assert(codec::parseHevc(hvcC, hvcCLen, decodedCfg));
++    Time pts{0, 90000, 1, 0}, dur{3000, 90000, 1, 0};
++    uint8_t sbuf[4096];
++    const uint32_t sbufLen = serializeSampleBuffer(
++      hvcc, hvccLen, hvcC, hvcCLen, 1920, 1080, pts, dur, true, true, nullptr, sbuf, sizeof sbuf, true);
++    assert(sbufLen > 0);
++    Atom sbufAtom, fdscAtom;
++    assert(vtcontract::unique(sbuf, sbufLen, cc("sbuf"), sbufAtom));
++    assert(vtcontract::unique(sbufAtom.body, sbufAtom.size, cc("fdsc"), fdscAtom));
++    assert(vtcontract::sampleFormat(fdscAtom, decodedCfg));
++
++    // Verify TRAIL_R P-frame is non-sync and CRA_NUT is sync.
++    std::vector<uint8_t> pAnnex{0, 0, 0, 1};
++    pAnnex.insert(pAnnex.end(), pSlice.begin(), pSlice.end());
++    uint32_t pLen = 0; bool pSync = true, pUpd = true;
++    assert(convertHevcAnnexBToHvcc(pAnnex.data(), uint32_t(pAnnex.size()),
++                                   hvcc, sizeof hvcc, pLen, ps, pSync, pUpd));
++    assert(!pSync && !pUpd);
++    assert(pianovideo::hevc::accessUnit(hvcc, pLen, cfg, &pic) && !pic.idr);
++
++    std::vector<uint8_t> craAnnex{0, 0, 0, 1};
++    craAnnex.insert(craAnnex.end(), craSlice.begin(), craSlice.end());
++    bool craSync = false, craUpd = false;
++    assert(convertHevcAnnexBToHvcc(craAnnex.data(), uint32_t(craAnnex.size()),
++                                   hvcc, sizeof hvcc, pLen, ps, craSync, craUpd));
++    assert(craSync);
++
++    // Verify HEVC Efds message carries ,cod='hvc1' and valid ,ext plist.
++    const uint8_t sessUuid[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
++    EncSettings st; st.configureCodec(true);
++    uint8_t efds[1536];
++    const uint32_t efdsLen = buildEfdsMessage(sessUuid, 202, 1920, 1080, hvcC, hvcCLen, st, efds, sizeof efds, true);
++    assert(efdsLen > HeaderBytes && vtcontract::message(efds, efdsLen));
++    int32_t cod = 0;
++    assert(paramS32(efds, efdsLen, cc(",cod"), cod) && uint32_t(cod) == cc("hvc1"));
++  }
++  std::printf("vt_enc_host: HEVC encs, settings, Annex-B -> HVCC/hvcC (PianoVideoHEVC.h) & sbuf PASS\n");
++}
++
+ void testEfdsAndEemtFragmentation()
+ {
+   const uint8_t sessUuid[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+@@ -385,6 +523,7 @@ int main()
+ {
+   testInventoryAndProperties();
+   testAnnexBAndAvccAndSbuf();
++  testHevcSettingsAnnexBHvcCAndSbuf();
+   testEfdsAndEemtFragmentation();
+   testSurfaceCopy();
+   std::printf("vt_enc_host: ALL PASS\n");
+diff --git a/package/PianoVideo/tests/vt_enc_host_session.cpp b/package/PianoVideo/tests/vt_enc_host_session.cpp
+index 751de935cab30e66d1dd76de84070c60e5877420..a4bf4c0e8ef3048871a208ac6743b99772cdb311 100644
+--- a/package/PianoVideo/tests/vt_enc_host_session.cpp
++++ b/package/PianoVideo/tests/vt_enc_host_session.cpp
+@@ -19,6 +19,7 @@
+ #include "vt/PianoVideoVTEncoder.h"
+ #include "vt/PianoVideoVTSurface.h"
+ #include "VideoFixture.h"
++#include "HEVCFixture.h"
+ 
+ // Minimal host runtime backing for IOKit/XNU shims (provided via -I test_stubs).
+ namespace host_stub {
+@@ -35,6 +36,7 @@ static bool gNativeReady = true;
+ static bool gForceBusy = false;
+ static bool gInjectNativeError = false;
+ static bool gForceLargeBs = false;
++static bool gActiveHevc = false;
+ static uint32_t gNextSid = 0x56360100u;
+ static uint32_t gActiveSid = 0;
+ static pianovideo::session::EncGeometry gGeom;
+@@ -53,6 +55,7 @@ void reset(bool forceBusy = false, bool largeBs = false, bool nativeErr = false)
+   gForceBusy = forceBusy;
+   gInjectNativeError = nativeErr;
+   gForceLargeBs = largeBs;
++  gActiveHevc = false;
+   gActiveSid = 0;
+   for (int i = 0; i < 4; ++i) gRawBusy[i] = false;
+   gReadyTokens.clear();
+@@ -119,8 +122,9 @@ int piano_video_native_enc_prepare(uint32_t session, const pianovideo::session::
+   std::lock_guard<std::mutex> lk(host_stub::gNativeMtx);
+   if (!params || session != host_stub::gActiveSid) return -22;
+   if (!host_stub::gGeom.configure(params->width, params->height, params->stage1,
+-                                  params->rateControl == 2 || params->rateControl == 3))
++                                  params->rateControl == 2 || params->rateControl == 3, params->hevc))
+     return -22;
++  host_stub::gActiveHevc = params->hevc;
+   for (int i = 0; i < 4; ++i) {
+     host_stub::gRawArena[i].assign(host_stub::gGeom.raw, 0);
+     host_stub::gBsArena[i].assign(host_stub::gGeom.bitstream, 0);
+@@ -171,7 +175,28 @@ int piano_video_native_enc_poll(uint32_t session, pianovideo::native::EncOutput
+   const uint64_t tok = host_stub::gReadyTokens.front();
+   host_stub::gReadyTokens.erase(host_stub::gReadyTokens.begin());
+   auto &bs = host_stub::gBsArena[0];
+-  if (tok == 1000) {
++  if (host_stub::gActiveHevc) {
++    (void)&hevcfixture::append;
++    hevcfixture::Fixture fx(8, true, 320, 240, 120);
++    size_t total = 0;
++    auto putNal = [&](const std::vector<uint8_t> &n) {
++      static const uint8_t sc[4] = {0, 0, 0, 1};
++      memcpy(bs.data() + total, sc, 4); total += 4;
++      memcpy(bs.data() + total, n.data(), n.size()); total += n.size();
++    };
++    if (tok == 1000) {
++      putNal(fx.vps); putNal(fx.sps); putNal(fx.pps); putNal(fx.slice(19, 2));
++      if (host_stub::gForceLargeBs) {
++        // Append 24 KiB PREFIX_SEI (type 39 -> header 0x4e, 0x01) to trigger >16 KiB Eemt fragmentation.
++        const uint8_t sc[6] = {0, 0, 0, 1, 0x4e, 0x01};
++        memcpy(bs.data() + total, sc, 6); total += 6;
++        memset(bs.data() + total, 0xaa, 24 * 1024); total += 24 * 1024;
++      }
++    } else {
++      putNal(fx.slice(1, 1));
++    }
++    out->bytes = uint32_t(total);
++  } else if (tok == 1000) {
+     // First frame: real Annex-B SPS+PPS+IDR from VideoFixture.h (+ optional SEI padding to force >16 KiB fragmentation).
+     const size_t baseLen = sizeof(pianovideo::session::kAccessUnit);
+     memcpy(bs.data(), pianovideo::session::kAccessUnit, baseLen);
+@@ -292,7 +317,7 @@ struct Transport {
+   }
+ };
+ 
+-void runFullSession(bool largeFragmented)
++void runFullSession(bool largeFragmented, bool hevc = false)
+ {
+   host_stub::reset(false, largeFragmented, false);
+   Transport t;
+@@ -301,19 +326,19 @@ void runFullSession(bool largeFragmented)
+   uint64_t req = 1;
+   size_t cursor = 0;
+ 
+-  // 1. Inventory check (uniformly exposes H.264 encoder).
++  // 1. Inventory check (uniformly exposes both H.264 and HEVC encoders).
+   {
+     Plist p;
+     int entries[2] = {};
+-    assert(piano_video_vtenc_inventory(&p, entries, 2) == 1);
++    assert(piano_video_vtenc_inventory(&p, entries, 2) == 2);
+   }
+ 
+   // 2. +enc
+   {
+     uint8_t buf[256]; Writer w(buf, sizeof buf); Plist p;
+-    const int cid = p.string(kAvcEncoderId);
++    const int cid = p.string(hevc ? kHevcEncoderId : kAvcEncoderId);
+     w.header(cc("+enc"), FlagRequest, uuid, req++);
+-    w.s32(cc(",cod"), int32_t(cc("avc1")));
++    w.s32(cc(",cod"), int32_t(cc(hevc ? "hvc1" : "avc1")));
+     w.u32(cc(",ver"), 6);
+     w.plist(cc(",cid"), p, cid);
+     assert(piano_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+@@ -454,9 +479,11 @@ void testHardwareBusyFallback()
+ 
+ int main()
+ {
+-  runFullSession(false);
+-  runFullSession(true);
++  runFullSession(false, false);
++  runFullSession(true, false);
++  runFullSession(false, true);
++  runFullSession(true, true);
+   testHardwareBusyFallback();
+-  std::printf("vt_enc_host_session: ALL PASS (unfragmented + >16KiB fragmented + busy-fallback)\n");
++  std::printf("vt_enc_host_session: ALL PASS (AVC+HEVC unfragmented + >16KiB fragmented + busy-fallback)\n");
+   return 0;
+ }
+diff --git a/package/PianoVideo/tests/vt_enc_serializer_host.mm b/package/PianoVideo/tests/vt_enc_serializer_host.mm
+index ff4c2c76b0d8d31c230963ac378386e58e15c4e7..bbfe180031727dde9069acee29c60cb394ac5945 100644
+--- a/package/PianoVideo/tests/vt_enc_serializer_host.mm
++++ b/package/PianoVideo/tests/vt_enc_serializer_host.mm
+@@ -11,6 +11,7 @@
+ #import <vector>
+ #include "../vt/PianoVideoVTEncoder.h"
+ #include "../VideoFixture.h"
++#include "HEVCFixture.h"
+ 
+ using namespace vtwire;
+ using namespace pianovideo::vtenc;
+@@ -18,11 +19,11 @@
+ int main()
+ {
+   @autoreleasepool {
+-    // 1. Validate encs inventory plist with Apple Foundation NSPropertyListSerialization.
++    // 1. Validate encs inventory plist (H.264 + HEVC) with Apple Foundation NSPropertyListSerialization.
+     {
+       Plist p;
+-      const int entry = inventoryEntry(p);
+-      const int list = p.array(&entry, 1);
++      const int entries[2] = {inventoryEntry(p, false), inventoryEntry(p, true)};
++      const int list = p.array(entries, 2);
+       uint8_t buf[1024];
+       const uint32_t len = p.write(list, buf, sizeof buf);
+       assert(len > 0);
+@@ -31,12 +32,16 @@ int main()
+                                                          options:0 format:nil error:&err];
+       assert(err == nil && [obj isKindOfClass:[NSArray class]]);
+       NSArray *arr = obj;
+-      assert(arr.count == 1);
+-      NSDictionary *d = arr[0];
+-      assert([d[@"CMClassImplementationID"] isEqualToString:@(kAvcEncoderId)]);
+-      assert([d[@"VTCodecName"] isEqualToString:@"H.264"]);
+-      assert([d[@"VTCodecType"] unsignedIntValue] == cc("avc1"));
+-      assert([d[@"VTRating"] intValue] == 400);
++      assert(arr.count == 2);
++      NSDictionary *d0 = arr[0], *d1 = arr[1];
++      assert([d0[@"CMClassImplementationID"] isEqualToString:@(kAvcEncoderId)]);
++      assert([d0[@"VTCodecName"] isEqualToString:@"H.264"]);
++      assert([d0[@"VTCodecType"] unsignedIntValue] == cc("avc1"));
++      assert([d0[@"VTRating"] intValue] == 400);
++      assert([d1[@"CMClassImplementationID"] isEqualToString:@(kHevcEncoderId)]);
++      assert([d1[@"VTCodecName"] isEqualToString:@"HEVC"]);
++      assert([d1[@"VTCodecType"] unsignedIntValue] == cc("hvc1"));
++      assert([d1[@"VTRating"] intValue] == 400);
+     }
+ 
+     // 2. Validate esup supported-properties plist with Apple Foundation.
+@@ -102,7 +107,60 @@ int main()
+       CFRelease(fdesc);
+     }
+ 
+-    std::printf("vt_enc_serializer_host: CoreMedia + Foundation roundtrip PASS\n");
++    // 4. Convert real HEVC Annex-B fixture -> hvcC -> Efds ,ext -> real CMVideoFormatDescriptionCreate(HEVC)!
++    {
++      (void)&hevcfixture::append;
++      hevcfixture::Fixture fx(8, true, 1920, 1080, 120);
++      std::vector<uint8_t> annexb;
++      auto putSc = [&](const std::vector<uint8_t> &n) {
++        annexb.insert(annexb.end(), {0, 0, 0, 1});
++        annexb.insert(annexb.end(), n.begin(), n.end());
++      };
++      putSc(fx.vps); putSc(fx.sps); putSc(fx.pps); putSc(fx.slice(19, 2));
++
++      HevcParamSets ps;
++      uint8_t hvcc[4096];
++      uint32_t hvccLen = 0;
++      bool isSync = false, psUpd = false;
++      assert(convertHevcAnnexBToHvcc(annexb.data(), uint32_t(annexb.size()),
++                                     hvcc, sizeof hvcc, hvccLen, ps, isSync, psUpd));
++      assert(isSync && ps.valid());
++
++      uint8_t hvcC[kMaxHvcC];
++      const uint32_t hvcCLen = buildHvcC(ps, hvcC, sizeof hvcC);
++      assert(hvcCLen > 23);
++
++      EncSettings st;
++      st.configureCodec(true);
++      st.hasColorPrimaries = true; strcpy(st.colorPrimaries, "ITU_R_709_2");
++      uint8_t sessUuid[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
++      uint8_t efdsMsg[1536];
++      const uint32_t efdsLen = buildEfdsMessage(sessUuid, 201, 1920, 1080, hvcC, hvcCLen, st, efdsMsg, sizeof efdsMsg, true);
++      assert(efdsLen > HeaderBytes);
++
++      Param ext;
++      assert(param(efdsMsg, efdsLen, cc(",ext"), ext) && ext.type == cc("=pls"));
++      NSError *err = nil;
++      NSDictionary *extDict = [NSPropertyListSerialization propertyListWithData:[NSData dataWithBytes:ext.value length:ext.size]
++                                                                        options:0 format:nil error:&err];
++      assert(err == nil && [extDict isKindOfClass:[NSDictionary class]]);
++
++      CMVideoFormatDescriptionRef fdesc = nullptr;
++      const OSStatus cst = CMVideoFormatDescriptionCreate(
++        kCFAllocatorDefault, kCMVideoCodecType_HEVC, 1920, 1080, (__bridge CFDictionaryRef)extDict, &fdesc);
++      assert(cst == noErr && fdesc != nullptr);
++      const CMVideoDimensions dim = CMVideoFormatDescriptionGetDimensions(fdesc);
++      assert(dim.width == 1920 && dim.height == 1080);
++
++      CMBlockBufferRef imgDesc = nullptr;
++      assert(CMVideoFormatDescriptionCopyAsBigEndianImageDescriptionBlockBuffer(
++               kCFAllocatorDefault, fdesc, kCFStringEncodingUTF8, nullptr, &imgDesc) == noErr && imgDesc != nullptr);
++      assert(CMBlockBufferGetDataLength(imgDesc) >= 86);
++      CFRelease(imgDesc);
++      CFRelease(fdesc);
++    }
++
++    std::printf("vt_enc_serializer_host: CoreMedia + Foundation H.264+HEVC roundtrip PASS\n");
+   }
+   return 0;
+ }

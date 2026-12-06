@@ -1,0 +1,546 @@
+diff --git a/package/PianoVideo/PianoVideo.cpp b/package/PianoVideo/PianoVideo.cpp
+index aac08b5e2631980df97ce0ad778a5cfdb5c025e1..92c7225120fe1cb25a50cc2a39a7aada2b564594 100644
+--- a/package/PianoVideo/PianoVideo.cpp
++++ b/package/PianoVideo/PianoVideo.cpp
+@@ -1300,7 +1300,7 @@ extern "C" int piano_video_native_enc_prepare(uint32_t sid, const session::EncPa
+   if (!piano_video_native_ready() || !params) return -22;
+   session::EncGeometry geom;
+   if (!geom.configure(params->width, params->height, params->stage1,
+-                      params->rateControl == 2 || params->rateControl == 3, params->hevc))
++                      params->rateControl == 2 || params->rateControl == 3, params->hevc, params->bitDepth))
+     return -22;
+   IOLockLock(gNativeLock);
+   const bool ours = gNativeState.owns(sid);
+diff --git a/package/PianoVideo/VideoEncGeometry.h b/package/PianoVideo/VideoEncGeometry.h
+index 9c82cf64862596d31988ba8a7e2e72201d0e6410..2d7173657623a418d89a1c3890086e1487bf9466 100644
+--- a/package/PianoVideo/VideoEncGeometry.h
++++ b/package/PianoVideo/VideoEncGeometry.h
+@@ -19,9 +19,11 @@ struct EncGeometry {
+   static constexpr unsigned kPipes = 4, kInputSlots = 4, kOutputSlots = 4;
+   static constexpr unsigned kNumRef = 1, kNumRecon = kNumRef + 1;
+   static constexpr uint32_t kArpBytes = 204800; // Linux iris_vpu_buffer.h HFI_BUFFER_ARP_ENC
++  static constexpr uint32_t kHdr10LutBytes = 8192; // SM8750 Iris VPU 3.5 HDR10_LUT_TBL_SIZE (2*1024*4) for HEVC Main10
+ 
+   uint32_t width = 0, height = 0, codedWidth = 0, codedHeight = 0;
+-  uint32_t stride = 0, scanlines = 0, uvOffset = 0;
++  uint32_t bitDepth = 8, stride = 0, scanlines = 0, uvOffset = 0;
++  unsigned inputSlots = kInputSlots;
+   uint32_t raw = 0, bitstream = 0, arp = 0;
+   uint32_t bin = 0, comv = 0, nonComv = 0, line = 0, dpb = 0;
+   bool stage1 = false, cq = false, hevc = false;
+@@ -30,26 +32,28 @@ struct EncGeometry {
+   static constexpr uint64_t ceil(uint64_t x, uint64_t n) { return (x + n - 1) / n; }
+ 
+   bool configure(uint32_t w, uint32_t h, bool lowLatencyStage1 = false,
+-                 bool constantQuality = false, bool isHevc = false)
++                 bool constantQuality = false, bool isHevc = false, uint32_t depth = 8)
+   {
+     *this = EncGeometry{};
+-    if (w < kMinWidth || h < kMinHeight || w > kMaxWidth || h > kMaxHeight || ((w | h) & 1))
++    if (w < kMinWidth || h < kMinHeight || w > kMaxWidth || h > kMaxHeight || ((w | h) & 1) ||
++        (depth != 8 && !(depth == 10 && isHevc)))
+       return false;
+ 
+     const uint64_t lcu = isHevc ? 32 : 16;
+     const uint64_t wc = align(w, lcu), hc = align(h, lcu);
+-    const uint64_t yStride = align(w, 128);
++    const uint64_t yStride = align(uint64_t(w) * (depth == 10 ? 2 : 1), depth == 10 ? 256 : 128);
+     const uint64_t yScan = align(h, 32);
+     const uint64_t uvScan = align(ceil(h, 2), 16);
+     const uint64_t yBytes = yStride * yScan;
+     const uint64_t rawBytes = align(yBytes + yStride * uvScan, 4096);
+ 
+-    // Output BITSTREAM buffer sizing (Linux iris_vpu_buffer.c iris_vpu_enc_bitstream_size).
++    // Output BITSTREAM buffer sizing (Qualcomm hfi_buffer_iris33.h HFI_BUFFER_BITSTREAM_ENC).
+     const uint64_t aw = align(w, 32), ah = align(h, 32);
+     uint64_t bs = aw * ah * 3;
+     if (aw * ah > 4096ull * 2176ull) bs >>= 3;
+     else if (aw * ah > 1280ull * 720ull) bs >>= 2;
+     if (constantQuality && bs < (aw * ah * 3) / 2) bs <<= 1;
++    if (depth == 10) bs += (bs >> 2); // 10-bit +25% (hfi_buffer_iris33.h is_ten_bit)
+     const uint64_t bsBytes = align(bs, 4096);
+ 
+     // BIN scratch buffer (Linux iris_vpu_buffer.c hfi_buffer_bin_enc).
+@@ -73,14 +77,16 @@ struct EncGeometry {
+     const uint64_t rcComv = align(((mbw + 7) >> 3) * 32 * mbh, 256) * 6;
+     const uint64_t comvBytes = mvBytes + rcComv;
+ 
+-    // NON_COMV scratch buffer (Linux iris_vpu_buffer.c hfi_buffer_non_comv_enc).
++    // NON_COMV scratch buffer (Linux iris_vpu_buffer.c hfi_buffer_non_comv_enc + SM8750 Iris VPU 3.5 HDR10 LUT).
++    // On SM8750 Iris VPU 3.5, HEVC Main10 requires an additional 8,192 B HDR10 LUT table in NON_COMV:
++    // 1080p10 requires 353,792 B (vs 345,600 B 8-bit) and 4K10 requires 551,168 B (vs 542,976 B 8-bit).
+     const uint64_t nmb = (hc / lcu) * ((wc + 8 * lcu) / lcu);
+     const uint64_t rcUnit = 11 * (256 + 16 * (14 + (((hc >> (isHevc ? 5 : 4)) + 7) >> 3)));
+     const uint64_t rcNon = align(align(rcUnit, 256) * kPipes, 512) * 6;
+     const uint64_t nonComvBytes = align(256 + 16 * nl, 256) + 20480 + 6144 + rcNon +
+       align(256 + 4 * nl, 256) + align(256 + (nl >> 3), 256) + 98304 + 2816 +
+       2 * align(16 * ((nmb + 7) >> 3), 256) + align((((nl << 1) + 7) & ~7ull) * 3, 256) +
+-      (isHevc ? 256 : 0);
++      (isHevc ? 256 : 0) + (isHevc && depth == 10 ? kHdr10LutBytes : 0);
+ 
+     // LINE scratch buffer (Linux iris_vpu_buffer.c hfi_buffer_line_enc_vpu33).
+     const uint64_t maxDim = wc > hc ? wc : hc;
+@@ -98,11 +104,35 @@ struct EncGeometry {
+         align((wc / 16) * 64, 256) * 2 + align((wc / 16) * 128, 256) * 3 +
+         align((hc / 16) * 64, 256) * kPipes + align((hc / 16) * 16, 256) * kPipes +
+         align((hc / 16) * 32, 256) * kPipes + align(wc * 4, 256) * 4;
+-    const uint64_t lineBytes = baseLine + vpssLine;
+-
+-    // DPB / SCRATCH_2 reconstructed reference pool (Linux iris_vpu_buffer.c hfi_buffer_dpb_enc).
+-    const uint64_t refPic = (align(h, 32) + align(h >> 1, 32)) * align(w, 128) +
+-      2 * align(align(ceil(w, 32), 64) * align(ceil(h, 8), 16), 4096);
++    // 10-bit LINE buffer (Linux iris_vpu_buffer.c hfi_buffer_line_enc_vpu33, is_ten_bit=true):
++    // 1080p10 requires 998,144 B (vs 980,224 B 8-bit) and 4K10 requires 1,448,448 B.
++    const uint64_t aPipe = 256ull << (kPipes - 1);
++    const uint64_t tenBitBaseLine =
++      align(10 * wc + 1024, 256) + align((10 * wc + 1024) >> 1, 256) * 2 +
++      align(align(((hc + 32) / 32) * 4 * 16 + 512, 512) * kPipes, 256) +
++      align(2 * 2 * hc + 256, aPipe) +
++      align(64 * (wc >> 5), 256) +
++      align(256 + 64 * (hc / 32), 256) * kPipes +
++      align(256 + 64 * (hc / 16), 256) * kPipes +
++      align(3 * wc, 256) +
++      align(wc, 256) * 2 +
++      align(256 + 64 * (hc >> 4), aPipe) * kPipes +
++      align(256 + 16 * (wc >> 4), 256) +
++      align(16 * (wc >> 5), 256);
++    const uint64_t lineBytes = (depth == 10 ? tenBitBaseLine : baseLine) + vpssLine;
++
++    // DPB / SCRATCH_2 reconstructed reference pool (Linux iris_vpu_buffer.c hfi_buffer_scratch2_enc).
++    // 10-bit uses TP10 UBWC stride/32-aligned heights and matched Y/C metadata planes:
++    // 1080p10 requires 16,879,616 B and 4K10 requires 67,407,872 B.
++    const uint64_t ref10LumaStride = ceil(wc, 192) * 192;
++    const uint64_t ref10Stride = align(4 * (ref10LumaStride / 3), 128);
++    const uint64_t ref10Luma = align(align(hc, 32) * ref10Stride, 4096);
++    const uint64_t ref10Chroma = align(align((hc + 1) >> 1, 32) * ref10Stride, 4096);
++    const uint64_t ref10Meta = align(align(ceil(wc, 48), 64) * align(ceil(hc, 4), 16), 4096);
++    const uint64_t refPic = depth == 10
++      ? ref10Luma + ref10Chroma + 2 * ref10Meta
++      : (align(h, 32) + align(h >> 1, 32)) * align(w, 128) +
++        2 * align(align(ceil(w, 32), 64) * align(ceil(h, 8), 16), 4096);
+     const uint64_t dpbBytes = refPic * (kNumRef + 3) + 4096;
+ 
+     if (rawBytes > UINT32_MAX || bsBytes > UINT32_MAX || binBytes > UINT32_MAX ||
+@@ -114,6 +144,8 @@ struct EncGeometry {
+     height = h;
+     codedWidth = uint32_t(wc);
+     codedHeight = uint32_t(hc);
++    bitDepth = depth;
++    inputSlots = (depth == 10 && uint64_t(w) * uint64_t(h) > 1920ull * 1080ull) ? 2u : kInputSlots;
+     stride = uint32_t(yStride);
+     scanlines = uint32_t(yScan);
+     uvOffset = uint32_t(yBytes);
+@@ -150,11 +182,11 @@ inline bool populateEncLayout(Layout &layout, const EncGeometry &g)
+   if (!layout.add(NonComv, 0, g.nonComv, 1)) return false;
+   if (!layout.add(Line, 0, g.line, 1)) return false;
+   if (!layout.add(Dpb, 0, g.dpb, 1)) return false;
+-  for (unsigned i = 0; i < EncGeometry::kInputSlots; ++i)
++  for (unsigned i = 0; i < g.inputSlots; ++i)
+     if (!layout.add(Raw, i, g.raw, 2)) return false;
+   for (unsigned i = 0; i < EncGeometry::kOutputSlots; ++i)
+     if (!layout.add(Bitstream, i, g.bitstream, 1)) return false;
+-  return layout.used == 6 + EncGeometry::kInputSlots + EncGeometry::kOutputSlots &&
++  return layout.used == 6 + g.inputSlots + EncGeometry::kOutputSlots &&
+          layout.bytes <= kAvcArenaBytes;
+ }
+ 
+diff --git a/package/PianoVideo/VideoEncSession.h b/package/PianoVideo/VideoEncSession.h
+index a0cbce13ed4b1efaea37948246590bf843dc8aee..cb185972741c0c1490ed4466466fccd11fc20c4f 100644
+--- a/package/PianoVideo/VideoEncSession.h
++++ b/package/PianoVideo/VideoEncSession.h
+@@ -21,6 +21,12 @@ constexpr uint32_t kCmdStart = 0x01000005u;
+ constexpr uint32_t kCmdStop = 0x01000006u;
+ constexpr uint32_t kCmdBuffer = 0x01000009u;
+ 
++// HFI Gen2 system debug property IDs & masks (Qualcomm iris35 hfi_property.h).
++constexpr uint32_t kPropDebugConfig = 0x0300000au;
++constexpr uint32_t kPropDebugLogLevel = 0x0300000bu;
++constexpr uint32_t kDebugConfigDefault = 0u;
++constexpr uint32_t kDebugLogErrFatalHigh = 0x0000000bu; // ERROR | FATAL | HIGH
++
+ // HFI Gen2 property IDs (Linux iris_hfi_gen2_defines.h).
+ constexpr uint32_t kPropCodec = 0x03000100u;
+ constexpr uint32_t kPropColorFormat = 0x03000101u;
+@@ -33,6 +39,7 @@ constexpr uint32_t kPropTier = 0x03000109u;
+ constexpr uint32_t kPropStage = 0x0300010au;
+ constexpr uint32_t kPropPipe = 0x0300010bu;
+ constexpr uint32_t kPropFrameRate = 0x0300010cu;
++constexpr uint32_t kPropBitDepth = 0x0300010fu;
+ constexpr uint32_t kPropCabacSession = 0x03000121u;
+ constexpr uint32_t kPropBufHostMaxCount = 0x03000123u;
+ constexpr uint32_t kPropRateControl = 0x0300012au;
+@@ -62,6 +69,7 @@ constexpr uint32_t kPayloadBuffer = 5; // HFI_PAYLOAD_STRUCTURE (VideoSession.h:
+ constexpr uint32_t kCodecEncodeAvc = 2;
+ constexpr uint32_t kCodecEncodeHevc = 4;
+ constexpr uint32_t kColorFmtNv12 = 1;
++constexpr uint32_t kColorFmtP010 = 3;
+ constexpr uint32_t kSeqHeaderPrefixWithSyncFrame = 4;
+ constexpr uint32_t kSyncFrameWithPrefixSeqHdr = 2;
+ constexpr uint32_t kBufFlagHostHold = 0x200u;
+@@ -96,9 +104,10 @@ struct EncParams {
+   uint32_t fps = 30;
+   uint32_t bitrate = 8000000;
+   uint32_t peakBitrate = 0;
+-  uint32_t profile = 4;        // HFI_H264_PROFILE_HIGH or HEVC Main (0)
++  uint32_t profile = 4;        // HFI_H264_PROFILE_HIGH or HEVC Main(0)/Main10(2)
+   uint32_t level = 11;         // HFI_H264_LEVEL_4_0 or HEVC level index
+   uint32_t tier = 0;           // 0=Main tier (HEVC)
++  uint32_t bitDepth = 8;       // 8 (NV12) or 10 (HEVC Main10 P010)
+   uint32_t rateControl = 0;    // 0=VBR_CFR, 1=CBR_CFR, 2=CQ, 3=OFF
+   uint32_t gopFrames = 59;     // P-frames between I-frames
+   uint32_t cabac = 1;          // 0=CAVLC, 1=CABAC (H.264 only)
+@@ -150,6 +159,53 @@ public:
+ 
+   EncSession(Owner &owner, Layout &l) : o(owner), layout(l) {}
+ 
++  void dumpFwDiag()
++  {
++    if (!o.mem.uc) return;
++    // Drain firmware debug queue (Q2, hfi::kDbgq) using idle o.tx scratch buffer (zero stack bloat).
++    uint32_t bytes = 0;
++    char line[160];
++    unsigned drained = 0;
++    auto drainQ2 = [&] {
++      for (unsigned n = 0; n < 16; ++n) {
++        const int rc = hfi::read(o.mem, hfi::kDbgq, o.tx, sizeof o.tx, &bytes, [&] { o.hw.barrier(); });
++        if (rc == 1) break;
++        if (!rc && hfi::debugText(o.tx, bytes, line, sizeof line) && line[0]) {
++          o.hw.note("V11 enc fw-dbg level %08x [%s]", bytes >= 8 ? o.tx[1] : 0u, line);
++          ++drained;
++        }
++      }
++    };
++    drainQ2();
++    if (!drained) {
++      // Allow trailing Q2 log commit right after an error packet lands on MSGQ.
++      o.hw.sleepMs(2);
++      drainQ2();
++    }
++    if (!drained) {
++      const uint32_t qh = hfi::qhdr(hfi::kDbgq);
++      o.hw.note("V11 enc fw-dbg empty q2 r=%u w=%u", o.mem.ld(qh + hfi::kQRead), o.mem.ld(qh + hfi::kQWrite));
++    }
++    o.hw.barrier();
++    hfi::sfrText(o.mem, line, sizeof line);
++    if (line[0]) o.hw.note("V11 enc SFR size %u [%s]", o.mem.ld(kSfrOffset), line);
++  }
++
++  int txDebugConfig()
++  {
++    if (o.ids.header == 0xffffffffu || o.ids.packet >= 0xfffffffeu) return fail(kErrHfi);
++    // Match SM8750 Iris VPU 3.5 session-open debug enable (ERROR | FATAL | HIGH on Q2).
++    const uint32_t cfg = enc_hfi::kDebugConfigDefault;
++    const uint32_t lvl = enc_hfi::kDebugLogErrFatalHigh;
++    hfi::begin(o.tx, 0, o.ids);
++    hfi::add(o.tx, enc_hfi::kPropDebugConfig, 0, enc_hfi::kPayloadU32Enum, &cfg, 1, o.ids, enc_hfi::kPortNone);
++    hfi::add(o.tx, enc_hfi::kPropDebugLogLevel, 0, enc_hfi::kPayloadU32Enum, &lvl, 1, o.ids, enc_hfi::kPortNone);
++    if (hfi::write(o.mem, hfi::kCmdq, o.tx, o.tx[0], [&] { o.hw.barrier(); }))
++      return fail(kErrHfi);
++    o.ring();
++    return kOk;
++  }
++
+   int fail(int code, uint32_t type = 0, uint32_t flags = 0, uint32_t port = 0)
+   {
+     if (!stats.error) {
+@@ -159,6 +215,7 @@ public:
+       stats.errorPort = port;
+       o.hw.note("V11 enc first-error %d session %08x type %08x flags %08x port %u",
+                 code, sessionId, type, flags, port);
++      dumpFwDiag();
+     }
+     return code;
+   }
+@@ -222,13 +279,15 @@ public:
+   int start(uint32_t sid, const EncParams &p)
+   {
+     if (!sid || !geom.configure(p.width, p.height, p.stage1,
+-                                p.rateControl == 2 || p.rateControl == 3, p.hevc))
++                                p.rateControl == 2 || p.rateControl == 3, p.hevc, p.bitDepth))
+       return fail(kErrHfi);
+     if (!populateEncLayout(layout, geom)) return fail(kErrNoMemory);
+     sessionId = sid;
+     params = p;
+ 
+-    // Stage A: OPEN + CODEC (2=AVC, 4=HEVC). No DEC_DEFAULT_HEADER, no SUBSCRIBE_MODE.
++    // Stage A: Enable Q2 firmware error/fatal/high diagnostics, then OPEN + CODEC (2=AVC, 4=HEVC).
++    // No DEC_DEFAULT_HEADER, no SUBSCRIBE_MODE.
++    if (int rc = txDebugConfig()) return rc;
+     if (int rc = txPkt(enc_hfi::kCmdOpen, kHfiHostIntr | kHfiHostResponse, enc_hfi::kPortNone,
+                        enc_hfi::kPayloadU32, &sessionId, 1, true))
+       return rc;
+@@ -242,10 +301,12 @@ public:
+     const uint32_t rawRes = (geom.width << 16) | geom.height;
+     const uint32_t bsRes = (geom.codedWidth << 16) | geom.codedHeight;
+     const uint32_t bsCropRightBottom = ((geom.codedWidth - geom.width) << 16) | (geom.codedHeight - geom.height);
+-    const uint32_t yPlane = (geom.stride << 16) | geom.scanlines;
+-    const uint32_t uvPlane = (geom.stride << 16) | (geom.scanlines / 2);
++    const uint32_t pxStride = geom.stride / (geom.bitDepth == 10 ? 2u : 1u);
++    const uint32_t yPlane = (pxStride << 16) | geom.scanlines;
++    const uint32_t uvPlane = (pxStride << 16) | ((geom.scanlines / 2 + 15) & ~15u);
++    const uint32_t colorFmt = geom.bitDepth == 10 ? enc_hfi::kColorFmtP010 : enc_hfi::kColorFmtNv12;
+ 
+-    if (int rc = prop1(enc_hfi::kPropColorFormat, enc_hfi::kPortRaw, enc_hfi::kPayloadU32Enum, enc_hfi::kColorFmtNv12)) return rc;
++    if (int rc = prop1(enc_hfi::kPropColorFormat, enc_hfi::kPortRaw, enc_hfi::kPayloadU32Enum, colorFmt)) return rc;
+     if (int rc = prop1(enc_hfi::kPropRawResolution, enc_hfi::kPortRaw, enc_hfi::kPayload32Packed, rawRes)) return rc;
+     if (int rc = prop2(enc_hfi::kPropCropOffsets, enc_hfi::kPortRaw, enc_hfi::kPayload64Packed, 0, 0)) return rc;
+     if (int rc = prop2(enc_hfi::kPropLinearStrideScanline, enc_hfi::kPortRaw, enc_hfi::kPayload64Packed, yPlane, uvPlane)) return rc;
+@@ -260,6 +321,9 @@ public:
+     if (int rc = prop1(enc_hfi::kPropLevel, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32Enum, p.level)) return rc;
+     if (p.hevc) {
+       if (int rc = prop1(enc_hfi::kPropTier, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32Enum, p.tier)) return rc;
++      // Note: HFI_PROP_LUMA_CHROMA_BIT_DEPTH (kPropBitDepth) is decoder-only on SM8750 Iris VPU 3.5
++      // (Qualcomm msm_vidc_pineapple.c BIT_DEPTH has DEC only). 10-bit HEVC encoding is selected
++      // solely via Port 2 HFI_COLOR_FMT_P010 (3) + Port 1 HFI_H265_PROFILE_MAIN_10 (2).
+     }
+     if (int rc = prop1(enc_hfi::kPropStage, enc_hfi::kPortNone, enc_hfi::kPayloadU32, p.stage1 ? 1u : 2u)) return rc;
+     if (int rc = prop1(enc_hfi::kPropPipe, enc_hfi::kPortNone, enc_hfi::kPayloadU32, EncGeometry::kPipes)) return rc;
+@@ -279,8 +343,12 @@ public:
+     }
+     if (int rc = prop1(enc_hfi::kPropBufHostMaxCount, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32, 64)) return rc;
+     if (p.qpValid) {
+-      const uint32_t minPack = uint32_t(p.minQp) | (uint32_t(p.minQp) << 8) | (uint32_t(p.minQp) << 16) | (0x7u << 24);
+-      const uint32_t maxPack = uint32_t(p.maxQp) | (uint32_t(p.maxQp) << 8) | (uint32_t(p.maxQp) << 16) | (0x7u << 24);
++      // SM8750 Iris VPU 3.5 shifts 10-bit HEVC QP wire values by +12 (representing [-12..51] as [0..63]).
++      const uint32_t qpOff = geom.bitDepth == 10 ? 12u : 0u;
++      const uint32_t minQ = (uint32_t(p.minQp) + qpOff) > 63u ? 63u : (uint32_t(p.minQp) + qpOff);
++      const uint32_t maxQ = (uint32_t(p.maxQp) + qpOff) > 63u ? 63u : (uint32_t(p.maxQp) + qpOff);
++      const uint32_t minPack = minQ | (minQ << 8) | (minQ << 16) | (0x7u << 24);
++      const uint32_t maxPack = maxQ | (maxQ << 8) | (maxQ << 16) | (0x7u << 24);
+       if (int rc = prop1(enc_hfi::kPropMinQpPacked, enc_hfi::kPortBitstream, enc_hfi::kPayload32Packed, minPack)) return rc;
+       if (int rc = prop1(enc_hfi::kPropMaxQpPacked, enc_hfi::kPortBitstream, enc_hfi::kPayload32Packed, maxPack)) return rc;
+     }
+@@ -322,7 +390,7 @@ public:
+   {
+     if (stats.error) return stats.error;
+     if (!stats.started) return kErrHfi;
+-    for (unsigned i = 0; i < EncGeometry::kInputSlots; ++i) {
++    for (unsigned i = 0; i < geom.inputSlots; ++i) {
+       if (inputBusy[i]) continue;
+       const Buffer *b = layout.find(Raw, i);
+       if (!b) return fail(kErrHfi);
+@@ -337,14 +405,14 @@ public:
+ 
+   void abortInput(uint32_t index)
+   {
+-    if (index < EncGeometry::kInputSlots) inputBusy[index] = false;
++    if (index < geom.inputSlots) inputBusy[index] = false;
+   }
+ 
+   int submitInput(uint32_t index, uint64_t token, bool forceKeyFrame = false,
+                   uint32_t dynamicBitrate = 0, int32_t dynamicGop = -1)
+   {
+     if (stats.error) return stats.error;
+-    if (!stats.started || index >= EncGeometry::kInputSlots || !inputBusy[index]) return fail(kErrHfi);
++    if (!stats.started || index >= geom.inputSlots || !inputBusy[index]) return fail(kErrHfi);
+     const Buffer *b = layout.find(Raw, index);
+     if (!b || geom.raw > b->capacity) return fail(kErrHfi);
+ 
+diff --git a/package/PianoVideo/vt/PianoVideoVTEncHost.cpp b/package/PianoVideo/vt/PianoVideoVTEncHost.cpp
+index deec10c4759d4f0bebfbfc35de1575df1d570cda..a268114f76c6bc585bba1ffaa5f6765c68cf81e1 100644
+--- a/package/PianoVideo/vt/PianoVideoVTEncHost.cpp
++++ b/package/PianoVideo/vt/PianoVideoVTEncHost.cpp
+@@ -287,7 +287,7 @@ bool readSurfaceIntoRaw(EncHostSession *s, uint32_t id, uint8_t *rawDst, uint32_
+       const uint32_t at = 0x88 + p * 0x98;
+       v.plane[p] = {u64(at), u64(at + 8), u64(at + 0x18), u64(at + 0x20), b[at + 0x6c]};
+     }
+-    return v.id == id && enc::validEncodeSurface(v, s->geom.width, s->geom.height);
++    return v.id == id && enc::validEncodeSurface(v, s->geom.width, s->geom.height, s->geom.bitDepth);
+   };
+ 
+   if (s->surfaces) {
+@@ -343,7 +343,7 @@ bool readSurfaceIntoRaw(EncHostSession *s, uint32_t id, uint8_t *rawDst, uint32_
+   OSObject *surf = kernelSurfaceRead(id, k);
+   if (surf) {
+     lastSurf = k;
+-    if (enc::validEncodeSurface(k, s->geom.width, s->geom.height)) {
++    if (enc::validEncodeSurface(k, s->geom.width, s->geom.height, s->geom.bitDepth)) {
+       const uint8_t *b = reinterpret_cast<const uint8_t *>(surf);
+       IOMemoryDescriptor *md = *reinterpret_cast<IOMemoryDescriptor *const *>(b + 0x30);
+       const uint64_t off = *reinterpret_cast<const uint64_t *>(b + 0x88);
+@@ -369,13 +369,13 @@ bool readSurfaceIntoRaw(EncHostSession *s, uint32_t id, uint8_t *rawDst, uint32_
+   if (s->surfaceDiagLogs < 4) {
+     ++s->surfaceDiagLogs;
+     IOLog("PianoVideoVTEnc: surface read failed id %u lookup %08x lock %08x kfound %u fmt %08x planes %u "
+-          "p0 %llux%llu off %llu bpr %llu p1 %llux%llu off %llu bpr %llu sz %llu want %ux%u raw %u\n",
++          "p0 %llux%llu off %llu bpr %llu p1 %llux%llu off %llu bpr %llu sz %llu want %ux%u %ub raw %u\n",
+           id, lookupRc, lockRc, unsigned(surf != nullptr), lastSurf.format, lastSurf.planes,
+           (unsigned long long)lastSurf.plane[0].width, (unsigned long long)lastSurf.plane[0].height,
+           (unsigned long long)lastSurf.plane[0].offset, (unsigned long long)lastSurf.plane[0].stride,
+           (unsigned long long)lastSurf.plane[1].width, (unsigned long long)lastSurf.plane[1].height,
+           (unsigned long long)lastSurf.plane[1].offset, (unsigned long long)lastSurf.plane[1].stride,
+-          (unsigned long long)lastSurf.size, s->geom.width, s->geom.height, s->geom.raw);
++          (unsigned long long)lastSurf.size, s->geom.width, s->geom.height, s->geom.bitDepth, s->geom.raw);
+   }
+   return false;
+ }
+@@ -472,7 +472,7 @@ int ensureNativePrepared(EncHostSession *s)
+   const auto params = s->settings.toHfiParams();
+   IOLockUnlock(s->lock);
+   if (!s->geom.configure(params.width, params.height, params.stage1,
+-                         params.rateControl == 2 || params.rateControl == 3, params.hevc)) {
++                         params.rateControl == 2 || params.rateControl == 3, params.hevc, params.bitDepth)) {
+     piano_video_native_enc_close(s->native);
+     s->native = 0;
+     return kParamErr;
+@@ -495,8 +495,8 @@ int ensureNativePrepared(EncHostSession *s)
+     return kNoMemory;
+   }
+   s->nativePrepared = true;
+-  IOLog("PianoVideoVTEnc: HFI %s encoder started session %08x %ux%u fps %u br %u rc %u gop %u stage %u\n",
+-        params.hevc ? "HEVC" : "H.264", s->native, params.width, params.height, params.fps, params.bitrate,
++  IOLog("PianoVideoVTEnc: HFI %s %u-bit encoder started session %08x %ux%u fps %u br %u rc %u gop %u stage %u\n",
++        params.hevc ? "HEVC" : "H.264", params.bitDepth, s->native, params.width, params.height, params.fps, params.bitrate,
+         params.rateControl, params.gopFrames, params.stage1 ? 1u : 2u);
+   return 0;
+ }
+@@ -1003,7 +1003,8 @@ int piano_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
+     Plist *p = new Plist();
+     if (!p) { sendStatus(*cb, h, kNoMemory); break; }
+     uint8_t b[640];
+-    const int pba = enc::pixelBufferAttributes(*p, uint32_t(w), uint32_t(ht));
++    const int pba = enc::pixelBufferAttributes(*p, uint32_t(w), uint32_t(ht),
++                                               s->settings.hevc, s->settings.bitDepth == 10);
+     Writer wr(b, sizeof b);
+     wr.header(cc("Epba"), FlagHostRequest, s->uuid, epbaReq);
+     wr.plist(cc(",pba"), *p, pba);
+diff --git a/package/PianoVideo/vt/PianoVideoVTEncoder.h b/package/PianoVideo/vt/PianoVideoVTEncoder.h
+index 9db2ae6a99b7e4e09904c9e4e4792263fddb5c87..38cffeda432684be760ff6f1ef9b98ad9f295784 100644
+--- a/package/PianoVideo/vt/PianoVideoVTEncoder.h
++++ b/package/PianoVideo/vt/PianoVideoVTEncoder.h
+@@ -254,8 +254,9 @@ struct EncSettings {
+   uint32_t maxKeyFrameInterval = 0;
+   uint32_t maxKeyFrameDurationMs = 0;
+   int32_t qualityMilli = -1; // 0..1000 when explicitly set
+-  uint32_t hfiProfile = 4;   // AVC: 0=BL, 1=CBL, 2=Main, 4=High, 5=CHigh; HEVC: 0=Main
++  uint32_t hfiProfile = 4;   // AVC: 0=BL, 1=CBL, 2=Main, 4=High, 5=CHigh; HEVC: 0=Main, 2=Main10
+   uint32_t hfiLevel = 0;     // 0 => auto from geometry & fps
++  uint32_t bitDepth = 8;     // 8 (NV12) or 10 (HEVC Main10 P010)
+   int32_t cabacOverride = -1;
+   bool realTime = false;
+   bool allowTemporal = true;
+@@ -270,6 +271,7 @@ struct EncSettings {
+   {
+     hevc = isHevc;
+     hfiLevel = 0;
++    bitDepth = 8;
+     if (isHevc) {
+       hfiProfile = 0; // HEVC Main (8-bit), matching PianoVideoHEVC.h hfiProfile()
+       strncpy(profileLevelName, "HEVC_Main_AutoLevel", sizeof(profileLevelName) - 1);
+@@ -309,9 +311,11 @@ struct EncSettings {
+ 
+   static bool parseHevcProfileLevel(const char *s, uint32_t &profile, uint32_t &level)
+   {
+-    if (!s || strncmp(s, "HEVC_Main_", 10) != 0) return false;
+-    profile = 0; // HEVC Main (8-bit)
+-    const char *p = s + 10;
++    if (!s || strncmp(s, "HEVC_", 5) != 0) return false;
++    const char *p = s + 5;
++    if (strncmp(p, "Main_", 5) == 0) { profile = 0; p += 5; }
++    else if (strncmp(p, "Main10_", 7) == 0) { profile = 2; p += 7; }
++    else return false;
+     if (!strcmp(p, "AutoLevel")) { level = 0; return true; }
+     if (!strcmp(p, "3_1")) { level = 4; return true; }
+     if (!strcmp(p, "4_0")) { level = 5; return true; }
+@@ -423,6 +427,7 @@ struct EncSettings {
+     p.profile = hfiProfile;
+     p.level = hfiLevel ? hfiLevel : (hevc ? autoHevcLevel(width, height, p.fps) : autoLevel(width, height, p.fps));
+     p.tier = 0;
++    p.bitDepth = hevc ? bitDepth : 8u;
+     p.cabac = hevc ? 0u : ((hfiProfile <= 1) ? 0u : (cabacOverride >= 0 ? uint32_t(cabacOverride) : 1u));
+     p.bitrate = effectiveBitrate();
+     p.gopFrames = effectiveGopFrames();
+@@ -461,6 +466,7 @@ struct EncSettings {
+       if (!ok) return -12902;
+       hfiProfile = pr;
+       hfiLevel = lv;
++      if (hevc) bitDepth = (pr == 2) ? 10u : 8u;
+       strncpy(profileLevelName, s, sizeof(profileLevelName) - 1);
+       profileLevelName[sizeof(profileLevelName) - 1] = 0;
+       return 0;
+@@ -682,13 +688,19 @@ inline int supportedProperties(vtwire::Plist &p, bool hevc = false)
+   return p.dict(keys, vals, hevc ? 17 : 18);
+ }
+ 
+-// Build Epba source CVPixelBuffer attributes dictionary (420v + 420f NV12, 128 B stride).
+-inline int pixelBufferAttributes(vtwire::Plist &p, uint32_t w, uint32_t h)
++// Build Epba source CVPixelBuffer attributes (8-bit NV12 420v/420f + HEVC 10-bit P010 x420/xf20).
++inline int pixelBufferAttributes(vtwire::Plist &p, uint32_t w, uint32_t h, bool hevc = false, bool main10 = false)
+ {
+-  const int fmts[2] = {
+-    p.integer(int64_t(vtwire::cc("420v"))),
+-    p.integer(int64_t(vtwire::cc("420f"))),
+-  };
++  int fmts[4] = {};
++  unsigned nFmt = 0;
++  if (!main10) {
++    fmts[nFmt++] = p.integer(int64_t(vtwire::cc("420v")));
++    fmts[nFmt++] = p.integer(int64_t(vtwire::cc("420f")));
++  }
++  if (hevc) {
++    fmts[nFmt++] = p.integer(int64_t(vtwire::cc("x420")));
++    fmts[nFmt++] = p.integer(int64_t(vtwire::cc("xf20")));
++  }
+   const int keys[] = {
+     p.string("Width"),
+     p.string("Height"),
+@@ -700,8 +712,8 @@ inline int pixelBufferAttributes(vtwire::Plist &p, uint32_t w, uint32_t h)
+   const int vals[] = {
+     p.integer(int64_t(w)),
+     p.integer(int64_t(h)),
+-    p.array(fmts, 2),
+-    p.integer(128),
++    p.array(fmts, nFmt),
++    p.integer(hevc ? 256 : 128),
+     p.integer(4096),
+     p.dict(nullptr, nullptr, 0),
+   };
+@@ -1223,33 +1235,36 @@ bool emitEemt(const uint8_t sessionUuid[16], uint64_t reqId, int64_t frameToken,
+   return true;
+ }
+ 
+-// Validate an incoming NV12 (420v or 420f) IOSurface for encoding.
+-inline bool validEncodeSurface(const vtcontract::Surface &s, uint32_t width, uint32_t height)
++// Validate an incoming NV12 (420v/420f) or 10-bit P010 (x420/xf20) IOSurface for encoding.
++inline bool validEncodeSurface(const vtcontract::Surface &s, uint32_t width, uint32_t height, uint32_t bitDepth = 8)
+ {
+-  const bool nv12 = (s.format == vtwire::cc("420v") || s.format == vtwire::cc("420f"));
+-  return nv12 && width >= session::EncGeometry::kMinWidth && height >= session::EncGeometry::kMinHeight &&
++  const bool fmtOk = bitDepth == 10 ? (s.format == vtwire::cc("x420") || s.format == vtwire::cc("xf20"))
++                                    : (s.format == vtwire::cc("420v") || s.format == vtwire::cc("420f"));
++  const uint64_t rowBytes = uint64_t(width) * (bitDepth == 10 ? 2u : 1u);
++  return fmtOk && width >= session::EncGeometry::kMinWidth && height >= session::EncGeometry::kMinHeight &&
+          width <= session::EncGeometry::kMaxWidth && height <= session::EncGeometry::kMaxHeight &&
+          !((width | height) & 1) && s.base && s.size && s.size <= vtcontract::kMaxSurfaceBytes &&
+          s.base <= UINT64_MAX - s.size && s.planes == 2 &&
+          s.plane[0].width == width && s.plane[0].height == height &&
+          s.plane[1].width == width / 2 && s.plane[1].height == height / 2 &&
+          !s.plane[0].nonlinear && !s.plane[1].nonlinear &&
+-         vtcontract::extent(s.plane[0].offset, s.plane[0].stride, height, width, s.size) &&
+-         vtcontract::extent(s.plane[1].offset, s.plane[1].stride, height / 2, width, s.size);
++         vtcontract::extent(s.plane[0].offset, s.plane[0].stride, height, rowBytes, s.size) &&
++         vtcontract::extent(s.plane[1].offset, s.plane[1].stride, height / 2, rowBytes, s.size);
+ }
+ 
+-// Copy active NV12 Y and UV rows from a validated caller IOSurface into an HFI RAW buffer.
++// Copy active NV12 or P010 Y and UV rows from a validated caller IOSurface into an HFI RAW buffer.
+ inline bool copySurfaceToRaw(const vtcontract::Surface &s, const uint8_t *src,
+                              const session::EncGeometry &g, uint8_t *dst, uint32_t dstCap)
+ {
+-  if (!src || !dst || !validEncodeSurface(s, g.width, g.height) || g.raw > dstCap) return false;
+-  if (!vtcontract::extent(0, g.stride, g.height, g.width, g.raw) ||
+-      !vtcontract::extent(g.uvOffset, g.stride, g.height / 2, g.width, g.raw))
++  const uint64_t rowBytes = uint64_t(g.width) * (g.bitDepth == 10 ? 2u : 1u);
++  if (!src || !dst || !validEncodeSurface(s, g.width, g.height, g.bitDepth) || g.raw > dstCap) return false;
++  if (!vtcontract::extent(0, g.stride, g.height, rowBytes, g.raw) ||
++      !vtcontract::extent(g.uvOffset, g.stride, g.height / 2, rowBytes, g.raw))
+     return false;
+   for (uint32_t y = 0; y < g.height; ++y)
+-    memcpy(dst + uint64_t(y) * g.stride, src + s.plane[0].offset + uint64_t(y) * s.plane[0].stride, g.width);
++    memcpy(dst + uint64_t(y) * g.stride, src + s.plane[0].offset + uint64_t(y) * s.plane[0].stride, size_t(rowBytes));
+   for (uint32_t y = 0; y < g.height / 2; ++y)
+-    memcpy(dst + g.uvOffset + uint64_t(y) * g.stride, src + s.plane[1].offset + uint64_t(y) * s.plane[1].stride, g.width);
++    memcpy(dst + g.uvOffset + uint64_t(y) * g.stride, src + s.plane[1].offset + uint64_t(y) * s.plane[1].stride, size_t(rowBytes));
+   return true;
+ }
+ 

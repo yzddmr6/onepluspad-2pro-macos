@@ -1,0 +1,3253 @@
+diff --git a/package/PianoVideo/PianoVideo.cpp b/package/PianoVideo/PianoVideo.cpp
+index afb1c962deca9ed4772e077c786915ef133fe04c..a22953c2f0aa9a080d8a212925808ff723ea74c5 100644
+--- a/package/PianoVideo/PianoVideo.cpp
++++ b/package/PianoVideo/PianoVideo.cpp
+@@ -61,6 +61,7 @@ extern volatile uint32_t piano_mm_votes[32];
+ volatile int32_t piano_video_stage = 0;
+ }
+ #include "VideoBringup.h"
++#include "VideoEncSession.h"
+ #include "VideoNativeState.h"
+ #include "vt/PianoVideoNative.h"
+ #include "vt/PianoVideoVTContract.h"
+@@ -915,6 +916,14 @@ struct NativeOwner {
+ IOLock *gNativeLock;
+ stream::Owner gNativeState;
+ NativeOwner *gNativeOwner;
++struct NativeEncOwner {
++  Bringup<KernelHw> &core;
++  session::EncSession<Bringup<KernelHw>> tx;
++  int error = 0;
++  bool prepared = false, attempted = false;
++  NativeEncOwner() : core(gBringup), tx(core, core.layout) {}
++};
++NativeEncOwner *gNativeEncOwner;
+ IOService *gVideoService;
+ session::Observation gPreviousNative;
+ bool gTimeoutCaptured=false;
+@@ -1286,6 +1295,146 @@ extern "C" uint64_t piano_video_native_irq_count(void)
+   return __atomic_load_n(&gIrisIrq.count, __ATOMIC_RELAXED);
+ }
+ 
++extern "C" int piano_video_native_enc_prepare(uint32_t sid, const session::EncParams *params)
++{
++  if (!piano_video_native_ready() || !params) return -22;
++  session::EncGeometry geom;
++  if (!geom.configure(params->width, params->height, params->stage1,
++                      params->rateControl == 2 || params->rateControl == 3))
++    return -22;
++  IOLockLock(gNativeLock);
++  const bool ours = gNativeState.owns(sid);
++  IOLockUnlock(gNativeLock);
++  if (!ours || gNativeOwner || gNativeEncOwner) return -22;
++  auto *owner = new NativeEncOwner;
++  if (!owner) return kErrNoMemory;
++  gNativeEncOwner = owner;
++  auto &core = owner->core;
++  int rc = 0;
++  const bool resident = core.firstHfi;
++  if (!resident) {
++    core.avcWidth = 0;
++    core.avcHeight = 0;
++    core.hevc = false;
++    core.bitdepth = 8;
++    Options options;
++    options.level = 6;
++    options.mmcxFloor = gArgs.mmcxFloor;
++    rc = core.run(options);
++    if (!rc) irisIrqEnable();
++  }
++  if (!rc) {
++    if (!session::populateEncLayout(core.layout, geom)) {
++      rc = kErrNoMemory;
++    } else {
++      rc = core.prepareCustomSession();
++      if (!rc) {
++        bzero(const_cast<uint8_t *>(core.dma.arena), core.layout.arenaBytes());
++        core.hw.cleanToPoc(const_cast<const uint8_t *>(core.dma.arena), core.layout.arenaBytes());
++      }
++    }
++  }
++  owner->prepared = (rc == 0);
++  nativeStartTrace(core, sid, resident, rc);
++  if (!rc) {
++    owner->attempted = true;
++    rc = owner->tx.start(sid, *params);
++    if (!rc) {
++      IOLockLock(gNativeLock);
++      gNativeState.start(sid);
++      IOLockUnlock(gNativeLock);
++      note("V11 native enc ready session %08x %ux%u layout %u backing %u resident %u",
++           sid, params->width, params->height, core.layout.bytes, core.dma.arenaBytes, unsigned(resident));
++    }
++  }
++  if (rc) owner->error = rc;
++  return rc;
++}
++
++extern "C" int piano_video_native_enc_acquire_input(uint32_t sid, uint32_t *index, uint8_t **cpu, uint32_t *capacity)
++{
++  if (!index || !cpu || !capacity || !gNativeEncOwner || !gNativeState.owns(sid)) return -22;
++  return gNativeEncOwner->tx.acquireInput(*index, *cpu, *capacity);
++}
++
++extern "C" void piano_video_native_enc_abort_input(uint32_t sid, uint32_t index)
++{
++  if (gNativeEncOwner && gNativeState.owns(sid)) gNativeEncOwner->tx.abortInput(index);
++}
++
++extern "C" int piano_video_native_enc_submit_input(uint32_t sid, uint32_t index, uint64_t token, bool forceKeyFrame,
++                                                   uint32_t dynamicBitrate, int32_t dynamicGop)
++{
++  if (!gNativeEncOwner || !gNativeState.owns(sid)) return -22;
++  return gNativeEncOwner->tx.submitInput(index, token, forceKeyFrame, dynamicBitrate, dynamicGop);
++}
++
++extern "C" int piano_video_native_enc_poll(uint32_t sid, native::EncOutput *out)
++{
++  if (!gNativeEncOwner || !gNativeState.owns(sid)) return -22;
++  auto &o = *gNativeEncOwner;
++  const uint32_t wd = __atomic_load_n(&gIrisIrq.watchdog, __ATOMIC_ACQUIRE);
++  if (wd) o.core.watchdogSeen |= wd;
++  const int rc = o.tx.pump();
++  if (rc) return rc;
++  if (!out) return 1;
++  session::EncOutput f;
++  if (!o.tx.popOutput(f)) return 1;
++  const auto *b = o.core.layout.find(session::Bitstream, f.index);
++  if (!b || f.offset > b->capacity || f.bytes > b->capacity - f.offset) return kErrHfi;
++  out->cpu = o.core.dma.arena + b->off + f.offset;
++  out->bytes = f.bytes;
++  out->index = f.index;
++  out->flags = f.flags;
++  out->token = f.token;
++  return 0;
++}
++
++extern "C" int piano_video_native_enc_release_output(uint32_t sid, uint32_t index)
++{
++  if (!gNativeEncOwner || !gNativeState.owns(sid)) return -22;
++  return gNativeEncOwner->tx.releaseOutput(index);
++}
++
++extern "C" void piano_video_native_enc_cancel(uint32_t sid)
++{
++  if (gNativeEncOwner && gNativeState.owns(sid)) gNativeEncOwner->tx.cleanup = true;
++}
++
++extern "C" int piano_video_native_enc_close(uint32_t sid)
++{
++  if (!gNativeLock) return -45;
++  IOLockLock(gNativeLock);
++  const int start = gNativeState.closing(sid, false);
++  IOLockUnlock(gNativeLock);
++  if (start) return start;
++  NativeEncOwner *owner = gNativeEncOwner;
++  int rc = 0;
++  bool held = false;
++  if (owner) {
++    rc = owner->error ? owner->error : owner->tx.stats.error ? owner->tx.stats.error :
++         owner->core.rep.error ? owner->core.rep.error : owner->core.watchdogSeen ? kErrWatchdog :
++         owner->core.rep.fsr ? kErrFault : owner->core.quarantineReason;
++    if (!rc && owner->attempted) rc = owner->tx.shutdown();
++    if (rc) {
++      if (!owner->core.quarantineReason) owner->core.quarantineReason = rc;
++      irisIrqDisable(owner->core);
++      if (!owner->core.teardownRc) (void)owner->core.teardown();
++    }
++    held = owner->core.dmaHeld;
++    note("V11 native enc close session %08x result %d raw %u/%u bs %u/%u stop %u/%u close %u teardown %d",
++         sid, rc, owner->tx.stats.rawQueued, owner->tx.stats.rawDone,
++         owner->tx.stats.bsQueued, owner->tx.stats.bsDone,
++         unsigned(owner->tx.stats.stopRawAck), unsigned(owner->tx.stats.stopBsAck),
++         unsigned(owner->tx.stats.closeAck), owner->core.teardownRc);
++    if (!rc) { delete owner; gNativeEncOwner = nullptr; }
++  }
++  IOLockLock(gNativeLock);
++  gNativeState.closed(rc && held, rc);
++  IOLockUnlock(gNativeLock);
++  return rc;
++}
++
+ // ------------------------------------------------------------------------------------------------------------ the service
+ class PianoVideo : public IOService {
+   OSDeclareDefaultStructors(PianoVideo)
+diff --git a/package/PianoVideo/VideoBringup.h b/package/PianoVideo/VideoBringup.h
+index 4be9c76c99acd92e454b783a1f59ce162607fa71..98fe4aac70b84b3d414cb78178bb5f64bb1f6bda 100644
+--- a/package/PianoVideo/VideoBringup.h
++++ b/package/PianoVideo/VideoBringup.h
+@@ -989,6 +989,23 @@ class Bringup {
+             rep.resumesOk, opt.resumes, rep.collapses, teardownRc, unsigned(watchdogSeen != 0), rep.fsr);
+     return watchdogSeen ? kErrWatchdog : kOk;
+   }
++
++  // Remap SMMU arena leaves for a caller-populated layout (e.g. hardware encoder) inside the resident 256 MiB backing.
++  int prepareCustomSession()
++  {
++    if (opt.level != 6 || !firstHfi || !fst.loaded || !dmaHeld || !domainPowerReady()) return kErrHfi;
++    watchdogSeen |= ops.rd(kIris + kWrapperIntrStatus) & (1u << 3);
++    ++watchdogSamples;
++    if (watchdogSeen) return kErrWatchdog;
++    if (const int rc = checkFault()) return rc;
++    if (!layout.bytes || !layout.arenaBytes() || layout.arenaBytes() > dma.arenaBytes) return kErrNoMemory;
++    if (!mapArena()) return kErrSmmu;
++    hw.cleanToPoc(tables.cpu, tables.pageCount * 4096);
++    if (!withSmmuLock([&] {
++      return vsmmu::tlbSync(ops, plan.cb()) && vsmmu::globalSync(ops);
++    }, false)) return kErrSmmu;
++    return checkFault();
++  }
+ };
+ 
+ }  // namespace pianovideo
+diff --git a/package/PianoVideo/VideoEncGeometry.h b/package/PianoVideo/VideoEncGeometry.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..14e73c83f4647242459a3a88ea5b4121093f8db2
+--- /dev/null
++++ b/package/PianoVideo/VideoEncGeometry.h
+@@ -0,0 +1,152 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors.
++// Clean-room SM8750 Iris VPU 3.5 (4-pipe) H.264 8-bit NV12 encoder buffer geometry.
++// Hardware sizing facts follow Linux drivers/media/platform/qcom/iris/iris_vpu_buffer.c
++// and iris_vpu_buffer.h (VPU 3.3/3.5 iris_vpu33_buf_size, 4 pipes, B-frames disabled).
++#pragma once
++#include <stdint.h>
++#include "VideoBuffers.h"
++
++namespace pianovideo {
++namespace session {
++
++// HFI Gen2 persistent encoder buffer type (Linux iris_hfi_gen2_defines.h HFI_BUFFER_ARP).
++constexpr uint32_t Arp = 9;
++
++struct EncGeometry {
++  static constexpr uint32_t kMinWidth = 128, kMinHeight = 128;
++  static constexpr uint32_t kMaxWidth = 3840, kMaxHeight = 2160;
++  static constexpr unsigned kPipes = 4, kInputSlots = 4, kOutputSlots = 4;
++  static constexpr unsigned kNumRef = 1, kNumRecon = kNumRef + 1;
++  static constexpr uint32_t kArpBytes = 204800; // Linux iris_vpu_buffer.h HFI_BUFFER_ARP_ENC
++
++  uint32_t width = 0, height = 0, codedWidth = 0, codedHeight = 0;
++  uint32_t stride = 0, scanlines = 0, uvOffset = 0;
++  uint32_t raw = 0, bitstream = 0, arp = 0;
++  uint32_t bin = 0, comv = 0, nonComv = 0, line = 0, dpb = 0;
++  bool stage1 = false, cq = false;
++
++  static constexpr uint64_t align(uint64_t x, uint64_t n) { return (x + n - 1) / n * n; }
++  static constexpr uint64_t ceil(uint64_t x, uint64_t n) { return (x + n - 1) / n; }
++
++  bool configure(uint32_t w, uint32_t h, bool lowLatencyStage1 = false, bool constantQuality = false)
++  {
++    *this = EncGeometry{};
++    if (w < kMinWidth || h < kMinHeight || w > kMaxWidth || h > kMaxHeight || ((w | h) & 1))
++      return false;
++
++    const uint64_t wc = align(w, 16), hc = align(h, 16);
++    const uint64_t yStride = align(w, 128);
++    const uint64_t yScan = align(h, 32);
++    const uint64_t uvScan = align(ceil(h, 2), 16);
++    const uint64_t yBytes = yStride * yScan;
++    const uint64_t rawBytes = align(yBytes + yStride * uvScan, 4096);
++
++    // Output BITSTREAM buffer sizing (Linux iris_vpu_buffer.c iris_vpu_enc_bitstream_size).
++    const uint64_t aw = align(w, 32), ah = align(h, 32);
++    uint64_t bs = aw * ah * 3;
++    if (aw * ah > 4096ull * 2176ull) bs >>= 3;
++    else if (aw * ah > 1280ull * 720ull) bs >>= 2;
++    if (constantQuality && bs < (aw * ah * 3) / 2) bs <<= 1;
++    const uint64_t bsBytes = align(bs, 4096);
++
++    // BIN scratch buffer (Linux iris_vpu_buffer.c hfi_buffer_bin_enc).
++    const uint64_t mbs = (align(align(h, 32), 16) * align(align(w, 32), 16)) / 256;
++    uint64_t bs0 = uint64_t(w) * uint64_t(h) * 3;
++    if (mbs < 3680) bs0 <<= 1;
++    else if (mbs <= 36864) bs0 >>= 2;
++    else bs0 >>= 3;
++    if (constantQuality) bs0 <<= 1;
++    bs0 = align((bs0 * 5) / 4, 4096);
++    const uint64_t totalStages = lowLatencyStage1 ? 1 : 3;
++    const uint64_t binBase = lowLatencyStage1 ? align(wc * hc * 3, 256) : align((bs0 * 17) / 10, 256);
++    const uint64_t perPipe = align(binBase / 2, 256) + 64 * (((uint64_t(w) + 32) * (uint64_t(h) + 32)) >> 10) + 384;
++    const uint64_t binBytes = align(align(perPipe, 256) * kPipes, 256) * totalStages + 512;
++
++    // COMV scratch buffer (Linux iris_vpu_buffer.c hfi_buffer_comv_enc, B-frames = 0).
++    const uint64_t nl = ceil(w, 16) * ceil(h, 16);
++    const uint64_t mbw = ceil(w, 16), mbh = ceil(h, 16);
++    const uint64_t mvBytes = align(48 * (nl + 32), 256) * kNumRecon;
++    const uint64_t rcComv = align(((mbw + 7) >> 3) * 32 * mbh, 256) * 6;
++    const uint64_t comvBytes = mvBytes + rcComv;
++
++    // NON_COMV scratch buffer (Linux iris_vpu_buffer.c hfi_buffer_non_comv_enc).
++    const uint64_t nmb = (hc / 16) * ((wc + 8 * 16) / 16);
++    const uint64_t rcUnit = 11 * (256 + 16 * (14 + (((hc >> 4) + 7) >> 3)));
++    const uint64_t rcNon = align(align(rcUnit, 256) * kPipes, 512) * 6;
++    const uint64_t nonComvBytes = align(256 + 16 * nl, 256) + 20480 + 6144 + rcNon +
++      align(256 + 4 * nl, 256) + align(256 + (nl >> 3), 256) + 98304 + 2816 +
++      2 * align(16 * ((nmb + 7) >> 3), 256) + align((((nl << 1) + 7) & ~7ull) * 3, 256);
++
++    // LINE scratch buffer (Linux iris_vpu_buffer.c hfi_buffer_line_enc_vpu33).
++    const uint64_t maxDim = wc > hc ? wc : hc;
++    const uint64_t v4t = (((2 * maxDim + 3) >> 2) << 4) + 256;
++    const uint64_t v4l = (((8192 + 3) >> 2) << 5) + 64;
++    const uint64_t v2t = (((maxDim + 3) >> 2) << 4) + 256;
++    const uint64_t v2l = (((2 * maxDim + 3) >> 2) << 5) + 64;
++    const uint64_t vpssLine = align((v4l + v2l) * 8 + (v4t + v2t) * 2 + ((wc + 1) << 3) + (hc << 3) * 4, 256);
++    const uint64_t baseLine = align((wc / 16) * 32, 256) + align((wc / 16) * 16, 256) +
++      align((wc / 16) * 64, 256) * 2 + align((wc / 16) * 128, 256) * 3 +
++      align((hc / 16) * 64, 256) * kPipes + align((hc / 16) * 16, 256) * kPipes +
++      align((hc / 16) * 32, 256) * kPipes + align(wc * 4, 256) * 4;
++    const uint64_t lineBytes = baseLine + vpssLine;
++
++    // DPB / SCRATCH_2 reconstructed reference pool (Linux iris_vpu_buffer.c hfi_buffer_dpb_enc).
++    const uint64_t refPic = (align(h, 32) + align(h >> 1, 32)) * align(w, 128) +
++      2 * align(align(ceil(w, 32), 64) * align(ceil(h, 8), 16), 4096);
++    const uint64_t dpbBytes = refPic * (kNumRef + 3) + 4096;
++
++    if (rawBytes > UINT32_MAX || bsBytes > UINT32_MAX || binBytes > UINT32_MAX ||
++        comvBytes > UINT32_MAX || nonComvBytes > UINT32_MAX || lineBytes > UINT32_MAX ||
++        dpbBytes > UINT32_MAX)
++      return false;
++
++    width = w;
++    height = h;
++    codedWidth = uint32_t(wc);
++    codedHeight = uint32_t(hc);
++    stride = uint32_t(yStride);
++    scanlines = uint32_t(yScan);
++    uvOffset = uint32_t(yBytes);
++    raw = uint32_t(rawBytes);
++    bitstream = uint32_t(bsBytes);
++    arp = kArpBytes;
++    bin = uint32_t(binBytes);
++    comv = uint32_t(comvBytes);
++    nonComv = uint32_t(nonComvBytes);
++    line = uint32_t(lineBytes);
++    dpb = uint32_t(dpbBytes);
++    stage1 = lowLatencyStage1;
++    cq = constantQuality;
++    return true;
++  }
++};
++
++// Populate the shared SMMU Layout with 14 encoder slots (ARP + 5 internal + 4 RAW + 4 BITSTREAM),
++// bounded strictly inside the boot-reserved 256 MiB AVC arena (kAvcArenaBytes).
++inline bool populateEncLayout(Layout &layout, const EncGeometry &g)
++{
++  if (!g.width || !g.height) return false;
++  layout.used = 0;
++  layout.bytes = 0;
++  layout.general = true;
++  layout.hevc = false;
++  layout.geometry = AvcGeometry{};
++  layout.hevcGeometry = HevcGeometry{};
++
++  if (!layout.add(Arp, 0, g.arp, 0)) return false;
++  if (!layout.add(Bin, 0, g.bin, 1)) return false;
++  if (!layout.add(Comv, 0, g.comv, 1)) return false;
++  if (!layout.add(NonComv, 0, g.nonComv, 1)) return false;
++  if (!layout.add(Line, 0, g.line, 1)) return false;
++  if (!layout.add(Dpb, 0, g.dpb, 1)) return false;
++  for (unsigned i = 0; i < EncGeometry::kInputSlots; ++i)
++    if (!layout.add(Raw, i, g.raw, 2)) return false;
++  for (unsigned i = 0; i < EncGeometry::kOutputSlots; ++i)
++    if (!layout.add(Bitstream, i, g.bitstream, 1)) return false;
++  return layout.used == 6 + EncGeometry::kInputSlots + EncGeometry::kOutputSlots &&
++         layout.bytes <= kAvcArenaBytes;
++}
++
++} // namespace session
++} // namespace pianovideo
+diff --git a/package/PianoVideo/VideoEncSession.h b/package/PianoVideo/VideoEncSession.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0cc11ebd2b3e72d1879666019dd33f2b0ce7f31a
+--- /dev/null
++++ b/package/PianoVideo/VideoEncSession.h
+@@ -0,0 +1,507 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors.
++// Clean-room SM8750 Iris VPU 3.5 HFI Gen2 H.264 encoder session state machine.
++// Protocol sequence follows Linux drivers/media/platform/qcom/iris/iris_venc.c,
++// iris_hfi_gen2_command.c, iris_hfi_gen2_defines.h, and iris_hfi_gen2_response.c.
++#pragma once
++#include <stdint.h>
++#include <string.h>
++#include "VideoOps.h"
++#include "VideoHfi.h"
++#include "VideoEncGeometry.h"
++
++namespace pianovideo {
++namespace session {
++
++namespace enc_hfi {
++// HFI Gen2 command IDs (Linux iris_hfi_gen2_defines.h).
++constexpr uint32_t kCmdOpen = 0x01000003u;
++constexpr uint32_t kCmdClose = 0x01000004u;
++constexpr uint32_t kCmdStart = 0x01000005u;
++constexpr uint32_t kCmdStop = 0x01000006u;
++constexpr uint32_t kCmdBuffer = 0x01000009u;
++
++// HFI Gen2 property IDs (Linux iris_hfi_gen2_defines.h).
++constexpr uint32_t kPropCodec = 0x03000100u;
++constexpr uint32_t kPropColorFormat = 0x03000101u;
++constexpr uint32_t kPropBitstreamRes = 0x03000103u;
++constexpr uint32_t kPropLinearStrideScanline = 0x03000104u;
++constexpr uint32_t kPropCropOffsets = 0x03000105u;
++constexpr uint32_t kPropProfile = 0x03000107u;
++constexpr uint32_t kPropLevel = 0x03000108u;
++constexpr uint32_t kPropStage = 0x0300010au;
++constexpr uint32_t kPropPipe = 0x0300010bu;
++constexpr uint32_t kPropFrameRate = 0x0300010cu;
++constexpr uint32_t kPropCabacSession = 0x03000121u;
++constexpr uint32_t kPropBufHostMaxCount = 0x03000123u;
++constexpr uint32_t kPropRateControl = 0x0300012au;
++constexpr uint32_t kPropTimeDeltaRc = 0x0300012bu;
++constexpr uint32_t kPropMinQpPacked = 0x0300012fu;
++constexpr uint32_t kPropMaxQpPacked = 0x03000130u;
++constexpr uint32_t kPropTotalBitrate = 0x0300013bu;
++constexpr uint32_t kPropRequestSyncFrame = 0x03000145u;
++constexpr uint32_t kPropMaxGopFrames = 0x03000146u;
++constexpr uint32_t kPropMaxBFrames = 0x03000147u;
++constexpr uint32_t kPropSeqHeaderMode = 0x03000149u;
++constexpr uint32_t kPropSignalColorInfo = 0x03000155u;
++constexpr uint32_t kPropRawResolution = 0x03000178u;
++constexpr uint32_t kPropTotalPeakBitrate = 0x0300017cu;
++constexpr uint32_t kPropComvBufCount = 0x03000193u;
++
++// HFI Gen2 payload types (Linux iris_hfi_gen2_defines.h).
++constexpr uint32_t kPayloadNone = 0;
++constexpr uint32_t kPayloadU32 = 1;
++constexpr uint32_t kPayloadQ16 = 8;
++constexpr uint32_t kPayloadU32Enum = 9;
++constexpr uint32_t kPayload32Packed = 10;
++constexpr uint32_t kPayload64Packed = 13;
++constexpr uint32_t kPayloadBuffer = 5; // HFI_PAYLOAD_STRUCTURE (VideoSession.h:308)
++
++// HFI Gen2 encoder enums (Linux iris_hfi_gen2_defines.h / VideoSession.h).
++constexpr uint32_t kCodecEncodeAvc = 2;
++constexpr uint32_t kColorFmtNv12 = 1;
++constexpr uint32_t kSeqHeaderPrefixWithSyncFrame = 4;
++constexpr uint32_t kSyncFrameWithPrefixSeqHdr = 2;
++constexpr uint32_t kBufFlagHostHold = 0x200u;
++constexpr uint32_t kPortNone = 0, kPortBitstream = 1, kPortRaw = 2;
++
++// HFI Gen2 firmware response flags & ranges (Linux iris_hfi_gen2_defines.h / VideoSession.h).
++constexpr uint32_t kFwSuccess = 0x00000001u; // HFI_FW_FLAGS_SUCCESS
++constexpr uint32_t kFwError = 0x00000004u;   // HFI_FW_FLAGS_SESSION_ERROR
++constexpr uint32_t kSessionErrorBegin = 0x04000000u;
++constexpr uint32_t kSessionErrorEnd = 0x04ffffffu;
++
++// Bounded command / shutdown wait in ms (matches Linux iris_core.h IRIS_HW_RESPONSE_TIMEOUT).
++constexpr uint64_t kCmdWaitMs = 2000;
++constexpr uint32_t kPollSleepMs = 1;
++
++// Cache invalidation trait: invokes hw.invalidateFromPoc when available (cached-arena),
++// otherwise falls back to hw.barrier() (write-combined arena).
++template <class Hw>
++auto syncFromDevice(Hw &hw, const void *ptr, uint64_t len, int) -> decltype(hw.invalidateFromPoc(ptr, len), void())
++{
++  hw.invalidateFromPoc(ptr, len);
++}
++template <class Hw>
++void syncFromDevice(Hw &hw, const void *, uint64_t, long)
++{
++  hw.barrier();
++}
++} // namespace enc_hfi
++
++struct EncParams {
++  uint32_t width = 0, height = 0;
++  uint32_t fps = 30;
++  uint32_t bitrate = 8000000;
++  uint32_t peakBitrate = 0;
++  uint32_t profile = 4;        // HFI_H264_PROFILE_HIGH
++  uint32_t level = 11;         // HFI_H264_LEVEL_4_0
++  uint32_t rateControl = 0;    // 0=VBR_CFR, 1=CBR_CFR, 2=CQ, 3=OFF
++  uint32_t gopFrames = 59;     // P-frames between I-frames
++  uint32_t cabac = 1;          // 0=CAVLC, 1=CABAC
++  uint32_t colorInfo = 0x14000003u; // BT.709 / unspecified limited-range default
++  uint8_t minQp = 0, maxQp = 0;
++  bool stage1 = false;
++  bool qpValid = false;
++};
++
++struct EncOutput {
++  uint64_t token = 0;
++  uint32_t index = ~0u;
++  uint32_t offset = 0;
++  uint32_t bytes = 0;
++  uint32_t flags = 0;
++};
++
++struct EncStats {
++  int error = 0;
++  uint32_t errorType = 0, errorFlags = 0, errorPort = 0;
++  unsigned rawQueued = 0, rawDone = 0;
++  unsigned bsQueued = 0, bsDone = 0;
++  bool opened = false, started = false;
++  bool stopRawAck = false, stopBsAck = false, closeAck = false;
++};
++
++template <class Owner>
++class EncSession {
++public:
++  Owner &o;
++  Layout &layout;
++  EncGeometry geom;
++  EncParams params;
++  EncStats stats;
++  uint32_t sessionId = 0;
++  bool cleanup = false;
++
++  static constexpr unsigned kOutCap = 8;
++  EncOutput outputs[kOutCap] = {};
++  unsigned outHead = 0, outCount = 0;
++
++  // Input (RAW) slot tracking: owned by caller during copy or by VPU during DMA.
++  bool inputBusy[EncGeometry::kInputSlots] = {};
++  uint64_t inputToken[EncGeometry::kInputSlots] = {};
++  // Output (BITSTREAM) slot tracking: owned by VPU when queued, or by consumer when held.
++  bool outputQueued[EncGeometry::kOutputSlots] = {};
++  bool outputHeld[EncGeometry::kOutputSlots] = {};
++
++  EncSession(Owner &owner, Layout &l) : o(owner), layout(l) {}
++
++  int fail(int code, uint32_t type = 0, uint32_t flags = 0, uint32_t port = 0)
++  {
++    if (!stats.error) {
++      stats.error = code;
++      stats.errorType = type;
++      stats.errorFlags = flags;
++      stats.errorPort = port;
++      o.hw.note("V11 enc first-error %d session %08x type %08x flags %08x port %u",
++                code, sessionId, type, flags, port);
++    }
++    return code;
++  }
++
++  int txPkt(uint32_t type, uint32_t flags, uint32_t port, uint32_t payloadInfo,
++            const uint32_t *data = nullptr, unsigned words = 0, bool systemOpen = false)
++  {
++    if (words > hfi::kBufferWords - 16 || o.ids.header == 0xffffffffu || o.ids.packet == 0xffffffffu)
++      return fail(kErrHfi);
++    hfi::begin(o.tx, systemOpen ? 0 : sessionId, o.ids);
++    hfi::add(o.tx, type, flags, payloadInfo, data, words, o.ids, port);
++    if (hfi::write(o.mem, hfi::kCmdq, o.tx, o.tx[0], [&] { o.hw.barrier(); }))
++      return fail(kErrHfi);
++    o.ring();
++    return kOk;
++  }
++
++  int prop1(uint32_t id, uint32_t port, uint32_t payloadInfo, uint32_t val)
++  {
++    return txPkt(id, 0, port, payloadInfo, &val, 1);
++  }
++
++  int prop2(uint32_t id, uint32_t port, uint32_t payloadInfo, uint32_t w0, uint32_t w1)
++  {
++    const uint32_t v[2] = {w0, w1};
++    return txPkt(id, 0, port, payloadInfo, v, 2);
++  }
++
++  int queueBuf(const Buffer &b, uint32_t flags, uint32_t dataOffset, uint32_t dataSize, uint64_t ts)
++  {
++    // HFI Gen2 buffer packet payload (16 u32 words = 64 bytes, payloadInfo=5, VideoSession.h:297).
++    const uint32_t words[16] = {
++      b.type,
++      b.index,
++      b.iova(),
++      0,
++      0, // addr_offset
++      b.capacity,
++      dataOffset,
++      dataSize,
++      uint32_t(ts & 0xffffffffu),
++      uint32_t(ts >> 32),
++      flags,
++      0, 0, 0, 0, 0,
++    };
++    return txPkt(enc_hfi::kCmdBuffer, kHfiHostIntr, b.port, enc_hfi::kPayloadBuffer, words, 16);
++  }
++
++  bool waitCmdqDrained(uint64_t limitMs)
++  {
++    const uint64_t end = o.hw.nowUs() + limitMs * 1000ull;
++    for (;;) {
++      const uint32_t qh = hfi::qhdr(hfi::kCmdq);
++      if (o.mem.ld(qh + hfi::kQRead) == o.mem.ld(qh + hfi::kQWrite)) return true;
++      if (o.hw.nowUs() >= end) return false;
++      // Bounded poll for HFI CMDQ drain (Linux iris_core.h IRIS_HW_RESPONSE_TIMEOUT).
++      o.hw.sleepMs(enc_hfi::kPollSleepMs);
++    }
++  }
++
++  int start(uint32_t sid, const EncParams &p)
++  {
++    if (!sid || !geom.configure(p.width, p.height, p.stage1, p.rateControl == 2 || p.rateControl == 3))
++      return fail(kErrHfi);
++    if (!populateEncLayout(layout, geom)) return fail(kErrNoMemory);
++    sessionId = sid;
++    params = p;
++
++    // Stage A: OPEN + CODEC=2 (HFI_CODEC_ENCODE_AVC). No DEC_DEFAULT_HEADER, no SUBSCRIBE_MODE.
++    if (int rc = txPkt(enc_hfi::kCmdOpen, kHfiHostIntr | kHfiHostResponse, enc_hfi::kPortNone,
++                       enc_hfi::kPayloadU32, &sessionId, 1, true))
++      return rc;
++    stats.opened = true;
++    if (!waitCmdqDrained(enc_hfi::kCmdWaitMs)) return fail(kErrHfiTimeout);
++    if (int rc = prop1(enc_hfi::kPropCodec, enc_hfi::kPortNone, enc_hfi::kPayloadU32Enum, enc_hfi::kCodecEncodeAvc))
++      return rc;
++
++    // Stage B: Input port (Port 2, RAW) properties (Linux iris_venc.c iris_venc_set_properties).
++    const uint32_t rawRes = (geom.width << 16) | geom.height;
++    const uint32_t bsRes = (geom.codedWidth << 16) | geom.codedHeight;
++    const uint32_t bsCropRightBottom = ((geom.codedWidth - geom.width) << 16) | (geom.codedHeight - geom.height);
++    const uint32_t yPlane = (geom.stride << 16) | geom.scanlines;
++    const uint32_t uvPlane = (geom.stride << 16) | (geom.scanlines / 2);
++
++    if (int rc = prop1(enc_hfi::kPropColorFormat, enc_hfi::kPortRaw, enc_hfi::kPayloadU32Enum, enc_hfi::kColorFmtNv12)) return rc;
++    if (int rc = prop1(enc_hfi::kPropRawResolution, enc_hfi::kPortRaw, enc_hfi::kPayload32Packed, rawRes)) return rc;
++    if (int rc = prop2(enc_hfi::kPropCropOffsets, enc_hfi::kPortRaw, enc_hfi::kPayload64Packed, 0, 0)) return rc;
++    if (int rc = prop2(enc_hfi::kPropLinearStrideScanline, enc_hfi::kPortRaw, enc_hfi::kPayload64Packed, yPlane, uvPlane)) return rc;
++    if (int rc = prop1(enc_hfi::kPropSignalColorInfo, enc_hfi::kPortRaw, enc_hfi::kPayload32Packed, p.colorInfo)) return rc;
++    if (int rc = prop1(enc_hfi::kPropBufHostMaxCount, enc_hfi::kPortRaw, enc_hfi::kPayloadU32, 64)) return rc;
++
++    // Output port (Port 1, BITSTREAM) & session (Port 0) properties.
++    if (int rc = prop1(enc_hfi::kPropBitstreamRes, enc_hfi::kPortBitstream, enc_hfi::kPayload32Packed, bsRes)) return rc;
++    if (int rc = prop2(enc_hfi::kPropCropOffsets, enc_hfi::kPortBitstream, enc_hfi::kPayload64Packed, 0, bsCropRightBottom)) return rc;
++    if (int rc = prop1(enc_hfi::kPropFrameRate, enc_hfi::kPortBitstream, enc_hfi::kPayloadQ16, p.fps << 16)) return rc;
++    if (int rc = prop1(enc_hfi::kPropProfile, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32Enum, p.profile)) return rc;
++    if (int rc = prop1(enc_hfi::kPropLevel, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32Enum, p.level)) return rc;
++    if (int rc = prop1(enc_hfi::kPropStage, enc_hfi::kPortNone, enc_hfi::kPayloadU32, p.stage1 ? 1u : 2u)) return rc;
++    if (int rc = prop1(enc_hfi::kPropPipe, enc_hfi::kPortNone, enc_hfi::kPayloadU32, EncGeometry::kPipes)) return rc;
++    if (int rc = prop1(enc_hfi::kPropSeqHeaderMode, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32Enum,
++                       enc_hfi::kSeqHeaderPrefixWithSyncFrame)) return rc;
++    if (int rc = prop1(enc_hfi::kPropRateControl, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32Enum, p.rateControl)) return rc;
++    if (int rc = prop1(enc_hfi::kPropTimeDeltaRc, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32, 0)) return rc;
++    if (int rc = prop1(enc_hfi::kPropTotalBitrate, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32, p.bitrate)) return rc;
++    if (p.rateControl == 1 || p.peakBitrate >= p.bitrate) {
++      const uint32_t peak = p.peakBitrate >= p.bitrate ? p.peakBitrate : p.bitrate;
++      if (int rc = prop1(enc_hfi::kPropTotalPeakBitrate, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32, peak)) return rc;
++    }
++    if (int rc = prop1(enc_hfi::kPropMaxGopFrames, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32, p.gopFrames)) return rc;
++    if (int rc = prop1(enc_hfi::kPropMaxBFrames, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32, 0)) return rc;
++    if (int rc = prop1(enc_hfi::kPropCabacSession, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32, p.cabac)) return rc;
++    if (int rc = prop1(enc_hfi::kPropBufHostMaxCount, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32, 64)) return rc;
++    if (p.qpValid) {
++      const uint32_t minPack = uint32_t(p.minQp) | (uint32_t(p.minQp) << 8) | (uint32_t(p.minQp) << 16) | (0x7u << 24);
++      const uint32_t maxPack = uint32_t(p.maxQp) | (uint32_t(p.maxQp) << 8) | (uint32_t(p.maxQp) << 16) | (0x7u << 24);
++      if (int rc = prop1(enc_hfi::kPropMinQpPacked, enc_hfi::kPortBitstream, enc_hfi::kPayload32Packed, minPack)) return rc;
++      if (int rc = prop1(enc_hfi::kPropMaxQpPacked, enc_hfi::kPortBitstream, enc_hfi::kPayload32Packed, maxPack)) return rc;
++    }
++
++    // Stage C: Queue ARP (Port 0) + internal scratch buffers (Port 1).
++    auto queueInternal = [&](uint32_t type) -> int {
++      const Buffer *b = layout.find(type, 0);
++      return b ? queueBuf(*b, enc_hfi::kBufFlagHostHold, 0, 0, 0) : fail(kErrHfi);
++    };
++    if (int rc = queueInternal(Arp)) return rc;
++    if (int rc = queueInternal(Bin)) return rc;
++    if (int rc = prop1(enc_hfi::kPropComvBufCount, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32,
++                       EncGeometry::kOutputSlots)) return rc;
++    if (int rc = queueInternal(Comv)) return rc;
++    if (int rc = queueInternal(NonComv)) return rc;
++    if (int rc = queueInternal(Line)) return rc;
++    if (int rc = queueInternal(Dpb)) return rc;
++
++    // Start both ports (no PSC / SETTINGS_CHANGE phase for encoders; matches VideoSession.h:813).
++    if (int rc = txPkt(enc_hfi::kCmdStart, kHfiHostIntr | kHfiHostResponse, enc_hfi::kPortRaw, enc_hfi::kPayloadNone)) return rc;
++    if (int rc = txPkt(enc_hfi::kCmdStart, kHfiHostIntr | kHfiHostResponse, enc_hfi::kPortBitstream, enc_hfi::kPayloadNone)) return rc;
++    if (!waitCmdqDrained(enc_hfi::kCmdWaitMs)) return fail(kErrHfiTimeout);
++    stats.started = true;
++
++    // Pre-queue all 4 BITSTREAM output buffers on Port 1.
++    for (unsigned i = 0; i < EncGeometry::kOutputSlots; ++i) {
++      const Buffer *b = layout.find(Bitstream, i);
++      if (!b) return fail(kErrHfi);
++      if (int rc = queueBuf(*b, enc_hfi::kBufFlagHostHold, 0, 0, 0)) return rc;
++      outputQueued[i] = true;
++      ++stats.bsQueued;
++    }
++    return pump();
++  }
++
++  // Claim a free RAW input slot so the caller writes active NV12 rows straight into the arena.
++  // Returns 0 on success, 1 on backpressure (all slots in flight), negative on error.
++  int acquireInput(uint32_t &index, uint8_t *&cpu, uint32_t &capacity)
++  {
++    if (stats.error) return stats.error;
++    if (!stats.started) return kErrHfi;
++    for (unsigned i = 0; i < EncGeometry::kInputSlots; ++i) {
++      if (inputBusy[i]) continue;
++      const Buffer *b = layout.find(Raw, i);
++      if (!b) return fail(kErrHfi);
++      inputBusy[i] = true;
++      index = i;
++      cpu = const_cast<uint8_t *>(o.dma.arena + b->off);
++      capacity = b->capacity;
++      return 0;
++    }
++    return 1;
++  }
++
++  void abortInput(uint32_t index)
++  {
++    if (index < EncGeometry::kInputSlots) inputBusy[index] = false;
++  }
++
++  int submitInput(uint32_t index, uint64_t token, bool forceKeyFrame = false,
++                  uint32_t dynamicBitrate = 0, int32_t dynamicGop = -1)
++  {
++    if (stats.error) return stats.error;
++    if (!stats.started || index >= EncGeometry::kInputSlots || !inputBusy[index]) return fail(kErrHfi);
++    const Buffer *b = layout.find(Raw, index);
++    if (!b || geom.raw > b->capacity) return fail(kErrHfi);
++
++    o.hw.cleanToPoc(const_cast<const uint8_t *>(o.dma.arena + b->off), geom.raw);
++    if (dynamicBitrate && dynamicBitrate != params.bitrate) {
++      if (int rc = prop1(enc_hfi::kPropTotalBitrate, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32, dynamicBitrate))
++        return rc;
++      if (params.rateControl == 1) {
++        if (int rc = prop1(enc_hfi::kPropTotalPeakBitrate, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32, dynamicBitrate))
++          return rc;
++      }
++      params.bitrate = dynamicBitrate;
++    }
++    if (dynamicGop >= 0 && uint32_t(dynamicGop) != params.gopFrames) {
++      if (int rc = prop1(enc_hfi::kPropMaxGopFrames, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32, uint32_t(dynamicGop)))
++        return rc;
++      params.gopFrames = uint32_t(dynamicGop);
++    }
++    if (forceKeyFrame) {
++      if (int rc = prop1(enc_hfi::kPropRequestSyncFrame, enc_hfi::kPortRaw, enc_hfi::kPayloadU32Enum,
++                         enc_hfi::kSyncFrameWithPrefixSeqHdr))
++        return rc;
++    }
++    inputToken[index] = token;
++    if (int rc = queueBuf(*b, enc_hfi::kBufFlagHostHold, 0, geom.raw, token)) return rc;
++    ++stats.rawQueued;
++    return 0;
++  }
++
++  int handleMessage(const uint32_t *msg, uint32_t bytes)
++  {
++    if (bytes < kHfiHeaderBytes + kHfiPacketBytes || msg[0] != bytes) return fail(kErrHfi);
++    const uint32_t sid = msg[1], count = msg[7];
++    uint32_t at = kHfiHeaderBytes;
++    for (uint32_t i = 0; i < count; ++i) {
++      if (at + kHfiPacketBytes > bytes) return fail(kErrHfi);
++      const uint32_t sz = msg[at / 4];
++      if (sz < kHfiPacketBytes || (sz & 3) || at + sz > bytes) return fail(kErrHfi);
++      at += sz;
++    }
++    at = kHfiHeaderBytes;
++    for (uint32_t i = 0; i < count; ++i) {
++      const uint32_t *p = msg + at / 4;
++      const uint32_t sz = p[0], type = p[1], flags = p[2], port = p[4];
++      if ((flags & kHfiFwSystemError) || (type > kHfiSysErrorBegin && type < kHfiSysErrorEnd))
++        return fail(kErrHfi, type, flags, port);
++      if (sid && sid == sessionId) {
++        if (type == enc_hfi::kCmdStop) {
++          if (flags & enc_hfi::kFwSuccess) {
++            if (port == enc_hfi::kPortRaw) stats.stopRawAck = true;
++            else if (port == enc_hfi::kPortBitstream) stats.stopBsAck = true;
++          } else if (cleanup && stats.rawQueued == 0) {
++            // An idle 0-frame encoder session may decline STOP on a port that never saw input;
++            // still proceed to HFI_CMD_CLOSE so a healthy VPU is not quarantined.
++            o.hw.note("V11 enc idle STOP port %u flags %08x tolerated (rawQueued=0)", port, flags);
++            if (port == enc_hfi::kPortRaw) stats.stopRawAck = true;
++            else if (port == enc_hfi::kPortBitstream) stats.stopBsAck = true;
++          } else {
++            return fail(kErrHfi, type, flags, port);
++          }
++        } else if (type == enc_hfi::kCmdClose) {
++          if (!(flags & enc_hfi::kFwSuccess)) return fail(kErrHfi, type, flags, port);
++          stats.closeAck = true;
++        } else if ((flags & enc_hfi::kFwError) || (type > enc_hfi::kSessionErrorBegin && type < enc_hfi::kSessionErrorEnd)) {
++          if (cleanup && stats.rawQueued == 0) {
++            o.hw.note("V11 enc idle teardown session-error type %08x flags %08x port %u ignored", type, flags, port);
++          } else {
++            return fail(kErrHfi, type, flags, port);
++          }
++        } else if (type == enc_hfi::kCmdBuffer && sz >= kHfiPacketBytes + 64) {
++          const uint32_t *w = p + 8;
++          const uint32_t btype = w[0], idx = w[1], off = w[6], dlen = w[7], bflags = w[10];
++          const uint64_t ts = uint64_t(w[8]) | (uint64_t(w[9]) << 32);
++          if (btype == Raw && port == enc_hfi::kPortRaw) {
++            if (idx >= EncGeometry::kInputSlots || !inputBusy[idx]) return fail(kErrHfi, type, flags, port);
++            inputBusy[idx] = false;
++            ++stats.rawDone;
++          } else if (btype == Bitstream && port == enc_hfi::kPortBitstream) {
++            if (idx >= EncGeometry::kOutputSlots || !outputQueued[idx]) return fail(kErrHfi, type, flags, port);
++            const Buffer *b = layout.find(Bitstream, idx);
++            if (!b || off > b->capacity || dlen > b->capacity - off) return fail(kErrHfi, type, flags, port);
++            outputQueued[idx] = false;
++            ++stats.bsDone;
++            if (!cleanup && dlen > 0) {
++              if (outCount >= kOutCap) return fail(kErrHfi, type, flags, port);
++              enc_hfi::syncFromDevice(o.hw, const_cast<const uint8_t *>(o.dma.arena + b->off + off), dlen, 0);
++              outputHeld[idx] = true;
++              outputs[(outHead + outCount) % kOutCap] = EncOutput{ts, idx, off, dlen, bflags};
++              ++outCount;
++            } else if (!cleanup) {
++              // Zero-length bitstream return during normal run: recycle slot immediately.
++              if (int rc = queueBuf(*b, enc_hfi::kBufFlagHostHold, 0, 0, 0)) return rc;
++              outputQueued[idx] = true;
++              ++stats.bsQueued;
++            }
++          }
++        }
++      }
++      at += sz;
++    }
++    return 0;
++  }
++
++  int pump()
++  {
++    if (stats.error) return stats.error;
++    o.watchdogSeen |= o.ops.rd(kIris + kWrapperIntrStatus) & (1u << 3);
++    if (o.watchdogSeen) return fail(kErrWatchdog);
++    if (const int fault = o.checkFault()) return fail(fault);
++    for (unsigned n = 0; n < 64; ++n) {
++      uint32_t bytes = 0;
++      const int rc = hfi::read(o.mem, hfi::kMsgq, o.rx, sizeof o.rx, &bytes, [&] { o.hw.barrier(); });
++      if (rc == 1) break;
++      if (rc < 0) return fail(kErrHfi);
++      if (const int hrc = handleMessage(o.rx, bytes)) return hrc;
++    }
++    return 0;
++  }
++
++  bool popOutput(EncOutput &out)
++  {
++    if (!outCount) return false;
++    out = outputs[outHead];
++    outHead = (outHead + 1) % kOutCap;
++    --outCount;
++    return true;
++  }
++
++  int releaseOutput(uint32_t index)
++  {
++    if (index >= EncGeometry::kOutputSlots || !outputHeld[index]) return fail(kErrHfi);
++    outputHeld[index] = false;
++    if (cleanup || stats.error) return 0;
++    const Buffer *b = layout.find(Bitstream, index);
++    if (!b) return fail(kErrHfi);
++    if (int rc = queueBuf(*b, enc_hfi::kBufFlagHostHold, 0, 0, 0)) return rc;
++    outputQueued[index] = true;
++    ++stats.bsQueued;
++    return 0;
++  }
++
++  // Stop order: STOP(Port 2 RAW input) -> STOP(Port 1 BITSTREAM output) -> CLOSE(Port 0).
++  int shutdown()
++  {
++    cleanup = true;
++    if (!stats.opened || stats.error) return stats.error;
++    auto waitFlag = [&](const bool &flag) -> int {
++      const uint64_t end = o.hw.nowUs() + enc_hfi::kCmdWaitMs * 1000ull;
++      while (!flag) {
++        if (int rc = pump()) return rc;
++        if (flag) break;
++        if (o.hw.nowUs() >= end) return fail(kErrHfiTimeout);
++        // Bounded shutdown ACK wait (Linux iris_core.h IRIS_HW_RESPONSE_TIMEOUT).
++        o.hw.sleepMs(enc_hfi::kPollSleepMs);
++      }
++      return 0;
++    };
++    const uint32_t syncFlags = kHfiHostIntr | kHfiHostResponse | kHfiHostNonDiscardable;
++    if (stats.started) {
++      if (int rc = txPkt(enc_hfi::kCmdStop, syncFlags, enc_hfi::kPortRaw, enc_hfi::kPayloadNone)) return rc;
++      if (int rc = waitFlag(stats.stopRawAck)) return rc;
++      if (int rc = txPkt(enc_hfi::kCmdStop, syncFlags, enc_hfi::kPortBitstream, enc_hfi::kPayloadNone)) return rc;
++      if (int rc = waitFlag(stats.stopBsAck)) return rc;
++    }
++    if (int rc = txPkt(enc_hfi::kCmdClose, syncFlags, enc_hfi::kPortNone, enc_hfi::kPayloadNone)) return rc;
++    return waitFlag(stats.closeAck);
++  }
++};
++
++} // namespace session
++} // namespace pianovideo
+diff --git a/package/PianoVideo/vt/PianoVideoNative.h b/package/PianoVideo/vt/PianoVideoNative.h
+index d2a7404fe1909e9d7451f65a9ead57e7bca3e641..36e5cc5a63bba71c0769d20b4d842b5d319f01d7 100644
+--- a/package/PianoVideo/vt/PianoVideoNative.h
++++ b/package/PianoVideo/vt/PianoVideoNative.h
+@@ -5,7 +5,12 @@
+ #pragma once
+ #include <stdint.h>
+ class IOMemoryDescriptor;
+-namespace pianovideo { namespace codec { struct Config; } namespace native {
++namespace pianovideo { namespace codec { struct Config; } namespace session { struct EncParams; } namespace native {
++struct EncOutput {
++  const volatile uint8_t *cpu = nullptr;
++  uint32_t bytes = 0, index = ~0u, flags = 0;
++  uint64_t token = 0;
++};
+ struct Layout {
+   uint32_t width = 320, height = 240, stride = 384, scanlines = 256;
+   uint32_t codedWidth = 320, codedHeight = 240, cropLeft = 0, cropTop = 0;
+@@ -56,4 +61,15 @@ int piano_video_native_wait(uint32_t seen, uint64_t deadlineUs);
+ uint64_t piano_video_native_deadline_us(uint32_t session);
+ // Total decoder interrupts acknowledged by the primary handler since boot.
+ uint64_t piano_video_native_irq_count(void);
++// Hardware H.264 encoder native lifecycle (shares exclusive core ownership via piano_video_native_open).
++int piano_video_native_enc_prepare(uint32_t session, const pianovideo::session::EncParams *params);
++int piano_video_native_enc_acquire_input(uint32_t session, uint32_t *index, uint8_t **cpu, uint32_t *capacity);
++void piano_video_native_enc_abort_input(uint32_t session, uint32_t index);
++int piano_video_native_enc_submit_input(uint32_t session, uint32_t index, uint64_t token, bool forceKeyFrame,
++                                        uint32_t dynamicBitrate, int32_t dynamicGop);
++// Pass out==nullptr to pump HFI RX without dequeuing completed bitstream frames.
++int piano_video_native_enc_poll(uint32_t session, pianovideo::native::EncOutput *out);
++int piano_video_native_enc_release_output(uint32_t session, uint32_t index);
++void piano_video_native_enc_cancel(uint32_t session);
++int piano_video_native_enc_close(uint32_t session);
+ }
+diff --git a/package/PianoVideo/vt/PianoVideoVTEncHost.cpp b/package/PianoVideo/vt/PianoVideoVTEncHost.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..2cb63e07a1717dfc3da0b6a7e5f51ee049f6e0b5
+--- /dev/null
++++ b/package/PianoVideo/vt/PianoVideoVTEncHost.cpp
+@@ -0,0 +1,1127 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors.
++// Kernel VideoToolbox paravirtualized H.264 encoder host.
++// Uniformly serves all macOS clients (OBS, FFmpeg, QuickTime, WebRTC/Safari)
++// without process whitelists or blacklists.
++#include <IOKit/IOLib.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOMemoryDescriptor.h>
++#include <kern/thread.h>
++#include <kern/clock.h>
++#include <pexpert/pexpert.h>
++#include <string.h>
++#include "PianoVideoVTEncHost.h"
++#include "PianoVideoVTEncoder.h"
++#include "PianoVideoVTSurface.h"
++#include "PianoVideoNative.h"
++#include "../VideoStreamState.h"
++
++using namespace vtwire;
++namespace enc = pianovideo::vtenc;
++namespace contract = pianovideo::vtcontract;
++
++namespace {
++
++// Standard VideoToolbox OSStatus error codes (VideoToolbox/VTErrors.h).
++constexpr int kPropNotSupported = -12900;
++constexpr int kParamErr = -12902;
++constexpr int kBadState = -12903;
++constexpr int kNoMemory = -12904;
++constexpr int kBadData = -12909;
++constexpr int kUnsupported = -12910;
++constexpr int kEncodeMalfunction = -12911;
++constexpr int kEncoderBusy = -12915; // kVTVideoEncoderNotAvailableNowErr
++
++// Bounded waits matching VideoStreamState.h (Guest 2 s) and PianoVideoVTHost.cpp (900 ms hold).
++constexpr uint64_t kGuestReplyWaitMs = 2000;
++constexpr uint64_t kQueueRetryWaitMs = 2000;
++constexpr uint64_t kHoldReplyMs = 900;
++// Worker tick matching VideoStreamState.h and Linux iris_core.h polling cadence.
++constexpr uint32_t kWorkerPollMs = 1;
++
++constexpr unsigned kPendingCap = 8;
++constexpr unsigned kPublishedWindow = 4;
++
++uint64_t nowMs()
++{
++  uint64_t t = 0, ns = 0;
++  clock_get_uptime(&t);
++  absolutetime_to_nanoseconds(t, &ns);
++  return ns / 1000000ull;
++}
++
++struct FrameSlot {
++  enum State : uint8_t { Free = 0, Admitting, Queued, Submitted } state = Free;
++  int64_t token = 0;
++  Time pts, dur;
++  uint8_t inputUuid[16] = {};
++  uint32_t surfaceId = 0;
++  uint64_t efrmReq = 0;
++  uint64_t efrmDeadline = 0;
++  uint64_t serial = 0;
++  bool forceKeyFrame = false;
++  uint32_t dynBitrate = 0;
++  int32_t dynGop = -1;
++};
++
++struct EncHostSession {
++  enc::HostCallbacks cb;
++  uint8_t uuid[16] = {};
++  IOLock *lock = nullptr;
++  enc::EncSettings settings;
++  pianovideo::session::EncGeometry geom;
++  enc::AvcParamSets paramSets;
++  uint8_t avcC[enc::kMaxAvcC] = {};
++  uint32_t avcCLen = 0;
++
++  uint32_t native = 0;
++  bool startedSession = false;  // esta completed
++  bool nativePrepared = false;  // HFI encoder started
++  bool efdsDone = false;        // Guest CMFormatDescription created
++  bool stopping = false;
++  bool invalidating = false;
++  bool workerRunning = false;
++  bool busyWake = false;
++  int firstError = 0, closeError = 0;
++
++  // Dynamic parameter updates queued by eset/emul during active encode.
++  uint32_t pendingDynBitrate = 0;
++  int32_t pendingDynGop = -1;
++
++  // Deferred esta completion awaiting Guest Epba reply.
++  bool estaPending = false;
++  uint64_t estaRequest = 0;
++  uint64_t epbaRequest = 0;
++
++  // Worker -> Guest synchronous host request state (Efds / Eemt).
++  uint64_t nextRequest = 200;
++  pianovideo::stream::Guest guest;
++  int guestReplyErr = 0;
++
++  // Frame queue & CompleteFrames barrier.
++  FrameSlot slots[kPendingCap] = {};
++  uint64_t nextSerial = 0;
++  unsigned pendingCount = 0;
++  unsigned framesIn = 0, framesOut = 0;
++  bool completeWanted = false;
++  uint64_t completeRequest = 0;
++
++  // IOSurface lookup client (opened lazily for the owning task).
++  IOUserClient *surfaces = nullptr;
++  bool surfacesBorrowed = false;
++  pianovideo::vtsurface::Lease surfaceLease;
++  unsigned surfaceDiagLogs = 0;
++  bool kernelSurfaceLogged = false;
++
++  // Worker scratch buffers (heap-allocated once per session).
++  uint8_t *avccScratch = nullptr;
++  uint32_t avccScratchCap = 0;
++  uint8_t *sbufScratch = nullptr;
++  uint32_t sbufScratchCap = 0;
++  uint8_t chunkBuf[enc::kEemtChunkLimit] = {};
++};
++
++bool sendRaw(const enc::HostCallbacks &cb, const uint8_t *bytes, uint32_t size)
++{
++  return cb.send && cb.send(cb.transport, bytes, size);
++}
++
++bool sendWriter(const enc::HostCallbacks &cb, const Writer &w, const uint8_t *bytes)
++{
++  return w.ok() && sendRaw(cb, bytes, w.size());
++}
++
++bool sendStatus(const enc::HostCallbacks &cb, const Header &h, int err)
++{
++  uint8_t b[128];
++  Writer w(b, sizeof b);
++  w.header(h.type, FlagReply, h.uuid, h.request);
++  w.s32(cc(",err"), err);
++  return sendWriter(cb, w, b);
++}
++
++void noteFailure(EncHostSession *s, uint32_t stage, int err)
++{
++  if (!s) return;
++  bool first = false;
++  IOLockLock(s->lock);
++  if (!s->firstError) { s->firstError = err; first = true; }
++  IOLockUnlock(s->lock);
++  if (first)
++    IOLog("PianoVideoVTEnc: first-error stage %u status %d session %08x pid %d\n",
++          stage, err, s->native, s->cb.pid);
++}
++
++// -----------------------------------------------------------------------------
++// IOSurface read-only access (standard IOSurfaceRoot lookup + kernel fallback).
++// -----------------------------------------------------------------------------
++IOService *findSurfaceRoot()
++{
++  OSDictionary *m = IOService::nameMatching("IOSurfaceRoot");
++  // 1 s bounded lookup matching PianoVideoVTHost.cpp surfaceRoot().
++  IOService *root = m ? IOService::waitForMatchingService(m, 1000000000ULL) : nullptr;
++  OSSafeReleaseNULL(m);
++  return root;
++}
++
++IOReturn surfaceScalarMethod(IOUserClient *client, uint32_t selector, uint32_t id,
++                             void *out = nullptr, uint32_t *bytes = nullptr)
++{
++  uint64_t scalar = id;
++  IOExternalMethodArguments a = {};
++  a.version = kIOExternalMethodArgumentsCurrentVersion;
++  a.selector = selector;
++  a.scalarInput = &scalar;
++  a.scalarInputCount = 1;
++  a.structureOutput = out;
++  a.structureOutputSize = bytes ? *bytes : 0;
++  IOUserClient2022 *c22 = OSDynamicCast(IOUserClient2022, client);
++  const IOReturn rc = c22 ? c22->externalMethod(selector, reinterpret_cast<IOExternalMethodArgumentsOpaque *>(&a))
++                          : client->callExternalMethod(selector, &a);
++  if (bytes) *bytes = uint32_t(a.structureOutputSize);
++  return rc;
++}
++
++IOReturn surfaceLockMethod(IOUserClient *client, uint32_t selector, uint32_t id,
++                           uint32_t options, void *out, uint32_t &bytes)
++{
++  const pianovideo::vtsurface::WriteRequest req = {id, options, 0};
++  IOExternalMethodArguments a = {};
++  a.version = kIOExternalMethodArgumentsCurrentVersion;
++  a.selector = selector;
++  a.structureInput = &req;
++  a.structureInputSize = sizeof req;
++  a.structureOutput = out;
++  a.structureOutputSize = bytes;
++  IOUserClient2022 *c22 = OSDynamicCast(IOUserClient2022, client);
++  const IOReturn rc = c22 ? c22->externalMethod(selector, reinterpret_cast<IOExternalMethodArgumentsOpaque *>(&a))
++                          : client->callExternalMethod(selector, &a);
++  bytes = uint32_t(a.structureOutputSize);
++  return rc;
++}
++
++void closeSurfaceClient(EncHostSession *s)
++{
++  if (s->surfaces) {
++    if (!s->surfacesBorrowed) s->surfaces->clientClose();
++    OSSafeReleaseNULL(s->surfaces);
++    s->surfacesBorrowed = false;
++    s->surfaceLease.closed();
++  }
++}
++
++// Direct IOSurface table lookup fallback for sandboxed clients (same verified macOS 27.3
++// IOSurface.kext offsets as PianoVideoVTHost.cpp kernelSurfaceFor, controlled by piano-video-vt-borrow).
++OSObject *kernelSurfaceRead(uint32_t id, contract::Surface &v)
++{
++  uint32_t borrow = 3;
++  PE_parse_boot_argn("piano-video-vt-borrow", &borrow, sizeof borrow);
++  if (borrow != 3) return nullptr;
++  IOService *root = findSurfaceRoot();
++  if (!root) return nullptr;
++  const uint8_t *r = reinterpret_cast<const uint8_t *>(root);
++  OSObject *found = nullptr;
++  IOLock *lock = *reinterpret_cast<IOLock *const *>(r + 0x140);
++  if (lock) {
++    IOLockLock(lock);
++    OSObject *const *table = *reinterpret_cast<OSObject *const *const *>(r + 0xd0);
++    const uint32_t count = *reinterpret_cast<const uint32_t *>(r + 0xd8);
++    if (table && id < count) {
++      OSObject *o = table[id];
++      const uint8_t *b = reinterpret_cast<const uint8_t *>(o);
++      if (o && *reinterpret_cast<const uint32_t *>(b + 0x10) == id) {
++        o->retain();
++        found = o;
++      }
++    }
++    IOLockUnlock(lock);
++  }
++  OSSafeReleaseNULL(root);
++  if (!found) return nullptr;
++  const uint8_t *b = reinterpret_cast<const uint8_t *>(found);
++  v = contract::Surface{};
++  v.id = id;
++  v.base = 1;
++  v.format = *reinterpret_cast<const uint32_t *>(b + 0x80);
++  v.size = *reinterpret_cast<const uint64_t *>(b + 0x90);
++  v.planes = *reinterpret_cast<const uint32_t *>(b + 0x98);
++  const uint8_t *pl = *reinterpret_cast<const uint8_t *const *>(b + 0x180);
++  if (pl && v.planes == 2) {
++    for (unsigned i = 0; i < 2; ++i) {
++      const uint8_t *q = pl + 56 * i;
++      v.plane[i] = {
++        *reinterpret_cast<const uint64_t *>(q),
++        *reinterpret_cast<const uint64_t *>(q + 8),
++        *reinterpret_cast<const uint64_t *>(q + 0x18),
++        *reinterpret_cast<const uint64_t *>(q + 0x20),
++        0,
++      };
++    }
++  }
++  return found;
++}
++
++bool readSurfaceIntoRaw(EncHostSession *s, uint32_t id, uint8_t *rawDst, uint32_t rawCap)
++{
++  if (!id || !rawDst) return false;
++  if (!s->surfaces) {
++    IOService *root = findSurfaceRoot();
++    const IOReturn rc = root ? root->newUserClient(s->cb.task, s->cb.task, 0, nullptr, &s->surfaces) : kIOReturnNotFound;
++    OSSafeReleaseNULL(root);
++    if (rc || !s->surfaces) s->surfaces = nullptr;
++  }
++
++  constexpr uint32_t kLookupBytes = 0xc68;
++  IOReturn lookupRc = kIOReturnNotPermitted, lockRc = kIOReturnNotPermitted;
++  bool ok = false;
++  contract::Surface lastSurf;
++
++  auto parseRawSurface = [&](const uint8_t *b, uint32_t n, contract::Surface &v) -> bool {
++    if (!b || n != kLookupBytes) return false;
++    auto u64 = [&](uint32_t at) { uint64_t x; memcpy(&x, b + at, 8); return x; };
++    auto u32 = [&](uint32_t at) { uint32_t x; memcpy(&x, b + at, 4); return x; };
++    v.base = u64(0); v.id = u32(0x18); v.size = u64(0x20); v.format = u32(0x48); v.planes = u32(0x58);
++    for (unsigned p = 0; p < 2; ++p) {
++      const uint32_t at = 0x88 + p * 0x98;
++      v.plane[p] = {u64(at), u64(at + 8), u64(at + 0x18), u64(at + 0x20), b[at + 0x6c]};
++    }
++    return v.id == id && enc::validEncodeSurface(v, s->geom.width, s->geom.height);
++  };
++
++  if (s->surfaces) {
++    uint8_t *res = static_cast<uint8_t *>(IOMallocZero(kLookupBytes));
++    if (res) {
++      uint32_t outBytes = kLookupBytes;
++      lookupRc = surfaceScalarMethod(s->surfaces, 4, id, res, &outBytes);
++      if (!lookupRc) {
++        s->surfaceLease.acquire(id);
++        contract::Surface lookup;
++        const bool parsed = (outBytes == kLookupBytes) && parseRawSurface(res, outBytes, lookup);
++        lastSurf = lookup;
++        bool locked = false;
++        if (parsed) {
++          memset(res, 0, kLookupBytes);
++          outBytes = kLookupBytes;
++          // kIOSurfaceLockReadOnly = 1 (IOKit/IOSurface/IOSurfaceTypes.h).
++          lockRc = surfaceLockMethod(s->surfaces, pianovideo::vtsurface::WriteLock, id, 1u, res, outBytes);
++          locked = (lockRc == kIOReturnSuccess);
++          contract::Surface v;
++          if (locked && outBytes == kLookupBytes && parseRawSurface(res, outBytes, v)) {
++            lastSurf = v;
++            // Match PianoVideoVTHost.cpp copyFrame(): kIODirectionInOut + default prepare()/complete().
++            IOMemoryDescriptor *mem = IOMemoryDescriptor::withAddressRange(v.base, v.size, kIODirectionInOut, s->cb.task);
++            if (mem && !mem->prepare()) {
++              IOMemoryMap *map = mem->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
++              const uint8_t *src = map ? reinterpret_cast<const uint8_t *>(map->getVirtualAddress()) : nullptr;
++              ok = src && map->getLength() >= v.size && enc::copySurfaceToRaw(v, src, s->geom, rawDst, rawCap);
++              OSSafeReleaseNULL(map);
++              mem->complete();
++            }
++            OSSafeReleaseNULL(mem);
++          }
++        }
++        if (locked) {
++          uint32_t seed = 0, sbytes = sizeof seed;
++          (void)surfaceLockMethod(s->surfaces, pianovideo::vtsurface::WriteUnlock, id, 1u, &seed, sbytes);
++        }
++        struct Disposer {
++          EncHostSession *s;
++          int call(uint32_t selector, uint32_t sid) { return int(surfaceScalarMethod(s->surfaces, selector, sid)); }
++        } disposer{s};
++        (void)s->surfaceLease.dispose(disposer);
++      }
++      IOFree(res, kLookupBytes);
++    }
++  }
++  if (ok) return true;
++
++  // Fallback for sandboxed/cross-task surfaces (e.g. VTEncoderXPCService): read straight from
++  // the IOSurfaceRoot kernel table using the same verified path as PianoVideoVTHost.cpp copyFrameKernel().
++  contract::Surface k;
++  OSObject *surf = kernelSurfaceRead(id, k);
++  if (surf) {
++    lastSurf = k;
++    if (enc::validEncodeSurface(k, s->geom.width, s->geom.height)) {
++      const uint8_t *b = reinterpret_cast<const uint8_t *>(surf);
++      IOMemoryDescriptor *md = *reinterpret_cast<IOMemoryDescriptor *const *>(b + 0x30);
++      const uint64_t off = *reinterpret_cast<const uint64_t *>(b + 0x88);
++      if (md && off <= md->getLength() && k.size <= md->getLength() - off && !md->prepare()) {
++        IOMemoryMap *map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere, off, k.size);
++        const uint8_t *src = map ? reinterpret_cast<const uint8_t *>(map->getVirtualAddress()) : nullptr;
++        ok = src && map->getLength() >= k.size && enc::copySurfaceToRaw(k, src, s->geom, rawDst, rawCap);
++        OSSafeReleaseNULL(map);
++        md->complete();
++      }
++    }
++    surf->release();
++  }
++  if (ok) {
++    if (!s->kernelSurfaceLogged) {
++      s->kernelSurfaceLogged = true;
++      IOLog("PianoVideoVTEnc: B3 kernel surface read id %u fmt %08x %ux%u OK (lookup %08x lock %08x)\n",
++            id, k.format, s->geom.width, s->geom.height, lookupRc, lockRc);
++    }
++    return true;
++  }
++
++  if (s->surfaceDiagLogs < 4) {
++    ++s->surfaceDiagLogs;
++    IOLog("PianoVideoVTEnc: surface read failed id %u lookup %08x lock %08x kfound %u fmt %08x planes %u "
++          "p0 %llux%llu off %llu bpr %llu p1 %llux%llu off %llu bpr %llu sz %llu want %ux%u raw %u\n",
++          id, lookupRc, lockRc, unsigned(surf != nullptr), lastSurf.format, lastSurf.planes,
++          (unsigned long long)lastSurf.plane[0].width, (unsigned long long)lastSurf.plane[0].height,
++          (unsigned long long)lastSurf.plane[0].offset, (unsigned long long)lastSurf.plane[0].stride,
++          (unsigned long long)lastSurf.plane[1].width, (unsigned long long)lastSurf.plane[1].height,
++          (unsigned long long)lastSurf.plane[1].offset, (unsigned long long)lastSurf.plane[1].stride,
++          (unsigned long long)lastSurf.size, s->geom.width, s->geom.height, s->geom.raw);
++  }
++  return false;
++}
++
++// -----------------------------------------------------------------------------
++// Frame slot helpers (caller holds s->lock).
++// -----------------------------------------------------------------------------
++FrameSlot *findSlotByToken(EncHostSession *s, int64_t token)
++{
++  for (auto &f : s->slots)
++    if (f.state != FrameSlot::Free && f.token == token) return &f;
++  return nullptr;
++}
++
++unsigned publishedCount(const EncHostSession *s)
++{
++  unsigned n = 0;
++  for (const auto &f : s->slots)
++    if (f.state == FrameSlot::Queued || f.state == FrameSlot::Submitted) ++n;
++  return n;
++}
++
++FrameSlot *oldestInState(EncHostSession *s, FrameSlot::State want)
++{
++  FrameSlot *best = nullptr;
++  for (auto &f : s->slots)
++    if (f.state == want && (!best || f.serial < best->serial)) best = &f;
++  return best;
++}
++
++bool answerEfrmAdmission(EncHostSession *s, FrameSlot &f, uint64_t reqId)
++{
++  if (s->stopping || s->invalidating || s->firstError || f.state != FrameSlot::Admitting) return false;
++  uint8_t b[128];
++  Writer w(b, sizeof b);
++  w.header(cc("efrm"), FlagReply, s->uuid, reqId);
++  w.s32(cc(",err"), 0);
++  w.u32(cc(",inf"), 1u); // kVTEncodeInfo_Asynchronous
++  const bool sent = sendWriter(s->cb, w, b);
++  if (sent) {
++    f.state = FrameSlot::Queued;
++    f.efrmReq = 0;
++    f.efrmDeadline = 0;
++  } else {
++    s->stopping = true;
++  }
++  return sent;
++}
++
++// Wait for a Guest FlagGuestReply to Efds or Eemt while pumping HFI in the background.
++bool waitGuestReply(EncHostSession *s, uint64_t reqId, uint32_t type, int &replyErr)
++{
++  const uint64_t end = nowMs() + kGuestReplyWaitMs;
++  for (;;) {
++    IOLockLock(s->lock);
++    const bool stop = s->stopping || s->invalidating || s->firstError;
++    const bool done = s->guest.type == type && s->guest.request == reqId && s->guest.replied;
++    if (done) {
++      replyErr = s->guestReplyErr;
++      s->guest.clear();
++    }
++    IOLockUnlock(s->lock);
++    if (done) return true;
++    if (stop || nowMs() >= end) return false;
++    if (s->nativePrepared) {
++      const int prc = piano_video_native_enc_poll(s->native, nullptr);
++      if (prc < 0) { noteFailure(s, 32, prc); return false; }
++    }
++    // Bounded poll waiting for Guest paravirtualized reply (kVTParavirtualizationDefaultReplyTimeout).
++    IOSleep(kWorkerPollMs);
++  }
++}
++
++bool sendWithBackpressure(EncHostSession *s, const uint8_t *bytes, uint32_t len)
++{
++  const uint64_t end = nowMs() + kQueueRetryWaitMs;
++  for (;;) {
++    if (sendRaw(s->cb, bytes, len)) return true;
++    IOLockLock(s->lock);
++    const bool stop = s->stopping || s->invalidating || s->firstError;
++    IOLockUnlock(s->lock);
++    if (stop || nowMs() >= end) return false;
++    // Retry while Guest dequeue thread drains IOSharedDataQueue (QueueBytes=256 KiB).
++    IOSleep(kWorkerPollMs);
++  }
++}
++
++int ensureNativePrepared(EncHostSession *s)
++{
++  if (s->nativePrepared) return 0;
++  const int openRc = piano_video_native_open(&s->native);
++  if (openRc) return openRc == -16 ? kEncoderBusy : kEncodeMalfunction;
++  IOLockLock(s->lock);
++  const auto params = s->settings.toHfiParams();
++  IOLockUnlock(s->lock);
++  if (!s->geom.configure(params.width, params.height, params.stage1,
++                         params.rateControl == 2 || params.rateControl == 3)) {
++    piano_video_native_enc_close(s->native);
++    s->native = 0;
++    return kParamErr;
++  }
++  const int prepRc = piano_video_native_enc_prepare(s->native, &params);
++  if (prepRc) {
++    piano_video_native_enc_close(s->native);
++    s->native = 0;
++    return kEncodeMalfunction;
++  }
++  s->avccScratchCap = s->geom.bitstream;
++  s->sbufScratchCap = s->geom.bitstream + 4096u;
++  s->avccScratch = static_cast<uint8_t *>(IOMalloc(s->avccScratchCap));
++  s->sbufScratch = static_cast<uint8_t *>(IOMalloc(s->sbufScratchCap));
++  if (!s->avccScratch || !s->sbufScratch) {
++    if (s->avccScratch) { IOFree(s->avccScratch, s->avccScratchCap); s->avccScratch = nullptr; }
++    if (s->sbufScratch) { IOFree(s->sbufScratch, s->sbufScratchCap); s->sbufScratch = nullptr; }
++    piano_video_native_enc_close(s->native);
++    s->native = 0;
++    return kNoMemory;
++  }
++  s->nativePrepared = true;
++  IOLog("PianoVideoVTEnc: HFI H.264 encoder started session %08x %ux%u fps %u br %u rc %u gop %u stage %u\n",
++        s->native, params.width, params.height, params.fps, params.bitrate,
++        params.rateControl, params.gopFrames, params.stage1 ? 1u : 2u);
++  return 0;
++}
++
++void encWorker(void *arg, wait_result_t)
++{
++  EncHostSession *s = static_cast<EncHostSession *>(arg);
++  thread_set_thread_name(current_thread(), "piano-video-enc");
++
++  for (;;) {
++    IOLockLock(s->lock);
++    const bool stop = s->stopping || s->firstError;
++    if (!stop) {
++      FrameSlot *adm = oldestInState(s, FrameSlot::Admitting);
++      if (adm && adm->efrmReq) {
++        if (nowMs() >= adm->efrmDeadline) {
++          IOLockUnlock(s->lock);
++          noteFailure(s, 40, kEncodeMalfunction);
++          break;
++        }
++        if (publishedCount(s) < kPublishedWindow) answerEfrmAdmission(s, *adm, adm->efrmReq);
++      }
++    }
++    const bool stop2 = s->stopping || s->invalidating || s->firstError;
++    IOLockUnlock(s->lock);
++    if (stop || stop2) break;
++
++    // 1. Poll HFI for completed BITSTREAM frames and emit Efds / Eemt.
++    if (s->nativePrepared) {
++      pianovideo::native::EncOutput out;
++      const int prc = piano_video_native_enc_poll(s->native, &out);
++      if (prc < 0) { noteFailure(s, 41, prc); break; }
++      if (prc == 0) {
++        uint32_t avccLen = 0;
++        bool isSync = false, psUpdated = false;
++        const bool okConv = enc::convertAnnexBToAvcc(
++          const_cast<const uint8_t *>(out.cpu), out.bytes,
++          s->avccScratch, s->avccScratchCap, avccLen,
++          s->paramSets, isSync, psUpdated);
++        const int relRc = piano_video_native_enc_release_output(s->native, out.index);
++        if (relRc) { noteFailure(s, 42, relRc); break; }
++
++        IOLockLock(s->lock);
++        FrameSlot *slot = findSlotByToken(s, int64_t(out.token));
++        FrameSlot copy = slot ? *slot : FrameSlot{};
++        IOLockUnlock(s->lock);
++        if (!slot || copy.state != FrameSlot::Submitted) { noteFailure(s, 43, kBadData); break; }
++
++        if (!okConv || !s->paramSets.valid()) { noteFailure(s, 44, kEncodeMalfunction); break; }
++
++        // Request Guest CMVideoFormatDescription via Efds on first IDR or parameter-set update.
++        bool sendFdsc = false;
++        if (!s->efdsDone || psUpdated) {
++          s->avcCLen = enc::buildAvcC(s->paramSets, s->avcC, sizeof s->avcC);
++          if (!s->avcCLen) { noteFailure(s, 45, kEncodeMalfunction); break; }
++          uint8_t efdsBuf[1024];
++          const uint64_t reqId = s->nextRequest++;
++          const uint32_t efdsLen = enc::buildEfdsMessage(
++            s->uuid, reqId, s->geom.width, s->geom.height,
++            s->avcC, s->avcCLen, s->settings, efdsBuf, sizeof efdsBuf);
++          if (!efdsLen) { noteFailure(s, 46, kEncodeMalfunction); break; }
++
++          IOLockLock(s->lock);
++          const bool admitted = !s->stopping && !s->invalidating && !s->firstError &&
++                                s->guest.begin(reqId, cc("Efds"), nowMs());
++          IOLockUnlock(s->lock);
++          if (!admitted || !sendWithBackpressure(s, efdsBuf, efdsLen)) { noteFailure(s, 47, kEncodeMalfunction); break; }
++
++          int repErr = kEncodeMalfunction;
++          if (!waitGuestReply(s, reqId, cc("Efds"), repErr) || repErr) {
++            noteFailure(s, 48, repErr ? repErr : kEncodeMalfunction);
++            break;
++          }
++          s->efdsDone = true;
++          sendFdsc = true;
++        }
++
++        const uint32_t sbufLen = enc::serializeSampleBuffer(
++          s->avccScratch, avccLen, s->avcC, s->avcCLen,
++          s->geom.width, s->geom.height, copy.pts, copy.dur,
++          isSync, sendFdsc, &s->settings, s->sbufScratch, s->sbufScratchCap);
++        if (!sbufLen) { noteFailure(s, 49, kEncodeMalfunction); break; }
++
++        const uint64_t eemtReq = s->nextRequest++;
++        IOLockLock(s->lock);
++        const bool admitted = !s->stopping && !s->invalidating && !s->firstError &&
++                              s->guest.begin(eemtReq, cc("Eemt"), nowMs());
++        IOLockUnlock(s->lock);
++        if (!admitted) { noteFailure(s, 50, kEncodeMalfunction); break; }
++
++        const bool sent = enc::emitEemt(
++          s->uuid, eemtReq, copy.token, 0, 1u, copy.inputUuid,
++          s->sbufScratch, sbufLen, s->chunkBuf,
++          [&](const uint8_t *bytes, uint32_t len, bool) { return sendWithBackpressure(s, bytes, len); });
++        if (!sent) { noteFailure(s, 51, kEncodeMalfunction); break; }
++
++        int repErr = kEncodeMalfunction;
++        if (!waitGuestReply(s, eemtReq, cc("Eemt"), repErr) || repErr) {
++          noteFailure(s, 52, repErr ? repErr : kEncodeMalfunction);
++          break;
++        }
++
++        IOLockLock(s->lock);
++        if (FrameSlot *done = findSlotByToken(s, copy.token)) {
++          done->state = FrameSlot::Free;
++          if (s->pendingCount) --s->pendingCount;
++          ++s->framesOut;
++        }
++        IOLockUnlock(s->lock);
++      }
++    }
++
++    // 2. Submit the oldest queued input frame to HFI if a RAW slot is available.
++    IOLockLock(s->lock);
++    FrameSlot *q = oldestInState(s, FrameSlot::Queued);
++    FrameSlot nextIn = q ? *q : FrameSlot{};
++    IOLockUnlock(s->lock);
++    if (q) {
++      if (!s->nativePrepared) {
++        const int prepErr = ensureNativePrepared(s);
++        if (prepErr) { noteFailure(s, 53, prepErr); break; }
++      }
++      uint32_t rawIdx = 0, rawCap = 0;
++      uint8_t *rawDst = nullptr;
++      const int acq = piano_video_native_enc_acquire_input(s->native, &rawIdx, &rawDst, &rawCap);
++      if (acq < 0) { noteFailure(s, 54, acq); break; }
++      if (acq == 0) {
++        const bool copied = readSurfaceIntoRaw(s, nextIn.surfaceId, rawDst, rawCap);
++        if (!copied) {
++          piano_video_native_enc_abort_input(s->native, rawIdx);
++          noteFailure(s, 55, kBadData);
++          break;
++        }
++        const int subRc = piano_video_native_enc_submit_input(
++          s->native, rawIdx, uint64_t(nextIn.token), nextIn.forceKeyFrame,
++          nextIn.dynBitrate, nextIn.dynGop);
++        if (subRc) { noteFailure(s, 56, subRc); break; }
++        IOLockLock(s->lock);
++        if (FrameSlot *sf = findSlotByToken(s, nextIn.token)) sf->state = FrameSlot::Submitted;
++        IOLockUnlock(s->lock);
++      }
++    }
++
++    // 3. CompleteFrames (ecfr) barrier: reply once all pending frames have been emitted & ACKed.
++    IOLockLock(s->lock);
++    if (s->completeWanted && s->pendingCount == 0 && !s->stopping && !s->invalidating && !s->firstError) {
++      Header h;
++      h.type = cc("ecfr");
++      h.request = s->completeRequest;
++      memcpy(h.uuid, s->uuid, 16);
++      s->completeWanted = false;
++      sendStatus(s->cb, h, 0);
++    }
++    IOLockUnlock(s->lock);
++
++    // Bounded worker tick between HFI polls (matches PianoVideoVTHost.cpp worker IOSleep(1)).
++    IOSleep(kWorkerPollMs);
++  }
++
++  // Fail-closed cleanup on exit.
++  IOLockLock(s->lock);
++  const bool invalidated = s->invalidating;
++  const int err = s->firstError ? s->firstError : kEncodeMalfunction;
++  s->stopping = true;
++  s->guest.cancel();
++  const bool finishPending = s->completeWanted;
++  const uint64_t finishReq = s->completeRequest;
++  s->completeWanted = false;
++  for (auto &f : s->slots) {
++    if (f.state == FrameSlot::Admitting && f.efrmReq) {
++      Header h;
++      h.type = cc("efrm");
++      h.request = f.efrmReq;
++      memcpy(h.uuid, s->uuid, 16);
++      f.state = FrameSlot::Free;
++      f.efrmReq = 0;
++      if (s->pendingCount) --s->pendingCount;
++      IOLockUnlock(s->lock);
++      sendStatus(s->cb, h, err);
++      IOLockLock(s->lock);
++    } else if (f.state != FrameSlot::Free) {
++      const FrameSlot drop = f;
++      f.state = FrameSlot::Free;
++      if (s->pendingCount) --s->pendingCount;
++      if (!invalidated) {
++        IOLockUnlock(s->lock);
++        (void)enc::emitEemt(
++          s->uuid, s->nextRequest++, drop.token, err, 3u, drop.inputUuid,
++          nullptr, 0, s->chunkBuf,
++          [&](const uint8_t *bytes, uint32_t len, bool) { return sendRaw(s->cb, bytes, len); });
++        IOLockLock(s->lock);
++      }
++    }
++  }
++  IOLockUnlock(s->lock);
++
++  if (finishPending) {
++    Header h;
++    h.type = cc("ecfr");
++    h.request = finishReq;
++    memcpy(h.uuid, s->uuid, 16);
++    sendStatus(s->cb, h, err);
++  }
++  if (s->native) {
++    piano_video_native_enc_cancel(s->native);
++    s->closeError = piano_video_native_enc_close(s->native);
++    IOLog("PianoVideoVTEnc: worker close session %08x status %d frames-in %u frames-out %u\n",
++          s->native, s->closeError, s->framesIn, s->framesOut);
++    s->native = 0;
++    s->nativePrepared = false;
++  }
++  closeSurfaceClient(s);
++  if (s->avccScratch) { IOFree(s->avccScratch, s->avccScratchCap); s->avccScratch = nullptr; }
++  if (s->sbufScratch) { IOFree(s->sbufScratch, s->sbufScratchCap); s->sbufScratch = nullptr; }
++
++  IOLockLock(s->lock);
++  s->workerRunning = false;
++  IOLockWakeup(s->lock, &s->workerRunning, false);
++  IOLockUnlock(s->lock);
++  thread_terminate(current_thread());
++}
++
++void teardownEncSession(EncHostSession *s)
++{
++  if (!s) return;
++  IOLockLock(s->lock);
++  s->invalidating = true;
++  s->stopping = true;
++  IOLockWakeup(s->lock, &s->busyWake, false);
++  while (s->workerRunning) IOLockSleep(s->lock, &s->workerRunning, THREAD_UNINT);
++  IOLockUnlock(s->lock);
++  if (s->native) {
++    s->closeError = piano_video_native_enc_close(s->native);
++    s->native = 0;
++    s->nativePrepared = false;
++  }
++  closeSurfaceClient(s);
++  if (s->avccScratch) { IOFree(s->avccScratch, s->avccScratchCap); s->avccScratch = nullptr; }
++  if (s->sbufScratch) { IOFree(s->sbufScratch, s->sbufScratchCap); s->sbufScratch = nullptr; }
++}
++
++bool startEncWorker(EncHostSession *s)
++{
++  IOLockLock(s->lock);
++  if (s->workerRunning) { IOLockUnlock(s->lock); return true; }
++  s->workerRunning = true;
++  IOLockUnlock(s->lock);
++  thread_t t = nullptr;
++  if (kernel_thread_start(encWorker, s, &t) != KERN_SUCCESS) {
++    IOLockLock(s->lock);
++    s->workerRunning = false;
++    s->stopping = true;
++    IOLockUnlock(s->lock);
++    return false;
++  }
++  thread_deallocate(t);
++  return true;
++}
++
++} // namespace
++
++extern "C" {
++
++unsigned piano_video_vtenc_inventory(vtwire::Plist *plist, int *entries, unsigned maxEntries)
++{
++  if (!plist || !entries || !maxEntries || !piano_video_native_ready()) return 0;
++  entries[0] = enc::inventoryEntry(*plist);
++  return 1;
++}
++
++void piano_video_vtenc_destroy(void **sessionSlot)
++{
++  if (!sessionSlot || !*sessionSlot) return;
++  auto *s = static_cast<EncHostSession *>(*sessionSlot);
++  *sessionSlot = nullptr;
++  teardownEncSession(s);
++  IOLockFree(s->lock);
++  delete s;
++}
++
++int piano_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
++                              const uint8_t *m, uint32_t n,
++                              const uint32_t *surfaces, unsigned surfaceCount)
++{
++  Header h;
++  if (!sessionSlot || !cb || !m || !header(m, n, h)) return -1;
++  auto *s = static_cast<EncHostSession *>(*sessionSlot);
++
++  // Guest replies to host-initiated requests (Epba, Efds, Eemt).
++  if (h.flags == FlagGuestReply) {
++    if (!s || memcmp(s->uuid, h.uuid, 16) != 0) return -1;
++    int32_t err = 0;
++    paramS32(m, n, cc(",err"), err);
++    if (h.type == cc("Epba")) {
++      IOLockLock(s->lock);
++      const bool match = s->estaPending && s->epbaRequest == h.request && !s->stopping;
++      const uint64_t estaReq = s->estaRequest;
++      if (match) {
++        s->estaPending = false;
++        s->epbaRequest = 0;
++        if (!err) s->startedSession = true;
++      }
++      IOLockUnlock(s->lock);
++      if (!match) return -1;
++      Header rep;
++      rep.type = cc("esta");
++      rep.request = estaReq;
++      memcpy(rep.uuid, s->uuid, 16);
++      sendStatus(*cb, rep, err);
++      return 0;
++    }
++    IOLockLock(s->lock);
++    const bool expected = s->guest.matches(h.request, h.type) && !s->guest.expired(nowMs()) && !s->stopping;
++    if (expected) {
++      s->guestReplyErr = err;
++      s->guest.reply(h.request, h.type);
++    }
++    IOLockUnlock(s->lock);
++    return expected ? 0 : -1;
++  }
++
++  if (h.flags != FlagRequest && h.flags != 0) return kBadData;
++
++  if (h.type == cc("+enc")) {
++    int32_t codec = 0;
++    Param cidParam;
++    char cid[96] = {};
++    const bool cidOk = param(m, n, cc(",cid"), cidParam) && cidParam.type == cc("=pls") &&
++                       plistString(cidParam.value, cidParam.size, cid, sizeof cid) &&
++                       !strcmp(cid, enc::kAvcEncoderId);
++    const bool codOk = !param(m, n, cc(",cod"), cidParam) ||
++                       (paramS32(m, n, cc(",cod"), codec) && uint32_t(codec) == cc("avc1"));
++    if (s || !cidOk || !codOk || !piano_video_native_ready()) {
++      sendStatus(*cb, h, kUnsupported);
++      return 0;
++    }
++    s = new EncHostSession();
++    if (s) s->lock = IOLockAlloc();
++    if (!s || !s->lock) {
++      delete s;
++      sendStatus(*cb, h, kNoMemory);
++      return 0;
++    }
++    s->cb = *cb;
++    memcpy(s->uuid, h.uuid, 16);
++    *sessionSlot = s;
++
++    Plist *p = new Plist();
++    if (!p) {
++      sendStatus(*cb, h, kNoMemory);
++      return 0;
++    }
++    uint8_t b[320];
++    const int k = p->string("VTHostBuildVersion");
++    const int v = p->string("PianoVideo native H.264 encoder");
++    const int info = p->dict(&k, &v, 1);
++    Writer w(b, sizeof b);
++    w.header(h.type, FlagReply, h.uuid, h.request);
++    w.s32(cc(",err"), 0);
++    w.u32(cc(",ver"), 6);
++    w.plist(cc(",hin"), *p, info);
++    sendWriter(*cb, w, b);
++    delete p;
++    IOLog("PianoVideoVTEnc: +enc opened %s pid %d\n", enc::kAvcEncoderId, cb->pid);
++    return 0;
++  }
++
++  if (!s || memcmp(s->uuid, h.uuid, 16) != 0) {
++    if (h.type == cc("efrm")) return kBadState;
++    if (h.flags & FlagRequest) sendStatus(*cb, h, kBadState);
++    return 0;
++  }
++
++  switch (h.type) {
++  case cc("esup"): {
++    Plist *p = new Plist();
++    if (!p) { sendStatus(*cb, h, kNoMemory); break; }
++    uint8_t b[2048];
++    const int root = enc::supportedProperties(*p);
++    Writer w(b, sizeof b);
++    w.header(h.type, FlagReply, h.uuid, h.request);
++    w.s32(cc(",err"), 0);
++    w.plist(cc(",sup"), *p, root);
++    sendWriter(*cb, w, b);
++    delete p;
++    break;
++  }
++  case cc("ecop"): {
++    Param kp;
++    char key[96] = {};
++    if (!param(m, n, cc(",key"), kp) || kp.type != cc("=pls") ||
++        !plistString(kp.value, kp.size, key, sizeof key)) {
++      sendStatus(*cb, h, kParamErr);
++      break;
++    }
++    Plist *p = new Plist();
++    if (!p) { sendStatus(*cb, h, kNoMemory); break; }
++    int valNode = -1;
++    IOLockLock(s->lock);
++    const bool active = s->startedSession && !s->stopping;
++    const int rc = s->settings.copyProperty(key, active, *p, valNode);
++    IOLockUnlock(s->lock);
++    if (rc) {
++      delete p;
++      sendStatus(*cb, h, rc);
++      break;
++    }
++    uint8_t b[512];
++    Writer w(b, sizeof b);
++    w.header(h.type, FlagReply, h.uuid, h.request);
++    w.s32(cc(",err"), 0);
++    w.plist(cc(",val"), *p, valNode);
++    sendWriter(*cb, w, b);
++    delete p;
++    break;
++  }
++  case cc("eset"): {
++    Param kp, vp;
++    char key[96] = {};
++    enc::PlistView pv;
++    if (!param(m, n, cc(",key"), kp) || kp.type != cc("=pls") ||
++        !plistString(kp.value, kp.size, key, sizeof key) ||
++        !param(m, n, cc(",val"), vp) || vp.type != cc("=pls") ||
++        !pv.parse(vp.value, vp.size)) {
++      sendStatus(*cb, h, kParamErr);
++      break;
++    }
++    IOLockLock(s->lock);
++    const int rc = s->settings.applyProperty(key, pv, pv.topObject);
++    if (!rc && s->nativePrepared) {
++      if (!strcmp(key, "AverageBitRate") || !strcmp(key, "ConstantBitRate"))
++        s->pendingDynBitrate = s->settings.effectiveBitrate();
++      else if (!strcmp(key, "MaxKeyFrameInterval") || !strcmp(key, "MaxKeyFrameIntervalDuration") ||
++               !strcmp(key, "AllowTemporalCompression"))
++        s->pendingDynGop = int32_t(s->settings.effectiveGopFrames());
++    }
++    IOLockUnlock(s->lock);
++    sendStatus(*cb, h, rc);
++    break;
++  }
++  case cc("emul"): {
++    Param pp;
++    enc::PlistView pv;
++    if (!param(m, n, cc(",pro"), pp) || pp.type != cc("=pls") || !pv.parse(pp.value, pp.size)) {
++      sendStatus(*cb, h, kParamErr);
++      break;
++    }
++    int firstRc = 0;
++    IOLockLock(s->lock);
++    const bool walked = pv.forEachDict(pv.topObject, [&](const char *key, uint64_t valRef) {
++      const int rc = s->settings.applyProperty(key, pv, valRef);
++      // Ignore unsupported optional keys in bulk set unless a known key is malformed.
++      if (rc == kParamErr && !firstRc) firstRc = rc;
++      if (!rc && s->nativePrepared) {
++        if (!strcmp(key, "AverageBitRate") || !strcmp(key, "ConstantBitRate"))
++          s->pendingDynBitrate = s->settings.effectiveBitrate();
++        else if (!strcmp(key, "MaxKeyFrameInterval") || !strcmp(key, "MaxKeyFrameIntervalDuration") ||
++                 !strcmp(key, "AllowTemporalCompression"))
++          s->pendingDynGop = int32_t(s->settings.effectiveGopFrames());
++      }
++      return true;
++    });
++    IOLockUnlock(s->lock);
++    sendStatus(*cb, h, walked ? firstRc : kParamErr);
++    break;
++  }
++  case cc("esta"): {
++    int32_t w = 0, ht = 0;
++    if (!paramWxh(m, n, cc(",vdi"), w, ht) || w < int32_t(pianovideo::session::EncGeometry::kMinWidth) ||
++        ht < int32_t(pianovideo::session::EncGeometry::kMinHeight) ||
++        w > int32_t(pianovideo::session::EncGeometry::kMaxWidth) ||
++        ht > int32_t(pianovideo::session::EncGeometry::kMaxHeight) || ((w | ht) & 1)) {
++      sendStatus(*cb, h, kUnsupported);
++      break;
++    }
++    IOLockLock(s->lock);
++    if (s->startedSession || s->estaPending || s->stopping) {
++      IOLockUnlock(s->lock);
++      sendStatus(*cb, h, kBadState);
++      break;
++    }
++    s->settings.width = uint32_t(w);
++    s->settings.height = uint32_t(ht);
++    const uint64_t epbaReq = s->nextRequest++;
++    s->estaPending = true;
++    s->estaRequest = h.request;
++    s->epbaRequest = epbaReq;
++    IOLockUnlock(s->lock);
++
++    // Send Epba asynchronously; reply to esta when Guest ACKs Epba (no wait inside selector3).
++    Plist *p = new Plist();
++    if (!p) { sendStatus(*cb, h, kNoMemory); break; }
++    uint8_t b[640];
++    const int pba = enc::pixelBufferAttributes(*p, uint32_t(w), uint32_t(ht));
++    Writer wr(b, sizeof b);
++    wr.header(cc("Epba"), FlagHostRequest, s->uuid, epbaReq);
++    wr.plist(cc(",pba"), *p, pba);
++    const bool sent = sendWriter(*cb, wr, b);
++    delete p;
++    if (!sent) {
++      IOLockLock(s->lock);
++      s->estaPending = false;
++      s->epbaRequest = 0;
++      IOLockUnlock(s->lock);
++      sendStatus(*cb, h, kEncodeMalfunction);
++    }
++    break;
++  }
++  case cc("epfr"): {
++    IOLockLock(s->lock);
++    const bool ready = s->startedSession && !s->stopping && !s->firstError;
++    IOLockUnlock(s->lock);
++    if (!ready) { sendStatus(*cb, h, kBadState); break; }
++    const int prepErr = ensureNativePrepared(s);
++    if (prepErr) { sendStatus(*cb, h, prepErr); break; }
++    if (!startEncWorker(s)) { sendStatus(*cb, h, kNoMemory); break; }
++    sendStatus(*cb, h, 0);
++    break;
++  }
++  case cc("efrm"): {
++    int64_t token = 0;
++    Time pts, dur;
++    Param uuiParam, fprParam;
++    if (!paramS64(m, n, cc(",frm"), token) || !paramTime(m, n, cc(",pts"), pts) ||
++        !paramTime(m, n, cc(",dur"), dur) || !param(m, n, cc(",uui"), uuiParam) ||
++        uuiParam.type != cc("=uui") || uuiParam.size != 16 ||
++        surfaceCount < 1 || !surfaces || !surfaces[0]) {
++      return kBadData;
++    }
++    bool forceKey = false;
++    if (param(m, n, cc(",fpr"), fprParam) && fprParam.type == cc("=pls")) {
++      enc::PlistView pv;
++      if (pv.parse(fprParam.value, fprParam.size)) {
++        pv.forEachDict(pv.topObject, [&](const char *k, uint64_t vr) {
++          if (!strcmp(k, "ForceKeyFrame")) { bool b = false; if (pv.asBool(vr, b)) forceKey = b; }
++          return true;
++        });
++      }
++    }
++    IOLockLock(s->lock);
++    if (!s->startedSession || s->stopping || s->firstError || s->completeWanted ||
++        s->pendingCount >= kPendingCap || findSlotByToken(s, token)) {
++      IOLockUnlock(s->lock);
++      return kBadState;
++    }
++    if (!s->workerRunning) {
++      IOLockUnlock(s->lock);
++      if (!startEncWorker(s)) return kNoMemory;
++      IOLockLock(s->lock);
++    }
++    FrameSlot *slot = nullptr;
++    for (auto &f : s->slots) if (f.state == FrameSlot::Free) { slot = &f; break; }
++    if (!slot) { IOLockUnlock(s->lock); return kBadState; }
++    *slot = FrameSlot{};
++    slot->state = FrameSlot::Admitting;
++    slot->token = token;
++    slot->pts = pts;
++    slot->dur = dur;
++    memcpy(slot->inputUuid, uuiParam.value, 16);
++    slot->surfaceId = surfaces[0];
++    slot->serial = ++s->nextSerial;
++    slot->forceKeyFrame = forceKey;
++    slot->dynBitrate = s->pendingDynBitrate;
++    slot->dynGop = s->pendingDynGop;
++    s->pendingDynBitrate = 0;
++    s->pendingDynGop = -1;
++    ++s->pendingCount;
++    ++s->framesIn;
++
++    const bool defer = publishedCount(s) >= kPublishedWindow || oldestInState(s, FrameSlot::Admitting) != slot;
++    bool sent = false;
++    if (defer) {
++      slot->efrmReq = h.request;
++      slot->efrmDeadline = nowMs() + kHoldReplyMs;
++    } else {
++      sent = answerEfrmAdmission(s, *slot, h.request);
++    }
++    IOLockUnlock(s->lock);
++    if (!defer && !sent) return kEncodeMalfunction;
++    break;
++  }
++  case cc("ecfr"): {
++    IOLockLock(s->lock);
++    if (!s->startedSession || s->invalidating) {
++      IOLockUnlock(s->lock);
++      sendStatus(*cb, h, kBadState);
++      break;
++    }
++    if (s->firstError) {
++      const int e = s->firstError;
++      IOLockUnlock(s->lock);
++      sendStatus(*cb, h, e);
++      break;
++    }
++    if (!s->workerRunning || s->pendingCount == 0) {
++      IOLockUnlock(s->lock);
++      sendStatus(*cb, h, 0);
++      break;
++    }
++    if (s->completeWanted) {
++      IOLockUnlock(s->lock);
++      sendStatus(*cb, h, kBadState);
++      break;
++    }
++    s->completeWanted = true;
++    s->completeRequest = h.request;
++    IOLockUnlock(s->lock);
++    break;
++  }
++  case cc("einv"):
++    teardownEncSession(s);
++    sendStatus(*cb, h, s->closeError ? kEncodeMalfunction : 0);
++    break;
++  case cc("-enc"):
++    piano_video_vtenc_destroy(sessionSlot);
++    break;
++  // Multi-pass, tile, and multi-image encode paths are explicitly declined.
++  case cc("ebps"): case cc("eeps"): case cc("ests"): case cc("etil"):
++  case cc("epti"): case cc("ecti"): case cc("emif"):
++    sendStatus(*cb, h, kUnsupported);
++    break;
++  default:
++    if (h.flags & FlagRequest) sendStatus(*cb, h, kPropNotSupported);
++    break;
++  }
++  return 0;
++}
++
++} // extern "C"
+diff --git a/package/PianoVideo/vt/PianoVideoVTEncHost.h b/package/PianoVideo/vt/PianoVideoVTEncHost.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..d552acae0002ad8e0a63ca691c4bbe4199bdf440
+--- /dev/null
++++ b/package/PianoVideo/vt/PianoVideoVTEncHost.h
+@@ -0,0 +1,48 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors.
++// Kernel host boundary between PianoVideoVTHost and the H.264 hardware encoder session.
++#pragma once
++#include <stdint.h>
++#include <kern/task.h>
++#include "PianoVideoVTWire.h"
++
++namespace pianovideo {
++namespace vtenc {
++
++struct HostCallbacks {
++  void *transport = nullptr;
++  bool (*send)(void *, const uint8_t *, uint32_t) = nullptr;
++  task_t task = nullptr;
++  int pid = 0;
++};
++
++// Returns true for all VideoToolbox paravirtualized encoder message types (guest & host).
++inline bool isEncoderMessage(uint32_t type)
++{
++  using vtwire::cc;
++  switch (type) {
++  case cc("+enc"): case cc("-enc"):
++  case cc("esup"): case cc("ecop"): case cc("eset"): case cc("emul"):
++  case cc("esta"): case cc("epfr"): case cc("efrm"): case cc("ecfr"): case cc("einv"):
++  case cc("Epba"): case cc("Efds"): case cc("Eemt"):
++  case cc("ebps"): case cc("eeps"): case cc("ests"): case cc("etil"):
++  case cc("epti"): case cc("ecti"): case cc("emif"):
++    return true;
++  default:
++    return false;
++  }
++}
++
++} // namespace vtenc
++} // namespace pianovideo
++
++extern "C" {
++// Returns the number of encoder inventory entries appended into entries[].
++unsigned piano_video_vtenc_inventory(vtwire::Plist *plist, int *entries, unsigned maxEntries);
++// Handle one validated vtpv message whose type satisfies isEncoderMessage().
++int piano_video_vtenc_message(void **sessionSlot, const pianovideo::vtenc::HostCallbacks *cb,
++                              const uint8_t *message, uint32_t size,
++                              const uint32_t *surfaces, unsigned surfaceCount);
++// Tear down and free an active encoder session on client close.
++void piano_video_vtenc_destroy(void **sessionSlot);
++}
+diff --git a/package/PianoVideo/vt/PianoVideoVTEncoder.h b/package/PianoVideo/vt/PianoVideoVTEncoder.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..df3a1a53b7c0c4a302f24232a70ee6e29222285e
+--- /dev/null
++++ b/package/PianoVideo/vt/PianoVideoVTEncoder.h
+@@ -0,0 +1,1049 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors.
++// Clean-room VideoToolbox paravirtualized H.264 encoder protocol helpers:
++//   - Binary plist reader (eset/emul/efrm ,fpr) and inventory/property builders
++//   - Annex-B to ISO BMFF AVCC converter and avcC builder (ISO/IEC 14496-15)
++//   - macOS 27.3 paravirtualized =sbf (sbuf) serializer and 16 KiB Eemt fragmenter
++//   - NV12 IOSurface active-plane copier to HFI linear RAW arena slots
++// Wire facts verified via macOS 27.3 (26C5047e) VTParavirtualizationHostSession loopback.
++#pragma once
++#include <stdint.h>
++#include <string.h>
++#include "PianoVideoVTWire.h"
++#include "PianoVideoVTContract.h"
++#include "../VideoEncGeometry.h"
++#include "../VideoEncSession.h"
++
++namespace pianovideo {
++namespace vtenc {
++
++constexpr const char *kAvcEncoderId = "com.unixnu.pianovideo.encoder.avc";
++constexpr const char *kAvcEncoderName = "PianoVideo native H.264 (HW)";
++constexpr uint32_t kEemtChunkLimit = 0x4000u; // 16 KiB paravirtualized fragment ceiling (macOS 27.3)
++constexpr uint32_t kMaxSpsPps = 256;
++constexpr uint32_t kMaxAvcC = 640;
++
++// -----------------------------------------------------------------------------
++// Bounded binary property list (bplist00) reader for eset/emul/efrm ,fpr.
++// -----------------------------------------------------------------------------
++class PlistView {
++public:
++  const uint8_t *data = nullptr;
++  uint32_t size = 0;
++  uint32_t offsetSize = 0, refSize = 0;
++  uint64_t numObjects = 0, topObject = 0, offsetTable = 0;
++  bool valid = false;
++
++  bool parse(const uint8_t *p, uint32_t n)
++  {
++    *this = PlistView{};
++    if (!p || n < 40 || memcmp(p, "bplist00", 8) != 0) return false;
++    const uint8_t *t = p + n - 32;
++    offsetSize = t[6];
++    refSize = t[7];
++    numObjects = vtwire::be64(t + 8);
++    topObject = vtwire::be64(t + 16);
++    offsetTable = vtwire::be64(t + 24);
++    if (!offsetSize || offsetSize > 8 || !refSize || refSize > 8 || !numObjects ||
++        topObject >= numObjects || offsetTable < 8 || offsetTable > n - 32 ||
++        numObjects > (n - 32 - offsetTable) / offsetSize)
++      return false;
++    data = p;
++    size = n;
++    valid = true;
++    return true;
++  }
++
++  bool objectOffset(uint64_t idx, uint64_t &off) const
++  {
++    if (!valid || idx >= numObjects) return false;
++    off = 0;
++    const uint64_t base = offsetTable + idx * offsetSize;
++    for (uint32_t i = 0; i < offsetSize; ++i) off = (off << 8) | data[base + i];
++    return off >= 8 && off < offsetTable;
++  }
++
++  bool readCount(uint64_t &at, uint8_t lowNibble, uint64_t &outCount) const
++  {
++    if (lowNibble < 0x0f) { outCount = lowNibble; return true; }
++    if (at >= offsetTable) return false;
++    const uint8_t m = data[at++];
++    if ((m & 0xf0) != 0x10) return false;
++    const uint32_t pow2 = m & 0x0f;
++    if (pow2 > 3) return false;
++    const uint32_t bytes = 1u << pow2;
++    if (bytes > offsetTable - at) return false;
++    outCount = 0;
++    for (uint32_t i = 0; i < bytes; ++i) outCount = (outCount << 8) | data[at++];
++    return true;
++  }
++
++  bool readRef(uint64_t pos, uint64_t &ref) const
++  {
++    if (refSize > offsetTable - pos) return false;
++    ref = 0;
++    for (uint32_t i = 0; i < refSize; ++i) ref = (ref << 8) | data[pos + i];
++    return ref < numObjects;
++  }
++
++  bool asBool(uint64_t idx, bool &out) const
++  {
++    uint64_t off = 0;
++    if (!objectOffset(idx, off)) return false;
++    if (data[off] == 0x08) { out = false; return true; }
++    if (data[off] == 0x09) { out = true; return true; }
++    return false;
++  }
++
++  bool asInt(uint64_t idx, int64_t &out) const
++  {
++    uint64_t off = 0;
++    if (!objectOffset(idx, off)) return false;
++    const uint8_t m = data[off];
++    if ((m & 0xf0) != 0x10) return false;
++    const uint32_t pow2 = m & 0x0f;
++    if (pow2 > 3) return false;
++    const uint32_t bytes = 1u << pow2;
++    if (off + 1 > offsetTable || bytes > offsetTable - off - 1) return false;
++    uint64_t v = 0;
++    for (uint32_t i = 0; i < bytes; ++i) v = (v << 8) | data[off + 1 + i];
++    // bplist00 8-byte ints are two's complement signed; shorter ints are unsigned.
++    out = int64_t(v);
++    return true;
++  }
++
++  // Returns scaled fixed-point value (value * scale) from either integer or IEEE-754 real.
++  // Avoids floating-point instructions in kernel builds where FPU is restricted.
++  bool asNumberScaled(uint64_t idx, int64_t scale, int64_t &out) const
++  {
++    int64_t iv = 0;
++    if (asInt(idx, iv)) {
++      if (scale <= 0) return false;
++      if (iv > INT64_MAX / scale || iv < INT64_MIN / scale) return false;
++      out = iv * scale;
++      return true;
++    }
++    uint64_t off = 0;
++    if (!objectOffset(idx, off)) return false;
++    const uint8_t m = data[off];
++    if ((m & 0xf0) != 0x20 || scale <= 0) return false;
++    const uint32_t pow2 = m & 0x0f;
++    if (pow2 != 2 && pow2 != 3) return false;
++    const uint32_t bytes = 1u << pow2;
++    if (off + 1 > offsetTable || bytes > offsetTable - off - 1) return false;
++    uint64_t bits = 0;
++    for (uint32_t i = 0; i < bytes; ++i) bits = (bits << 8) | data[off + 1 + i];
++    bool neg = false;
++    int exp = 0;
++    uint64_t mant = 0;
++    if (pow2 == 2) {
++      neg = (bits >> 31) != 0;
++      const uint32_t rawExp = uint32_t((bits >> 23) & 0xffu);
++      const uint32_t frac = uint32_t(bits & 0x7fffffu);
++      if (rawExp == 0xffu) return false; // NaN / Inf
++      if (!rawExp) { out = 0; return true; }
++      exp = int(rawExp) - 127 - 23;
++      mant = (1ull << 23) | frac;
++    } else {
++      neg = (bits >> 63) != 0;
++      const uint32_t rawExp = uint32_t((bits >> 52) & 0x7ffu);
++      const uint64_t frac = bits & 0xfffffffffffffull;
++      if (rawExp == 0x7ffu) return false; // NaN / Inf
++      if (!rawExp) { out = 0; return true; }
++      exp = int(rawExp) - 1023 - 52;
++      mant = (1ull << 52) | frac;
++    }
++    // Compute floor(mant * scale * 2^exp + 0.5) using 128-bit integer arithmetic.
++    unsigned __int128 num = static_cast<unsigned __int128>(mant) * static_cast<unsigned __int128>(uint64_t(scale));
++    uint64_t mag = 0;
++    if (exp >= 0) {
++      if (exp > 62) return false;
++      num <<= exp;
++      if (num > static_cast<unsigned __int128>(INT64_MAX)) return false;
++      mag = uint64_t(num);
++    } else {
++      const int shift = -exp;
++      if (shift >= 120) mag = 0;
++      else {
++        const unsigned __int128 half = static_cast<unsigned __int128>(1) << (shift - 1);
++        const unsigned __int128 rounded = (num + half) >> shift;
++        if (rounded > static_cast<unsigned __int128>(INT64_MAX)) return false;
++        mag = uint64_t(rounded);
++      }
++    }
++    out = neg ? -int64_t(mag) : int64_t(mag);
++    return true;
++  }
++
++  bool asString(uint64_t idx, char *out, uint32_t cap) const
++  {
++    uint64_t off = 0;
++    if (!cap || !objectOffset(idx, off)) return false;
++    const uint8_t m = data[off];
++    const uint8_t hi = m & 0xf0;
++    if (hi != 0x50 && hi != 0x60) return false;
++    uint64_t at = off + 1, count = 0;
++    if (!readCount(at, m & 0x0f, count)) return false;
++    if (count >= cap) return false;
++    if (hi == 0x50) {
++      if (count > offsetTable - at) return false;
++      memcpy(out, data + at, size_t(count));
++      out[count] = 0;
++      return true;
++    }
++    // UTF-16BE string: accept ASCII subset for VideoToolbox property keys/values.
++    if (count > (offsetTable - at) / 2) return false;
++    for (uint64_t i = 0; i < count; ++i) {
++      const uint16_t ch = uint16_t(vtwire::be16(data + at + 2 * i));
++      if (ch > 0x7fu) return false;
++      out[i] = char(ch);
++    }
++    out[count] = 0;
++    return true;
++  }
++
++  template <class Fn>
++  bool forEachDict(uint64_t idx, Fn fn) const
++  {
++    uint64_t off = 0;
++    if (!objectOffset(idx, off)) return false;
++    const uint8_t m = data[off];
++    if ((m & 0xf0) != 0xd0) return false;
++    uint64_t at = off + 1, count = 0;
++    if (!readCount(at, m & 0x0f, count) || count > 64) return false;
++    if (count * 2 > (offsetTable - at) / refSize) return false;
++    for (uint64_t i = 0; i < count; ++i) {
++      uint64_t kRef = 0, vRef = 0;
++      if (!readRef(at + i * refSize, kRef) || !readRef(at + (count + i) * refSize, vRef)) return false;
++      char key[96];
++      if (!asString(kRef, key, sizeof key)) return false;
++      if (!fn(key, vRef)) return false;
++    }
++    return true;
++  }
++
++  bool arrayItems(uint64_t idx, uint64_t *refs, uint32_t maxRefs, uint32_t &outCount) const
++  {
++    uint64_t off = 0;
++    if (!objectOffset(idx, off)) return false;
++    const uint8_t m = data[off];
++    if ((m & 0xf0) != 0xa0) return false;
++    uint64_t at = off + 1, count = 0;
++    if (!readCount(at, m & 0x0f, count) || count > maxRefs) return false;
++    if (count > (offsetTable - at) / refSize) return false;
++    for (uint64_t i = 0; i < count; ++i)
++      if (!readRef(at + i * refSize, refs[i])) return false;
++    outCount = uint32_t(count);
++    return true;
++  }
++};
++
++// -----------------------------------------------------------------------------
++// VideoToolbox H.264 compression settings & property contract.
++// -----------------------------------------------------------------------------
++struct EncSettings {
++  uint32_t width = 0, height = 0;
++  uint32_t fps = 30;
++  uint32_t averageBitRate = 0;
++  uint32_t constantBitRate = 0;
++  uint32_t peakBitRate = 0;
++  uint32_t maxKeyFrameInterval = 0;
++  uint32_t maxKeyFrameDurationMs = 0;
++  int32_t qualityMilli = -1; // 0..1000 when explicitly set
++  uint32_t hfiProfile = 4;   // 0=Baseline, 1=ConstrainedBaseline, 2=Main, 4=High, 5=ConstrainedHigh
++  uint32_t hfiLevel = 0;     // 0 => auto from geometry & fps
++  int32_t cabacOverride = -1;
++  bool realTime = false;
++  bool allowTemporal = true;
++  bool prioritizeSpeed = false;
++  bool hasColorPrimaries = false, hasTransfer = false, hasMatrix = false;
++  char colorPrimaries[48] = {};
++  char transferFunction[48] = {};
++  char ycbcrMatrix[48] = {};
++  char profileLevelName[64] = "H264_High_AutoLevel";
++
++  static uint32_t autoLevel(uint32_t w, uint32_t h, uint32_t fps)
++  {
++    // HFI_H264_LEVEL_* enums (Linux iris_hfi_gen2_defines.h):
++    // L3.1=9, L4.0=11, L4.1=12, L4.2=13, L5.0=14, L5.1=15, L5.2=16.
++    const uint64_t mbs = ((uint64_t(w) + 15) / 16) * ((uint64_t(h) + 15) / 16);
++    const uint64_t mbps = mbs * (fps ? fps : 30);
++    if (mbs <= 3600 && mbps <= 108000) return 9;    // Level 3.1 (720p30)
++    if (mbs <= 8192 && mbps <= 245760) return 11;   // Level 4.0 (1080p30)
++    if (mbs <= 8704 && mbps <= 522240) return 13;   // Level 4.2 (1080p60)
++    if (mbs <= 36864 && mbps <= 983040) return 15;  // Level 5.1 (4K30)
++    return 16;                                      // Level 5.2 (4K60)
++  }
++
++  static uint32_t defaultBitrate(uint32_t w, uint32_t h)
++  {
++    const uint64_t px = uint64_t(w) * uint64_t(h);
++    if (px >= 3840ull * 2160ull) return 24000000u;
++    if (px >= 1920ull * 1080ull) return 8000000u;
++    if (px >= 1280ull * 720ull) return 4000000u;
++    return 2000000u;
++  }
++
++  static bool parseProfileLevel(const char *s, uint32_t &profile, uint32_t &level)
++  {
++    if (!s || strncmp(s, "H264_", 5) != 0) return false;
++    const char *p = s + 5;
++    if (strncmp(p, "Baseline_", 9) == 0) { profile = 0; p += 9; }
++    else if (strncmp(p, "Main_", 5) == 0) { profile = 2; p += 5; }
++    else if (strncmp(p, "High_", 5) == 0) { profile = 4; p += 5; }
++    else if (strncmp(p, "ConstrainedBaseline_", 20) == 0) { profile = 1; p += 20; }
++    else if (strncmp(p, "ConstrainedHigh_", 16) == 0) { profile = 5; p += 16; }
++    else return false;
++
++    if (!strcmp(p, "AutoLevel")) { level = 0; return true; }
++    if (!strcmp(p, "1_3")) { level = 4; return true; }
++    if (!strcmp(p, "3_0")) { level = 8; return true; }
++    if (!strcmp(p, "3_1")) { level = 9; return true; }
++    if (!strcmp(p, "3_2")) { level = 10; return true; }
++    if (!strcmp(p, "4_0")) { level = 11; return true; }
++    if (!strcmp(p, "4_1")) { level = 12; return true; }
++    if (!strcmp(p, "4_2")) { level = 13; return true; }
++    if (!strcmp(p, "5_0")) { level = 14; return true; }
++    if (!strcmp(p, "5_1")) { level = 15; return true; }
++    if (!strcmp(p, "5_2")) { level = 16; return true; }
++    return false;
++  }
++
++  uint32_t packedColorInfo() const
++  {
++    // Linux iris_hfi_gen2_defines.h HFI_PROP_SIGNAL_COLOR_INFO bitfields:
++    // [7:0] matrix, [15:8] transfer, [23:16] primaries, [24] descPresent, [25] fullRange, [28:26] fmt(5), [29] sigPresent.
++    uint32_t prim = 1, xfer = 1, mat = 1; // Default BT.709
++    bool desc = false;
++    if (hasColorPrimaries) {
++      desc = true;
++      if (!strcmp(colorPrimaries, "ITU_R_709_2")) prim = 1;
++      else if (!strcmp(colorPrimaries, "SMPTE_C")) prim = 6;
++      else if (!strcmp(colorPrimaries, "EBU_3213")) prim = 5;
++      else if (!strcmp(colorPrimaries, "ITU_R_2020")) prim = 9;
++      else if (!strcmp(colorPrimaries, "P3_D65")) prim = 12;
++      else prim = 2;
++    }
++    if (hasTransfer) {
++      desc = true;
++      if (!strcmp(transferFunction, "ITU_R_709_2")) xfer = 1;
++      else if (!strcmp(transferFunction, "SMPTE_240M_1995")) xfer = 7;
++      else if (!strcmp(transferFunction, "IEC_sRGB")) xfer = 13;
++      else if (!strcmp(transferFunction, "ITU_R_2020")) xfer = 14;
++      else xfer = 2;
++    }
++    if (hasMatrix) {
++      desc = true;
++      if (!strcmp(ycbcrMatrix, "ITU_R_709_2")) mat = 1;
++      else if (!strcmp(ycbcrMatrix, "ITU_R_601_4")) mat = 6;
++      else if (!strcmp(ycbcrMatrix, "SMPTE_240M_1995")) mat = 7;
++      else if (!strcmp(ycbcrMatrix, "ITU_R_2020")) mat = 9;
++      else mat = 2;
++    }
++    if (!desc) return 0x14000003u; // unspecified video signal, limited range
++    return (mat & 0xffu) | ((xfer & 0xffu) << 8) | ((prim & 0xffu) << 16) | (1u << 24) | (5u << 26) | (1u << 29);
++  }
++
++  uint32_t effectiveBitrate() const
++  {
++    uint32_t br = constantBitRate ? constantBitRate : averageBitRate ? averageBitRate : defaultBitrate(width, height);
++    const uint32_t maxBr = (hfiProfile <= 1) ? 160000000u : 245000000u;
++    if (br < 64000u) br = 64000u;
++    if (br > maxBr) br = maxBr;
++    return br;
++  }
++
++  uint32_t effectiveGopFrames() const
++  {
++    if (!allowTemporal) return 0;
++    uint32_t interval = maxKeyFrameInterval;
++    if (!interval && maxKeyFrameDurationMs) {
++      const uint64_t frames = (uint64_t(maxKeyFrameDurationMs) * uint64_t(fps) + 500) / 1000;
++      interval = frames > 1 ? uint32_t(frames) : 1;
++    }
++    if (!interval) interval = fps * 2;
++    if (interval > 600) interval = 600;
++    return interval > 0 ? interval - 1 : 0;
++  }
++
++  session::EncParams toHfiParams() const
++  {
++    session::EncParams p;
++    p.width = width;
++    p.height = height;
++    p.fps = fps ? fps : 30;
++    p.profile = hfiProfile;
++    p.level = hfiLevel ? hfiLevel : autoLevel(width, height, p.fps);
++    p.cabac = (hfiProfile <= 1) ? 0u : (cabacOverride >= 0 ? uint32_t(cabacOverride) : 1u);
++    p.bitrate = effectiveBitrate();
++    p.gopFrames = effectiveGopFrames();
++    p.colorInfo = packedColorInfo();
++    if (constantBitRate) {
++      p.rateControl = 1; // HFI_RC_CBR_CFR
++      p.peakBitrate = p.bitrate;
++      p.stage1 = true;
++    } else if (!averageBitRate && qualityMilli >= 0) {
++      p.rateControl = 2; // HFI_RC_CQ
++      // Above 1080p, CQ doubles BITSTREAM/BIN scratch; use Stage 1 so 4K CQ fits inside the 256 MiB arena.
++      p.stage1 = realTime || prioritizeSpeed || (uint64_t(width) * uint64_t(height) > 1920ull * 1080ull);
++      // Map Quality 0.0..1.0 -> QP 46..18 linearly.
++      const int32_t qp = 46 - (qualityMilli * 28) / 1000;
++      const uint8_t q = uint8_t(qp < 18 ? 18 : qp > 46 ? 46 : qp);
++      p.minQp = q > 4 ? uint8_t(q - 4) : 12;
++      p.maxQp = q < 47 ? uint8_t(q + 4) : 51;
++      p.qpValid = true;
++    } else {
++      p.rateControl = 0; // HFI_RC_VBR_CFR
++      p.peakBitrate = peakBitRate >= p.bitrate ? peakBitRate : 0;
++      p.stage1 = realTime || prioritizeSpeed;
++    }
++    return p;
++  }
++
++  // Returns 0 on accept, -12900 (kVTPropertyNotSupportedErr) if unknown, -12902 (kVTParameterErr) if malformed.
++  int applyProperty(const char *key, const PlistView &pv, uint64_t valRef)
++  {
++    if (!key) return -12902;
++    if (!strcmp(key, "ProfileLevel")) {
++      char s[64];
++      uint32_t pr = 0, lv = 0;
++      if (!pv.asString(valRef, s, sizeof s) || !parseProfileLevel(s, pr, lv)) return -12902;
++      hfiProfile = pr;
++      hfiLevel = lv;
++      strncpy(profileLevelName, s, sizeof(profileLevelName) - 1);
++      profileLevelName[sizeof(profileLevelName) - 1] = 0;
++      return 0;
++    }
++    if (!strcmp(key, "AverageBitRate")) {
++      int64_t v = 0;
++      if (!pv.asNumberScaled(valRef, 1, v) || v < 0) return -12902;
++      averageBitRate = v > 245000000 ? 245000000u : uint32_t(v);
++      return 0;
++    }
++    if (!strcmp(key, "ConstantBitRate")) {
++      int64_t v = 0;
++      if (!pv.asNumberScaled(valRef, 1, v) || v < 0) return -12902;
++      constantBitRate = v > 245000000 ? 245000000u : uint32_t(v);
++      return 0;
++    }
++    if (!strcmp(key, "DataRateLimits")) {
++      uint64_t refs[4] = {};
++      uint32_t cnt = 0;
++      if (!pv.arrayItems(valRef, refs, 4, cnt) || cnt < 2) return -12902;
++      int64_t bytes = 0, secMs = 0;
++      if (!pv.asNumberScaled(refs[0], 1, bytes) || !pv.asNumberScaled(refs[1], 1000, secMs) || bytes <= 0 || secMs <= 0)
++        return -12902;
++      const uint64_t bps = (uint64_t(bytes) * 8000ull) / uint64_t(secMs);
++      peakBitRate = bps > 245000000ull ? 245000000u : uint32_t(bps);
++      return 0;
++    }
++    if (!strcmp(key, "Quality")) {
++      int64_t q = 0;
++      if (!pv.asNumberScaled(valRef, 1000, q) || q < 0 || q > 1000) return -12902;
++      qualityMilli = int32_t(q);
++      return 0;
++    }
++    if (!strcmp(key, "MaxKeyFrameInterval")) {
++      int64_t v = 0;
++      if (!pv.asNumberScaled(valRef, 1, v) || v < 0) return -12902;
++      maxKeyFrameInterval = v > 600 ? 600u : uint32_t(v);
++      return 0;
++    }
++    if (!strcmp(key, "MaxKeyFrameIntervalDuration")) {
++      int64_t ms = 0;
++      if (!pv.asNumberScaled(valRef, 1000, ms) || ms < 0) return -12902;
++      maxKeyFrameDurationMs = ms > 60000 ? 60000u : uint32_t(ms);
++      return 0;
++    }
++    if (!strcmp(key, "ExpectedFrameRate")) {
++      int64_t v = 0;
++      if (!pv.asNumberScaled(valRef, 1, v) || v <= 0) return -12902;
++      fps = v > 120 ? 120u : uint32_t(v);
++      return 0;
++    }
++    if (!strcmp(key, "RealTime")) {
++      bool b = false;
++      if (!pv.asBool(valRef, b)) return -12902;
++      realTime = b;
++      return 0;
++    }
++    if (!strcmp(key, "AllowFrameReordering")) {
++      bool b = false;
++      if (!pv.asBool(valRef, b)) return -12902;
++      // B-frames remain disabled (MAX_B_FRAMES=0); silently accept per VT contract.
++      return 0;
++    }
++    if (!strcmp(key, "AllowTemporalCompression")) {
++      bool b = true;
++      if (!pv.asBool(valRef, b)) return -12902;
++      allowTemporal = b;
++      return 0;
++    }
++    if (!strcmp(key, "PrioritizeEncodingSpeedOverQuality")) {
++      bool b = false;
++      if (!pv.asBool(valRef, b)) return -12902;
++      prioritizeSpeed = b;
++      return 0;
++    }
++    if (!strcmp(key, "MaxFrameDelayCount")) {
++      int64_t v = 0;
++      if (!pv.asNumberScaled(valRef, 1, v)) return -12902;
++      return 0;
++    }
++    if (!strcmp(key, "H264EntropyMode")) {
++      char s[32];
++      if (!pv.asString(valRef, s, sizeof s)) return -12902;
++      if (!strcmp(s, "CAVLC")) { cabacOverride = 0; return 0; }
++      if (!strcmp(s, "CABAC")) { cabacOverride = 1; return 0; }
++      return -12902;
++    }
++    if (!strcmp(key, "ColorPrimaries")) {
++      if (!pv.asString(valRef, colorPrimaries, sizeof colorPrimaries)) return -12902;
++      hasColorPrimaries = true;
++      return 0;
++    }
++    if (!strcmp(key, "TransferFunction")) {
++      if (!pv.asString(valRef, transferFunction, sizeof transferFunction)) return -12902;
++      hasTransfer = true;
++      return 0;
++    }
++    if (!strcmp(key, "YCbCrMatrix")) {
++      if (!pv.asString(valRef, ycbcrMatrix, sizeof ycbcrMatrix)) return -12902;
++      hasMatrix = true;
++      return 0;
++    }
++    return -12900; // kVTPropertyNotSupportedErr
++  }
++
++  int copyProperty(const char *key, bool started, vtwire::Plist &p, int &outVal) const
++  {
++    if (!key) return -12900;
++    if (!strcmp(key, "UsingHardwareAcceleratedVideoEncoder")) {
++      outVal = p.boolean(started);
++      return 0;
++    }
++    if (!strcmp(key, "AllowFrameReordering")) {
++      outVal = p.boolean(false);
++      return 0;
++    }
++    if (!strcmp(key, "AllowTemporalCompression")) {
++      outVal = p.boolean(allowTemporal);
++      return 0;
++    }
++    if (!strcmp(key, "RealTime")) {
++      outVal = p.boolean(realTime);
++      return 0;
++    }
++    if (!strcmp(key, "AverageBitRate")) {
++      outVal = p.integer(int64_t(effectiveBitrate()));
++      return 0;
++    }
++    if (!strcmp(key, "ConstantBitRate")) {
++      outVal = p.integer(int64_t(constantBitRate));
++      return 0;
++    }
++    if (!strcmp(key, "ExpectedFrameRate")) {
++      outVal = p.integer(int64_t(fps));
++      return 0;
++    }
++    if (!strcmp(key, "MaxKeyFrameInterval")) {
++      outVal = p.integer(int64_t(maxKeyFrameInterval));
++      return 0;
++    }
++    if (!strcmp(key, "ProfileLevel")) {
++      outVal = p.string(profileLevelName);
++      return 0;
++    }
++    if (!strcmp(key, "H264EntropyMode")) {
++      const bool cabac = (hfiProfile > 1) && (cabacOverride != 0);
++      outVal = p.string(cabac ? "CABAC" : "CAVLC");
++      return 0;
++    }
++    return -12900;
++  }
++};
++
++// Build encs inventory entry matching macOS 27.3 VTParavirtualizationHostCopyEncoderListReply:
++// VTCodecType is the 32-bit FourCC integer ('avc1'), not a string array.
++inline int inventoryEntry(vtwire::Plist &p)
++{
++  const int keys[] = {
++    p.string("CMClassImplementationID"),
++    p.string("CMClassImplementationName"),
++    p.string("VTCodecName"),
++    p.string("VTCodecType"),
++    p.string("VTRating"),
++  };
++  const int vals[] = {
++    p.string(kAvcEncoderId),
++    p.string(kAvcEncoderName),
++    p.string("H.264"),
++    p.integer(int64_t(vtwire::cc("avc1"))),
++    p.integer(400),
++  };
++  return p.dict(keys, vals, 5);
++}
++
++// Build esup supported-property dictionary (reuses shared metadata dicts to stay compact).
++inline int supportedProperties(vtwire::Plist &p)
++{
++  const int kPT = p.string("PropertyType"), kRW = p.string("ReadWriteStatus");
++  const int vRO = p.string("ReadOnly"), vRW = p.string("ReadWrite");
++  const int vBool = p.string("Boolean"), vNum = p.string("Number"), vStr = p.string("String");
++
++  auto mk = [&](int pt, int rw) {
++    const int ks[2] = {kPT, kRW}, vs[2] = {pt, rw};
++    return p.dict(ks, vs, 2);
++  };
++  const int dBoolRO = mk(vBool, vRO);
++  const int dBoolRW = mk(vBool, vRW);
++  const int dNumRW = mk(vNum, vRW);
++  const int dStrRW = mk(vStr, vRW);
++  const int dAnyRW = p.dict(&kRW, &vRW, 1);
++
++  const int keys[] = {
++    p.string("UsingHardwareAcceleratedVideoEncoder"),
++    p.string("ProfileLevel"),
++    p.string("AverageBitRate"),
++    p.string("ConstantBitRate"),
++    p.string("DataRateLimits"),
++    p.string("Quality"),
++    p.string("MaxKeyFrameInterval"),
++    p.string("MaxKeyFrameIntervalDuration"),
++    p.string("ExpectedFrameRate"),
++    p.string("RealTime"),
++    p.string("AllowFrameReordering"),
++    p.string("AllowTemporalCompression"),
++    p.string("H264EntropyMode"),
++    p.string("ColorPrimaries"),
++    p.string("TransferFunction"),
++    p.string("YCbCrMatrix"),
++    p.string("MaxFrameDelayCount"),
++    p.string("PrioritizeEncodingSpeedOverQuality"),
++  };
++  const int vals[] = {
++    dBoolRO, dStrRW, dNumRW, dNumRW, dAnyRW, dNumRW,
++    dNumRW, dNumRW, dNumRW, dBoolRW, dBoolRW, dBoolRW,
++    dStrRW, dStrRW, dStrRW, dStrRW, dNumRW, dBoolRW,
++  };
++  return p.dict(keys, vals, 18);
++}
++
++// Build Epba source CVPixelBuffer attributes dictionary (420v + 420f NV12, 128 B stride).
++inline int pixelBufferAttributes(vtwire::Plist &p, uint32_t w, uint32_t h)
++{
++  const int fmts[2] = {
++    p.integer(int64_t(vtwire::cc("420v"))),
++    p.integer(int64_t(vtwire::cc("420f"))),
++  };
++  const int keys[] = {
++    p.string("Width"),
++    p.string("Height"),
++    p.string("PixelFormatType"),
++    p.string("BytesPerRowAlignment"),
++    p.string("PlaneAlignment"),
++    p.string("IOSurfaceProperties"),
++  };
++  const int vals[] = {
++    p.integer(int64_t(w)),
++    p.integer(int64_t(h)),
++    p.array(fmts, 2),
++    p.integer(128),
++    p.integer(4096),
++    p.dict(nullptr, nullptr, 0),
++  };
++  return p.dict(keys, vals, 6);
++}
++
++// -----------------------------------------------------------------------------
++// Annex-B to AVCC converter and ISO/IEC 14496-15 avcC builder.
++// -----------------------------------------------------------------------------
++struct AvcParamSets {
++  uint8_t sps[kMaxSpsPps] = {};
++  uint8_t pps[kMaxSpsPps] = {};
++  uint32_t spsLen = 0, ppsLen = 0;
++  bool valid() const { return spsLen >= 4 && ppsLen >= 2; }
++};
++
++inline uint32_t buildAvcC(const AvcParamSets &ps, uint8_t *out, uint32_t cap)
++{
++  if (!ps.valid() || !out) return 0;
++  const uint8_t profile = ps.sps[1], compat = ps.sps[2], level = ps.sps[3];
++  const bool highExt = (profile == 100 || profile == 110 || profile == 122 || profile == 144);
++  const uint32_t need = 11u + ps.spsLen + ps.ppsLen + (highExt ? 4u : 0u);
++  if (need > cap) return 0;
++
++  uint32_t at = 0;
++  out[at++] = 1;           // configurationVersion
++  out[at++] = profile;     // AVCProfileIndication
++  out[at++] = compat;      // profile_compatibility
++  out[at++] = level;       // AVCLevelIndication
++  out[at++] = 0xff;        // lengthSizeMinusOne = 3 (4-byte AVCC lengths)
++  out[at++] = 0xe1;        // numOfSequenceParameterSets = 1
++  out[at++] = uint8_t(ps.spsLen >> 8);
++  out[at++] = uint8_t(ps.spsLen & 0xff);
++  memcpy(out + at, ps.sps, ps.spsLen);
++  at += ps.spsLen;
++  out[at++] = 1;           // numOfPictureParameterSets = 1
++  out[at++] = uint8_t(ps.ppsLen >> 8);
++  out[at++] = uint8_t(ps.ppsLen & 0xff);
++  memcpy(out + at, ps.pps, ps.ppsLen);
++  at += ps.ppsLen;
++  if (highExt) {
++    // 4:2:0 8-bit High profile suffix (ISO/IEC 14496-15 §5.2.4.1.1).
++    out[at++] = 0xfd; // reserved(6)=111111 + chroma_format=1 (4:2:0)
++    out[at++] = 0xf8; // reserved(5)=11111 + bit_depth_luma_minus8=0
++    out[at++] = 0xf8; // reserved(5)=11111 + bit_depth_chroma_minus8=0
++    out[at++] = 0x00; // numOfSequenceParameterSetExt=0
++  }
++  return at;
++}
++
++// Single-pass Annex-B scanner: extracts SPS(7)/PPS(8), drops AUD(9)/Filler(12),
++// rewrites VCL(1,5) and SEI(6) into 4-byte big-endian AVCC length-prefixed NALUs.
++inline bool convertAnnexBToAvcc(const uint8_t *in, uint32_t inLen,
++                                uint8_t *avccOut, uint32_t avccCap, uint32_t &avccLen,
++                                AvcParamSets &ps, bool &isSync, bool &psUpdated)
++{
++  avccLen = 0;
++  isSync = false;
++  psUpdated = false;
++  if (!in || inLen < 4 || !avccOut) return false;
++
++  auto findStart = [&](uint32_t from, uint32_t &scLen) -> uint32_t {
++    for (uint32_t i = from; i + 2 < inLen; ++i) {
++      if (in[i] == 0 && in[i + 1] == 0) {
++        if (in[i + 2] == 1) { scLen = 3; return i; }
++        if (i + 3 < inLen && in[i + 2] == 0 && in[i + 3] == 1) { scLen = 4; return i; }
++      }
++    }
++    scLen = 0;
++    return inLen;
++  };
++
++  uint32_t scLen = 0;
++  uint32_t pos = findStart(0, scLen);
++  if (pos >= inLen) return false;
++
++  bool hasVcl = false;
++  while (pos < inLen) {
++    const uint32_t nalStart = pos + scLen;
++    uint32_t nextScLen = 0;
++    const uint32_t nextPos = findStart(nalStart, nextScLen);
++    uint32_t nalEnd = nextPos;
++    while (nalEnd > nalStart && in[nalEnd - 1] == 0) --nalEnd;
++
++    if (nalEnd > nalStart) {
++      const uint32_t len = nalEnd - nalStart;
++      const uint8_t hdr = in[nalStart];
++      if (hdr & 0x80u) return false; // forbidden_zero_bit must be 0
++      const uint8_t nalType = hdr & 0x1fu;
++      if (nalType == 7) {
++        if (len < 4 || len > kMaxSpsPps) return false;
++        if (ps.spsLen != len || memcmp(ps.sps, in + nalStart, len) != 0) {
++          memcpy(ps.sps, in + nalStart, len);
++          ps.spsLen = len;
++          psUpdated = true;
++        }
++      } else if (nalType == 8) {
++        if (len < 2 || len > kMaxSpsPps) return false;
++        if (ps.ppsLen != len || memcmp(ps.pps, in + nalStart, len) != 0) {
++          memcpy(ps.pps, in + nalStart, len);
++          ps.ppsLen = len;
++          psUpdated = true;
++        }
++      } else if (nalType == 9 || nalType == 12) {
++        // Drop AUD and Filler NALUs per ISO BMFF avc1 convention.
++      } else if (nalType == 1 || nalType == 5 || nalType == 6) {
++        if (nalType == 5) { isSync = true; hasVcl = true; }
++        else if (nalType == 1) { hasVcl = true; }
++        if (len + 4 > avccCap - avccLen) return false;
++        vtwire::put32(avccOut + avccLen, len);
++        memcpy(avccOut + avccLen + 4, in + nalStart, len);
++        avccLen += len + 4;
++      }
++    }
++    pos = nextPos;
++    scLen = nextScLen;
++  }
++  return hasVcl && avccLen > 0;
++}
++
++// -----------------------------------------------------------------------------
++// macOS 27.3 paravirtualized =sbf (sbuf) serializer and 16 KiB Eemt emitter.
++// -----------------------------------------------------------------------------
++struct AtomBuf {
++  uint8_t *buf = nullptr;
++  uint32_t cap = 0, len = 0;
++  bool good = true;
++
++  void bytes(const void *src, uint32_t n)
++  {
++    if (!good || n > cap - len) { good = false; return; }
++    if (n) memcpy(buf + len, src, n);
++    len += n;
++  }
++  uint32_t beginAtom(uint32_t type)
++  {
++    const uint32_t start = len;
++    uint8_t h[8];
++    vtwire::put32(h, 8);
++    vtwire::put32(h + 4, type);
++    bytes(h, 8);
++    return start;
++  }
++  void endAtom(uint32_t start)
++  {
++    if (good) vtwire::put32(buf + start, len - start);
++  }
++  void atom(uint32_t type, const void *src, uint32_t n)
++  {
++    const uint32_t s = beginAtom(type);
++    bytes(src, n);
++    endAtom(s);
++  }
++  void idxKey(uint16_t idx)
++  {
++    const uint8_t b[2] = {uint8_t(idx & 0xffu), uint8_t(idx >> 8)};
++    atom(vtwire::cc("idxk"), b, 2);
++  }
++  void plistAtom(uint32_t type, const vtwire::Plist &p, int top)
++  {
++    const uint32_t s = beginAtom(type);
++    if (!good) return;
++    const uint32_t w = p.write(top, buf + len, cap - len);
++    if (!w) { good = false; return; }
++    len += w;
++    endAtom(s);
++  }
++};
++
++// Serialize a single encoded H.264 sample into macOS 27.3 paravirtualized sbuf wire bytes.
++// Indexed keys match macOS 27.3 VTParavirtualization: 0=NotSync, 4=DependsOnOthers,
++// 49=SampleDescriptionExtensionAtoms, 52=FormatName, 105=avcC.
++inline uint32_t serializeSampleBuffer(const uint8_t *avcc, uint32_t avccLen,
++                                      const uint8_t *avcC, uint32_t avcCLen,
++                                      uint32_t width, uint32_t height,
++                                      const vtwire::Time &pts, const vtwire::Time &dur,
++                                      bool isSync, bool includeFormatDesc,
++                                      const EncSettings *colorSettings,
++                                      uint8_t *out, uint32_t outCap)
++{
++  if (!avcc || !avccLen || !out) return 0;
++  AtomBuf ab{out, outCap, 0, true};
++  const uint32_t sbuf = ab.beginAtom(vtwire::cc("sbuf"));
++
++  // CoreMedia CMTime inside sbuf atoms uses native little-endian struct layout (24 bytes).
++  struct LeTime { int64_t val; int32_t scale; uint32_t flags; int64_t epoch; };
++  static_assert(sizeof(LeTime) == 24, "CMTime layout");
++  const LeTime lePts = {pts.value, pts.timescale, pts.flags, pts.epoch};
++  const LeTime leDur = {dur.value, dur.timescale, dur.flags, dur.epoch};
++  const LeTime stia[3] = {leDur, lePts, lePts}; // B-frames disabled: dts == pts
++  ab.atom(vtwire::cc("opts"), &lePts, sizeof lePts);
++  ab.atom(vtwire::cc("stia"), stia, sizeof stia);
++  ab.atom(vtwire::cc("sdat"), avcc, avccLen);
++  const uint32_t nsmp = 1;
++  ab.atom(vtwire::cc("nsmp"), &nsmp, 4);
++  ab.atom(vtwire::cc("ssiz"), &avccLen, 4);
++
++  if (includeFormatDesc && avcC && avcCLen) {
++    const uint32_t fdsc = ab.beginAtom(vtwire::cc("fdsc"));
++    const uint32_t mdia = vtwire::cc("vide"), codc = vtwire::cc("avc1");
++    const uint32_t vdim[2] = {width, height};
++    ab.atom(vtwire::cc("mdia"), &mdia, 4);
++    ab.atom(vtwire::cc("vdim"), vdim, 8);
++    ab.atom(vtwire::cc("codc"), &codc, 4);
++
++    const uint32_t extn = ab.beginAtom(vtwire::cc("extn"));
++    const uint32_t dict = ab.beginAtom(vtwire::cc("dict"));
++    {
++      // idxk(49) = SampleDescriptionExtensionAtoms -> { idxk(105) = avcC : datv(avcC) }
++      const uint32_t kv = ab.beginAtom(vtwire::cc("keyv"));
++      ab.idxKey(49);
++      const uint32_t innerDict = ab.beginAtom(vtwire::cc("dict"));
++      const uint32_t innerKv = ab.beginAtom(vtwire::cc("keyv"));
++      ab.idxKey(105);
++      vtwire::Plist dp;
++      const int dTop = dp.data(avcC, avcCLen);
++      ab.plistAtom(vtwire::cc("datv"), dp, dTop);
++      ab.endAtom(innerKv);
++      ab.endAtom(innerDict);
++      ab.endAtom(kv);
++    }
++    {
++      // idxk(52) = FormatName -> "H.264"
++      const uint32_t kv = ab.beginAtom(vtwire::cc("keyv"));
++      ab.idxKey(52);
++      vtwire::Plist sp;
++      const int sTop = sp.string("H.264");
++      ab.plistAtom(vtwire::cc("strk"), sp, sTop);
++      ab.endAtom(kv);
++    }
++    if (colorSettings) {
++      auto addStrProp = [&](const char *k, const char *v) {
++        const uint32_t kv = ab.beginAtom(vtwire::cc("keyv"));
++        vtwire::Plist kp, vp;
++        const int kt = kp.string(k), vt = vp.string(v);
++        ab.plistAtom(vtwire::cc("strk"), kp, kt);
++        ab.plistAtom(vtwire::cc("strk"), vp, vt);
++        ab.endAtom(kv);
++      };
++      if (colorSettings->hasColorPrimaries) addStrProp("CVImageBufferColorPrimaries", colorSettings->colorPrimaries);
++      if (colorSettings->hasTransfer) addStrProp("CVImageBufferTransferFunction", colorSettings->transferFunction);
++      if (colorSettings->hasMatrix) addStrProp("CVImageBufferYCbCrMatrix", colorSettings->ycbcrMatrix);
++    }
++    ab.endAtom(dict);
++    ab.endAtom(extn);
++    ab.endAtom(fdsc);
++  }
++
++  // sary -> aray -> dict: DependsOnOthers (idx 4), NotSync (idx 0).
++  {
++    const uint32_t sary = ab.beginAtom(vtwire::cc("sary"));
++    const uint32_t aray = ab.beginAtom(vtwire::cc("aray"));
++    const uint32_t dict = ab.beginAtom(vtwire::cc("dict"));
++    auto addBoolAtt = [&](uint16_t idx, bool val) {
++      const uint32_t kv = ab.beginAtom(vtwire::cc("keyv"));
++      ab.idxKey(idx);
++      vtwire::Plist bp;
++      const int bt = bp.boolean(val);
++      ab.plistAtom(vtwire::cc("bulv"), bp, bt);
++      ab.endAtom(kv);
++    };
++    if (isSync) {
++      addBoolAtt(4, false); // DependsOnOthers = false
++    } else {
++      addBoolAtt(0, true);  // NotSync = true
++      addBoolAtt(4, true);  // DependsOnOthers = true
++    }
++    ab.endAtom(dict);
++    ab.endAtom(aray);
++    ab.endAtom(sary);
++  }
++
++  ab.endAtom(sbuf);
++  return ab.good ? ab.len : 0;
++}
++
++// Build Efds host->guest message requesting a Guest CMVideoFormatDescription for avcC.
++inline uint32_t buildEfdsMessage(const uint8_t sessionUuid[16], uint64_t reqId,
++                                 uint32_t width, uint32_t height,
++                                 const uint8_t *avcC, uint32_t avcCLen,
++                                 const EncSettings &settings,
++                                 uint8_t *out, uint32_t outCap)
++{
++  vtwire::Plist p;
++  const int avcKey = p.string("avcC"), avcVal = p.data(avcC, avcCLen);
++  const int extAtoms = p.dict(&avcKey, &avcVal, 1);
++
++  int keys[5] = {}, vals[5] = {};
++  unsigned count = 0;
++  keys[count] = p.string("FormatName");
++  vals[count++] = p.string("H.264");
++  keys[count] = p.string("SampleDescriptionExtensionAtoms");
++  vals[count++] = extAtoms;
++  if (settings.hasColorPrimaries) {
++    keys[count] = p.string("CVImageBufferColorPrimaries");
++    vals[count++] = p.string(settings.colorPrimaries);
++  }
++  if (settings.hasTransfer) {
++    keys[count] = p.string("CVImageBufferTransferFunction");
++    vals[count++] = p.string(settings.transferFunction);
++  }
++  if (settings.hasMatrix) {
++    keys[count] = p.string("CVImageBufferYCbCrMatrix");
++    vals[count++] = p.string(settings.ycbcrMatrix);
++  }
++  const int extDict = p.dict(keys, vals, count);
++
++  vtwire::Writer w(out, outCap);
++  w.header(vtwire::cc("Efds"), vtwire::FlagHostRequest, sessionUuid, reqId);
++  w.s32(vtwire::cc(",cod"), int32_t(vtwire::cc("avc1")));
++  w.s32(vtwire::cc(",wdt"), int32_t(width));
++  w.s32(vtwire::cc(",hgt"), int32_t(height));
++  w.plist(vtwire::cc(",ext"), p, extDict);
++  return w.ok() ? w.size() : 0;
++}
++
++// Emit an Eemt message, automatically fragmenting into <= 16 KiB (0x4000) chunks when sbuf
++// exceeds a single message (matching macOS 27.3 VTParavirtualizationHostEncoderSession).
++// Non-final chunks use flags=FlagFragment (0x10), req=0; final chunk uses flags=FlagHostRequest (0x02), req=reqId.
++template <class SendFn>
++bool emitEemt(const uint8_t sessionUuid[16], uint64_t reqId, int64_t frameToken,
++              int32_t err, uint32_t encodeFlags, const uint8_t *inputUuid,
++              const uint8_t *sbuf, uint32_t sbufLen, uint8_t chunkBuf[kEemtChunkLimit],
++              SendFn sendChunk)
++{
++  // Error-only or dropped-frame Eemt (no sbuf).
++  if (!sbuf || !sbufLen) {
++    vtwire::Writer w(chunkBuf, kEemtChunkLimit);
++    w.header(vtwire::cc("Eemt"), vtwire::FlagHostRequest, sessionUuid, reqId);
++    w.s64(vtwire::cc(",frm"), frameToken);
++    w.s32(vtwire::cc(",err"), err);
++    w.u32(vtwire::cc(",efl"), encodeFlags);
++    if (inputUuid) w.uuid(vtwire::cc(",uui"), inputUuid);
++    return w.ok() && sendChunk(chunkBuf, w.size(), true);
++  }
++
++  // First chunk overhead: 48(vtpv) + 24(,frm) + 20(,err) + 20(,efl) + (32 if ,uui) + 16(,sbf para header).
++  const uint32_t firstMeta = vtwire::HeaderBytes + 24 + 20 + 20 + (inputUuid ? 32u : 0u) + 16;
++  const uint32_t firstMax = kEemtChunkLimit - firstMeta;
++  const uint32_t contMax = kEemtChunkLimit - (vtwire::HeaderBytes + 16);
++
++  uint32_t off = 0;
++  bool first = true;
++  while (off < sbufLen) {
++    const uint32_t maxSlice = first ? firstMax : contMax;
++    const uint32_t rem = sbufLen - off;
++    const uint32_t slice = rem < maxSlice ? rem : maxSlice;
++    const bool finalChunk = (off + slice) == sbufLen;
++    vtwire::Writer w(chunkBuf, kEemtChunkLimit);
++    w.header(vtwire::cc("Eemt"),
++             finalChunk ? vtwire::FlagHostRequest : vtwire::FlagFragment,
++             sessionUuid, finalChunk ? reqId : 0);
++    if (first) {
++      w.s64(vtwire::cc(",frm"), frameToken);
++      w.s32(vtwire::cc(",err"), err);
++      w.u32(vtwire::cc(",efl"), encodeFlags);
++      if (inputUuid) w.uuid(vtwire::cc(",uui"), inputUuid);
++    }
++    w.raw(vtwire::cc(",sbf"), vtwire::cc("=sbf"), sbuf + off, slice);
++    if (!w.ok() || !sendChunk(chunkBuf, w.size(), finalChunk)) return false;
++    off += slice;
++    first = false;
++  }
++  return true;
++}
++
++// Validate an incoming NV12 (420v or 420f) IOSurface for encoding.
++inline bool validEncodeSurface(const vtcontract::Surface &s, uint32_t width, uint32_t height)
++{
++  const bool nv12 = (s.format == vtwire::cc("420v") || s.format == vtwire::cc("420f"));
++  return nv12 && width >= session::EncGeometry::kMinWidth && height >= session::EncGeometry::kMinHeight &&
++         width <= session::EncGeometry::kMaxWidth && height <= session::EncGeometry::kMaxHeight &&
++         !((width | height) & 1) && s.base && s.size && s.size <= vtcontract::kMaxSurfaceBytes &&
++         s.base <= UINT64_MAX - s.size && s.planes == 2 &&
++         s.plane[0].width == width && s.plane[0].height == height &&
++         s.plane[1].width == width / 2 && s.plane[1].height == height / 2 &&
++         !s.plane[0].nonlinear && !s.plane[1].nonlinear &&
++         vtcontract::extent(s.plane[0].offset, s.plane[0].stride, height, width, s.size) &&
++         vtcontract::extent(s.plane[1].offset, s.plane[1].stride, height / 2, width, s.size);
++}
++
++// Copy active NV12 Y and UV rows from a validated caller IOSurface into an HFI RAW buffer.
++inline bool copySurfaceToRaw(const vtcontract::Surface &s, const uint8_t *src,
++                             const session::EncGeometry &g, uint8_t *dst, uint32_t dstCap)
++{
++  if (!src || !dst || !validEncodeSurface(s, g.width, g.height) || g.raw > dstCap) return false;
++  if (!vtcontract::extent(0, g.stride, g.height, g.width, g.raw) ||
++      !vtcontract::extent(g.uvOffset, g.stride, g.height / 2, g.width, g.raw))
++    return false;
++  for (uint32_t y = 0; y < g.height; ++y)
++    memcpy(dst + uint64_t(y) * g.stride, src + s.plane[0].offset + uint64_t(y) * s.plane[0].stride, g.width);
++  for (uint32_t y = 0; y < g.height / 2; ++y)
++    memcpy(dst + g.uvOffset + uint64_t(y) * g.stride, src + s.plane[1].offset + uint64_t(y) * s.plane[1].stride, g.width);
++  return true;
++}
++
++} // namespace vtenc
++} // namespace pianovideo
+diff --git a/package/PianoVideo/vt/PianoVideoVTHost.cpp b/package/PianoVideo/vt/PianoVideoVTHost.cpp
+index 0b590aff1834eb276fb4e5e6c71327bf1a6750b5..19cee33f562b5febc4ca6ec0d4a7909528ca98fe 100644
+--- a/package/PianoVideo/vt/PianoVideoVTHost.cpp
++++ b/package/PianoVideo/vt/PianoVideoVTHost.cpp
+@@ -15,6 +15,7 @@
+ #include "PianoVideoVTWire.h"
+ #include "PianoVideoVTContract.h"
+ #include "PianoVideoVTSurface.h"
++#include "PianoVideoVTEncHost.h"
+ #include "../VideoStreamState.h"
+ using namespace vtwire;
+ using pianovideo::native::Frame;
+@@ -69,6 +70,7 @@ struct Client {
+   int pid = 0;
+   IOLock *lock = nullptr;
+   Session *session = nullptr;
++  void *encSession = nullptr;
+ };
+ void failure(Session *s, uint32_t stage, int error) {
+   droidvm_vthost_errors = droidvm_vthost_errors + 1;
+@@ -620,6 +622,7 @@ void inventory(Client *c,const Header &h) {
+   char who[32]={};proc_name(c->pid,who,sizeof who);const bool webkit=!strncmp(who,"com.apple.WebKit",16);
+   unsigned n=0;
+   if(h.type==cc("decs")&&ready){entries[n++]=contract::inventoryEntry(*p,false);if(!webkit)entries[n++]=contract::inventoryEntry(*p,true);}
++  else if(h.type==cc("encs"))n=piano_video_vtenc_inventory(p,entries,sizeof(entries)/sizeof(entries[0]));
+   const int list=p->array(entries,n);
+   Writer w(b,sizeof b);w.header(h.type,FlagReply,h.uuid,h.request);w.plist(h.type==cc("decs")?cc(",dec"):cc(",enc"),*p,list);w.u32(cc(",ver"),6);send(c,w,b);delete p;
+   IOLog("PianoVideoVT V9: inventory version6 avc1%s ready %u encoders0 rating400 (pid %d)\n",webkit?"":" hvc1",unsigned(ready),c->pid);
+@@ -655,7 +658,7 @@ void *droidvm_vthost_client_open(void *transport,bool (*sendFn)(void *,const uin
+   Client *c=new Client();if(!c)return nullptr;c->lock=IOLockAlloc();if(!c->lock){delete c;return nullptr;}
+   c->transport=transport;c->send=sendFn;c->task=task;c->pid=pid;return c;
+ }
+-void droidvm_vthost_client_close(void *host){Client *c=static_cast<Client *>(host);if(!c)return;destroy(c->session);IOLockFree(c->lock);delete c;}
++void droidvm_vthost_client_close(void *host){Client *c=static_cast<Client *>(host);if(!c)return;piano_video_vtenc_destroy(&c->encSession);destroy(c->session);IOLockFree(c->lock);delete c;}
+ int droidvm_vthost_message(void *host,const uint8_t *m,uint32_t n,const uint32_t *ids,unsigned surfaces) {
+   Client *c=static_cast<Client *>(host);Header h;if(!c||!m||n>contract::kMaxMessageBytes||!header(m,n,h))return -1;
+   if(h.type==cc("dcan")){
+@@ -669,6 +672,13 @@ int droidvm_vthost_message(void *host,const uint8_t *m,uint32_t n,const uint32_t
+     if(h.type==cc("dcan"))IOLog("PianoVideoVT V5b: dcan request %llu pid %d decision message-layout status -1 transport-rejected 1 no-answer 1\n",h.request,c->pid);
+     return -1;
+   }
++  if(pianovideo::vtenc::isEncoderMessage(h.type)){
++    const pianovideo::vtenc::HostCallbacks cb{c->transport,c->send,c->task,c->pid};
++    IOLockLock(c->lock);
++    const int rc=piano_video_vtenc_message(&c->encSession,&cb,m,n,ids,surfaces);
++    IOLockUnlock(c->lock);
++    return rc;
++  }
+   Session *s=c->session;
+   if(h.flags==FlagGuestReply){
+     if(!s||memcmp(s->uuid,h.uuid,16))return -1;
+diff --git a/package/PianoVideo/vt/PianoVideoVTWire.h b/package/PianoVideo/vt/PianoVideoVTWire.h
+index deebe3e8fd461fdfa1fdb93d526d9d50344c8b5a..32572bc7665475fca34b9253891c6953869288a8 100644
+--- a/package/PianoVideo/vt/PianoVideoVTWire.h
++++ b/package/PianoVideo/vt/PianoVideoVTWire.h
+@@ -24,9 +24,16 @@ inline uint64_t be64(const uint8_t *p) { return uint64_t(be32(p)) << 32 | be32(p
+ inline void put32(uint8_t *p, uint32_t v) { p[0] = uint8_t(v >> 24); p[1] = uint8_t(v >> 16); p[2] = uint8_t(v >> 8); p[3] = uint8_t(v); }
+ inline void put64(uint8_t *p, uint64_t v) { put32(p, uint32_t(v >> 32)); put32(p + 4, uint32_t(v)); }
+ 
+-enum : uint32_t { FlagRequest = 1, FlagHostRequest = 2, FlagReply = 4, FlagGuestReply = 8 };
++enum : uint32_t { FlagRequest = 1, FlagHostRequest = 2, FlagReply = 4, FlagGuestReply = 8, FlagFragment = 0x10 };
+ constexpr uint32_t HeaderBytes = 48;
+ 
++struct Time {
++    int64_t value = 0;
++    int32_t timescale = 0;
++    uint32_t flags = 0;
++    int64_t epoch = 0;
++};
++
+ struct Atom {
+     uint32_t type = 0;
+     const uint8_t *body = nullptr;
+@@ -101,6 +108,22 @@ inline bool paramS32(const uint8_t *m, uint32_t n, uint32_t key, int32_t &v) {
+     v = int32_t(be32(p.value));
+     return true;
+ }
++inline bool paramWxh(const uint8_t *m, uint32_t n, uint32_t key, int32_t &w, int32_t &h) {
++    Param p;
++    if (!param(m, n, key, p) || p.type != cc("=wxh") || p.size != 8) return false;
++    w = int32_t(be32(p.value));
++    h = int32_t(be32(p.value + 4));
++    return true;
++}
++inline bool paramTime(const uint8_t *m, uint32_t n, uint32_t key, Time &t) {
++    Param p;
++    if (!param(m, n, key, p) || p.type != cc("=tim") || p.size != 24) return false;
++    t.value = int64_t(be64(p.value));
++    t.timescale = int32_t(be32(p.value + 8));
++    t.flags = be32(p.value + 12);
++    t.epoch = int64_t(be64(p.value + 16));
++    return true;
++}
+ 
+ // A binary property list whose top object is an ASCII string, into `out` (NUL-terminated).
+ inline bool plistString(const uint8_t *p, uint32_t n, char *out, uint32_t outSize) {
+@@ -245,6 +268,7 @@ public:
+     void u32(uint32_t key, uint32_t v) { uint8_t b[4]; put32(b, v); para(key, cc("=u32"), b, 4); }
+     void s64(uint32_t key, int64_t v) { uint8_t b[8]; put64(b, uint64_t(v)); para(key, cc("=s64"), b, 8); }
+     void uuid(uint32_t key, const uint8_t *u) { para(key, cc("=uui"), u, 16); }
++    void raw(uint32_t key, uint32_t type, const uint8_t *value, uint32_t n) { para(key, type, value, n); }
+     void plist(uint32_t key, const Plist &p, int top) {
+         uint8_t prefix[16];
+         const uint32_t start = len;

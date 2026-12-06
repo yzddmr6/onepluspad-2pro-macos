@@ -1,0 +1,835 @@
+diff --git a/package/PianoVideo/PianoVideo.cpp b/package/PianoVideo/PianoVideo.cpp
+index a22953c2f0aa9a080d8a212925808ff723ea74c5..aac08b5e2631980df97ce0ad778a5cfdb5c025e1 100644
+--- a/package/PianoVideo/PianoVideo.cpp
++++ b/package/PianoVideo/PianoVideo.cpp
+@@ -1300,7 +1300,7 @@ extern "C" int piano_video_native_enc_prepare(uint32_t sid, const session::EncPa
+   if (!piano_video_native_ready() || !params) return -22;
+   session::EncGeometry geom;
+   if (!geom.configure(params->width, params->height, params->stage1,
+-                      params->rateControl == 2 || params->rateControl == 3))
++                      params->rateControl == 2 || params->rateControl == 3, params->hevc))
+     return -22;
+   IOLockLock(gNativeLock);
+   const bool ours = gNativeState.owns(sid);
+diff --git a/package/PianoVideo/VideoEncGeometry.h b/package/PianoVideo/VideoEncGeometry.h
+index 14e73c83f4647242459a3a88ea5b4121093f8db2..9c82cf64862596d31988ba8a7e2e72201d0e6410 100644
+--- a/package/PianoVideo/VideoEncGeometry.h
++++ b/package/PianoVideo/VideoEncGeometry.h
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ // Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors.
+-// Clean-room SM8750 Iris VPU 3.5 (4-pipe) H.264 8-bit NV12 encoder buffer geometry.
++// Clean-room SM8750 Iris VPU 3.5 (4-pipe) H.264/HEVC 8-bit NV12 encoder buffer geometry.
+ // Hardware sizing facts follow Linux drivers/media/platform/qcom/iris/iris_vpu_buffer.c
+ // and iris_vpu_buffer.h (VPU 3.3/3.5 iris_vpu33_buf_size, 4 pipes, B-frames disabled).
+ #pragma once
+@@ -24,18 +24,20 @@ struct EncGeometry {
+   uint32_t stride = 0, scanlines = 0, uvOffset = 0;
+   uint32_t raw = 0, bitstream = 0, arp = 0;
+   uint32_t bin = 0, comv = 0, nonComv = 0, line = 0, dpb = 0;
+-  bool stage1 = false, cq = false;
++  bool stage1 = false, cq = false, hevc = false;
+ 
+   static constexpr uint64_t align(uint64_t x, uint64_t n) { return (x + n - 1) / n * n; }
+   static constexpr uint64_t ceil(uint64_t x, uint64_t n) { return (x + n - 1) / n; }
+ 
+-  bool configure(uint32_t w, uint32_t h, bool lowLatencyStage1 = false, bool constantQuality = false)
++  bool configure(uint32_t w, uint32_t h, bool lowLatencyStage1 = false,
++                 bool constantQuality = false, bool isHevc = false)
+   {
+     *this = EncGeometry{};
+     if (w < kMinWidth || h < kMinHeight || w > kMaxWidth || h > kMaxHeight || ((w | h) & 1))
+       return false;
+ 
+-    const uint64_t wc = align(w, 16), hc = align(h, 16);
++    const uint64_t lcu = isHevc ? 32 : 16;
++    const uint64_t wc = align(w, lcu), hc = align(h, lcu);
+     const uint64_t yStride = align(w, 128);
+     const uint64_t yScan = align(h, 32);
+     const uint64_t uvScan = align(ceil(h, 2), 16);
+@@ -64,19 +66,21 @@ struct EncGeometry {
+     const uint64_t binBytes = align(align(perPipe, 256) * kPipes, 256) * totalStages + 512;
+ 
+     // COMV scratch buffer (Linux iris_vpu_buffer.c hfi_buffer_comv_enc, B-frames = 0).
+-    const uint64_t nl = ceil(w, 16) * ceil(h, 16);
++    const uint64_t nl = ceil(w, lcu) * ceil(h, lcu);
+     const uint64_t mbw = ceil(w, 16), mbh = ceil(h, 16);
+-    const uint64_t mvBytes = align(48 * (nl + 32), 256) * kNumRecon;
++    const uint64_t mvBytes = isHevc ? align(16 * (nl * 4 + 32), 256) * kNumRecon
++                                    : align(48 * (nl + 32), 256) * kNumRecon;
+     const uint64_t rcComv = align(((mbw + 7) >> 3) * 32 * mbh, 256) * 6;
+     const uint64_t comvBytes = mvBytes + rcComv;
+ 
+     // NON_COMV scratch buffer (Linux iris_vpu_buffer.c hfi_buffer_non_comv_enc).
+-    const uint64_t nmb = (hc / 16) * ((wc + 8 * 16) / 16);
+-    const uint64_t rcUnit = 11 * (256 + 16 * (14 + (((hc >> 4) + 7) >> 3)));
++    const uint64_t nmb = (hc / lcu) * ((wc + 8 * lcu) / lcu);
++    const uint64_t rcUnit = 11 * (256 + 16 * (14 + (((hc >> (isHevc ? 5 : 4)) + 7) >> 3)));
+     const uint64_t rcNon = align(align(rcUnit, 256) * kPipes, 512) * 6;
+     const uint64_t nonComvBytes = align(256 + 16 * nl, 256) + 20480 + 6144 + rcNon +
+       align(256 + 4 * nl, 256) + align(256 + (nl >> 3), 256) + 98304 + 2816 +
+-      2 * align(16 * ((nmb + 7) >> 3), 256) + align((((nl << 1) + 7) & ~7ull) * 3, 256);
++      2 * align(16 * ((nmb + 7) >> 3), 256) + align((((nl << 1) + 7) & ~7ull) * 3, 256) +
++      (isHevc ? 256 : 0);
+ 
+     // LINE scratch buffer (Linux iris_vpu_buffer.c hfi_buffer_line_enc_vpu33).
+     const uint64_t maxDim = wc > hc ? wc : hc;
+@@ -85,10 +89,15 @@ struct EncGeometry {
+     const uint64_t v2t = (((maxDim + 3) >> 2) << 4) + 256;
+     const uint64_t v2l = (((2 * maxDim + 3) >> 2) << 5) + 64;
+     const uint64_t vpssLine = align((v4l + v2l) * 8 + (v4t + v2t) * 2 + ((wc + 1) << 3) + (hc << 3) * 4, 256);
+-    const uint64_t baseLine = align((wc / 16) * 32, 256) + align((wc / 16) * 16, 256) +
+-      align((wc / 16) * 64, 256) * 2 + align((wc / 16) * 128, 256) * 3 +
+-      align((hc / 16) * 64, 256) * kPipes + align((hc / 16) * 16, 256) * kPipes +
+-      align((hc / 16) * 32, 256) * kPipes + align(wc * 4, 256) * 4;
++    const uint64_t baseLine = isHevc
++      ? align((wc / 32) * 32, 256) + align((wc / 32) * 16, 256) +
++        align((wc / 32) * 128, 256) * 2 + align((wc / 32) * 256, 256) * 2 +
++        align((hc / 32) * 128, 256) * kPipes + align((hc / 32) * 32, 256) * kPipes +
++        align((hc / 32) * 64, 256) * kPipes + align(wc * 4, 256) * 4
++      : align((wc / 16) * 32, 256) + align((wc / 16) * 16, 256) +
++        align((wc / 16) * 64, 256) * 2 + align((wc / 16) * 128, 256) * 3 +
++        align((hc / 16) * 64, 256) * kPipes + align((hc / 16) * 16, 256) * kPipes +
++        align((hc / 16) * 32, 256) * kPipes + align(wc * 4, 256) * 4;
+     const uint64_t lineBytes = baseLine + vpssLine;
+ 
+     // DPB / SCRATCH_2 reconstructed reference pool (Linux iris_vpu_buffer.c hfi_buffer_dpb_enc).
+@@ -118,6 +127,7 @@ struct EncGeometry {
+     dpb = uint32_t(dpbBytes);
+     stage1 = lowLatencyStage1;
+     cq = constantQuality;
++    hevc = isHevc;
+     return true;
+   }
+ };
+diff --git a/package/PianoVideo/VideoEncSession.h b/package/PianoVideo/VideoEncSession.h
+index 0cc11ebd2b3e72d1879666019dd33f2b0ce7f31a..a0cbce13ed4b1efaea37948246590bf843dc8aee 100644
+--- a/package/PianoVideo/VideoEncSession.h
++++ b/package/PianoVideo/VideoEncSession.h
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ // Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors.
+-// Clean-room SM8750 Iris VPU 3.5 HFI Gen2 H.264 encoder session state machine.
++// Clean-room SM8750 Iris VPU 3.5 HFI Gen2 H.264/HEVC encoder session state machine.
+ // Protocol sequence follows Linux drivers/media/platform/qcom/iris/iris_venc.c,
+ // iris_hfi_gen2_command.c, iris_hfi_gen2_defines.h, and iris_hfi_gen2_response.c.
+ #pragma once
+@@ -29,6 +29,7 @@ constexpr uint32_t kPropLinearStrideScanline = 0x03000104u;
+ constexpr uint32_t kPropCropOffsets = 0x03000105u;
+ constexpr uint32_t kPropProfile = 0x03000107u;
+ constexpr uint32_t kPropLevel = 0x03000108u;
++constexpr uint32_t kPropTier = 0x03000109u;
+ constexpr uint32_t kPropStage = 0x0300010au;
+ constexpr uint32_t kPropPipe = 0x0300010bu;
+ constexpr uint32_t kPropFrameRate = 0x0300010cu;
+@@ -59,6 +60,7 @@ constexpr uint32_t kPayloadBuffer = 5; // HFI_PAYLOAD_STRUCTURE (VideoSession.h:
+ 
+ // HFI Gen2 encoder enums (Linux iris_hfi_gen2_defines.h / VideoSession.h).
+ constexpr uint32_t kCodecEncodeAvc = 2;
++constexpr uint32_t kCodecEncodeHevc = 4;
+ constexpr uint32_t kColorFmtNv12 = 1;
+ constexpr uint32_t kSeqHeaderPrefixWithSyncFrame = 4;
+ constexpr uint32_t kSyncFrameWithPrefixSeqHdr = 2;
+@@ -94,13 +96,15 @@ struct EncParams {
+   uint32_t fps = 30;
+   uint32_t bitrate = 8000000;
+   uint32_t peakBitrate = 0;
+-  uint32_t profile = 4;        // HFI_H264_PROFILE_HIGH
+-  uint32_t level = 11;         // HFI_H264_LEVEL_4_0
++  uint32_t profile = 4;        // HFI_H264_PROFILE_HIGH or HEVC Main (0)
++  uint32_t level = 11;         // HFI_H264_LEVEL_4_0 or HEVC level index
++  uint32_t tier = 0;           // 0=Main tier (HEVC)
+   uint32_t rateControl = 0;    // 0=VBR_CFR, 1=CBR_CFR, 2=CQ, 3=OFF
+   uint32_t gopFrames = 59;     // P-frames between I-frames
+-  uint32_t cabac = 1;          // 0=CAVLC, 1=CABAC
++  uint32_t cabac = 1;          // 0=CAVLC, 1=CABAC (H.264 only)
+   uint32_t colorInfo = 0x14000003u; // BT.709 / unspecified limited-range default
+   uint8_t minQp = 0, maxQp = 0;
++  bool hevc = false;
+   bool stage1 = false;
+   bool qpValid = false;
+ };
+@@ -217,19 +221,21 @@ public:
+ 
+   int start(uint32_t sid, const EncParams &p)
+   {
+-    if (!sid || !geom.configure(p.width, p.height, p.stage1, p.rateControl == 2 || p.rateControl == 3))
++    if (!sid || !geom.configure(p.width, p.height, p.stage1,
++                                p.rateControl == 2 || p.rateControl == 3, p.hevc))
+       return fail(kErrHfi);
+     if (!populateEncLayout(layout, geom)) return fail(kErrNoMemory);
+     sessionId = sid;
+     params = p;
+ 
+-    // Stage A: OPEN + CODEC=2 (HFI_CODEC_ENCODE_AVC). No DEC_DEFAULT_HEADER, no SUBSCRIBE_MODE.
++    // Stage A: OPEN + CODEC (2=AVC, 4=HEVC). No DEC_DEFAULT_HEADER, no SUBSCRIBE_MODE.
+     if (int rc = txPkt(enc_hfi::kCmdOpen, kHfiHostIntr | kHfiHostResponse, enc_hfi::kPortNone,
+                        enc_hfi::kPayloadU32, &sessionId, 1, true))
+       return rc;
+     stats.opened = true;
+     if (!waitCmdqDrained(enc_hfi::kCmdWaitMs)) return fail(kErrHfiTimeout);
+-    if (int rc = prop1(enc_hfi::kPropCodec, enc_hfi::kPortNone, enc_hfi::kPayloadU32Enum, enc_hfi::kCodecEncodeAvc))
++    const uint32_t codecId = p.hevc ? enc_hfi::kCodecEncodeHevc : enc_hfi::kCodecEncodeAvc;
++    if (int rc = prop1(enc_hfi::kPropCodec, enc_hfi::kPortNone, enc_hfi::kPayloadU32Enum, codecId))
+       return rc;
+ 
+     // Stage B: Input port (Port 2, RAW) properties (Linux iris_venc.c iris_venc_set_properties).
+@@ -252,6 +258,9 @@ public:
+     if (int rc = prop1(enc_hfi::kPropFrameRate, enc_hfi::kPortBitstream, enc_hfi::kPayloadQ16, p.fps << 16)) return rc;
+     if (int rc = prop1(enc_hfi::kPropProfile, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32Enum, p.profile)) return rc;
+     if (int rc = prop1(enc_hfi::kPropLevel, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32Enum, p.level)) return rc;
++    if (p.hevc) {
++      if (int rc = prop1(enc_hfi::kPropTier, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32Enum, p.tier)) return rc;
++    }
+     if (int rc = prop1(enc_hfi::kPropStage, enc_hfi::kPortNone, enc_hfi::kPayloadU32, p.stage1 ? 1u : 2u)) return rc;
+     if (int rc = prop1(enc_hfi::kPropPipe, enc_hfi::kPortNone, enc_hfi::kPayloadU32, EncGeometry::kPipes)) return rc;
+     if (int rc = prop1(enc_hfi::kPropSeqHeaderMode, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32Enum,
+@@ -265,7 +274,9 @@ public:
+     }
+     if (int rc = prop1(enc_hfi::kPropMaxGopFrames, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32, p.gopFrames)) return rc;
+     if (int rc = prop1(enc_hfi::kPropMaxBFrames, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32, 0)) return rc;
+-    if (int rc = prop1(enc_hfi::kPropCabacSession, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32, p.cabac)) return rc;
++    if (!p.hevc) {
++      if (int rc = prop1(enc_hfi::kPropCabacSession, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32, p.cabac)) return rc;
++    }
+     if (int rc = prop1(enc_hfi::kPropBufHostMaxCount, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32, 64)) return rc;
+     if (p.qpValid) {
+       const uint32_t minPack = uint32_t(p.minQp) | (uint32_t(p.minQp) << 8) | (uint32_t(p.minQp) << 16) | (0x7u << 24);
+diff --git a/package/PianoVideo/vt/PianoVideoVTEncHost.cpp b/package/PianoVideo/vt/PianoVideoVTEncHost.cpp
+index 2cb63e07a1717dfc3da0b6a7e5f51ee049f6e0b5..deec10c4759d4f0bebfbfc35de1575df1d570cda 100644
+--- a/package/PianoVideo/vt/PianoVideoVTEncHost.cpp
++++ b/package/PianoVideo/vt/PianoVideoVTEncHost.cpp
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ // Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors.
+-// Kernel VideoToolbox paravirtualized H.264 encoder host.
++// Kernel VideoToolbox paravirtualized H.264/HEVC encoder host.
+ // Uniformly serves all macOS clients (OBS, FFmpeg, QuickTime, WebRTC/Safari)
+ // without process whitelists or blacklists.
+ #include <IOKit/IOLib.h>
+@@ -72,7 +72,8 @@ struct EncHostSession {
+   enc::EncSettings settings;
+   pianovideo::session::EncGeometry geom;
+   enc::AvcParamSets paramSets;
+-  uint8_t avcC[enc::kMaxAvcC] = {};
++  enc::HevcParamSets hevcParamSets;
++  uint8_t avcC[enc::kMaxHvcC] = {};
+   uint32_t avcCLen = 0;
+ 
+   uint32_t native = 0;
+@@ -471,7 +472,7 @@ int ensureNativePrepared(EncHostSession *s)
+   const auto params = s->settings.toHfiParams();
+   IOLockUnlock(s->lock);
+   if (!s->geom.configure(params.width, params.height, params.stage1,
+-                         params.rateControl == 2 || params.rateControl == 3)) {
++                         params.rateControl == 2 || params.rateControl == 3, params.hevc)) {
+     piano_video_native_enc_close(s->native);
+     s->native = 0;
+     return kParamErr;
+@@ -494,8 +495,8 @@ int ensureNativePrepared(EncHostSession *s)
+     return kNoMemory;
+   }
+   s->nativePrepared = true;
+-  IOLog("PianoVideoVTEnc: HFI H.264 encoder started session %08x %ux%u fps %u br %u rc %u gop %u stage %u\n",
+-        s->native, params.width, params.height, params.fps, params.bitrate,
++  IOLog("PianoVideoVTEnc: HFI %s encoder started session %08x %ux%u fps %u br %u rc %u gop %u stage %u\n",
++        params.hevc ? "HEVC" : "H.264", s->native, params.width, params.height, params.fps, params.bitrate,
+         params.rateControl, params.gopFrames, params.stage1 ? 1u : 2u);
+   return 0;
+ }
+@@ -529,12 +530,18 @@ void encWorker(void *arg, wait_result_t)
+       const int prc = piano_video_native_enc_poll(s->native, &out);
+       if (prc < 0) { noteFailure(s, 41, prc); break; }
+       if (prc == 0) {
++        const bool isHevc = s->settings.hevc;
+         uint32_t avccLen = 0;
+         bool isSync = false, psUpdated = false;
+-        const bool okConv = enc::convertAnnexBToAvcc(
+-          const_cast<const uint8_t *>(out.cpu), out.bytes,
+-          s->avccScratch, s->avccScratchCap, avccLen,
+-          s->paramSets, isSync, psUpdated);
++        const bool okConv = isHevc
++          ? enc::convertHevcAnnexBToHvcc(
++              const_cast<const uint8_t *>(out.cpu), out.bytes,
++              s->avccScratch, s->avccScratchCap, avccLen,
++              s->hevcParamSets, isSync, psUpdated)
++          : enc::convertAnnexBToAvcc(
++              const_cast<const uint8_t *>(out.cpu), out.bytes,
++              s->avccScratch, s->avccScratchCap, avccLen,
++              s->paramSets, isSync, psUpdated);
+         const int relRc = piano_video_native_enc_release_output(s->native, out.index);
+         if (relRc) { noteFailure(s, 42, relRc); break; }
+ 
+@@ -544,18 +551,20 @@ void encWorker(void *arg, wait_result_t)
+         IOLockUnlock(s->lock);
+         if (!slot || copy.state != FrameSlot::Submitted) { noteFailure(s, 43, kBadData); break; }
+ 
+-        if (!okConv || !s->paramSets.valid()) { noteFailure(s, 44, kEncodeMalfunction); break; }
++        const bool psReady = isHevc ? s->hevcParamSets.valid() : s->paramSets.valid();
++        if (!okConv || !psReady) { noteFailure(s, 44, kEncodeMalfunction); break; }
+ 
+         // Request Guest CMVideoFormatDescription via Efds on first IDR or parameter-set update.
+         bool sendFdsc = false;
+         if (!s->efdsDone || psUpdated) {
+-          s->avcCLen = enc::buildAvcC(s->paramSets, s->avcC, sizeof s->avcC);
++          s->avcCLen = isHevc ? enc::buildHvcC(s->hevcParamSets, s->avcC, sizeof s->avcC)
++                              : enc::buildAvcC(s->paramSets, s->avcC, sizeof s->avcC);
+           if (!s->avcCLen) { noteFailure(s, 45, kEncodeMalfunction); break; }
+-          uint8_t efdsBuf[1024];
++          uint8_t efdsBuf[1536];
+           const uint64_t reqId = s->nextRequest++;
+           const uint32_t efdsLen = enc::buildEfdsMessage(
+             s->uuid, reqId, s->geom.width, s->geom.height,
+-            s->avcC, s->avcCLen, s->settings, efdsBuf, sizeof efdsBuf);
++            s->avcC, s->avcCLen, s->settings, efdsBuf, sizeof efdsBuf, isHevc);
+           if (!efdsLen) { noteFailure(s, 46, kEncodeMalfunction); break; }
+ 
+           IOLockLock(s->lock);
+@@ -576,7 +585,7 @@ void encWorker(void *arg, wait_result_t)
+         const uint32_t sbufLen = enc::serializeSampleBuffer(
+           s->avccScratch, avccLen, s->avcC, s->avcCLen,
+           s->geom.width, s->geom.height, copy.pts, copy.dur,
+-          isSync, sendFdsc, &s->settings, s->sbufScratch, s->sbufScratchCap);
++          isSync, sendFdsc, &s->settings, s->sbufScratch, s->sbufScratchCap, isHevc);
+         if (!sbufLen) { noteFailure(s, 49, kEncodeMalfunction); break; }
+ 
+         const uint64_t eemtReq = s->nextRequest++;
+@@ -762,8 +771,10 @@ extern "C" {
+ unsigned piano_video_vtenc_inventory(vtwire::Plist *plist, int *entries, unsigned maxEntries)
+ {
+   if (!plist || !entries || !maxEntries || !piano_video_native_ready()) return 0;
+-  entries[0] = enc::inventoryEntry(*plist);
+-  return 1;
++  unsigned n = 0;
++  entries[n++] = enc::inventoryEntry(*plist, false);
++  if (maxEntries >= 2) entries[n++] = enc::inventoryEntry(*plist, true);
++  return n;
+ }
+ 
+ void piano_video_vtenc_destroy(void **sessionSlot)
+@@ -823,12 +834,14 @@ int piano_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
+     int32_t codec = 0;
+     Param cidParam;
+     char cid[96] = {};
+-    const bool cidOk = param(m, n, cc(",cid"), cidParam) && cidParam.type == cc("=pls") &&
+-                       plistString(cidParam.value, cidParam.size, cid, sizeof cid) &&
+-                       !strcmp(cid, enc::kAvcEncoderId);
++    const bool gotCid = param(m, n, cc(",cid"), cidParam) && cidParam.type == cc("=pls") &&
++                        plistString(cidParam.value, cidParam.size, cid, sizeof cid);
++    const bool isAvc = gotCid && !strcmp(cid, enc::kAvcEncoderId);
++    const bool isHevc = gotCid && !strcmp(cid, enc::kHevcEncoderId);
++    const uint32_t wantCodec = isHevc ? cc("hvc1") : cc("avc1");
+     const bool codOk = !param(m, n, cc(",cod"), cidParam) ||
+-                       (paramS32(m, n, cc(",cod"), codec) && uint32_t(codec) == cc("avc1"));
+-    if (s || !cidOk || !codOk || !piano_video_native_ready()) {
++                       (paramS32(m, n, cc(",cod"), codec) && uint32_t(codec) == wantCodec);
++    if (s || (!isAvc && !isHevc) || !codOk || !piano_video_native_ready()) {
+       sendStatus(*cb, h, kUnsupported);
+       return 0;
+     }
+@@ -841,6 +854,7 @@ int piano_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
+     }
+     s->cb = *cb;
+     memcpy(s->uuid, h.uuid, 16);
++    s->settings.configureCodec(isHevc);
+     *sessionSlot = s;
+ 
+     Plist *p = new Plist();
+@@ -850,7 +864,7 @@ int piano_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
+     }
+     uint8_t b[320];
+     const int k = p->string("VTHostBuildVersion");
+-    const int v = p->string("PianoVideo native H.264 encoder");
++    const int v = p->string(isHevc ? "PianoVideo native HEVC encoder" : "PianoVideo native H.264 encoder");
+     const int info = p->dict(&k, &v, 1);
+     Writer w(b, sizeof b);
+     w.header(h.type, FlagReply, h.uuid, h.request);
+@@ -859,7 +873,7 @@ int piano_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
+     w.plist(cc(",hin"), *p, info);
+     sendWriter(*cb, w, b);
+     delete p;
+-    IOLog("PianoVideoVTEnc: +enc opened %s pid %d\n", enc::kAvcEncoderId, cb->pid);
++    IOLog("PianoVideoVTEnc: +enc opened %s pid %d\n", isHevc ? enc::kHevcEncoderId : enc::kAvcEncoderId, cb->pid);
+     return 0;
+   }
+ 
+@@ -874,7 +888,7 @@ int piano_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
+     Plist *p = new Plist();
+     if (!p) { sendStatus(*cb, h, kNoMemory); break; }
+     uint8_t b[2048];
+-    const int root = enc::supportedProperties(*p);
++    const int root = enc::supportedProperties(*p, s->settings.hevc);
+     Writer w(b, sizeof b);
+     w.header(h.type, FlagReply, h.uuid, h.request);
+     w.s32(cc(",err"), 0);
+diff --git a/package/PianoVideo/vt/PianoVideoVTEncoder.h b/package/PianoVideo/vt/PianoVideoVTEncoder.h
+index df3a1a53b7c0c4a302f24232a70ee6e29222285e..9db2ae6a99b7e4e09904c9e4e4792263fddb5c87 100644
+--- a/package/PianoVideo/vt/PianoVideoVTEncoder.h
++++ b/package/PianoVideo/vt/PianoVideoVTEncoder.h
+@@ -1,8 +1,8 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ // Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors.
+-// Clean-room VideoToolbox paravirtualized H.264 encoder protocol helpers:
++// Clean-room VideoToolbox paravirtualized H.264/HEVC encoder protocol helpers:
+ //   - Binary plist reader (eset/emul/efrm ,fpr) and inventory/property builders
+-//   - Annex-B to ISO BMFF AVCC converter and avcC builder (ISO/IEC 14496-15)
++//   - Annex-B to ISO BMFF AVCC/HVCC converters and avcC/hvcC builders (ISO/IEC 14496-15)
+ //   - macOS 27.3 paravirtualized =sbf (sbuf) serializer and 16 KiB Eemt fragmenter
+ //   - NV12 IOSurface active-plane copier to HFI linear RAW arena slots
+ // Wire facts verified via macOS 27.3 (26C5047e) VTParavirtualizationHostSession loopback.
+@@ -19,9 +19,12 @@ namespace vtenc {
+ 
+ constexpr const char *kAvcEncoderId = "com.unixnu.pianovideo.encoder.avc";
+ constexpr const char *kAvcEncoderName = "PianoVideo native H.264 (HW)";
++constexpr const char *kHevcEncoderId = "com.unixnu.pianovideo.encoder.hevc";
++constexpr const char *kHevcEncoderName = "PianoVideo native HEVC (HW)";
+ constexpr uint32_t kEemtChunkLimit = 0x4000u; // 16 KiB paravirtualized fragment ceiling (macOS 27.3)
+ constexpr uint32_t kMaxSpsPps = 256;
+ constexpr uint32_t kMaxAvcC = 640;
++constexpr uint32_t kMaxHvcC = 1024;
+ 
+ // -----------------------------------------------------------------------------
+ // Bounded binary property list (bplist00) reader for eset/emul/efrm ,fpr.
+@@ -239,9 +242,10 @@ public:
+ };
+ 
+ // -----------------------------------------------------------------------------
+-// VideoToolbox H.264 compression settings & property contract.
++// VideoToolbox H.264/HEVC compression settings & property contract.
+ // -----------------------------------------------------------------------------
+ struct EncSettings {
++  bool hevc = false;
+   uint32_t width = 0, height = 0;
+   uint32_t fps = 30;
+   uint32_t averageBitRate = 0;
+@@ -250,7 +254,7 @@ struct EncSettings {
+   uint32_t maxKeyFrameInterval = 0;
+   uint32_t maxKeyFrameDurationMs = 0;
+   int32_t qualityMilli = -1; // 0..1000 when explicitly set
+-  uint32_t hfiProfile = 4;   // 0=Baseline, 1=ConstrainedBaseline, 2=Main, 4=High, 5=ConstrainedHigh
++  uint32_t hfiProfile = 4;   // AVC: 0=BL, 1=CBL, 2=Main, 4=High, 5=CHigh; HEVC: 0=Main
+   uint32_t hfiLevel = 0;     // 0 => auto from geometry & fps
+   int32_t cabacOverride = -1;
+   bool realTime = false;
+@@ -262,6 +266,20 @@ struct EncSettings {
+   char ycbcrMatrix[48] = {};
+   char profileLevelName[64] = "H264_High_AutoLevel";
+ 
++  void configureCodec(bool isHevc)
++  {
++    hevc = isHevc;
++    hfiLevel = 0;
++    if (isHevc) {
++      hfiProfile = 0; // HEVC Main (8-bit), matching PianoVideoHEVC.h hfiProfile()
++      strncpy(profileLevelName, "HEVC_Main_AutoLevel", sizeof(profileLevelName) - 1);
++    } else {
++      hfiProfile = 4; // H.264 High
++      strncpy(profileLevelName, "H264_High_AutoLevel", sizeof(profileLevelName) - 1);
++    }
++    profileLevelName[sizeof(profileLevelName) - 1] = 0;
++  }
++
+   static uint32_t autoLevel(uint32_t w, uint32_t h, uint32_t fps)
+   {
+     // HFI_H264_LEVEL_* enums (Linux iris_hfi_gen2_defines.h):
+@@ -275,6 +293,35 @@ struct EncSettings {
+     return 16;                                      // Level 5.2 (4K60)
+   }
+ 
++  static uint32_t autoHevcLevel(uint32_t w, uint32_t h, uint32_t fps)
++  {
++    // HFI HEVC level indices matching PianoVideoHEVC.h level():
++    // L3.1=4, L4.0=5, L4.1=6, L5.0=7, L5.1=8, L5.2=9.
++    const uint64_t px = uint64_t(w) * uint64_t(h);
++    const uint64_t pps = px * (fps ? fps : 30);
++    if (px <= 983040ull && pps <= 33423360ull) return 4;   // Level 3.1 (720p30)
++    if (px <= 2228224ull && pps <= 66846720ull) return 5;  // Level 4.0 (1080p30)
++    if (px <= 2228224ull && pps <= 133693440ull) return 6; // Level 4.1 (1080p60)
++    if (px <= 8912896ull && pps <= 267386880ull) return 7; // Level 5.0 (4K30)
++    if (px <= 8912896ull && pps <= 534773760ull) return 8; // Level 5.1 (4K60)
++    return 9;                                              // Level 5.2
++  }
++
++  static bool parseHevcProfileLevel(const char *s, uint32_t &profile, uint32_t &level)
++  {
++    if (!s || strncmp(s, "HEVC_Main_", 10) != 0) return false;
++    profile = 0; // HEVC Main (8-bit)
++    const char *p = s + 10;
++    if (!strcmp(p, "AutoLevel")) { level = 0; return true; }
++    if (!strcmp(p, "3_1")) { level = 4; return true; }
++    if (!strcmp(p, "4_0")) { level = 5; return true; }
++    if (!strcmp(p, "4_1")) { level = 6; return true; }
++    if (!strcmp(p, "5_0")) { level = 7; return true; }
++    if (!strcmp(p, "5_1")) { level = 8; return true; }
++    if (!strcmp(p, "5_2")) { level = 9; return true; }
++    return false;
++  }
++
+   static uint32_t defaultBitrate(uint32_t w, uint32_t h)
+   {
+     const uint64_t px = uint64_t(w) * uint64_t(h);
+@@ -347,7 +394,7 @@ struct EncSettings {
+   uint32_t effectiveBitrate() const
+   {
+     uint32_t br = constantBitRate ? constantBitRate : averageBitRate ? averageBitRate : defaultBitrate(width, height);
+-    const uint32_t maxBr = (hfiProfile <= 1) ? 160000000u : 245000000u;
++    const uint32_t maxBr = (!hevc && hfiProfile <= 1) ? 160000000u : 245000000u;
+     if (br < 64000u) br = 64000u;
+     if (br > maxBr) br = maxBr;
+     return br;
+@@ -369,12 +416,14 @@ struct EncSettings {
+   session::EncParams toHfiParams() const
+   {
+     session::EncParams p;
++    p.hevc = hevc;
+     p.width = width;
+     p.height = height;
+     p.fps = fps ? fps : 30;
+     p.profile = hfiProfile;
+-    p.level = hfiLevel ? hfiLevel : autoLevel(width, height, p.fps);
+-    p.cabac = (hfiProfile <= 1) ? 0u : (cabacOverride >= 0 ? uint32_t(cabacOverride) : 1u);
++    p.level = hfiLevel ? hfiLevel : (hevc ? autoHevcLevel(width, height, p.fps) : autoLevel(width, height, p.fps));
++    p.tier = 0;
++    p.cabac = hevc ? 0u : ((hfiProfile <= 1) ? 0u : (cabacOverride >= 0 ? uint32_t(cabacOverride) : 1u));
+     p.bitrate = effectiveBitrate();
+     p.gopFrames = effectiveGopFrames();
+     p.colorInfo = packedColorInfo();
+@@ -407,7 +456,9 @@ struct EncSettings {
+     if (!strcmp(key, "ProfileLevel")) {
+       char s[64];
+       uint32_t pr = 0, lv = 0;
+-      if (!pv.asString(valRef, s, sizeof s) || !parseProfileLevel(s, pr, lv)) return -12902;
++      const bool ok = pv.asString(valRef, s, sizeof s) &&
++                      (hevc ? parseHevcProfileLevel(s, pr, lv) : parseProfileLevel(s, pr, lv));
++      if (!ok) return -12902;
+       hfiProfile = pr;
+       hfiLevel = lv;
+       strncpy(profileLevelName, s, sizeof(profileLevelName) - 1);
+@@ -491,6 +542,7 @@ struct EncSettings {
+       return 0;
+     }
+     if (!strcmp(key, "H264EntropyMode")) {
++      if (hevc) return -12900;
+       char s[32];
+       if (!pv.asString(valRef, s, sizeof s)) return -12902;
+       if (!strcmp(s, "CAVLC")) { cabacOverride = 0; return 0; }
+@@ -555,6 +607,7 @@ struct EncSettings {
+       return 0;
+     }
+     if (!strcmp(key, "H264EntropyMode")) {
++      if (hevc) return -12900;
+       const bool cabac = (hfiProfile > 1) && (cabacOverride != 0);
+       outVal = p.string(cabac ? "CABAC" : "CAVLC");
+       return 0;
+@@ -564,8 +617,8 @@ struct EncSettings {
+ };
+ 
+ // Build encs inventory entry matching macOS 27.3 VTParavirtualizationHostCopyEncoderListReply:
+-// VTCodecType is the 32-bit FourCC integer ('avc1'), not a string array.
+-inline int inventoryEntry(vtwire::Plist &p)
++// VTCodecType is the 32-bit FourCC integer ('avc1' or 'hvc1'), not a string array.
++inline int inventoryEntry(vtwire::Plist &p, bool hevc = false)
+ {
+   const int keys[] = {
+     p.string("CMClassImplementationID"),
+@@ -575,17 +628,17 @@ inline int inventoryEntry(vtwire::Plist &p)
+     p.string("VTRating"),
+   };
+   const int vals[] = {
+-    p.string(kAvcEncoderId),
+-    p.string(kAvcEncoderName),
+-    p.string("H.264"),
+-    p.integer(int64_t(vtwire::cc("avc1"))),
++    p.string(hevc ? kHevcEncoderId : kAvcEncoderId),
++    p.string(hevc ? kHevcEncoderName : kAvcEncoderName),
++    p.string(hevc ? "HEVC" : "H.264"),
++    p.integer(int64_t(vtwire::cc(hevc ? "hvc1" : "avc1"))),
+     p.integer(400),
+   };
+   return p.dict(keys, vals, 5);
+ }
+ 
+ // Build esup supported-property dictionary (reuses shared metadata dicts to stay compact).
+-inline int supportedProperties(vtwire::Plist &p)
++inline int supportedProperties(vtwire::Plist &p, bool hevc = false)
+ {
+   const int kPT = p.string("PropertyType"), kRW = p.string("ReadWriteStatus");
+   const int vRO = p.string("ReadOnly"), vRW = p.string("ReadWrite");
+@@ -614,19 +667,19 @@ inline int supportedProperties(vtwire::Plist &p)
+     p.string("RealTime"),
+     p.string("AllowFrameReordering"),
+     p.string("AllowTemporalCompression"),
+-    p.string("H264EntropyMode"),
+     p.string("ColorPrimaries"),
+     p.string("TransferFunction"),
+     p.string("YCbCrMatrix"),
+     p.string("MaxFrameDelayCount"),
+     p.string("PrioritizeEncodingSpeedOverQuality"),
++    p.string("H264EntropyMode"),
+   };
+   const int vals[] = {
+     dBoolRO, dStrRW, dNumRW, dNumRW, dAnyRW, dNumRW,
+     dNumRW, dNumRW, dNumRW, dBoolRW, dBoolRW, dBoolRW,
+-    dStrRW, dStrRW, dStrRW, dStrRW, dNumRW, dBoolRW,
++    dStrRW, dStrRW, dStrRW, dNumRW, dBoolRW, dStrRW,
+   };
+-  return p.dict(keys, vals, 18);
++  return p.dict(keys, vals, hevc ? 17 : 18);
+ }
+ 
+ // Build Epba source CVPixelBuffer attributes dictionary (420v + 420f NV12, 128 B stride).
+@@ -769,6 +822,159 @@ inline bool convertAnnexBToAvcc(const uint8_t *in, uint32_t inLen,
+   return hasVcl && avccLen > 0;
+ }
+ 
++// -----------------------------------------------------------------------------
++// Annex-B to HVCC converter and ISO/IEC 14496-15 hvcC builder.
++// -----------------------------------------------------------------------------
++struct HevcParamSets {
++  uint8_t vps[kMaxSpsPps] = {};
++  uint8_t sps[kMaxSpsPps] = {};
++  uint8_t pps[kMaxSpsPps] = {};
++  uint32_t vpsLen = 0, spsLen = 0, ppsLen = 0;
++  bool valid() const { return vpsLen >= 4 && spsLen >= 16 && ppsLen >= 2; }
++};
++
++inline uint32_t buildHvcC(const HevcParamSets &ps, uint8_t *out, uint32_t cap)
++{
++  if (!ps.valid() || !out) return 0;
++  const uint32_t need = 23u + 15u + ps.vpsLen + ps.spsLen + ps.ppsLen;
++  if (need > cap) return 0;
++
++  // Minimal EBSP bitstream reader for HEVC SPS header (ISO/IEC 23008-2 §7.3.2.2.1).
++  struct EbspBits {
++    const uint8_t *p; uint32_t n, byte = 0, bit = 0, zeros = 0; bool good = true;
++    uint32_t read(unsigned count)
++    {
++      if (!good || count > 32) { good = false; return 0; }
++      uint32_t v = 0;
++      for (unsigned i = 0; i < count; ++i) {
++        if (!bit && byte < n && zeros >= 2 && p[byte] == 3) { ++byte; zeros = 0; }
++        if (byte >= n) { good = false; return 0; }
++        v = (v << 1) | ((p[byte] >> (7 - bit)) & 1u);
++        if (++bit == 8) { zeros = p[byte] ? 0 : zeros + 1; ++byte; bit = 0; }
++      }
++      return v;
++    }
++    uint32_t ue()
++    {
++      unsigned z = 0;
++      while (good && !read(1)) if (++z > 31) { good = false; return 0; }
++      return good ? ((1u << z) - 1u) + read(z) : 0;
++    }
++  } b{ps.sps + 2, ps.spsLen - 2};
++
++  (void)b.read(4); // sps_video_parameter_set_id
++  const uint32_t maxSubMinus1 = b.read(3);
++  const uint32_t numTemporalLayers = maxSubMinus1 + 1;
++  const uint32_t temporalNested = b.read(1);
++  if (maxSubMinus1 > 6) return 0;
++
++  const uint32_t profileSpace = b.read(2), tierFlag = b.read(1), profileIdc = b.read(5);
++  const uint32_t compat = b.read(32);
++  const uint32_t cHi = b.read(16), cLo = b.read(32);
++  const uint32_t levelIdc = b.read(8);
++  bool subProf[7] = {}, subLvl[7] = {};
++  for (uint32_t i = 0; i < maxSubMinus1; ++i) { subProf[i] = b.read(1); subLvl[i] = b.read(1); }
++  if (maxSubMinus1 > 0) for (uint32_t i = maxSubMinus1; i < 8; ++i) (void)b.read(2);
++  for (uint32_t i = 0; i < maxSubMinus1; ++i) {
++    if (subProf[i]) { (void)b.read(32); (void)b.read(32); (void)b.read(24); }
++    if (subLvl[i]) (void)b.read(8);
++  }
++  (void)b.ue(); // sps_seq_parameter_set_id
++  const uint32_t chromaFmt = b.ue();
++  if (chromaFmt > 3) return 0;
++  if (chromaFmt == 3) (void)b.read(1);
++  (void)b.ue(); (void)b.ue(); // pic_width / pic_height
++  if (b.read(1)) { (void)b.ue(); (void)b.ue(); (void)b.ue(); (void)b.ue(); }
++  const uint32_t bdLuma = b.ue(), bdChroma = b.ue();
++  if (!b.good || bdLuma > 6 || bdChroma > 6) return 0;
++
++  uint32_t at = 0;
++  out[at++] = 1; // configurationVersion
++  out[at++] = uint8_t((profileSpace << 6) | (tierFlag << 5) | (profileIdc & 0x1fu));
++  vtwire::put32(out + at, compat); at += 4;
++  out[at++] = uint8_t(cHi >> 8); out[at++] = uint8_t(cHi & 0xffu);
++  vtwire::put32(out + at, cLo); at += 4;
++  out[at++] = uint8_t(levelIdc);
++  out[at++] = 0xf0; out[at++] = 0x00; // min_spatial_segmentation_idc = 0
++  out[at++] = 0xfc;                   // parallelismType = 0
++  out[at++] = uint8_t(0xfcu | (chromaFmt & 3u));
++  out[at++] = uint8_t(0xf8u | (bdLuma & 7u));
++  out[at++] = uint8_t(0xf8u | (bdChroma & 7u));
++  out[at++] = 0; out[at++] = 0;       // avgFrameRate = 0
++  out[at++] = uint8_t(((numTemporalLayers & 7u) << 3) | (temporalNested ? 4u : 0u) | 3u);
++  out[at++] = 3;                      // numOfArrays (VPS, SPS, PPS)
++
++  const struct { uint8_t type; const uint8_t *data; uint32_t len; } arrays[3] = {
++    {32, ps.vps, ps.vpsLen}, {33, ps.sps, ps.spsLen}, {34, ps.pps, ps.ppsLen},
++  };
++  for (const auto &a : arrays) {
++    out[at++] = uint8_t(0x80u | a.type);
++    out[at++] = 0; out[at++] = 1;
++    out[at++] = uint8_t(a.len >> 8); out[at++] = uint8_t(a.len & 0xffu);
++    memcpy(out + at, a.data, a.len);
++    at += a.len;
++  }
++  return at;
++}
++
++// Single-pass HEVC Annex-B scanner: extracts VPS(32)/SPS(33)/PPS(34), drops AUD(35)/Filler(38),
++// rewrites VCL(0..31) and SEI(39,40) into 4-byte big-endian HVCC length-prefixed NALUs.
++inline bool convertHevcAnnexBToHvcc(const uint8_t *in, uint32_t inLen,
++                                    uint8_t *hvccOut, uint32_t hvccCap, uint32_t &hvccLen,
++                                    HevcParamSets &ps, bool &isSync, bool &psUpdated)
++{
++  hvccLen = 0; isSync = false; psUpdated = false;
++  if (!in || inLen < 5 || !hvccOut) return false;
++
++  auto findStart = [&](uint32_t from, uint32_t &scLen) -> uint32_t {
++    for (uint32_t i = from; i + 2 < inLen; ++i) {
++      if (in[i] == 0 && in[i + 1] == 0) {
++        if (in[i + 2] == 1) { scLen = 3; return i; }
++        if (i + 3 < inLen && in[i + 2] == 0 && in[i + 3] == 1) { scLen = 4; return i; }
++      }
++    }
++    scLen = 0; return inLen;
++  };
++
++  uint32_t scLen = 0, pos = findStart(0, scLen);
++  if (pos >= inLen) return false;
++
++  bool hasVcl = false;
++  auto storePs = [&](uint8_t *dst, uint32_t &dstLen, const uint8_t *src, uint32_t len, uint32_t minLen) -> bool {
++    if (len < minLen || len > kMaxSpsPps) return false;
++    if (dstLen != len || memcmp(dst, src, len) != 0) { memcpy(dst, src, len); dstLen = len; psUpdated = true; }
++    return true;
++  };
++  while (pos < inLen) {
++    const uint32_t nalStart = pos + scLen;
++    uint32_t nextScLen = 0;
++    const uint32_t nextPos = findStart(nalStart, nextScLen);
++    uint32_t nalEnd = nextPos;
++    while (nalEnd > nalStart && in[nalEnd - 1] == 0) --nalEnd;
++
++    if (nalEnd > nalStart) {
++      const uint32_t len = nalEnd - nalStart;
++      if (len < 2 || (in[nalStart] & 0x81u)) return false; // forbidden_zero_bit / layer MSB
++      const uint8_t nalType = (in[nalStart] >> 1) & 0x3fu;
++      if (nalType == 32) { if (!storePs(ps.vps, ps.vpsLen, in + nalStart, len, 4)) return false; }
++      else if (nalType == 33) { if (!storePs(ps.sps, ps.spsLen, in + nalStart, len, 16)) return false; }
++      else if (nalType == 34) { if (!storePs(ps.pps, ps.ppsLen, in + nalStart, len, 2)) return false; }
++      else if (nalType == 35 || nalType == 38) {
++        // Drop AUD and Filler Data NALUs per ISO BMFF hvc1 convention.
++      } else if (nalType <= 31 || nalType == 39 || nalType == 40) {
++        if (nalType <= 31) hasVcl = true;
++        if (nalType == 19 || nalType == 20 || nalType == 21) isSync = true; // IDR_W_RADL / IDR_N_LP / CRA
++        if (len + 4 > hvccCap - hvccLen) return false;
++        vtwire::put32(hvccOut + hvccLen, len);
++        memcpy(hvccOut + hvccLen + 4, in + nalStart, len);
++        hvccLen += len + 4;
++      }
++    }
++    pos = nextPos; scLen = nextScLen;
++  }
++  return hasVcl && hvccLen > 0;
++}
++
+ // -----------------------------------------------------------------------------
+ // macOS 27.3 paravirtualized =sbf (sbuf) serializer and 16 KiB Eemt emitter.
+ // -----------------------------------------------------------------------------
+@@ -818,16 +1024,17 @@ struct AtomBuf {
+   }
+ };
+ 
+-// Serialize a single encoded H.264 sample into macOS 27.3 paravirtualized sbuf wire bytes.
++// Serialize a single encoded H.264/HEVC sample into macOS 27.3 paravirtualized sbuf wire bytes.
+ // Indexed keys match macOS 27.3 VTParavirtualization: 0=NotSync, 4=DependsOnOthers,
+-// 49=SampleDescriptionExtensionAtoms, 52=FormatName, 105=avcC.
++// 49=SampleDescriptionExtensionAtoms, 52=FormatName, 105=avcC, 112=hvcC.
+ inline uint32_t serializeSampleBuffer(const uint8_t *avcc, uint32_t avccLen,
+                                       const uint8_t *avcC, uint32_t avcCLen,
+                                       uint32_t width, uint32_t height,
+                                       const vtwire::Time &pts, const vtwire::Time &dur,
+                                       bool isSync, bool includeFormatDesc,
+                                       const EncSettings *colorSettings,
+-                                      uint8_t *out, uint32_t outCap)
++                                      uint8_t *out, uint32_t outCap,
++                                      bool hevc = false)
+ {
+   if (!avcc || !avccLen || !out) return 0;
+   AtomBuf ab{out, outCap, 0, true};
+@@ -848,7 +1055,7 @@ inline uint32_t serializeSampleBuffer(const uint8_t *avcc, uint32_t avccLen,
+ 
+   if (includeFormatDesc && avcC && avcCLen) {
+     const uint32_t fdsc = ab.beginAtom(vtwire::cc("fdsc"));
+-    const uint32_t mdia = vtwire::cc("vide"), codc = vtwire::cc("avc1");
++    const uint32_t mdia = vtwire::cc("vide"), codc = vtwire::cc(hevc ? "hvc1" : "avc1");
+     const uint32_t vdim[2] = {width, height};
+     ab.atom(vtwire::cc("mdia"), &mdia, 4);
+     ab.atom(vtwire::cc("vdim"), vdim, 8);
+@@ -857,12 +1064,12 @@ inline uint32_t serializeSampleBuffer(const uint8_t *avcc, uint32_t avccLen,
+     const uint32_t extn = ab.beginAtom(vtwire::cc("extn"));
+     const uint32_t dict = ab.beginAtom(vtwire::cc("dict"));
+     {
+-      // idxk(49) = SampleDescriptionExtensionAtoms -> { idxk(105) = avcC : datv(avcC) }
++      // idxk(49) = SampleDescriptionExtensionAtoms -> { idxk(105=avcC / 112=hvcC) : datv }
+       const uint32_t kv = ab.beginAtom(vtwire::cc("keyv"));
+       ab.idxKey(49);
+       const uint32_t innerDict = ab.beginAtom(vtwire::cc("dict"));
+       const uint32_t innerKv = ab.beginAtom(vtwire::cc("keyv"));
+-      ab.idxKey(105);
++      ab.idxKey(hevc ? 112 : 105);
+       vtwire::Plist dp;
+       const int dTop = dp.data(avcC, avcCLen);
+       ab.plistAtom(vtwire::cc("datv"), dp, dTop);
+@@ -871,11 +1078,11 @@ inline uint32_t serializeSampleBuffer(const uint8_t *avcc, uint32_t avccLen,
+       ab.endAtom(kv);
+     }
+     {
+-      // idxk(52) = FormatName -> "H.264"
++      // idxk(52) = FormatName -> "H.264" / "HEVC"
+       const uint32_t kv = ab.beginAtom(vtwire::cc("keyv"));
+       ab.idxKey(52);
+       vtwire::Plist sp;
+-      const int sTop = sp.string("H.264");
++      const int sTop = sp.string(hevc ? "HEVC" : "H.264");
+       ab.plistAtom(vtwire::cc("strk"), sp, sTop);
+       ab.endAtom(kv);
+     }
+@@ -925,21 +1132,22 @@ inline uint32_t serializeSampleBuffer(const uint8_t *avcc, uint32_t avccLen,
+   return ab.good ? ab.len : 0;
+ }
+ 
+-// Build Efds host->guest message requesting a Guest CMVideoFormatDescription for avcC.
++// Build Efds host->guest message requesting a Guest CMVideoFormatDescription for avcC/hvcC.
+ inline uint32_t buildEfdsMessage(const uint8_t sessionUuid[16], uint64_t reqId,
+                                  uint32_t width, uint32_t height,
+                                  const uint8_t *avcC, uint32_t avcCLen,
+                                  const EncSettings &settings,
+-                                 uint8_t *out, uint32_t outCap)
++                                 uint8_t *out, uint32_t outCap,
++                                 bool hevc = false)
+ {
+   vtwire::Plist p;
+-  const int avcKey = p.string("avcC"), avcVal = p.data(avcC, avcCLen);
++  const int avcKey = p.string(hevc ? "hvcC" : "avcC"), avcVal = p.data(avcC, avcCLen);
+   const int extAtoms = p.dict(&avcKey, &avcVal, 1);
+ 
+   int keys[5] = {}, vals[5] = {};
+   unsigned count = 0;
+   keys[count] = p.string("FormatName");
+-  vals[count++] = p.string("H.264");
++  vals[count++] = p.string(hevc ? "HEVC" : "H.264");
+   keys[count] = p.string("SampleDescriptionExtensionAtoms");
+   vals[count++] = extAtoms;
+   if (settings.hasColorPrimaries) {
+@@ -958,7 +1166,7 @@ inline uint32_t buildEfdsMessage(const uint8_t sessionUuid[16], uint64_t reqId,
+ 
+   vtwire::Writer w(out, outCap);
+   w.header(vtwire::cc("Efds"), vtwire::FlagHostRequest, sessionUuid, reqId);
+-  w.s32(vtwire::cc(",cod"), int32_t(vtwire::cc("avc1")));
++  w.s32(vtwire::cc(",cod"), int32_t(vtwire::cc(hevc ? "hvc1" : "avc1")));
+   w.s32(vtwire::cc(",wdt"), int32_t(width));
+   w.s32(vtwire::cc(",hgt"), int32_t(height));
+   w.plist(vtwire::cc(",ext"), p, extDict);
