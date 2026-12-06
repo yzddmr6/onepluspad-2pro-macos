@@ -435,3 +435,25 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
 "$OUT/erhai-bench" stream 4 3 2
 "$OUT/erhai-bench" storage "$OUT" 4 100
 '''
+
+[[test]]
+name = "kernel-rsc-sleep"
+paths = ["kernel/patches/xnu-12377.121.6/", "tests/kernel/test_rsc_sleep.c"]
+run = '''
+python3 - "$OUT" <<'PY'
+import pathlib, re, subprocess, sys
+out = pathlib.Path(sys.argv[1])
+pdir = pathlib.Path("kernel/patches/xnu-12377.121.6")
+wanted = {"osfmk/arm64/piano_pm.c", "osfmk/arm64/piano_pm_policy.h", "osfmk/arm64/piano_rsc_sleep.h"}
+for line in (pdir / "series").read_text().splitlines():
+    line = line.strip()
+    if not line or line.startswith("#"):
+        continue
+    chunks = re.split(r'(?=^diff --git )', (pdir / line).read_text(), flags=re.M)
+    sub = "".join(c for c in chunks if (m := re.match(r'^diff --git a/(\S+) b/(\S+)', c)) and (m.group(1) in wanted or m.group(2) in wanted))
+    if sub:
+        subprocess.run(["patch", "-s", "--batch", "--forward", "--fuzz=0", "-p1", "-d", str(out)], input=sub, text=True, check=True)
+PY
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/osfmk/arm64" tests/kernel/test_rsc_sleep.c -o "$OUT/t"
+"$OUT/t"
+'''

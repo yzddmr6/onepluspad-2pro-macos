@@ -1,0 +1,260 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bigshezhang <54407867+bigshezhang@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 17:40:00 +0800
+Subject: [PATCH] arm64: scan/withdraw all cmd-db SLV_ARC rails, log SMEM master stats, raise poll cap
+
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index b7df600..3da5479 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -1446,21 +1446,34 @@ piano_cancel_end(void)
+ }
+ /* ==== k27 0064 end ==== */
+ 
+-static uint32_t piano_rsc_mode, piano_rsc_mask = 0xffffffffu, piano_rsc_ok_runs;
+-static volatile uint32_t *piano_rsc_va; static bool piano_rsc_db_ok;
++static uint32_t piano_rsc_mode, piano_rsc_mask = 0xffffffffu, piano_rsc_arc_mask = PIANO_RSC_ARC_DEFAULT_MASK, piano_rsc_ok_runs, piano_smem_apss_off, piano_smem_adsp_off;
++static volatile uint32_t *piano_rsc_va, *piano_smem_va; static bool piano_rsc_db_ok;
++static struct piano_smem_stat piano_smem_apss0, piano_smem_adsp0;
+ static struct piano_cmd_db_info piano_rsc_db; static struct piano_rsc_run piano_rsc_last;
+ static void piano_rsc_delay_us(void *c __unused, uint32_t us) { for (uint64_t until = piano_counter() + (__builtin_arm_rsr64("CNTFRQ_EL0") * (uint64_t)us) / 1000000ULL; piano_counter() < until;) __builtin_arm_yield(); }
+ static void piano_rsc_setup(void) {
+ 	volatile uint32_t *db = (volatile uint32_t *)ml_io_map(PIANO_CMDDB_BASE, PIANO_CMDDB_SIZE);
+ 	if (db) { struct piano_rsc_io dio = { .ctx = (void *)(uintptr_t)db, .rd32 = piano_mmio_rd32 }; piano_rsc_db_ok = !piano_cmd_db_parse(&dio, (uint32_t)PIANO_CMDDB_SIZE, &piano_rsc_db); }
+ 	piano_rsc_va = (volatile uint32_t *)ml_io_map(PIANO_RSC_DRV2_BASE, PIANO_RSC_DRV2_SIZE);
+-	printf("piano-sleep: erhai-rsc-sleep=%u mask=%#x: cmd-db %s (%u BCMs, cx %#x mx %#x), DRV-2 %s\n", piano_rsc_mode, piano_rsc_mask, piano_rsc_db_ok ? "ok" : "err", piano_rsc_db.bcm_count, piano_rsc_db.cx_addr, piano_rsc_db.mx_addr, piano_rsc_va ? "mapped" : "unmapped");
++	printf("piano-sleep: erhai-rsc-sleep=%u mask=%#x arc=%#x: cmd-db %s (%u BCMs, %u ARCs, cx %#x mx %#x), DRV-2 %s\n", piano_rsc_mode, piano_rsc_mask, piano_rsc_arc_mask, piano_rsc_db_ok ? "ok" : "err", piano_rsc_db.bcm_count, piano_rsc_db.arc_count, piano_rsc_db.cx_addr, piano_rsc_db.mx_addr, piano_rsc_va ? "mapped" : "unmapped");
++}
++static void piano_smem_find_offsets(void) {
++	if (!piano_smem_va) return;
++	struct piano_rsc_io sio = { .ctx = (void *)(uintptr_t)piano_smem_va, .rd32 = piano_mmio_rd32 };
++	if (!piano_smem_apss_off) piano_smem_apss_off = piano_smem_find_item(&sio, PIANO_SMEM_SIZE, PIANO_SMEM_GLOBAL, PIANO_SMEM_GLOBAL, false, PIANO_SMEM_ITEM_APSS, 32u);
++	if (!piano_smem_adsp_off) piano_smem_adsp_off = piano_smem_find_item(&sio, PIANO_SMEM_SIZE, 0u, PIANO_SMEM_PID_ADSP, true, PIANO_SMEM_ITEM_ADSP, 32u);
++	if (!piano_smem_adsp_off) piano_smem_adsp_off = piano_smem_find_item(&sio, PIANO_SMEM_SIZE, PIANO_SMEM_GLOBAL, PIANO_SMEM_GLOBAL, false, PIANO_SMEM_ITEM_ADSP, 32u);
++}
++static void piano_smem_setup(void) {
++	piano_smem_va = (volatile uint32_t *)ml_io_map(PIANO_SMEM_BASE, PIANO_SMEM_SIZE);
++	piano_smem_find_offsets();
++	printf("piano-sleep: SMEM master stats: %s (apss %#x adsp %#x)\n", piano_smem_va ? "mapped" : "unmapped", piano_smem_apss_off, piano_smem_adsp_off);
+ }
+ static void piano_rsc_prepare(int level) {
+ 	piano_rsc_last = (struct piano_rsc_run){ 0 }; if (!piano_rsc_mode || level != 3 || !piano_rsc_db_ok || !piano_rsc_va) return;
+ 	const uint32_t eff = piano_rsc_effective_mode(piano_rsc_mode, piano_rsc_ok_runs, piano_llcc_live ? (os_atomic_load(&piano_llcc_live_seen, relaxed) == 1) : (piano_llcc_island == 1));
+ 	struct piano_rsc_io io = { .ctx = (void *)(uintptr_t)piano_rsc_va, .rd32 = piano_mmio_rd32, .wr32 = piano_mmio_wr32, .delay_us = piano_rsc_delay_us };
+-	if (eff) (void)piano_rsc_suspend_prepare(&io, &piano_rsc_db, piano_rsc_mask, eff, &piano_rsc_last);
++	if (eff) (void)piano_rsc_suspend_prepare_ex(&io, &piano_rsc_db, piano_rsc_mask, piano_rsc_arc_mask, eff, &piano_rsc_last);
+ }
+ static void piano_rsc_finish(void) {
+ 	if (!piano_rsc_last.programmed || !piano_rsc_va) return;
+@@ -1474,6 +1487,16 @@ piano_rpmh_log(const char *when, uint32_t n)
+ 	char line[200];
+ 	piano_rpmh_line(line, sizeof(line));
+ 	printf("piano-sleep: suspend %u %s: RPMh sleep %s\n", n, when, line);
++	if (!piano_smem_va) return;
++	if (!piano_smem_apss_off || !piano_smem_adsp_off) piano_smem_find_offsets();
++	if (!piano_smem_apss_off && !piano_smem_adsp_off) return;
++	struct piano_rsc_io sio = { .ctx = (void *)(uintptr_t)piano_smem_va, .rd32 = piano_mmio_rd32 };
++	const uint64_t now = piano_counter(), frq = __builtin_arm_rsr64("CNTFRQ_EL0");
++	const struct piano_smem_stat ap = piano_smem_read_stat(&sio, PIANO_SMEM_SIZE, piano_smem_apss_off, now), ad = piano_smem_read_stat(&sio, PIANO_SMEM_SIZE, piano_smem_adsp_off, now);
++	if (when[0] == 'e') { piano_smem_apss0 = ap; piano_smem_adsp0 = ad; return; }
++	const uint64_t ap_ms = (ap.ok && piano_smem_apss0.ok && ap.acc >= piano_smem_apss0.acc && frq) ? (ap.acc - piano_smem_apss0.acc) * 1000ULL / frq : 0ULL;
++	const uint64_t ad_ms = (ad.ok && piano_smem_adsp0.ok && ad.acc >= piano_smem_adsp0.acc && frq) ? (ad.acc - piano_smem_adsp0.acc) * 1000ULL / frq : 0ULL;
++	printf("piano-sleep: suspend %u %s: master stats apss +%u (+%llu.%03llu s) adsp +%u (+%llu.%03llu s)\n", n, when, (ap.ok && piano_smem_apss0.ok) ? (ap.count - piano_smem_apss0.count) : 0u, ap_ms / 1000ULL, ap_ms % 1000ULL, (ad.ok && piano_smem_adsp0.ok) ? (ad.count - piano_smem_adsp0.count) : 0u, ad_ms / 1000ULL, ad_ms % 1000ULL);
+ }
+ 
+ int
+@@ -1682,8 +1705,12 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 		    ms % 1000, piano_s2idle_reason_name(reason), piano_sleep_last_polls, piano_sleep_last_ipis, piano_sleep_last_spurious);
+ 	}
+ 	piano_rpmh_log("wake", n);
+-	if (piano_rsc_last.mode)
++	if (piano_rsc_last.mode) {
+ 		printf("piano-sleep: suspend %u rsc-sleep m%u rc %d: held %u sel %u slp %u wk %u cx %#x mx %#x en %#x/%#x/%#x/%#x left %u\n", n, piano_rsc_last.mode, piano_rsc_last.rc, piano_rsc_last.held, piano_rsc_last.selected, piano_rsc_last.sleep_n, piano_rsc_last.wake_n, piano_rsc_last.cx_lvl, piano_rsc_last.mx_lvl, piano_rsc_last.en_after[0], piano_rsc_last.en_after[1], piano_rsc_last.en_after[2], piano_rsc_last.en_after[3], piano_rsc_last.left);
++		char ab[384]; size_t ap = 0;
++		for (unsigned i = 0; i < piano_rsc_last.arc_held && ap + 1 < sizeof(ab); i++) { int r = snprintf(ab + ap, sizeof(ab) - ap, "%s%s@%#x=%#x", i ? " " : "", piano_rsc_last.arc_name[i], piano_rsc_last.arc_addr[i], piano_rsc_last.arc_lvl[i]); if (r <= 0) break; ap += ((size_t)r < sizeof(ab) - ap) ? (size_t)r : (sizeof(ab) - ap - 1u); }
++		printf("piano-sleep: suspend %u rsc-arc held %u sel %u: %s\n", n, piano_rsc_last.arc_held, piano_rsc_last.arc_sel, ap ? ab : "none");
++	}
+ 	if (stuck != 0) {
+ 		panic("piano-sleep: CPUs %#x did not come back from the park after suspend %u", stuck, n);
+ 	}
+@@ -1798,11 +1825,14 @@ piano_sleep_init(void)
+ 	PE_parse_boot_argn("piano-sleep-cancel-test", &piano_sleep_cancel_test, sizeof(piano_sleep_cancel_test));
+ 	PE_parse_boot_argn("erhai-rsc-sleep", &piano_rsc_mode, sizeof(piano_rsc_mode));
+ 	PE_parse_boot_argn("erhai-rsc-mask", &piano_rsc_mask, sizeof(piano_rsc_mask));
++	PE_parse_boot_argn("erhai-rsc-arc-mask", &piano_rsc_arc_mask, sizeof(piano_rsc_arc_mask));
+ 	if (piano_rsc_mode) piano_rsc_setup();
++	piano_smem_setup();
+ 	if (piano_sleep_poll_ms < 20) {
+ 		piano_sleep_poll_ms = 20;
+-	} else if (piano_sleep_poll_ms > 1000) {
+-		piano_sleep_poll_ms = 1000;
++	} else if (piano_sleep_poll_ms > 10000) {
++		/* Software poll bound (<= 10 s; k27 0062 piano_s2idle_loop, osfmk/arm64/piano_pm.c). */
++		piano_sleep_poll_ms = 10000;
+ 	}
+ 	uint32_t reset_after = 0;
+ 	if (piano_sleep_max_s == 0 && (piano_sleep_test_s != 0 ||
+diff --git a/osfmk/arm64/piano_rsc_sleep.h b/osfmk/arm64/piano_rsc_sleep.h
+index 01f6832..837c662 100644
+--- a/osfmk/arm64/piano_rsc_sleep.h
++++ b/osfmk/arm64/piano_rsc_sleep.h
+@@ -21,24 +21,32 @@ enum {
+ 	PIANO_RSC_AMC_EN = (1u << 16), PIANO_RSC_AMC_TRIG = (1u << 24), PIANO_RSC_POLL_MAX = 1000u, PIANO_RSC_POLL_US = 10u,
+ 	PIANO_RSC_MSG_RD = 0x00000108u, PIANO_RSC_MSG_WR = 0x00010008u, PIANO_RSC_MSG_WR_R = 0x00010108u,
+ 	PIANO_RSC_COMMIT = (1u << 30), PIANO_RSC_VALID = (1u << 29), PIANO_RSC_VOTE = 0x0FFFFFFFu, PIANO_RSC_BAD = 0x90000000u,
+-	PIANO_RSC_MAX_LIST = 96u, PIANO_RSC_MAX_BCM = 30u, PIANO_RSC_MAX_CMDS = 32u, PIANO_RSC_PER_TCS = 16u,
+-	PIANO_CMDDB_SIZE = 0x20000u, PIANO_RSC_DRV2_SIZE = 0x3000u,
++	PIANO_RSC_MAX_LIST = 96u, PIANO_RSC_MAX_BCM = 30u, PIANO_RSC_MAX_ARC = 24u, PIANO_RSC_MAX_CMDS = 32u, PIANO_RSC_PER_TCS = 16u, PIANO_RSC_ARC_DEFAULT_MASK = 0x3u,
++	PIANO_CMDDB_SIZE = 0x20000u, PIANO_RSC_DRV2_SIZE = 0x3000u, PIANO_SMEM_SIZE = 0x200000u, PIANO_SMEM_TOC = 0x1FF000u,
++	PIANO_SMEM_TOC_MAGIC = 0x434F5424u, PIANO_SMEM_PRT_MAGIC = 0x54525024u, PIANO_SMEM_GLOBAL = 0xFFFEu, PIANO_SMEM_ITEM_APSS = 631u, PIANO_SMEM_ITEM_ADSP = 606u, PIANO_SMEM_PID_ADSP = 2u,
+ };
+ #define PIANO_LLCC_TRP_STAT_PAGE 0x2680C000ULL
+ #define PIANO_CMDDB_BASE         0x81C60000ULL
+ #define PIANO_RSC_DRV2_BASE      0x16520000ULL
++#define PIANO_SMEM_BASE          0x81D00000ULL
+ struct piano_rsc_io { void *ctx; uint32_t (*rd32)(void *, uint32_t); void (*wr32)(void *, uint32_t, uint32_t); void (*delay_us)(void *, uint32_t); };
+ struct piano_llcc_res { uint32_t before[4], after[4], status; bool wrote2, wrote3; };
+ struct piano_rsc_bcm { uint32_t addr; uint8_t vcd, has_aux; char name[9]; };
+-struct piano_cmd_db_info { uint32_t cx_addr, mx_addr; unsigned bcm_count; struct piano_rsc_bcm bcm[PIANO_RSC_MAX_LIST]; };
++struct piano_rsc_arc { uint32_t addr; char name[9]; };
++struct piano_cmd_db_info { uint32_t cx_addr, mx_addr; unsigned bcm_count, arc_count; struct piano_rsc_bcm bcm[PIANO_RSC_MAX_LIST]; struct piano_rsc_arc arc[PIANO_RSC_MAX_ARC]; };
+ struct piano_rsc_cmd { uint32_t addr, data, msgid; };
+ struct piano_rsc_set { unsigned n; struct piano_rsc_cmd cmd[PIANO_RSC_MAX_CMDS]; };
+ struct piano_rsc_plan { struct piano_rsc_set sleep, wake; };
+-struct piano_rsc_inputs { uint32_t mode, cx_addr, mx_addr, cx_lvl, mx_lvl; unsigned bcm_count, ncmd; uint32_t bcm_addr[PIANO_RSC_MAX_BCM], bcm_vote[PIANO_RSC_MAX_BCM]; uint8_t bcm_vcd[PIANO_RSC_MAX_BCM]; };
+-struct piano_rsc_run { uint32_t mode, cx_lvl, mx_lvl, en_after[4]; unsigned held, selected, sleep_n, wake_n, left; int rc; bool programmed; };
++struct piano_rsc_inputs { uint32_t mode, cx_addr, mx_addr, cx_lvl, mx_lvl; unsigned bcm_count, arc_count, ncmd; uint32_t bcm_addr[PIANO_RSC_MAX_BCM], bcm_vote[PIANO_RSC_MAX_BCM], arc_addr[PIANO_RSC_MAX_ARC], arc_lvl[PIANO_RSC_MAX_ARC]; uint8_t bcm_vcd[PIANO_RSC_MAX_BCM], arc_rank[PIANO_RSC_MAX_ARC]; };
++struct piano_rsc_run { uint32_t mode, cx_lvl, mx_lvl, en_after[4], arc_addr[PIANO_RSC_MAX_ARC], arc_lvl[PIANO_RSC_MAX_ARC]; unsigned held, selected, sleep_n, wake_n, left, arc_held, arc_sel; char arc_name[PIANO_RSC_MAX_ARC][9]; int rc; bool programmed; };
++struct piano_smem_stat { bool ok; uint32_t count; uint64_t acc; };
+ static inline uint32_t piano_rsc_treg(uint32_t t, uint32_t r) { return PIANO_RSC_BASE + t * PIANO_RSC_TSTRIDE + r; }
+ static inline uint32_t piano_rsc_creg(uint32_t t, uint32_t r, uint32_t c) { return piano_rsc_treg(t, r) + c * PIANO_RSC_CSTRIDE; }
+ static inline bool piano_rsc_streq(const char *a, const char *b) { while (*a && *a == *b) { a++; b++; } return *a == *b; }
++static inline bool piano_rsc_is_arc_lvl(const char *n) { unsigned l = 0u; while (l < 8u && n[l]) l++; return l >= 4u && n[l - 4u] == '.' && n[l - 3u] == 'l' && n[l - 2u] == 'v' && n[l - 1u] == 'l'; }
++static inline uint32_t piano_rsc_arc_mask_bit(const char *n) { static const char *const k[12] = { "cx.lvl", "mx.lvl", "mmcx.lvl", "ebi.lvl", "xo.lvl", "mxc.lvl", "lcx.lvl", "lmx.lvl", "gfx.lvl", "gmxc.lvl", "mss.lvl", "nsp.lvl" }; for (unsigned i = 0; i < 12u; i++) if (piano_rsc_streq(n, k[i])) return 1u << i; return 1u << 12; }
++/* Wake order: xo (0) -> mx/mxc/lmx/gmxc/mxa (1) -> cx/lcx (2) -> mmcx (3) -> ebi (4) -> rest (5); sleep is strict reverse. */
++static inline uint8_t piano_rsc_arc_wake_rank(const char *n) { if (piano_rsc_streq(n, "xo.lvl")) return 0u; if (piano_rsc_streq(n, "mx.lvl") || piano_rsc_streq(n, "mxc.lvl") || piano_rsc_streq(n, "lmx.lvl") || piano_rsc_streq(n, "gmxc.lvl") || piano_rsc_streq(n, "mxa.lvl")) return 1u; if (piano_rsc_streq(n, "cx.lvl") || piano_rsc_streq(n, "lcx.lvl")) return 2u; if (piano_rsc_streq(n, "mmcx.lvl")) return 3u; return piano_rsc_streq(n, "ebi.lvl") ? 4u : 5u; }
+ static inline bool piano_rsc_wr_chk(const struct piano_rsc_io *io, uint32_t r, uint32_t v) { io->wr32(io->ctx, r, v); return io->rd32(io->ctx, r) == v; }
+ static inline bool piano_rsc_push(struct piano_rsc_set *s, uint32_t a, uint32_t d, uint32_t m, unsigned cap) { if (s->n >= cap) return false; s->cmd[s->n++] = (struct piano_rsc_cmd){ a, d, m }; return true; }
+ static inline uint32_t piano_rsc_bcm_mask_bit(const char *n) {
+@@ -82,7 +90,7 @@ static inline int piano_cmd_db_parse(const struct piano_rsc_io *db, uint32_t siz
+ 		for (unsigned i = 0; i < cnt; i++) {
+ 			const uint32_t e = PIANO_CMDDB_DATA + hoff + i * 24u, n0 = db->rd32(db->ctx, e), n1 = db->rd32(db->ctx, e + 4u), addr = db->rd32(db->ctx, e + 16u), meta = db->rd32(db->ctx, e + 20u);
+ 			char nm[9] = { (char)n0, (char)(n0 >> 8), (char)(n0 >> 16), (char)(n0 >> 24), (char)n1, (char)(n1 >> 8), (char)(n1 >> 16), (char)(n1 >> 24), 0 };
+-			if (slv == PIANO_SLV_ARC && (addr >> 16) == PIANO_SLV_ARC) { if (piano_rsc_streq(nm, "cx.lvl")) out->cx_addr = addr; else if (piano_rsc_streq(nm, "mx.lvl")) out->mx_addr = addr; }
++			if (slv == PIANO_SLV_ARC && (addr >> 16) == PIANO_SLV_ARC) { if (piano_rsc_streq(nm, "cx.lvl")) out->cx_addr = addr; else if (piano_rsc_streq(nm, "mx.lvl")) out->mx_addr = addr; if (piano_rsc_is_arc_lvl(nm) && out->arc_count < PIANO_RSC_MAX_ARC) { struct piano_rsc_arc *a = &out->arc[out->arc_count++]; a->addr = addr; for (unsigned k = 0; k < 9u; k++) a->name[k] = nm[k]; } }
+ 			else if (slv == PIANO_SLV_BCM && (addr >> 16) == PIANO_SLV_BCM) {
+ 				if (out->bcm_count >= PIANO_RSC_MAX_LIST) return -28;
+ 				struct piano_rsc_bcm *b = &out->bcm[out->bcm_count++]; b->addr = addr; for (unsigned k = 0; k < 9u; k++) b->name[k] = nm[k];
+@@ -119,18 +127,22 @@ static inline int piano_rsc_read_active(const struct piano_rsc_io *io, uint32_t
+ static inline int piano_rsc_plan_build(const struct piano_rsc_inputs *in, struct piano_rsc_plan *out) {
+ 	*out = (struct piano_rsc_plan){ 0 };
+ 	const unsigned nc = (in->ncmd && in->ncmd <= PIANO_RSC_PER_TCS) ? in->ncmd : PIANO_RSC_PER_TCS, cap = nc * 2u;
+-	if ((in->mode != 1u && in->mode != 2u) || in->bcm_count > PIANO_RSC_MAX_BCM) return -22;
+-	unsigned idx[PIANO_RSC_MAX_BCM], held = 0u;
++	if ((in->mode != 1u && in->mode != 2u) || in->bcm_count > PIANO_RSC_MAX_BCM || in->arc_count > PIANO_RSC_MAX_ARC) return -22;
++	unsigned idx[PIANO_RSC_MAX_BCM], held = 0u, aidx[PIANO_RSC_MAX_ARC], aheld = 0u;
++	uint32_t aaddr[PIANO_RSC_MAX_ARC], alvl[PIANO_RSC_MAX_ARC]; uint8_t arank[PIANO_RSC_MAX_ARC];
+ 	for (unsigned i = 0; i < in->bcm_count; i++) if (!(in->bcm_vote[i] & PIANO_RSC_BAD) && (in->bcm_vote[i] & (PIANO_RSC_VALID | PIANO_RSC_VOTE))) idx[held++] = i;
+ 	for (unsigned i = 1u; i < held; i++) {
+ 		const unsigned key = idx[i], kr = piano_rsc_vcd_rank(in->bcm_vcd[key]); unsigned j = i;
+ 		for (; j > 0u && (piano_rsc_vcd_rank(in->bcm_vcd[idx[j - 1u]]) > kr || (piano_rsc_vcd_rank(in->bcm_vcd[idx[j - 1u]]) == kr && in->bcm_addr[idx[j - 1u]] < in->bcm_addr[key])); j--) idx[j] = idx[j - 1u];
+ 		idx[j] = key;
+ 	}
+-	const bool do_cx = (in->mode == 2u && in->cx_lvl != 0u), do_mx = (in->mode == 2u && in->mx_lvl != 0u);
+-	if ((do_cx && (in->cx_lvl > 0xFFu || (in->cx_addr & 3u) || (in->cx_addr >> 16) != PIANO_SLV_ARC)) ||
+-	    (do_mx && (in->mx_lvl > 0xFFu || (in->mx_addr & 3u) || (in->mx_addr >> 16) != PIANO_SLV_ARC)) || (do_cx && do_mx && in->cx_addr == in->mx_addr)) return -22;
+-	if ((do_mx && !piano_rsc_push(&out->wake, in->mx_addr, in->mx_lvl, PIANO_RSC_MSG_WR_R, cap)) || (do_cx && !piano_rsc_push(&out->wake, in->cx_addr, in->cx_lvl, PIANO_RSC_MSG_WR_R, cap))) return -28;
++	if (in->mode == 2u) {
++		if (in->arc_count) { for (unsigned i = 0; i < in->arc_count; i++) if (in->arc_lvl[i]) { aaddr[aheld] = in->arc_addr[i]; alvl[aheld] = in->arc_lvl[i]; arank[aheld] = in->arc_rank[i]; aidx[aheld] = aheld; aheld++; } }
++		else { if (in->mx_lvl) { aaddr[aheld] = in->mx_addr; alvl[aheld] = in->mx_lvl; arank[aheld] = 1u; aidx[aheld] = aheld; aheld++; } if (in->cx_lvl) { aaddr[aheld] = in->cx_addr; alvl[aheld] = in->cx_lvl; arank[aheld] = 2u; aidx[aheld] = aheld; aheld++; } }
++		for (unsigned i = 0; i < aheld; i++) { if (alvl[i] > 0xFFu || (aaddr[i] & 3u) || (aaddr[i] >> 16) != PIANO_SLV_ARC) return -22; for (unsigned k = 0; k < i; k++) if (aaddr[k] == aaddr[i]) return -22; }
++		for (unsigned i = 1u; i < aheld; i++) { const unsigned key = aidx[i]; unsigned j = i; for (; j > 0u && (arank[aidx[j - 1u]] > arank[key] || (arank[aidx[j - 1u]] == arank[key] && aaddr[aidx[j - 1u]] > aaddr[key])); j--) aidx[j] = aidx[j - 1u]; aidx[j] = key; }
++	}
++	for (unsigned k = 0; k < aheld; k++) if (!piano_rsc_push(&out->wake, aaddr[aidx[k]], alvl[aidx[k]], PIANO_RSC_MSG_WR_R, cap)) return -28;
+ 	for (unsigned k = 0; k < held; k++) {
+ 		const unsigned i = idx[k]; const bool last = (k + 1u == held) || (in->bcm_vcd[idx[k + 1u]] != in->bcm_vcd[i]) || !((out->wake.n + 1u) % nc);
+ 		if (!piano_rsc_push(&out->wake, in->bcm_addr[i], (in->bcm_vote[i] & (PIANO_RSC_VALID | PIANO_RSC_VOTE)) | (last ? PIANO_RSC_COMMIT : 0u), last ? PIANO_RSC_MSG_WR_R : PIANO_RSC_MSG_WR, cap)) return -28;
+@@ -140,7 +152,7 @@ static inline int piano_rsc_plan_build(const struct piano_rsc_inputs *in, struct
+ 		for (unsigned k = start; k < end; k++) if (!piano_rsc_push(&out->sleep, in->bcm_addr[idx[k]], ((k + 1u == end) || !((out->sleep.n + 1u) % nc)) ? PIANO_RSC_COMMIT : 0u, PIANO_RSC_MSG_WR, cap)) return -28;
+ 		end = start;
+ 	}
+-	if ((do_cx && !piano_rsc_push(&out->sleep, in->cx_addr, 0u, PIANO_RSC_MSG_WR, cap)) || (do_mx && !piano_rsc_push(&out->sleep, in->mx_addr, 0u, PIANO_RSC_MSG_WR, cap))) return -28;
++	for (unsigned k = aheld; k > 0u; k--) if (!piano_rsc_push(&out->sleep, aaddr[aidx[k - 1u]], 0u, PIANO_RSC_MSG_WR, cap)) return -28;
+ 	return out->sleep.n ? 0 : -22;
+ }
+ static inline unsigned piano_rsc_invalidate(const struct piano_rsc_io *io, uint32_t en_before[4]) {
+@@ -168,7 +180,7 @@ static inline int piano_rsc_program(const struct piano_rsc_io *io, const struct
+ 	}
+ 	return 0;
+ }
+-static inline int piano_rsc_suspend_prepare(const struct piano_rsc_io *io, const struct piano_cmd_db_info *db, uint32_t mask, uint32_t mode, struct piano_rsc_run *run) {
++static inline int piano_rsc_suspend_prepare_ex(const struct piano_rsc_io *io, const struct piano_cmd_db_info *db, uint32_t mask, uint32_t arc_mask, uint32_t mode, struct piano_rsc_run *run) {
+ 	*run = (struct piano_rsc_run){ .mode = mode }; unsigned ntcs = 0, ncmd = 0; int rc = piano_rsc_check_drv(io, &ntcs, &ncmd);
+ 	if (rc) { run->rc = rc; return rc; }
+ 	struct piano_rsc_inputs in = { .mode = mode, .ncmd = ncmd };
+@@ -181,7 +193,17 @@ static inline int piano_rsc_suspend_prepare(const struct piano_rsc_io *io, const
+ 		const unsigned slot = in.bcm_count++; in.bcm_addr[slot] = db->bcm[i].addr; in.bcm_vote[slot] = v;
+ 		in.bcm_vcd[slot] = db->bcm[i].has_aux ? db->bcm[i].vcd : (uint8_t)(200u + (slot & 0x3Fu));
+ 	}
+-	if (mode == 2u) {
++	const unsigned an = db->arc_count < PIANO_RSC_MAX_ARC ? db->arc_count : PIANO_RSC_MAX_ARC;
++	for (unsigned i = 0; i < an; i++) {
++		uint32_t v = 0u; int r = piano_rsc_read_active(io, db->arc[i].addr, &v);
++		if (r == -110 || r == -16) { run->rc = r; return r; }
++		if (db->arc[i].addr == db->cx_addr) run->cx_lvl = v; else if (db->arc[i].addr == db->mx_addr) run->mx_lvl = v;
++		if (r || !v || v > 0xFFu) continue;
++		const unsigned hs = run->arc_held++; run->arc_addr[hs] = db->arc[i].addr; run->arc_lvl[hs] = v;
++		for (unsigned k = 0; k < 9u; k++) run->arc_name[hs][k] = db->arc[i].name[k];
++		if (mode == 2u && (arc_mask & piano_rsc_arc_mask_bit(db->arc[i].name))) { const unsigned as = in.arc_count++; in.arc_addr[as] = db->arc[i].addr; in.arc_lvl[as] = v; in.arc_rank[as] = piano_rsc_arc_wake_rank(db->arc[i].name); run->arc_sel++; }
++	}
++	if (mode == 2u && !db->arc_count && (arc_mask & PIANO_RSC_ARC_DEFAULT_MASK)) {
+ 		if (!db->cx_addr || !db->mx_addr) { run->rc = -22; return -22; }
+ 		if ((rc = piano_rsc_read_active(io, db->cx_addr, &in.cx_lvl)) || (rc = piano_rsc_read_active(io, db->mx_addr, &in.mx_lvl))) { run->rc = rc; return rc; }
+ 		in.cx_addr = db->cx_addr; in.mx_addr = db->mx_addr; run->cx_lvl = in.cx_lvl; run->mx_lvl = in.mx_lvl;
+@@ -190,4 +212,46 @@ static inline int piano_rsc_suspend_prepare(const struct piano_rsc_io *io, const
+ 	if ((rc = piano_rsc_plan_build(&in, &plan)) || (rc = piano_rsc_program(io, &plan))) { run->rc = rc; return rc; }
+ 	run->programmed = true; run->sleep_n = plan.sleep.n; run->wake_n = plan.wake.n; return 0;
+ }
++static inline int piano_rsc_suspend_prepare(const struct piano_rsc_io *io, const struct piano_cmd_db_info *db, uint32_t mask, uint32_t mode, struct piano_rsc_run *run) { return piano_rsc_suspend_prepare_ex(io, db, mask, PIANO_RSC_ARC_DEFAULT_MASK, mode, run); }
++/* Read-only SMEM subsystem sleep_stats lookup (Linux drivers/soc/qcom/{smem.c,qcom_stats.c}). */
++static inline uint32_t piano_smem_find_item(const struct piano_rsc_io *sm, uint32_t sz, uint16_t h0, uint16_t h1, bool swap_ok, uint16_t item, uint32_t need) {
++	if (!sm || !sm->rd32 || sz < PIANO_SMEM_TOC + 32u || sm->rd32(sm->ctx, PIANO_SMEM_TOC) != PIANO_SMEM_TOC_MAGIC || sm->rd32(sm->ctx, PIANO_SMEM_TOC + 4u) != 1u) return 0u;
++	const uint32_t n = sm->rd32(sm->ctx, PIANO_SMEM_TOC + 8u); if (n > 80u) return 0u;
++	uint32_t poff = 0u, psz = 0u, pcl = 0u;
++	for (uint32_t i = 0; i < n; i++) {
++		const uint32_t e = PIANO_SMEM_TOC + 32u + i * 48u; if (e + 20u > sz) return 0u;
++		const uint32_t off = sm->rd32(sm->ctx, e), len = sm->rd32(sm->ctx, e + 4u), hs = sm->rd32(sm->ctx, e + 12u), cl = sm->rd32(sm->ctx, e + 16u);
++		const uint16_t a = (uint16_t)(hs & 0xFFFFu), b = (uint16_t)(hs >> 16);
++		if (!off || !len || !((a == h0 && b == h1) || (swap_ok && a == h1 && b == h0))) continue;
++		if ((off & 7u) || off > sz || len > sz - off || len < 32u || sm->rd32(sm->ctx, off) != PIANO_SMEM_PRT_MAGIC || sm->rd32(sm->ctx, off + 4u) != hs || sm->rd32(sm->ctx, off + 8u) != len) return 0u;
++		poff = off; psz = len; pcl = cl; break;
++	}
++	if (!poff) return 0u;
++	const uint32_t fu = sm->rd32(sm->ctx, poff + 12u), fc = sm->rd32(sm->ctx, poff + 16u); if (fu > psz || fc > psz) return 0u;
++	for (uint32_t e = 32u, g = 0u; e < fu && g < 4096u; g++) {
++		if ((e & 3u) || e + 16u > psz) break;
++		const uint32_t w0 = sm->rd32(sm->ctx, poff + e), isz = sm->rd32(sm->ctx, poff + e + 4u), ph = sm->rd32(sm->ctx, poff + e + 8u) >> 16;
++		if ((w0 & 0xFFFFu) != 0xA5A5u || isz > psz || ph > psz - 16u || e > psz - 16u - ph) break;
++		const uint32_t at = e + 16u + ph; if ((w0 >> 16) == item) return (at <= psz && need <= psz - at && !(at & 3u)) ? poff + at : 0u;
++		if (isz > psz - at) break; else e = at + isz;
++	}
++	if (!pcl || (pcl & (pcl - 1u)) || pcl > 4096u) return 0u;
++	const uint32_t hdr = (16u + pcl - 1u) & ~(pcl - 1u); if (psz < hdr) return 0u;
++	for (uint32_t e = psz - hdr, g = 0u; e > fc && g < 4096u; g++) {
++		if ((e & 3u) || e + 16u > psz) break;
++		const uint32_t w0 = sm->rd32(sm->ctx, poff + e), isz = sm->rd32(sm->ctx, poff + e + 4u);
++		if ((w0 & 0xFFFFu) != 0xA5A5u || isz > e) break;
++		const uint32_t at = e - isz; if ((w0 >> 16) == item) return (isz >= need && !(at & 3u)) ? poff + at : 0u;
++		if (at < hdr) break; else e = at - hdr;
++	}
++	return 0u;
++}
++static inline struct piano_smem_stat piano_smem_read_stat(const struct piano_rsc_io *sm, uint32_t sz, uint32_t off, uint64_t now_ticks) {
++	if (!sm || !sm->rd32 || !off || (off & 3u) || off > sz || sz - off < 32u) return (struct piano_smem_stat){ 0 };
++	const uint32_t cnt = sm->rd32(sm->ctx, off + 4u);
++	const uint64_t ent = (uint64_t)sm->rd32(sm->ctx, off + 8u) | ((uint64_t)sm->rd32(sm->ctx, off + 12u) << 32), ext = (uint64_t)sm->rd32(sm->ctx, off + 16u) | ((uint64_t)sm->rd32(sm->ctx, off + 20u) << 32);
++	uint64_t acc = (uint64_t)sm->rd32(sm->ctx, off + 24u) | ((uint64_t)sm->rd32(sm->ctx, off + 28u) << 32);
++	if (ent > ext && now_ticks > ent) acc += now_ticks - ent;
++	return (struct piano_smem_stat){ .ok = true, .count = cnt, .acc = acc };
++}
+ #endif /* PIANO_RSC_SLEEP_H */
