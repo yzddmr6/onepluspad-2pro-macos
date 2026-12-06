@@ -1,0 +1,262 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+--- a/package/NativeGopDisplay/GopRefresh.h
++++ b/package/NativeGopDisplay/GopRefresh.h
+@@ -22,6 +22,17 @@
+ // One period in nanoseconds (the family converts 1/60 s as 16666666 ns).
+ constexpr uint64_t periodNs(uint32_t hz) { return hz ? 1000000000ull / hz : 0; }
+ 
++// Frame lateness in microseconds beyond one period plus a 1 ms margin (A830Dcvs.cpp adreno830_dcvs_late_frame).
++constexpr uint32_t lateFrameUs(uint64_t elapsedNs, uint32_t refreshHz)
++{
++    const uint64_t period = periodNs(refreshHz);
++    constexpr uint64_t kLateMarginNs = 1000000ull;   // 1 ms jitter margin (A830Dcvs.cpp adreno830_dcvs_late_frame)
++    if (!period || elapsedNs <= period + kLateMarginNs)
++        return 0;
++    const uint64_t lateUs = (elapsedNs - period) / 1000ull;
++    return lateUs > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(lateUs);
++}
++
+ // A fixed rate: minimum = maximum = one period, no step (no adaptive sync, no ProMotion range: the panel's mode is fixed).
+ // nsToAbs converts nanoseconds to mach absolute time. False for a rate outside 30..240 (the driver's accepted range).
+ template <class NsToAbs> bool fixedAttributes(uint32_t hz, NsToAbs nsToAbs, uint64_t words[kWords])
+--- a/package/NativeGopDisplay/NativeGopDisplay.cpp
++++ b/package/NativeGopDisplay/NativeGopDisplay.cpp
+@@ -530,6 +530,13 @@
+     struct FencePollTiming {
+         uint64_t waits = 0, sleeps = 0, sleepNs = 0, lateSleeps = 0;
+     } fFencePollTiming[2];  // legacy and deadline statistics, under fCopyLock
++    const OSSymbol *fGpuVsyncSymbol, *fGpuLateSymbol;
++    void notifyGpuVsync()
++    {
++        IOService *gpu = __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE);
++        if (gpu && fGpuVsyncSymbol)
++            gpu->callPlatformFunction(fGpuVsyncSymbol, false, nullptr, nullptr, nullptr, nullptr);
++    }
+     // The display power for other drivers (docs/policy.md 5.6): every power change call publishes "piano-display-power" (boolean),
+     // and a change of it is messaged to the interested clients (kIOMessageServicePropertyChange, the property's name), always.
+     // The backlight callout (boot-arg piano-backlight=2 only; without it nothing more runs): each call is then also handed to
+@@ -911,6 +918,8 @@
+     PE_parse_boot_argn("native-gop-display-gpu-fence-ms", &fGpuFenceWaitMs, sizeof(fGpuFenceWaitMs));
+     if (fGpuFenceWaitMs < 10 || fGpuFenceWaitMs > 10000)
+         fGpuFenceWaitMs = 1000;
++    fGpuVsyncSymbol = OSSymbol::withCStringNoCopy("piano-gpu-vsync");
++    fGpuLateSymbol = OSSymbol::withCStringNoCopy("piano-gpu-late-frame");
+     fThumbPeriod = 30;
+     PE_parse_boot_argn("native-gop-display-thumb", &fThumbPeriod, sizeof(fThumbPeriod));
+     fThumbLimit = 3;   // the console ring is 7 MiB and a thumbnail is about 3 KB: a few say what the panel showed
+@@ -1234,6 +1243,8 @@
+     OSSafeReleaseNULL(fJobDone);
+     OSSafeReleaseNULL(fDpuSlices);
+     OSSafeReleaseNULL(fDpuSwapSymbol);
++    OSSafeReleaseNULL(fGpuVsyncSymbol);
++    OSSafeReleaseNULL(fGpuLateSymbol);
+ }
+ 
+ // Called by IOMobileFramebufferLegacy::start before it creates the default surface and registers the service (it tests bit 0).
+@@ -1364,6 +1375,8 @@
+             display->fVBLLateMaxNs = late;
+     }
+     display->swap_begin_gated();
++    if (!display->fExternal && !display->fVblStopped && !display->fVblIdle)
++        display->notifyGpuVsync();
+ }
+ 
+ // AppleParavirtDisplay::clean_queue_gated: whether a queued swap is ready to be programmed.
+@@ -2052,6 +2065,8 @@
+               request->width, request->height, request->rowBytes, request->format, normalized ? " (from '&BGA' plane 0)" : "");
+     if (normalized && request->result == kPianoDpuFlipShown)
+         fLosslessFlips++;
++    if (!fExternal && surface && request->result == kPianoDpuFlipShown)
++        notifyGpuVsync();
+     return request->result == kPianoDpuFlipShown;
+ }
+ 
+@@ -2469,8 +2484,9 @@
+             IOLockSleep(fCopyLock, &fSlot, THREAD_UNINT);
+             continue;
+         }
++        const uint64_t requestTime = fCopyRequestTime;
+         uint64_t waited = 0;
+-        absolutetime_to_nanoseconds(mach_absolute_time() - fCopyRequestTime, &waited);
++        absolutetime_to_nanoseconds(mach_absolute_time() - requestTime, &waited);
+         IOLockUnlock(fCopyLock);
+         if (waited > 20000000) {
+             fWakeLate++;
+@@ -2494,6 +2510,17 @@
+         if (fShotEnabled)
+             __atomic_add_fetch(&fShotEpoch, 1, __ATOMIC_ACQ_REL);
+         runJob(job, retired, covered, &flipped);
++        if (!fExternal && !job.refresh && job.kind == Job::kFull && job.fenced && requestTime) {
++            const uint64_t doneTime = mach_absolute_time();
++            if (doneTime > requestTime) {
++                uint64_t elapsedNs = 0;
++                absolutetime_to_nanoseconds(doneTime - requestTime, &elapsedNs);
++                const uint32_t lateUs = goprefresh::lateFrameUs(elapsedNs, fRefreshHz);
++                IOService *gpu = lateUs ? __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE) : nullptr;
++                if (gpu && fGpuLateSymbol)
++                    gpu->callPlatformFunction(fGpuLateSymbol, false, reinterpret_cast<void *>(uintptr_t(lateUs)), nullptr, nullptr, nullptr);
++            }
++        }
+         if (fShotEnabled)
+             __atomic_add_fetch(&fShotEpoch, 1, __ATOMIC_RELEASE);
+         __atomic_store_n(&fLastFlipped, flipped, __ATOMIC_RELEASE);
+--- a/package/PianoDpu/DpuFlip.h
++++ b/package/PianoDpu/DpuFlip.h
+@@ -265,6 +265,7 @@
+   uint64_t windowStartUs = 0, windowFlips = 0, windowRefused = 0;
+   uint64_t cleanSkips = 0, cleanInits = 0, cleanFailures = 0, aliasFailures = 0, cleanCheckUs = 0;
+   uint64_t cleanFull = 0, cleanPolicyWrites = 0, cleanUnderruns = 0;
++  uint32_t underrunTotal = 0;
+   uint64_t cleanReasons[unsigned(CleanReason::count)] = {};
+ 
+   void recordCleanShown(CleanEpoch::Action action)
+@@ -356,6 +357,7 @@
+   {
+     const uint32_t bits = (hw.rd(kMdp + kTopIntrStatus) | hw.takeIrqBits()) & kUnderrunBits;
+     if (bits) {
++      __atomic_add_fetch(&st.underrunTotal, 1u, __ATOMIC_RELEASE);
+       if (cfg.cleanSkip) ++st.cleanUnderruns;
+       hw.wr(kMdp + kTopIntrClear, bits);
+     }
+--- a/package/PianoDpu/DpuFlipKernel.h
++++ b/package/PianoDpu/DpuFlipKernel.h
+@@ -32,5 +32,6 @@
+ // The panel worker calls these as a pair after the flip ladder has finished.
+ void flipPanelBegin();
+ void flipPanelEnd(bool paused);
++void flipStopGpuFeedback();
+ 
+ }  // namespace pianodpu
+--- a/package/PianoDpu/DpuFlip.cpp
++++ b/package/PianoDpu/DpuFlip.cpp
+@@ -571,7 +571,59 @@
+ volatile bool gServing;            // step 4 ready: requests go to the engine (else refused without the lock)
+ bool gPanelPaused;                 // under gLock: no flips or watch while timing is stopped
+ pianoirq::Waiter gWatch;           // the watch thread's wake-up: a surface came on the panel
+-IOService *gOwner;
++IOService *gOwner, *gGpuService;
++const OSSymbol *gGpuUnderrunSymbol;
++uint64_t gGpuLookupNext;
++uint32_t gGpuUnderrunReported;
++bool gGpuFeedbackStopped;
++
++void notifyGpuUnderrun()
++{
++  const uint32_t total = __atomic_load_n(&gFlipper.st.underrunTotal, __ATOMIC_ACQUIRE);
++  if (!total || total == __atomic_load_n(&gGpuUnderrunReported, __ATOMIC_ACQUIRE)) return;
++  IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
++  if (!lock) return;
++  IOLockLock(lock);
++  if (gGpuFeedbackStopped || total <= gGpuUnderrunReported) { IOLockUnlock(lock); return; }
++  if (!gGpuUnderrunSymbol) gGpuUnderrunSymbol = OSSymbol::withCStringNoCopy("piano-gpu-underrun");
++  IOService *gpu = gGpuService;
++  bool doLookup = false;
++  if (!gpu) {
++    const uint64_t now = mach_absolute_time();
++    if (now >= gGpuLookupNext) {
++      // Throttle PianoA830 lookup to once per second (NativeGopDisplay.cpp gpuFence cadence).
++      uint64_t second = 0;
++      nanoseconds_to_absolutetime(1000000000ull, &second);
++      gGpuLookupNext = now + second;
++      doLookup = true;
++    }
++  }
++  if (gpu) gpu->retain();
++  const OSSymbol *sym = gGpuUnderrunSymbol;
++  if (sym) sym->retain();
++  IOLockUnlock(lock);
++  if (doLookup) {
++    OSDictionary *match = IOService::serviceMatching("PianoA830");
++    IOService *found = match ? IOService::copyMatchingService(match) : nullptr;
++    OSSafeReleaseNULL(match);
++    if (found) {
++      IOLockLock(lock);
++      if (!gGpuFeedbackStopped && !gGpuService) { gGpuService = found; found->retain(); }
++      gpu = gGpuService;
++      if (gpu) gpu->retain();
++      IOLockUnlock(lock);
++      found->release();
++    }
++  }
++  if (gpu && sym &&
++      gpu->callPlatformFunction(sym, false, reinterpret_cast<void *>(uintptr_t(total)), nullptr, nullptr, nullptr) == kIOReturnSuccess) {
++    IOLockLock(lock);
++    if (total > gGpuUnderrunReported) __atomic_store_n(&gGpuUnderrunReported, total, __ATOMIC_RELEASE);
++    IOLockUnlock(lock);
++  }
++  OSSafeReleaseNULL(gpu);
++  OSSafeReleaseNULL(sym);
++}
+ 
+ // The boot loader's table memory for the walk of a bank it translates (piano-dpu-smmu=3): pages mapped on demand, read only.
+ struct TablePage {
+@@ -689,6 +741,21 @@
+   return bits & flip::kUnderrunBits;
+ }
+ 
++void flipStopGpuFeedback()
++{
++  IOService *gpu = nullptr;
++  const OSSymbol *sym = nullptr;
++  if (IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE)) {
++    IOLockLock(lock);
++    gGpuFeedbackStopped = true;
++    gpu = gGpuService; gGpuService = nullptr;
++    sym = gGpuUnderrunSymbol; gGpuUnderrunSymbol = nullptr;
++    IOLockUnlock(lock);
++  }
++  OSSafeReleaseNULL(gpu);
++  OSSafeReleaseNULL(sym);
++}
++
+ void flipPanelBegin()
+ {
+   if (IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE)) {
+@@ -739,6 +806,7 @@
+   if (gFlipper.state != flip::State::ready) __atomic_store_n(&gServing, false, __ATOMIC_RELEASE);
+   IOLockUnlock(lock);
+   if (after && !before) gWatch.kick();
++  notifyGpuUnderrun();
+   return true;
+ }
+ 
+@@ -884,6 +952,7 @@
+   const bool ok = gFlipper.ladder(s, m, identity);
+   const bool ready = gFlipper.state == flip::State::ready;
+   IOLockUnlock(lock);
++  notifyGpuUnderrun();
+   note("B1b: %llu DPU stores, %llu SMMU stores (all to bank page %#x), %llu refused stores", (unsigned long long)gHw.stores,
+        (unsigned long long)gHw.smmuStores, gHw.bankOff, (unsigned long long)gHw.refusedStores);
+   char what[160];
+@@ -907,6 +976,7 @@
+     const bool failed = gFlipper.state == flip::State::failed;
+     if (failed) __atomic_store_n(&gServing, false, __ATOMIC_RELEASE);
+     IOLockUnlock(lock);
++    notifyGpuUnderrun();
+     if (failed) {
+       IOLockLock(lock);
+       gFlipper.summary(true);
+--- a/package/PianoDpu/PianoDpu.cpp
++++ b/package/PianoDpu/PianoDpu.cpp
+@@ -564,6 +564,7 @@
+   using IOService::callPlatformFunction;
+   IOService *probe(IOService *provider, SInt32 *score) override;
+   bool start(IOService *provider) override;
++  void stop(IOService *provider) override;
+   IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) override;
+ };
+ 
+@@ -601,6 +602,12 @@
+   return true;
+ }
+ 
++void PianoDpu::stop(IOService *provider)
++{
++  flipStopGpuFeedback();
++  IOService::stop(provider);
++}
++
+ IOReturn PianoDpu::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4)
+ {
+   IOReturn result = kIOReturnUnsupported;

@@ -1,0 +1,24 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
+
+--- a/package/PianoA830/board/PianoA830.cpp
++++ b/package/PianoA830/board/PianoA830.cpp
+@@ -2308,6 +2308,19 @@
+   // piano-gpu-boost=1 (machdep.piano_gpu_boost switches it at run time); otherwise unsupported, so senders stop asking.
+   if (functionName && functionName->isEqualTo("piano-gpu-boost"))
+     return gpuBoost(uintptr_t(param1), uintptr_t(param2), uintptr_t(param4));
++  // Display-feedback hooks for A830Dcvs (A830Dcvs.cpp): VSYNC TE ticks, late frames, and DPU underruns.
++  if (functionName && functionName->isEqualTo("piano-gpu-vsync")) {
++    adreno830_dcvs_vsync();
++    return kIOReturnSuccess;
++  }
++  if (functionName && functionName->isEqualTo("piano-gpu-late-frame")) {
++    adreno830_dcvs_late_frame(static_cast<uint32_t>(uintptr_t(param1)));
++    return kIOReturnSuccess;
++  }
++  if (functionName && functionName->isEqualTo("piano-gpu-underrun")) {
++    adreno830_dcvs_underruns(static_cast<uint32_t>(uintptr_t(param1)));
++    return kIOReturnSuccess;
++  }
+   // The LLCC island (PianoPowerContract.h pianopower::llccIslandReady): param1 = bool *, the two words read again. Any thread.
+   if (functionName && functionName->isEqualTo("piano-llcc-island-ready")) {
+     if (!param1) return kIOReturnBadArgument;
