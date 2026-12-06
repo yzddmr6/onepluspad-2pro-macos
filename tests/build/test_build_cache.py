@@ -330,6 +330,23 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         for k in ('turnip', 'metal', 'graphics', 'torch', 'dp', 'camera', 'thermal', 'touch'):
             self.assertEqual(s[k], base[k], f'{k} unexpectedly changed on [display.hidpi] edit')
 
+    def test_board_adt_product_udid_version(self):
+        kc_mod = runpy.run_path(str(REPO / 'tools/boot-build-kc.py'))
+        sys.path.insert(0, str(REPO / 'boot/adt'))
+        try:
+            from unixnu.devicetree import platform_node
+        finally:
+            sys.path.pop(0)
+        board_file = REPO / 'boards/erhai/board.toml'
+        for persistent in (False, True):
+            id_out = self.root / f'board-udid-{int(persistent)}.toml'
+            with patch.dict(os.environ, {'PROJECT_REVISION': '000000000000'}):
+                kc_mod['write_identity_with_tail'](board_file, id_out, None, persistent=persistent)
+            cfg = tomllib.loads(id_out.read_text())
+            self.assertEqual(cfg['adt']['product']['u32']['udid-version'], 2)
+            encoded = platform_node('product', cfg['adt']['product'])
+            self.assertIn(b'udid-version'.ljust(32, b'\0') + struct.pack('<II', 4, 2), encoded)
+
     def test_root_cache_key_hashes_whole_build_volumes_without_changing_root_identity(self):
         repo = cloned_repo(self.root, ['image', 'tools', 'pins'])
         vol_mod = runpy.run_path(str(repo / 'tools/build-support/volumes.py'))
