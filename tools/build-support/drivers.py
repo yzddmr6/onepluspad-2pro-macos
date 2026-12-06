@@ -451,12 +451,15 @@ def video_driver():
             files.extractall(root, filter='data')
         run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', root,
             '-i', video / 'erhai-video.patch')
+        run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', root,
+            '-i', video / 'hw-encode-h264.patch')
         run(sys.executable, video / 'video-pin.py', PROJECT / 'boards/erhai/board.toml',
             PROJECT / 'pins/vendor-firmware.lock.toml', root / 'ErhaiVideoBoard.h')
         package = root / 'package'
         vpu = package / 'PianoVideo'
         sources = [vpu / name for name in ('PianoVideo.cpp', 'QcomMdt.c', 'Sm8750Scm.c',
-                   'vt/PianoVideoVTParavirt.cpp', 'vt/PianoVideoVTHost.cpp')]
+                   'vt/PianoVideoVTParavirt.cpp', 'vt/PianoVideoVTHost.cpp',
+                   'vt/PianoVideoVTEncHost.cpp')]
         compile_driver('PianoVideo', sources, [root, vpu, package / 'include', INCLUDE],
                        ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'], descriptor=video / 'PianoVideo.json')
 
