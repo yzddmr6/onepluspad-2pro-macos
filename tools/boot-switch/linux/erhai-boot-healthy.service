@@ -3,7 +3,7 @@
 Description=Clear pre-OS boot attempt counters after display manager starts
 Requires=display-manager.service
 After=systemd-user-sessions.service display-manager.service
-ConditionPathExists=/dev/mem
+ConditionPathExists=/sys/bus/nvmem/devices
 
 [Service]
 Type=oneshot

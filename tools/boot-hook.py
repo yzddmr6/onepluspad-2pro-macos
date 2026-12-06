@@ -35,21 +35,22 @@ BRANCH_LIMIT = 1 << 27
 V4_HEADER_BYTES = 1584
 STAGE0_LIMIT = 65536
 STAGE0_META_MAGIC = b'STAGE0-META-V1\0\0'
-STAGE0_META_BYTES = 256
+STAGE0_META_BYTES = 272
 STAGE0_BOOTARG_CAP = 64
 STAGE0_STACK_BYTES = 8192
+SDAM_RESERVED = {0x48, 0x58, *range(0x76, 0x7C)}
 
-# struct stage0_meta after the 16-byte magic (240 bytes total -> 256 with magic):
+# struct stage0_meta after the 16-byte magic (256 bytes total -> 272 with magic):
 #   Q   stage0_offset
 #   I   orig_code1
 #   I   have_android
 #   4Q  uefi_offset, uefi_size, orig_image_size, orig_kernel_size
-#   6Q  spmi_core, spmi_cnfg, spmi_obsv, mailbox_base, splash_base, splash_size
-#   HH  pon_ppid, gpio_ppid
-#   5B7x pon_power_bit, pon_vol_up_bit, pon_vol_down_bit, gpio_vol_up_bit, gpio_vol_down_bit
+#   7Q  spmi_core, spmi_cnfg, spmi_obsv, mailbox_base, splash_base, splash_size, spmi_chnl
+#   3H  pon_ppid, gpio_ppid, sdam_ppid
+#   6B12x sdam_offset, pon_power_bit, pon_vol_up_bit, pon_vol_down_bit, gpio_vol_up_bit, gpio_vol_down_bit
 #   64s charger_args
 #   64s recovery_args
-META_TAIL = struct.Struct('<QII4Q6QHH5B7x64s64s')
+META_TAIL = struct.Struct('<QII4Q7QHHH6B12x64s64s')
 assert 16 + META_TAIL.size == STAGE0_META_BYTES
 
 
@@ -114,12 +115,12 @@ def load_board_config(board_path, gop_path=None):
 
     spmi_src = stage0 if 'spmi_core' in stage0 else raw.get('spmi')
     if isinstance(spmi_src, dict) and 'spmi_core' in spmi_src:
-        spmi = (spmi_src['spmi_core'], spmi_src['spmi_cnfg'], spmi_src['spmi_obsv'])
+        spmi = (spmi_src['spmi_core'], spmi_src['spmi_cnfg'], spmi_src['spmi_obsv'], spmi_src['spmi_chnl'])
     else:
         torch = raw.get('adt', {}).get('chosen', {}).get('erhai-torch', {}).get('u64', {})
-        need(all(k in torch for k in ('spmi-core', 'spmi-config', 'spmi-observer')),
+        need(all(k in torch for k in ('spmi-core', 'spmi-config', 'spmi-observer', 'spmi-channels')),
              f'{board_path}: missing SPMI arbiter base addresses')
-        spmi = (torch['spmi-core'], torch['spmi-config'], torch['spmi-observer'])
+        spmi = (torch['spmi-core'], torch['spmi-config'], torch['spmi-observer'], torch['spmi-channels'])
 
     if 'splash_base' in stage0 and 'splash_size' in stage0:
         splash_base, splash_size = stage0['splash_base'], stage0['splash_size']
@@ -141,6 +142,15 @@ def load_board_config(board_path, gop_path=None):
             need(cvp_base <= mailbox_base and mailbox_base + PAGE <= cvp_base + cvp_size,
                  f'{board_path}: mailbox_base {mailbox_base:#x} lies outside cvp ({cvp_base:#x}..{cvp_base + cvp_size:#x})')
 
+    sdam_ppid = pick('sdam_ppid')
+    need(isinstance(sdam_ppid, int) and not isinstance(sdam_ppid, bool) and 0 < sdam_ppid <= 0xFFF,
+         f'{board_path}: sdam_ppid must be in 0x1..0xfff')
+    sdam_offset = pick('sdam_offset')
+    need(isinstance(sdam_offset, int) and not isinstance(sdam_offset, bool) and 0x45 <= sdam_offset <= 0x78,
+         f'{board_path}: sdam_offset {sdam_offset!r} must place 8 bytes inside 0x45..0x7f')
+    need(not any(b in SDAM_RESERVED for b in range(sdam_offset, sdam_offset + 8)),
+         f'{board_path}: sdam_offset {sdam_offset:#x}..{sdam_offset + 7:#x} overlaps reserved SDAM bytes')
+
     charger_args = encode_bootarg_tokens(stage0['charger_bootargs'], 'charger_bootargs')
     recovery_args = encode_bootarg_tokens(stage0['recovery_bootargs'], 'recovery_bootargs')
 
@@ -152,11 +162,14 @@ def load_board_config(board_path, gop_path=None):
         spmi_core=spmi[0],
         spmi_cnfg=spmi[1],
         spmi_obsv=spmi[2],
+        spmi_chnl=spmi[3],
         mailbox_base=mailbox_base,
         splash_base=splash_base,
         splash_size=splash_size,
         pon_ppid=inp['pon_ppid'],
         gpio_ppid=inp['gpio_ppid'],
+        sdam_ppid=sdam_ppid,
+        sdam_offset=sdam_offset,
         pon_power_bit=inp['pon_power_bit'],
         pon_vol_up_bit=inp['pon_vol_up_bit'],
         pon_vol_down_bit=inp['pon_vol_down_bit'],
@@ -605,8 +618,11 @@ def pack_meta(stage0, meta_pos, board, *, stage0_off, orig_code1, have_android, 
         board['mailbox_base'],
         board['splash_base'],
         board['splash_size'],
+        board['spmi_chnl'],
         board['pon_ppid'],
         board['gpio_ppid'],
+        board['sdam_ppid'],
+        board['sdam_offset'],
         board['pon_power_bit'],
         board['pon_vol_up_bit'],
         board['pon_vol_down_bit'],

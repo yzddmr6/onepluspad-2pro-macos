@@ -28,6 +28,7 @@
   BaseLib
   BaseMemoryLib
   HobLib
+  IoLib
   MemoryAllocationLib
   MemoryMapHelperLib
   PcdLib

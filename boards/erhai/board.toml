@@ -610,8 +610,14 @@ type = "89A12DE1-5E41-4CB3-8B4C-B1441EB5DA38"
 
 [boot.stage0]
 # First 4 KiB page of the 7 MiB cvp carveout (0x9cb00000, Linux sm8750-erhai.dts),
-# mapped uncached in UEFI PIL_Reserved: +0x00 request, +0x40 handoff, +0x80 guard.
+# mapped uncached in UEFI PIL_Reserved: +0x40 same-boot Stage 0 -> UEFI handoff only.
 mailbox_base = 0x9cb00000
+# PMIC SDAM2 (pmk8550 nvram@7100, SID 0, PPID 0x071): cross-reset one-shot request (+0..+1)
+# and boot-guard attempt counters (+2..+7), 8 bytes total inside Linux nvmem range 0x40..0x7f.
+# Avoids 0x40..0x44 (header), 0x48 (restart_reason), 0x58 (wr_thermal_flag), 0x68..0x6f (sleep
+# telemetry) and 0x76..0x7b (alarm_log).
+sdam_ppid = 0x071
+sdam_offset = 0x60
 # The unlocked board ABL places Linux at this base, then the initrd and live DTB
 # descend from the end of its boot window. Values are independent of v2 legacy load hints.
 kernel_load = 0xa8000000

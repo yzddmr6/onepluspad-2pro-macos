@@ -13,6 +13,7 @@
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
 #include <Library/HobLib.h>
+#include <Library/IoLib.h>
 #include <Library/MemoryAllocationLib.h>
 #include <Library/MemoryMapHelperLib.h>
 #include <Library/PcdLib.h>
@@ -29,6 +30,7 @@
 #include "DarwinBundle.h"
 #include "../BootManager/ErhaiBootBoard.h"
 #include "../../../../package/UniXNUPkg/Library/UniXNULib/BootHandoff.h"
+#include "../BootManager/ErhaiSdam.h"
 
 extern EFI_GUID gSiliciumEntryArgHobGuid;
 VOID EFIAPI DarwinEnter(UINT64, UINT64, UINT64, UINT64, UINT64, UINT64);
@@ -134,10 +136,13 @@ DarwinLoaderBoot(
     BOOLEAN embedded = mHandoff->bundle != NULL &&
         (Request->Volume == NULL || (Request->KernelPath != NULL && StrCmp(Request->KernelPath, L"\\ram:bundle") == 0));
     BOOLEAN usedPrev = FALSE;
-    if (!embedded && ERHAI_MAILBOX_BASE != 0) {
-        struct stage0_record guard;
-        (VOID)stage0_guard_read((const volatile void *)(UINTN)ERHAI_MAILBOX_BASE, &guard);
-        usedPrev = boot_darwin_select_bundle(guard.attempts[STAGE0_ATTEMPT_BOOT_BIN]) == BOOT_DARWIN_USE_PREV;
+    struct stage0_sdam_io sdam;
+    UINT16 sdamApid = 0;
+    BOOLEAN haveSdam = !EFI_ERROR(ErhaiSdamInit(&sdam, &sdamApid));
+    if (!embedded && haveSdam) {
+        struct stage0_guard guard;
+        (VOID)stage0_sdam_guard_read(&sdam, &guard);
+        usedPrev = boot_darwin_select_bundle(guard.boot_bin) == BOOT_DARWIN_USE_PREV;
         if (usedPrev) {
             checkpoint(box, "DarwinBoot BOOT.BIN failed twice; loading BOOT.PREV.BIN\n");
         }
@@ -272,11 +277,11 @@ TryBundle:
         allocated = NULL;
     }
 
-    if (ERHAI_MAILBOX_BASE != 0) {
+    if (haveSdam) {
         if (embedded) {
-            (VOID)stage0_guard_clear_launcher((volatile void *)(UINTN)ERHAI_MAILBOX_BASE);
+            (VOID)stage0_sdam_guard_clear_launcher(&sdam);
         } else {
-            (VOID)boot_darwin_record_attempt((volatile void *)(UINTN)ERHAI_MAILBOX_BASE, usedPrev ? 1 : 0);
+            (VOID)boot_darwin_record_attempt(&sdam, usedPrev ? 1 : 0);
         }
     }
 

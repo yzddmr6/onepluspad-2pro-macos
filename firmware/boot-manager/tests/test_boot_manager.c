@@ -154,11 +154,42 @@ static void test_handoff_menu_policy(void)
     assert(d.default_index == 2 && d.menu_countdown_sec == 3 && d.notice == NULL);
 }
 
+static int bm_sdam_read8(void *ctx, stage0_u8 reg, stage0_u8 *val)
+{
+    const stage0_u8 *buf = (const stage0_u8 *)ctx;
+    if (reg >= 128U) return -1;
+    *val = buf[reg];
+    return 0;
+}
+
+static int bm_sdam_write8(void *ctx, stage0_u8 reg, stage0_u8 val)
+{
+    stage0_u8 *buf = (stage0_u8 *)ctx;
+    if (reg < 0x40U || reg >= 128U) return -1;
+    buf[reg] = val;
+    return 0;
+}
+
+static void emit_handoff_from_sdam(
+    volatile void *mailbox,
+    const struct stage0_sdam_io *sdam,
+    const struct stage0_in *in,
+    const struct stage0_out *out,
+    stage0_u32 flags)
+{
+    struct stage0_guard g;
+    (void)stage0_sdam_guard_read(sdam, &g);
+    stage0_emit_handoff(mailbox, in, out, flags, &g);
+}
+
 static void test_launcher_and_darwin_fallback_guard(void)
 {
     const char *triple_ids[] = { "macos", "linux", "android", "reset", "shutdown", "fastboot" };
     stage0_u8 mailbox[STAGE0_MAILBOX_BYTES];
-    struct stage0_record g, h;
+    stage0_u8 sdam_regs[128];
+    struct stage0_sdam_io sdam = { bm_sdam_read8, bm_sdam_write8, sdam_regs, 0x60U };
+    struct stage0_guard g;
+    struct stage0_record h;
     struct stage0_in in_uefi = { 1, 1, 1, STAGE0_MODE_NORMAL, STAGE0_ID_NONE, 0U };
     struct stage0_out out_uefi;
 
@@ -181,28 +212,30 @@ static void test_launcher_and_darwin_fallback_guard(void)
 
     /* 2. BOOT.BIN -> BOOT.PREV.BIN fallback lifecycle across simulated warm resets: */
     memset(mailbox, 0, sizeof(mailbox));
+    memset(sdam_regs, 0, sizeof(sdam_regs));
+    sdam_regs[0x44] = 0x04U;
     stage0_decide(&in_uefi, &out_uefi);
 
     /* Boot 1: primary BOOT.BIN selected and recorded (attempts: boot_bin=1, macos=1). */
-    assert(stage0_guard_note_launcher(mailbox) == 1U);
-    assert(stage0_guard_read(mailbox, &g) == 0 || g.attempts[STAGE0_ATTEMPT_BOOT_BIN] == 0U);
+    assert(stage0_sdam_guard_note_launcher(&sdam) == 1U);
+    assert(stage0_sdam_guard_read(&sdam, &g) == 1 && g.launcher == 1U && g.boot_bin == 0U);
     assert(boot_darwin_select_bundle(0U) == BOOT_DARWIN_TRY_PRIMARY);
-    assert(boot_darwin_record_attempt(mailbox, 0) == 0);
-    assert(stage0_guard_read(mailbox, &g) == 1 && g.target == 0U &&
-           g.attempts[STAGE0_ATTEMPT_BOOT_BIN] == 1U && g.attempts[STAGE0_ID_MACOS] == 1U);
+    assert(boot_darwin_record_attempt(&sdam, 0) == 0);
+    assert(stage0_sdam_guard_read(&sdam, &g) == 1 && g.launcher == 0U &&
+           g.boot_bin == 1U && g.macos == 1U);
 
     /* Boot 2 (after 1st XNU hang): primary BOOT.BIN tried a 2nd time (attempts: boot_bin=2, macos=2). */
-    stage0_emit_handoff(mailbox, &in_uefi, &out_uefi, STAGE0_HF_HAVE_ANDROID);
+    emit_handoff_from_sdam(mailbox, &sdam, &in_uefi, &out_uefi, STAGE0_HF_HAVE_ANDROID);
     assert(stage0_handoff_consume(mailbox, &h) == 1);
     struct boot_menu_decision d = boot_apply_handoff_policy_ex(triple_ids, 6, 0, 0, &h, 1);
     assert(d.default_index == 0 && d.menu_countdown_sec == 0 && d.notice == NULL);
     assert(boot_darwin_select_bundle(h.attempts[STAGE0_ATTEMPT_BOOT_BIN]) == BOOT_DARWIN_TRY_PRIMARY);
-    assert(boot_darwin_record_attempt(mailbox, 0) == 0);
+    assert(boot_darwin_record_attempt(&sdam, 0) == 0);
 
     /* Boot 3 (after 2nd XNU hang):
      *   - Without BOOT.PREV.BIN: menu pauses immediately!
      *   - With BOOT.PREV.BIN: menu allows boot with fallback notice, DarwinLoader selects BOOT.PREV.BIN! */
-    stage0_emit_handoff(mailbox, &in_uefi, &out_uefi, STAGE0_HF_HAVE_ANDROID);
+    emit_handoff_from_sdam(mailbox, &sdam, &in_uefi, &out_uefi, STAGE0_HF_HAVE_ANDROID);
     assert(stage0_handoff_consume(mailbox, &h) == 1);
     assert(h.attempts[STAGE0_ATTEMPT_BOOT_BIN] == 2U && h.attempts[STAGE0_ID_MACOS] == 2U);
 
@@ -213,29 +246,31 @@ static void test_launcher_and_darwin_fallback_guard(void)
     assert(d_with_prev.default_index == 0 && d_with_prev.menu_countdown_sec == 0);
     assert(d_with_prev.notice != NULL && strstr(d_with_prev.notice, "previous BOOT.BIN") != NULL);
     assert(boot_darwin_select_bundle(h.attempts[STAGE0_ATTEMPT_BOOT_BIN]) == BOOT_DARWIN_USE_PREV);
-    assert(boot_darwin_record_attempt(mailbox, 1) == 0);
+    assert(boot_darwin_record_attempt(&sdam, 1) == 0);
 
     /* Suppose BOOT.PREV.BIN ALSO hangs twice (Boot 3 above -> macos=3, Boot 4 below -> macos=4): */
-    stage0_emit_handoff(mailbox, &in_uefi, &out_uefi, STAGE0_HF_HAVE_ANDROID);
+    emit_handoff_from_sdam(mailbox, &sdam, &in_uefi, &out_uefi, STAGE0_HF_HAVE_ANDROID);
     assert(stage0_handoff_consume(mailbox, &h) == 1);
     d_with_prev = boot_apply_handoff_policy_ex(triple_ids, 6, 0, 0, &h, 1);
     assert(d_with_prev.menu_countdown_sec == 0);
     assert(boot_darwin_select_bundle(h.attempts[STAGE0_ATTEMPT_BOOT_BIN]) == BOOT_DARWIN_USE_PREV);
-    assert(boot_darwin_record_attempt(mailbox, 1) == 0);
+    assert(boot_darwin_record_attempt(&sdam, 1) == 0);
 
     /* Boot 5: both BOOT.BIN and BOOT.PREV.BIN failed twice -> menu pauses automatic boot! */
-    stage0_emit_handoff(mailbox, &in_uefi, &out_uefi, STAGE0_HF_HAVE_ANDROID);
+    emit_handoff_from_sdam(mailbox, &sdam, &in_uefi, &out_uefi, STAGE0_HF_HAVE_ANDROID);
     assert(stage0_handoff_consume(mailbox, &h) == 1);
     assert(h.attempts[STAGE0_ID_MACOS] == 4U);
     d_with_prev = boot_apply_handoff_policy_ex(triple_ids, 6, 0, 0, &h, 1);
     assert(d_with_prev.menu_countdown_sec == -1 && d_with_prev.notice != NULL &&
            strstr(d_with_prev.notice, "macOS failed twice") != NULL);
 
-    /* Once macOS reaches login/desktop, stage0_guard_clear resets everything to 0. */
-    assert(stage0_guard_clear(mailbox) == 0);
-    stage0_emit_handoff(mailbox, &in_uefi, &out_uefi, STAGE0_HF_HAVE_ANDROID);
+    /* Once Linux/macOS clears attempts, stage0_sdam_guard_clear resets everything to 0. */
+    assert(stage0_sdam_guard_note_linux(&sdam) == 1U);
+    assert(stage0_sdam_guard_read(&sdam, &g) == 1 && g.linux_os == 1U);
+    assert(stage0_sdam_guard_clear(&sdam) == 0);
+    emit_handoff_from_sdam(mailbox, &sdam, &in_uefi, &out_uefi, STAGE0_HF_HAVE_ANDROID);
     assert(stage0_handoff_consume(mailbox, &h) == 1);
-    assert(h.attempts[0] == 0U && h.attempts[2] == 0U);
+    assert(h.attempts[0] == 0U && h.attempts[2] == 0U && h.attempts[3] == 0U);
     d_with_prev = boot_apply_handoff_policy_ex(triple_ids, 6, 0, 0, &h, 1);
     assert(d_with_prev.menu_countdown_sec == 0 && d_with_prev.notice == NULL);
 }

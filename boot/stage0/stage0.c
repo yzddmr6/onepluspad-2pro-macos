@@ -69,7 +69,7 @@ __asm__(
 	"	.balign 16\n"
 	"stage0_meta:\n"
 	"	.ascii	\"STAGE0-META-V1\\0\\0\"\n"
-	"	.zero	240\n"			/* 16 + 240 = 256 bytes (STAGE0_META_BYTES) */
+	"	.zero	256\n"			/* 16 + 256 = 272 bytes (STAGE0_META_BYTES) */
 	"	.balign 16\n"
 	"stage0_stack:\n"
 	"	.zero	8192\n"
@@ -133,10 +133,13 @@ static void wait_us(stage0_u32 us)
 #define PMIC_ARB_TIMEOUT_US       1000u  /* Linux spmi-pmic-arb.c:102 PMIC_ARB_TIMEOUT_US */
 #define PMIC_ARB_CMD              0x00UL
 #define PMIC_ARB_STATUS           0x08UL
+#define PMIC_ARB_WDATA0           0x10UL
 #define PMIC_ARB_RDATA0           0x18UL
 #define PMIC_ARB_STATUS_DONE      0x01u
 #define PMIC_ARB_STATUS_ERRORS    0x0Eu
+#define SPMI_CMD_EXT_WRITEL       0u
 #define SPMI_CMD_EXT_READL        1u
+#define SPMI_CHNL_STRIDE          0x1000UL
 #define PMIC_INT_RT_STS           0x10u
 
 static int spmi_ready(const struct stage0_meta *m)
@@ -175,6 +178,24 @@ static int spmi_find(const struct stage0_meta *m, stage0_u16 ppid)
 	return apid;
 }
 
+static int spmi_find_ee0(const struct stage0_meta *m, stage0_u16 ppid)
+{
+	stage0_u32 count, i;
+
+	if (!ppid)
+		return -1;
+	count = rd32(m->spmi_core + PMIC_ARB_FEATURES) & 0x7FFu;
+	for (i = 0u; i < count; ++i) {
+		stage0_u32 entry = rd32(m->spmi_core + 0x2000UL + 4UL * i);
+
+		if (!entry || ((entry >> 8) & 0xFFFu) != ppid)
+			continue;
+		if ((rd32(m->spmi_cnfg + 4UL * i) & 0x7u) == 0u)
+			return (int)i;
+	}
+	return -1;
+}
+
 /* Linux spmi-pmic-arb.c:383 pmic_arb_wait_for_done (PMIC_ARB_TIMEOUT_US = 1000 us). */
 static int spmi_wait_done(stage0_u64 ch_base)
 {
@@ -206,6 +227,47 @@ static int spmi_read8(const struct stage0_meta *m, int apid, stage0_u8 reg, stag
 	if (!rc)
 		*val = (stage0_u8)rd32(ch + PMIC_ARB_RDATA0);
 	return rc;
+}
+
+/* EE 0 write channel (Linux spmi-pmic-arb.c: chnl + 0x1000 * apid) with read-back check. */
+static int spmi_write8(const struct stage0_meta *m, int apid, stage0_u8 reg, stage0_u8 val)
+{
+	stage0_u64 ch;
+	stage0_u8 rb = (stage0_u8)~val;
+	int rc;
+
+	if (apid < 0 || !m->spmi_chnl)
+		return -1;
+	ch = m->spmi_chnl + SPMI_CHNL_STRIDE * (stage0_u32)apid;
+	wr32(ch + PMIC_ARB_WDATA0, (stage0_u32)val);
+	wr32(ch + PMIC_ARB_CMD, (SPMI_CMD_EXT_WRITEL << 27) | ((stage0_u32)reg << 4));
+	stage0_mb();
+	rc = spmi_wait_done(ch);
+	if (rc)
+		return rc;
+	rc = spmi_read8(m, apid, reg, &rb);
+	if (rc)
+		return rc;
+	return rb == val ? 0 : -1;
+}
+
+struct s0_sdam_ctx {
+	const struct stage0_meta *m;
+	int apid;
+};
+
+static int s0_sdam_read8(void *ctx, stage0_u8 reg, stage0_u8 *val)
+{
+	const struct s0_sdam_ctx *c = (const struct s0_sdam_ctx *)ctx;
+
+	return spmi_read8(c->m, c->apid, reg, val);
+}
+
+static int s0_sdam_write8(void *ctx, stage0_u8 reg, stage0_u8 val)
+{
+	const struct s0_sdam_ctx *c = (const struct s0_sdam_ctx *)ctx;
+
+	return spmi_write8(c->m, c->apid, reg, val);
 }
 
 /* ---- Buttons (sm8750-erhai.dts: PON active-high, PM8550 GPIO6 active-low, 15 ms debounce) ---- */
@@ -271,6 +333,10 @@ static __attribute__((used, noinline)) int stage0_main(const void *fdt, const st
 {
 	struct stage0_in in;
 	struct stage0_out out;
+	struct stage0_guard guard;
+	struct s0_sdam_ctx sdam_ctx;
+	struct stage0_sdam_io sdam_io;
+	int sdam = -1;
 	int clear_ok = 0;
 	stage0_u32 hf_flags;
 
@@ -280,6 +346,14 @@ static __attribute__((used, noinline)) int stage0_main(const void *fdt, const st
 	in.boot_mode = STAGE0_MODE_NORMAL;
 	in.request_target = STAGE0_ID_NONE;
 	in.keys = 0u;
+	stage0_guard_zero(&guard);
+
+	sdam_ctx.m = m;
+	sdam_ctx.apid = -1;
+	sdam_io.read8 = s0_sdam_read8;
+	sdam_io.write8 = s0_sdam_write8;
+	sdam_io.ctx = &sdam_ctx;
+	sdam_io.base = m->sdam_offset;
 
 	if (in.can_run) {
 		in.boot_mode = stage0_fdt_bootmode(
@@ -288,29 +362,30 @@ static __attribute__((used, noinline)) int stage0_main(const void *fdt, const st
 			m->recovery_args, STAGE0_BOOTARG_CAP);
 	}
 	if (in.can_run && !(in.boot_mode != STAGE0_MODE_NORMAL && in.have_android)) {
-		if (m->mailbox_base) {
-			cache_clean_inval(m->mailbox_base, STAGE0_MAILBOX_USED);
-			(void)stage0_request_read((const volatile void *)m->mailbox_base, &in.request_target);
-		}
 		if (spmi_ready(m)) {
 			int pon = spmi_find(m, m->pon_ppid);
 			int gpio = spmi_find(m, m->gpio_ppid);
 
+			sdam = spmi_find_ee0(m, m->sdam_ppid);
+			sdam_ctx.apid = sdam;
+			if (sdam >= 0 && m->sdam_offset) {
+				(void)stage0_sdam_request_read(&sdam_io, &in.request_target);
+				(void)stage0_sdam_guard_read(&sdam_io, &guard);
+			}
 			in.keys = read_keys(m, pon, gpio);
 		}
 	}
 
 	stage0_decide(&in, &out);
-	if (out.clear_request && m->mailbox_base) {
-		clear_ok = stage0_request_clear((volatile void *)m->mailbox_base);
-		cache_clean_inval(m->mailbox_base + STAGE0_REQUEST_OFFSET, STAGE0_RECORD_BYTES);
-	}
+	if (out.clear_request && sdam >= 0 && m->sdam_offset)
+		clear_ok = stage0_sdam_request_clear(&sdam_io);
 	hf_flags = stage0_finalize_decision(&in, &out, clear_ok);
 
 	if (out.dest == STAGE0_DEST_UEFI) {
 		cache_clean_inval(m->splash_base, m->splash_size);
 		if (m->mailbox_base) {
-			stage0_emit_handoff((volatile void *)m->mailbox_base, &in, &out, hf_flags);
+			cache_clean_inval(m->mailbox_base, STAGE0_MAILBOX_USED);
+			stage0_emit_handoff((volatile void *)m->mailbox_base, &in, &out, hf_flags, &guard);
 			cache_clean_inval(m->mailbox_base + STAGE0_HANDOFF_OFFSET, STAGE0_RECORD_BYTES);
 		}
 		return 1;

@@ -15,7 +15,10 @@ def render_boot_board_header(board_cfg):
     spmi = board_cfg["adt"]["chosen"]["erhai-torch"]["u64"]
     inp = board_cfg["input"]
     boot = board_cfg.get("boot", {})
-    mailbox = boot.get("stage0", {}).get("mailbox_base", 0)
+    stage0 = boot.get("stage0", {})
+    mailbox = stage0.get("mailbox_base", 0)
+    sdam_ppid = stage0.get("sdam_ppid", 0)
+    sdam_offset = stage0.get("sdam_offset", 0)
     reason = boot.get("menu", {})
     values = [
         ("ERHAI_SPMI_CORE", spmi["spmi-core"], "UL"),
@@ -30,6 +33,8 @@ def render_boot_board_header(board_cfg):
         ("ERHAI_INPUT_GPIO_VOL_DOWN_BIT", inp["gpio_vol_down_bit"], "U"),
         ("ERHAI_INPUT_GPIO_VOL_UP_BIT", inp["gpio_vol_up_bit"], "U"),
         ("ERHAI_MAILBOX_BASE", mailbox, "UL"),
+        ("ERHAI_SDAM_PPID", sdam_ppid, "U"),
+        ("ERHAI_SDAM_OFFSET", sdam_offset, "U"),
         ("ERHAI_REBOOT_REASON_PPID", reason.get("reboot_reason_ppid", 0), "U"),
         ("ERHAI_REBOOT_REASON_OFFSET", reason.get("reboot_reason_offset", 0), "U"),
         ("ERHAI_REBOOT_REASON_SHIFT", reason.get("reboot_reason_shift", 0), "U"),
@@ -115,7 +120,7 @@ def main():
     bm_dir.mkdir()
     board_header = render_boot_board_header(board_cfg)
     (bm_dir / "ErhaiBootBoard.h").write_text(board_header)
-    for name in ("ButtonsLogic.h", "ErhaiButtonsDxe.c", "ErhaiButtonsDxe.inf", "UniXNULaunchDxe.c",
+    for name in ("ButtonsLogic.h", "ErhaiButtonsDxe.c", "ErhaiButtonsDxe.inf", "ErhaiSdam.h", "UniXNULaunchDxe.c",
                  "UniXNULaunchDxe.inf"):
         shutil.copyfile(bm_src / name, bm_dir / name)
     shutil.copyfile(repo / "firmware/diagnostic/Checkpoint.h", bm_dir / "Checkpoint.h")
@@ -134,6 +139,7 @@ def main():
     shutil.copyfile(repo / "boot/stage0/handoff.h", unixnu_lib / "stage0_handoff.h")
     shutil.copyfile(repo / "boot/darwin/Handoff.h", unixnu_lib / "Handoff.h")
     shutil.copyfile(bm_src / "BootHandoff.h", unixnu_lib / "BootHandoff.h")
+    shutil.copyfile(bm_src / "ErhaiSdam.h", unixnu_lib / "ErhaiSdam.h")
     shutil.copyfile(bm_src / "LinuxFdtTransplant.h", unixnu_lib / "LinuxFdtTransplant.h")
     shutil.copyfile(bm_src / "ErhaiBootBridge.c", unixnu_lib / "ErhaiBootBridge.c")
     shutil.copyfile(repo / "firmware/diagnostic/Checkpoint.h", unixnu_lib / "Checkpoint.h")

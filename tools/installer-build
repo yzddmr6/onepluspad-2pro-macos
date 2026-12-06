@@ -63,7 +63,7 @@ def native(work):
         subprocess.run(['dpkg-deb', '-x', work / 'inputs' / deb['filename'], sysroot], check=True)
     shutil.copy2(sysroot / 'usr/bin/busybox', root / 'bin/busybox')
     shutil.copy2(sysroot / 'sbin/sgdisk', root / 'bin/sgdisk')
-    applets = 'sh mount umount mkdir ln cat sed head tr awk sleep sync stty watchdog blockdev dd base64 gzip gunzip sha256sum stat cp mv rm printf reboot insmod tar'.split()
+    applets = 'sh mount umount mkdir ln cat sed head tr awk sleep sync stty watchdog blockdev dd base64 gzip gunzip sha256sum stat cp mv rm printf reboot insmod tar readlink'.split()
     for name in applets:
         (root / 'bin' / name).symlink_to('busybox')
     libraries = ('ld-linux-aarch64.so.1', 'libc.so.6', 'libm.so.6', 'libgcc_s.so.1',
@@ -91,12 +91,17 @@ def native(work):
                    check=True)
     board = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())
     config = board['installer']
-    mailbox = board['boot']['stage0']['mailbox_base']
+    stage0 = board['boot']['stage0']
+    sdam_ppid = int(stage0['sdam_ppid'])
+    sdam_offset = int(stage0['sdam_offset'])
+    if not (0x45 <= sdam_offset <= 0x78):
+        raise ValueError(f'Unexpected [boot.stage0] sdam_offset: {sdam_offset:#x}')
+    sdam_node = f'nvram@{(sdam_ppid & 0xFF) << 8:04x}'
     options = json.loads((work / 'options.json').read_text())
     seconds = options['session_seconds']
     (root / 'etc/installer-board').write_text(
         f'DISK={config["disk"]}\nUSB_VENDOR={config["usb_vendor"]}\nUSB_PRODUCT={config["usb_product"]}\n'
-        f'MAILBOX_BASE={mailbox:#x}\nSESSION_SECONDS={seconds}\n')
+        f'SDAM_NODE={sdam_node}\nSDAM_OFFSET={sdam_offset}\nSESSION_SECONDS={seconds}\n')
     runnable(root)
     newc(root, work / 'initramfs.cpio.gz')
     (work / 'initramfs.list').write_text('\n'.join(str(p.relative_to(root)) for p in sorted(root.rglob('*'))) + '\n')

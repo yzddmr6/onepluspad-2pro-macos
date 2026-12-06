@@ -21,6 +21,8 @@ PAGE = 4096
 STAGE0_TOML_STANZA = """
 [boot.stage0]
 mailbox_base = 0x9cb00000
+sdam_ppid = 0x071
+sdam_offset = 0x60
 kernel_load = 0xa8000000
 initrd_top = 0xb7fff000
 dtb_window = 0x201000
@@ -221,7 +223,7 @@ class Stage0AndBootHookTests(unittest.TestCase):
         uefi2_path = self.work / 'uefi2.img'
         uefi2_path.write_bytes(HOOK['write_v2_boot'](shim2, b'', make_fdt(), b'', 0x1E0001A7, (0x8000, 0x1000000, 0x100, 0x1F00000)))
         self.board_path.write_text(
-            self.board_path.read_text(encoding='utf-8').replace('mailbox_base = 0x9cb00000', 'mailbox_base = 0x9cb01000'),
+            self.board_path.read_text(encoding='utf-8').replace('sdam_offset = 0x60', 'sdam_offset = 0x50'),
             encoding='utf-8',
         )
         fresh_v2 = self.work / 'fresh_v2.img'
@@ -330,6 +332,27 @@ class Stage0AndBootHookTests(unittest.TestCase):
         )
         self.assertNotEqual(res.returncode, 0)
         self.assertIn('4 KiB aligned', res.stderr)
+
+        # Out-of-range or reserved PMIC SDAM2 offsets must be refused cleanly.
+        for bad_off, needle in (
+            (0x38, 'sdam_offset'),
+            (0x79, 'sdam_offset'),
+            (0x48, 'reserved SDAM'),
+            (0x58, 'reserved SDAM'),
+            (0x76, 'reserved SDAM'),
+        ):
+            sdam_bad = self.work / f'sdam-{bad_off:02x}.toml'
+            sdam_bad.write_text(
+                self.board_path.read_text(encoding='utf-8').replace('sdam_offset = 0x60', f'sdam_offset = {bad_off:#x}'),
+                encoding='utf-8',
+            )
+            res = subprocess.run(
+                [sys.executable, str(HOOK_TOOL), '--no-android', '--stage0', str(self.stage0_bin),
+                 '--board', str(sdam_bad), '--uefi', str(uefi_v2), '-o', str(self.work / f'sdam-{bad_off:02x}.img')],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn(needle, res.stderr)
 
 
 if __name__ == '__main__':

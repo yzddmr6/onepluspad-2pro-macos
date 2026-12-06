@@ -387,12 +387,12 @@ run = "python3 boot/menu/test_config.py"
 
 [[test]]
 name = "boot-manager"
-paths = ["firmware/boot-manager/"]
+paths = ["firmware/boot-manager/", "boot/stage0/handoff.h"]
 run = "cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all firmware/boot-manager/tests/test_boot_manager.c -o $OUT/t && $OUT/t"
 
 [[test]]
 name = "boot-switch"
-paths = ["tools/boot-switch/", "boot/menu/", "boot/stage0/", "tests/boot/"]
+paths = ["tools/boot-switch/", "boot/menu/", "boot/stage0/", "boards/erhai/board.toml", "tests/boot/"]
 run = "python3 tests/boot/test_boot_switch.py"
 
 [[test]]
