@@ -1,0 +1,295 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bigshezhang <54407867+bigshezhang@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 09:20:00 +0800
+Subject: [PATCH] arm64: arm PMK8550 RTC alarm via PDC pin 1 for CXSD/AOSD timed s2idle wakeup
+
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index 8b08979..7bef869 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -946,6 +946,65 @@ piano_spmi_apid(uint32_t ppid)
+ 	return found;
+ }
+ 
++#include <arm64/piano_rtc_wake.h>
++static uint32_t piano_rtc_wake_cfg = 1;
++static int piano_rtc_rw_apid = -1, piano_rtc_alm_apid = -1;
++static volatile uint32_t *piano_rtc_chan, *piano_rtc_pdc, *piano_rtc_spicfg, *piano_rtc_gicd;
++static bool piano_rtc_hw_done;
++static struct piano_rtc_state piano_rtc_st;
++static int piano_rtc_pmic_rd(void *c __unused, uint8_t p, uint8_t r, uint8_t *v, unsigned n)
++{ return piano_spmi_read(p == PIANO_RTC_PPID_RW ? piano_rtc_rw_apid : piano_rtc_alm_apid, r, v, n); }
++static int piano_rtc_pmic_wr(void *c __unused, uint8_t p, uint8_t r, const uint8_t *v, unsigned n) {
++	if (p != PIANO_RTC_PPID_ALARM || !piano_rtc_chan || !n || n > 4u) return -1;
++	uint32_t lo = 0u; for (unsigned b = 0; b < n; b++) lo |= (uint32_t)v[b] << (b * 8u);
++	(void)piano_spmi_done(&piano_rtc_chan[2], 2000);
++	piano_rtc_chan[4] = lo; __builtin_arm_dsb(DSB_SY);
++	piano_rtc_chan[0] = (0u << 27) | ((uint32_t)r << 4) | (n - 1u); __builtin_arm_dsb(DSB_SY);
++	return piano_spmi_done(&piano_rtc_chan[2], 100000) ? 0 : -1;
++}
++static uint32_t piano_rtc_arb_rd(void *c __unused, uint32_t o) { return piano_rtc_chan[o >> 2]; }
++static void piano_rtc_arb_wr(void *c __unused, uint32_t o, uint32_t v) { piano_rtc_chan[o >> 2] = v; __builtin_arm_dsb(DSB_SY); }
++static uint32_t piano_rtc_pdc_rd(void *c __unused, uint32_t o) { return piano_rtc_pdc[o >> 2]; }
++static void piano_rtc_pdc_wr(void *c __unused, uint32_t o, uint32_t v) { piano_rtc_pdc[o >> 2] = v; __builtin_arm_dsb(DSB_SY); }
++static uint32_t piano_rtc_sc_rd(void *c __unused, uint32_t o) { return piano_rtc_spicfg[o >> 2]; }
++static void piano_rtc_sc_wr(void *c __unused, uint32_t o, uint32_t v) { piano_rtc_spicfg[o >> 2] = v; __builtin_arm_dsb(DSB_SY); }
++static uint32_t piano_rtc_gic_rd(void *c __unused, uint32_t o) { return piano_rtc_gicd[o >> 2]; }
++static void piano_rtc_gic_wr(void *c __unused, uint32_t o, uint32_t v) { piano_rtc_gicd[o >> 2] = v; __builtin_arm_dsb(DSB_SY); }
++static uint64_t piano_rtc_gic_rd64(void *c __unused, uint32_t o) { return *(volatile uint64_t *)((uintptr_t)piano_rtc_gicd + o); }
++static void piano_rtc_gic_wr64(void *c __unused, uint32_t o, uint64_t v) { *(volatile uint64_t *)((uintptr_t)piano_rtc_gicd + o) = v; __builtin_arm_dsb(DSB_SY); }
++static struct piano_rtc_io piano_rtc_make_io(void) {
++	return (struct piano_rtc_io){ .pmic_read = piano_rtc_pmic_rd, .pmic_write = piano_rtc_pmic_wr, .arb_rd32 = piano_rtc_arb_rd,
++	    .arb_wr32 = piano_rtc_arb_wr, .pdc_rd32 = piano_rtc_pdc_rd, .pdc_wr32 = piano_rtc_pdc_wr,
++	    .spicfg_rd32 = piano_rtc_spicfg ? piano_rtc_sc_rd : NULL, .spicfg_wr32 = piano_rtc_spicfg ? piano_rtc_sc_wr : NULL,
++	    .gicd_rd32 = piano_rtc_gic_rd, .gicd_wr32 = piano_rtc_gic_wr, .gicd_rd64 = piano_rtc_gic_rd64, .gicd_wr64 = piano_rtc_gic_wr64 };
++}
++static void piano_rtc_wake_setup(void) {
++	if (piano_rtc_hw_done || !piano_rtc_wake_cfg || !piano_spmi_count) return;
++	piano_rtc_hw_done = true;
++	piano_rtc_rw_apid = piano_spmi_apid(PIANO_RTC_PPID_RW);
++	int alm = piano_spmi_apid(PIANO_RTC_PPID_ALARM);
++	if (piano_rtc_rw_apid < 0 || alm < 0 || (piano_spmi_cnfg[alm] & 7u) != 0u) return;
++	piano_rtc_alm_apid = alm;
++	piano_rtc_chan = (volatile uint32_t *)ml_io_map(PIANO_SPMI_CHNL_BASE + 0x1000ULL * (uint64_t)alm, 0x1000);
++	piano_rtc_pdc = (volatile uint32_t *)ml_io_map(PIANO_RTC_PDC_BASE, 0x1000);
++	piano_rtc_spicfg = (volatile uint32_t *)ml_io_map(PIANO_RTC_PDC_SPI_PAGE, 0x1000);
++	piano_rtc_gicd = (volatile uint32_t *)ml_io_map(PIANO_RTC_GICD_BASE, 0x10000);
++	printf("piano-sleep: PMIC RTC alarm wake: rw APID %d, alm APID %d -> PDC pin 1 -> GIC INTID %u\n", piano_rtc_rw_apid, alm, PIANO_RTC_INTID);
++}
++static void piano_rtc_wake_begin(int level) {
++	piano_rtc_st = (struct piano_rtc_state){ 0 };
++	const uint32_t secs = piano_rtc_select_secs(piano_rtc_wake_cfg, piano_sleep_max_s, level);
++	if (!secs || !piano_rtc_chan || !piano_rtc_pdc || !piano_rtc_gicd) return;
++	struct piano_rtc_io io = piano_rtc_make_io();
++	(void)piano_rtc_arm(&io, secs, __builtin_arm_rsr64("MPIDR_EL1"), &piano_rtc_st);
++}
++static void piano_rtc_wake_end(int *reason) {
++	if (!piano_rtc_st.armed && !piano_rtc_st.dirty) return;
++	struct piano_rtc_io io = piano_rtc_make_io();
++	(void)piano_rtc_disarm(&io, &piano_rtc_st);
++	if (reason && *reason == PIANO_WAKE_IRQ && piano_sleep_last_irq == PIANO_RTC_INTID) *reason = PIANO_WAKE_TIMER;
++}
++
+ /* The charger PMIC's Type-C block (UniXNU-piano package/PianoPower/ChargerPmic.h): SID 7, the lowest TYPE 0x02 block with
+  * SUBTYPE 0x7f, 0xa8 or 0xba is the charger, Type-C is 0x600 above it (0x900 for SUBTYPE 0xba..0xc4); +0x0b bit 0 attached. */
+ static int
+@@ -1452,6 +1511,7 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	}
+ 	piano_sleep_hw_setup();
+ 	piano_park_setup();
++	piano_rtc_wake_setup();
+ 	processor_t prev = thread_bind(master_processor);
+ 	thread_block(THREAD_CONTINUE_NULL);
+ 	const int boot = cpu_number();
+@@ -1487,6 +1547,7 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	struct piano_pm_wake base;
+ 	piano_wake_baseline(&base);
+ 	piano_wdt_arm();
++	piano_rtc_wake_begin(level);
+ 	printf("piano-sleep: suspend %u: CPUs down to %s, wake on%s%s%s%s%s%s, poll %u ms, watchdog %s\n", n,
+ 	    piano_idle_e[level].name, base.src & PIANO_SRC_POWER ? " power-key" : "", base.src & PIANO_SRC_LID ? " cover-open" : "",
+ 	    base.src & PIANO_SRC_KEYBOARD ? " keyboard" : "", base.src & PIANO_SRC_USB ? " usb" : "",
+@@ -1551,6 +1612,7 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 		}
+ 	}
+ 	if (abort_why != NULL) {
++		piano_rtc_wake_end(NULL);
+ 		piano_park_frozen = 0;
+ 		piano_park_release = 1;
+ 		piano_park_signal(want);
+@@ -1600,6 +1662,7 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	/* 4. back */
+ 	__builtin_arm_wsr64("CNTV_CTL_EL0", ctl);
+ 	__builtin_arm_isb(ISB_SY);
++	piano_rtc_wake_end(&reason);
+ 	piano_slept_abs = mach_absolute_time() - abs0;
+ 	rtclock_base_abstime = abs0 - ml_get_hwclock();             /* mach_absolute_time() resumes where it stopped */
+ 	for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
+@@ -1634,6 +1697,7 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	}
+ 	thread_bind(prev);
+ 	thread_block(THREAD_CONTINUE_NULL);
++	if (piano_rtc_st.seconds) printf("piano-sleep: suspend %u rtc-wake %u s rc %d fired %u restore_bad %u\n", n, piano_rtc_st.seconds, piano_rtc_st.rc, piano_rtc_st.fired ? 1u : 0u, piano_rtc_st.restore_bad);
+ 
+ 	const uint64_t ms = (cnt1 - cnt0) * 1000 / frq;
+ 	piano_sleep_last_ms = ms;
+@@ -1750,6 +1814,7 @@ piano_sleep_init(void)
+ 	PE_parse_boot_argn("piano-sleep-wake", &piano_sleep_wake, sizeof(piano_sleep_wake));
+ 	PE_parse_boot_argn("piano-sleep-max", &piano_sleep_max_s, sizeof(piano_sleep_max_s));
+ 	PE_parse_boot_argn("piano-sleep-wdt", &piano_sleep_wdt, sizeof(piano_sleep_wdt));
++	PE_parse_boot_argn("piano-rtc-wake", &piano_rtc_wake_cfg, sizeof(piano_rtc_wake_cfg));
+ 	PE_parse_boot_argn("piano-sleep-test", &piano_sleep_test_s, sizeof(piano_sleep_test_s));
+ 	if (PE_parse_boot_argn("piano-sleep-hall-gpio", &piano_gpio_hall, sizeof(piano_gpio_hall)) && piano_gpio_hall >= 256) {
+ 		piano_gpio_hall = PIANO_GPIO_HALL;
+diff --git a/osfmk/arm64/piano_rtc_wake.h b/osfmk/arm64/piano_rtc_wake.h
+new file mode 100644
+index 0000000..577c969
+--- /dev/null
++++ b/osfmk/arm64/piano_rtc_wake.h
+@@ -0,0 +1,166 @@
++/* SPDX-License-Identifier: APSL-2.0 */
++/*
++ * SM8750 PMK8550 RTC_ALARM -> SPMI Arbiter v7 -> PDC pin 1 -> GIC SPI 746 (INTID 778) CXSD/AOSD wakeup.
++ * Clean-room hardware facts: Linux drivers/rtc/rtc-pm8xxx.c (pmk8350_regs), drivers/spmi/spmi-pmic-arb.c (v7),
++ * drivers/irqchip/qcom-pdc.c (v3.2), pmk8550.dtsi, sm8750.dtsi, and ARM GICv3 spec (IHI 0069H §12.9).
++ */
++#ifndef PIANO_RTC_WAKE_H
++#define PIANO_RTC_WAKE_H
++#include <stdbool.h>
++#include <stdint.h>
++#define PIANO_SPMI_CHNL_BASE    0x0C500000ULL
++#define PIANO_RTC_PDC_BASE      0x0B220000ULL
++#define PIANO_RTC_PDC_SPI_PAGE  0x16440000ULL
++#define PIANO_RTC_GICD_BASE     0x16000000ULL
++enum {
++	PIANO_RTC_PPID_RW = 0x061u, PIANO_RTC_PPID_ALARM = 0x062u,
++	PIANO_RTC_RW_CTRL = 0x46u, PIANO_RTC_RW_TIME = 0x48u, PIANO_RTC_RUNNING = 0x80u,
++	PIANO_RTC_ALM_RW = 0x40u, PIANO_RTC_ALM_CTRL = 0x46u, PIANO_RTC_ALM_CTRL2 = 0x48u,
++	PIANO_RTC_SET_TYPE = 0x11u, PIANO_RTC_POL_HI = 0x12u, PIANO_RTC_POL_LO = 0x13u,
++	PIANO_RTC_LAT_CLR = 0x14u, PIANO_RTC_EN_SET = 0x15u, PIANO_RTC_EN_CLR = 0x16u, PIANO_RTC_LAT_STS = 0x18u,
++	PIANO_RTC_ALM_EN = 0x80u, PIANO_RTC_ALM_CLR = 0x01u, PIANO_RTC_IRQ_BIT = 0x02u,
++	PIANO_ARB_ACC_EN = 0x100u, PIANO_ARB_IRQ_ST = 0x104u, PIANO_ARB_IRQ_CLR = 0x108u,
++	PIANO_RTC_PDC_PIN = 1u, PIANO_RTC_PDC_CFG = 0x114u, PIANO_RTC_PDC_TYPE = 0x7u, PIANO_RTC_PDC_LVL_HI = 0x4u, PIANO_RTC_PDC_EN = (1u << 3),
++	PIANO_RTC_PDC_SPI_OFF = 0xF0u, PIANO_RTC_SPI = 746u, PIANO_RTC_INTID = 778u,
++	PIANO_RTC_GICD_ISEN = 0x100u, PIANO_RTC_GICD_ICEN = 0x180u, PIANO_RTC_GICD_ICPEND = 0x280u,
++	PIANO_RTC_GICD_IPRIO = 0x400u, PIANO_RTC_GICD_ICFGR = 0xC00u, PIANO_RTC_GICD_IROUTER = 0x6000u, PIANO_RTC_GICD_PRIO = 0xA0u,
++	PIANO_RTC_MIN_S = 2u, PIANO_RTC_MAX_S = 86400u,
++};
++struct piano_rtc_io {
++	void *ctx;
++	int (*pmic_read)(void *, uint8_t periph, uint8_t reg, uint8_t *v, unsigned n);
++	int (*pmic_write)(void *, uint8_t periph, uint8_t reg, const uint8_t *v, unsigned n);
++	uint32_t (*arb_rd32)(void *, uint32_t); void (*arb_wr32)(void *, uint32_t, uint32_t);
++	uint32_t (*pdc_rd32)(void *, uint32_t); void (*pdc_wr32)(void *, uint32_t, uint32_t);
++	uint32_t (*spicfg_rd32)(void *, uint32_t); void (*spicfg_wr32)(void *, uint32_t, uint32_t);
++	uint32_t (*gicd_rd32)(void *, uint32_t); void (*gicd_wr32)(void *, uint32_t, uint32_t);
++	uint64_t (*gicd_rd64)(void *, uint32_t); void (*gicd_wr64)(void *, uint32_t, uint64_t);
++};
++struct piano_rtc_snap {
++	uint32_t time, alarm, acc, arb_irq, pdc, spicfg, gic_icfgr, gic_iprio;
++	uint64_t gic_irouter;
++	uint8_t rtc_ctrl, alm_ctrl, set_type, pol_hi, pol_lo, en_set, lat_sts;
++	bool gic_en;
++	unsigned failed;
++};
++struct piano_rtc_state {
++	struct piano_rtc_snap before;
++	uint32_t target, seconds;
++	bool armed, dirty, fired, w_type, w_hi, w_lo, w_acc, w_pdc, w_spicfg, w_gic;
++	int rc;
++	unsigned restore_bad;
++};
++static inline uint32_t piano_rtc_le32(const uint8_t b[4])
++{ return (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24); }
++static inline void piano_rtc_put_le32(uint32_t v, uint8_t b[4])
++{ b[0] = (uint8_t)v; b[1] = (uint8_t)(v >> 8); b[2] = (uint8_t)(v >> 16); b[3] = (uint8_t)(v >> 24); }
++static inline bool piano_rtc_put1(const struct piano_rtc_io *io, uint8_t reg, uint8_t v)
++{ return io->pmic_write(io->ctx, PIANO_RTC_PPID_ALARM, reg, &v, 1u) == 0; }
++static inline uint32_t piano_rtc_select_secs(uint32_t cfg, uint32_t max_s, int level)
++{
++	if (cfg == 0u) return 0u;
++	uint32_t s = (cfg >= 2u) ? cfg : ((level == 3 && max_s != 0u) ? max_s : 0u);
++	if (s == 0u) return 0u;
++	return s < PIANO_RTC_MIN_S ? PIANO_RTC_MIN_S : (s > PIANO_RTC_MAX_S ? PIANO_RTC_MAX_S : s);
++}
++static inline void piano_rtc_snapshot(const struct piano_rtc_io *io, struct piano_rtc_snap *s)
++{
++	*s = (struct piano_rtc_snap){ 0 };
++	uint8_t b[4] = { 0 };
++	if (io->pmic_read(io->ctx, PIANO_RTC_PPID_RW, PIANO_RTC_RW_TIME, b, 4u)) s->failed++; else s->time = piano_rtc_le32(b);
++	if (io->pmic_read(io->ctx, PIANO_RTC_PPID_ALARM, PIANO_RTC_ALM_RW, b, 4u)) s->failed++; else s->alarm = piano_rtc_le32(b);
++	if (io->pmic_read(io->ctx, PIANO_RTC_PPID_RW, PIANO_RTC_RW_CTRL, &s->rtc_ctrl, 1u)) s->failed++;
++	if (io->pmic_read(io->ctx, PIANO_RTC_PPID_ALARM, PIANO_RTC_ALM_CTRL, &s->alm_ctrl, 1u)) s->failed++;
++	if (io->pmic_read(io->ctx, PIANO_RTC_PPID_ALARM, PIANO_RTC_SET_TYPE, &s->set_type, 1u)) s->failed++;
++	if (io->pmic_read(io->ctx, PIANO_RTC_PPID_ALARM, PIANO_RTC_POL_HI, &s->pol_hi, 1u)) s->failed++;
++	if (io->pmic_read(io->ctx, PIANO_RTC_PPID_ALARM, PIANO_RTC_POL_LO, &s->pol_lo, 1u)) s->failed++;
++	if (io->pmic_read(io->ctx, PIANO_RTC_PPID_ALARM, PIANO_RTC_EN_SET, &s->en_set, 1u)) s->failed++;
++	if (io->pmic_read(io->ctx, PIANO_RTC_PPID_ALARM, PIANO_RTC_LAT_STS, &s->lat_sts, 1u)) s->failed++;
++	s->acc = io->arb_rd32(io->ctx, PIANO_ARB_ACC_EN);
++	s->arb_irq = io->arb_rd32(io->ctx, PIANO_ARB_IRQ_ST);
++	s->pdc = io->pdc_rd32(io->ctx, PIANO_RTC_PDC_CFG);
++	if (io->spicfg_rd32) s->spicfg = io->spicfg_rd32(io->ctx, PIANO_RTC_PDC_SPI_OFF + (PIANO_RTC_SPI / 32u) * 4u);
++	s->gic_en = ((io->gicd_rd32(io->ctx, PIANO_RTC_GICD_ISEN + (PIANO_RTC_INTID / 32u) * 4u) >> (PIANO_RTC_INTID % 32u)) & 1u) != 0u;
++	s->gic_icfgr = io->gicd_rd32(io->ctx, PIANO_RTC_GICD_ICFGR + (PIANO_RTC_INTID / 16u) * 4u);
++	s->gic_iprio = io->gicd_rd32(io->ctx, PIANO_RTC_GICD_IPRIO + (PIANO_RTC_INTID / 4u) * 4u);
++	s->gic_irouter = io->gicd_rd64(io->ctx, PIANO_RTC_GICD_IROUTER + PIANO_RTC_INTID * 8u);
++}
++static inline unsigned piano_rtc_disarm(const struct piano_rtc_io *io, struct piano_rtc_state *st)
++{
++	if (!st->armed && !st->dirty) return 0u;
++	const uint32_t gword = (PIANO_RTC_INTID / 32u) * 4u, gbit = 1u << (PIANO_RTC_INTID % 32u);
++	if (st->w_gic) io->gicd_wr32(io->ctx, PIANO_RTC_GICD_ICEN + gword, gbit);
++	st->fired = (io->arb_rd32(io->ctx, PIANO_ARB_IRQ_ST) & PIANO_RTC_IRQ_BIT) != 0u;
++	unsigned bad = 0u;
++	uint8_t b[4]; piano_rtc_put_le32(st->before.alarm, b);
++	bad += !piano_rtc_put1(io, PIANO_RTC_ALM_CTRL, (uint8_t)(st->before.alm_ctrl & (uint8_t)~PIANO_RTC_ALM_EN));
++	bad += !piano_rtc_put1(io, PIANO_RTC_ALM_CTRL2, PIANO_RTC_ALM_CLR);
++	if (!(st->before.en_set & PIANO_RTC_IRQ_BIT)) bad += !piano_rtc_put1(io, PIANO_RTC_EN_CLR, PIANO_RTC_IRQ_BIT);
++	bad += !piano_rtc_put1(io, PIANO_RTC_LAT_CLR, PIANO_RTC_IRQ_BIT);
++	if (st->w_type) bad += !piano_rtc_put1(io, PIANO_RTC_SET_TYPE, st->before.set_type);
++	if (st->w_hi) bad += !piano_rtc_put1(io, PIANO_RTC_POL_HI, st->before.pol_hi);
++	if (st->w_lo) bad += !piano_rtc_put1(io, PIANO_RTC_POL_LO, st->before.pol_lo);
++	bad += (io->pmic_write(io->ctx, PIANO_RTC_PPID_ALARM, PIANO_RTC_ALM_RW, b, 4u) != 0);
++	bad += !piano_rtc_put1(io, PIANO_RTC_ALM_CTRL, st->before.alm_ctrl);
++	io->arb_wr32(io->ctx, PIANO_ARB_IRQ_CLR, PIANO_RTC_IRQ_BIT);
++	if (st->w_acc) io->arb_wr32(io->ctx, PIANO_ARB_ACC_EN, st->before.acc);
++	if (st->w_pdc) io->pdc_wr32(io->ctx, PIANO_RTC_PDC_CFG, st->before.pdc);
++	if (st->w_spicfg && io->spicfg_wr32) io->spicfg_wr32(io->ctx, PIANO_RTC_PDC_SPI_OFF + (PIANO_RTC_SPI / 32u) * 4u, st->before.spicfg);
++	if (st->w_gic) {
++		io->gicd_wr32(io->ctx, PIANO_RTC_GICD_ICPEND + gword, gbit);
++		io->gicd_wr32(io->ctx, PIANO_RTC_GICD_ICFGR + (PIANO_RTC_INTID / 16u) * 4u, st->before.gic_icfgr);
++		io->gicd_wr32(io->ctx, PIANO_RTC_GICD_IPRIO + (PIANO_RTC_INTID / 4u) * 4u, st->before.gic_iprio);
++		io->gicd_wr64(io->ctx, PIANO_RTC_GICD_IROUTER + PIANO_RTC_INTID * 8u, st->before.gic_irouter);
++		if (st->before.gic_en) io->gicd_wr32(io->ctx, PIANO_RTC_GICD_ISEN + gword, gbit);
++	}
++	st->armed = false; st->dirty = false; st->restore_bad = bad;
++	return bad;
++}
++static inline int piano_rtc_arm(const struct piano_rtc_io *io, uint32_t seconds, uint64_t mpidr, struct piano_rtc_state *st)
++{
++	*st = (struct piano_rtc_state){ .seconds = seconds };
++	if (seconds < PIANO_RTC_MIN_S || seconds > PIANO_RTC_MAX_S) { st->rc = -22; return -22; }
++	piano_rtc_snapshot(io, &st->before);
++	if (st->before.failed) { st->rc = -5; return -5; }
++	if (!(st->before.rtc_ctrl & PIANO_RTC_RUNNING)) { st->rc = -19; return -19; }
++	st->target = st->before.time + seconds;
++	st->dirty = true;
++	uint8_t b[4]; piano_rtc_put_le32(st->target, b);
++	bool ok = piano_rtc_put1(io, PIANO_RTC_ALM_CTRL, (uint8_t)(st->before.alm_ctrl & (uint8_t)~PIANO_RTC_ALM_EN));
++	ok = ok && (io->pmic_write(io->ctx, PIANO_RTC_PPID_ALARM, PIANO_RTC_ALM_RW, b, 4u) == 0);
++	if (ok && !(st->before.set_type & PIANO_RTC_IRQ_BIT)) { st->w_type = true; ok = piano_rtc_put1(io, PIANO_RTC_SET_TYPE, (uint8_t)(st->before.set_type | PIANO_RTC_IRQ_BIT)); }
++	if (ok && !(st->before.pol_hi & PIANO_RTC_IRQ_BIT)) { st->w_hi = true; ok = piano_rtc_put1(io, PIANO_RTC_POL_HI, (uint8_t)(st->before.pol_hi | PIANO_RTC_IRQ_BIT)); }
++	if (ok && (st->before.pol_lo & PIANO_RTC_IRQ_BIT)) { st->w_lo = true; ok = piano_rtc_put1(io, PIANO_RTC_POL_LO, (uint8_t)(st->before.pol_lo & (uint8_t)~PIANO_RTC_IRQ_BIT)); }
++	ok = ok && piano_rtc_put1(io, PIANO_RTC_LAT_CLR, PIANO_RTC_IRQ_BIT);
++	ok = ok && piano_rtc_put1(io, PIANO_RTC_ALM_CTRL, (uint8_t)(st->before.alm_ctrl | PIANO_RTC_ALM_EN));
++	ok = ok && piano_rtc_put1(io, PIANO_RTC_EN_SET, PIANO_RTC_IRQ_BIT);
++	if (!ok) { (void)piano_rtc_disarm(io, st); st->rc = -6; return -6; }
++	io->arb_wr32(io->ctx, PIANO_ARB_IRQ_CLR, PIANO_RTC_IRQ_BIT);
++	if (!(st->before.acc & 1u)) { st->w_acc = true; io->arb_wr32(io->ctx, PIANO_ARB_ACC_EN, 1u); }
++	if (!(st->before.pdc & PIANO_RTC_PDC_EN)) {
++		st->w_pdc = true;
++		io->pdc_wr32(io->ctx, PIANO_RTC_PDC_CFG, (st->before.pdc & ~(PIANO_RTC_PDC_TYPE | PIANO_RTC_PDC_EN)) | PIANO_RTC_PDC_LVL_HI | PIANO_RTC_PDC_EN);
++	}
++	if (io->spicfg_rd32 && io->spicfg_wr32) {
++		const uint32_t sbit = 1u << (PIANO_RTC_SPI % 32u);
++		if (!(st->before.spicfg & sbit)) { st->w_spicfg = true; io->spicfg_wr32(io->ctx, PIANO_RTC_PDC_SPI_OFF + (PIANO_RTC_SPI / 32u) * 4u, st->before.spicfg | sbit); }
++	}
++	struct piano_rtc_snap after; piano_rtc_snapshot(io, &after);
++	if (after.failed || after.alarm != st->target || !(after.alm_ctrl & PIANO_RTC_ALM_EN) || !(after.en_set & PIANO_RTC_IRQ_BIT) ||
++	    !(after.set_type & PIANO_RTC_IRQ_BIT) || !(after.pol_hi & PIANO_RTC_IRQ_BIT) || (after.pol_lo & PIANO_RTC_IRQ_BIT) ||
++	    !(after.acc & 1u) || !(after.pdc & PIANO_RTC_PDC_EN)) {
++		(void)piano_rtc_disarm(io, st); st->rc = -71; return -71;
++	}
++	const uint32_t gword = (PIANO_RTC_INTID / 32u) * 4u, gbit = 1u << (PIANO_RTC_INTID % 32u);
++	const uint32_t icfgr_off = PIANO_RTC_GICD_ICFGR + (PIANO_RTC_INTID / 16u) * 4u, icfgr_bit = 1u << ((PIANO_RTC_INTID % 16u) * 2u + 1u);
++	const uint32_t prio_off = PIANO_RTC_GICD_IPRIO + (PIANO_RTC_INTID / 4u) * 4u, prio_sh = (PIANO_RTC_INTID % 4u) * 8u;
++	st->w_gic = true;
++	io->gicd_wr32(io->ctx, PIANO_RTC_GICD_ICEN + gword, gbit);
++	io->gicd_wr32(io->ctx, icfgr_off, st->before.gic_icfgr & ~icfgr_bit);
++	io->gicd_wr32(io->ctx, prio_off, (st->before.gic_iprio & ~(0xFFu << prio_sh)) | ((uint32_t)PIANO_RTC_GICD_PRIO << prio_sh));
++	io->gicd_wr64(io->ctx, PIANO_RTC_GICD_IROUTER + PIANO_RTC_INTID * 8u, mpidr & 0x000000FF00FFFFFFULL);
++	io->gicd_wr32(io->ctx, PIANO_RTC_GICD_ICPEND + gword, gbit);
++	io->gicd_wr32(io->ctx, PIANO_RTC_GICD_ISEN + gword, gbit);
++	st->armed = true; st->rc = 0; return 0;
++}
++#endif /* PIANO_RTC_WAKE_H */
