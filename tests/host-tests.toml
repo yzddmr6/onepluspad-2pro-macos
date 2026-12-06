@@ -465,3 +465,18 @@ cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
   -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_rpmh_cache.c -o "$OUT/t"
 "$OUT/t"
 '''
+
+[[test]]
+name = "kernel-pdc-wake"
+paths = ["kernel/patches/xnu-12377.121.6/local/0113-arm64-pdc-hall-rtc-pon-wakeup.patch", "tests/kernel/test_pdc_wake.c"]
+run = '''
+git init -q "$OUT/xnu"
+git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_pdc.h \
+  "$PWD/kernel/patches/xnu-12377.121.6/local/0113-arm64-pdc-hall-rtc-pon-wakeup.patch"
+! grep -qiE '^\+.*(0x16000000|GICD|piano-rtc-wake)' "$PWD/kernel/patches/xnu-12377.121.6/local/0113-arm64-pdc-hall-rtc-pon-wakeup.patch"
+grep -q 'armcpu_spi_attach' "$PWD/kernel/patches/xnu-12377.121.6/local/0113-arm64-pdc-hall-rtc-pon-wakeup.patch"
+grep -q 'armcpu_spi_set_enabled' "$PWD/kernel/patches/xnu-12377.121.6/local/0113-arm64-pdc-hall-rtc-pon-wakeup.patch"
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_pdc_wake.c -o "$OUT/t"
+"$OUT/t"
+'''
