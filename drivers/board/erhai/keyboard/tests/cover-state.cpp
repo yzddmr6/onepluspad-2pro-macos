@@ -82,5 +82,25 @@ int main() {
     assert(attach.setOverride(1) && attach.consumeChange() && attach.published);
     assert(attach.setOverride(-1) && attach.consumeChange() && !attach.published);
 
+    // User touchpad-toggle persistence across sleep/wake cycles; cleared on physical disconnect.
+    erhaiwire::TouchpadPolicy policy{};
+    assert(policy.shouldAutoEnable(true, false));
+    assert(!policy.shouldAutoEnable(true, true));
+    assert(!policy.shouldAutoEnable(false, false));
+    // User toggles touchpad off (0x3b/0x0c state=1): suppresses auto-enable across wake.
+    policy.onUserToggle(1);
+    assert(policy.userDisabled && !policy.shouldAutoEnable(true, false));
+    // Out-of-range values leave remembered state intact.
+    policy.onUserToggle(-1);
+    policy.onUserToggle(2);
+    assert(policy.userDisabled);
+    // User toggles touchpad back on (state=0): auto-enable allowed again.
+    policy.onUserToggle(0);
+    assert(!policy.userDisabled && policy.shouldAutoEnable(true, false));
+    // Physical disconnect clears remembered disable state for the next cover attachment.
+    policy.onUserToggle(1);
+    policy.onDisconnect();
+    assert(!policy.userDisabled && policy.shouldAutoEnable(true, false));
+
     puts("cover state PASS");
 }

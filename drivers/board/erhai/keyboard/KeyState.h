@@ -20,6 +20,14 @@ struct KeyState {
         for(const auto &e:erhaiboard::fn_consumer) if(e[0]==v) return uint8_t(e[1]);
         return 0;
     }
+    static uint8_t consumerToKey(uint16_t v) {
+        for(const auto &e:erhaiboard::consumer_keys) if(e[0]==v) return uint8_t(e[1]);
+        return 0;
+    }
+    static uint16_t consumerToUsage(uint16_t v) {
+        for(const auto &e:erhaiboard::consumer_map) if(e[0]==v) return e[1];
+        return v;
+    }
     static uint8_t modifiers(uint8_t v) {
         uint8_t m=0;
         for(unsigned bit=0;bit<8;++bit) if(v>>bit&1) m|=uint8_t(1u<<erhaiboard::modifier_map[bit]);
@@ -45,13 +53,9 @@ struct KeyState {
             int old= v && v==oldMedia[0]?0:v && v==oldMedia[1]?1:-1;
             if(old>=0){mediaAsKey[i]=oldKeys[old];mediaAsConsumer[i]=oldUsages[old];continue;}
             unsigned k=fn()?fnConsumer(v):0;
-            if(v==0x224) k=0x29; // physical Escape uses the consumer Back code
-            if(v==0x390) k=0x90; // language switch (LANG1)
+            if(!k) k=consumerToKey(v);
             mediaAsKey[i]=k;
-            unsigned usage=v;
-            if(v==0x38e) usage=0x19e; // AL Terminal Lock
-            if(v==0x393) usage=0x221; // AC Search
-            if(v==0x394) usage=0x232; // AC View Toggle
+            const unsigned usage=consumerToUsage(v);
             mediaAsConsumer[i]=k || v==0x1d0 || usage>0x3ff ? 0 : usage;
         }
     }

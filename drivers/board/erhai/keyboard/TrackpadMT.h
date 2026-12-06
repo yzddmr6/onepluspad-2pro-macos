@@ -81,4 +81,37 @@ struct InputReport {
         }
     }
 };
+
+// Keeps consecutive MT2 report timestamps strictly monotonic even when Contacts::update
+// splits a same-slot transition into two frames within the same millisecond.
+struct FrameClock {
+    bool started = false;
+    uint64_t lastMs = 0;
+
+    void reset() {
+        started = false;
+        lastMs = 0;
+    }
+
+    uint64_t next(uint64_t elapsedMs) {
+        if (!started) {
+            started = true;
+            lastMs = elapsedMs;
+            return lastMs;
+        }
+        lastMs = elapsedMs > lastMs ? elapsedMs : lastMs + 1;
+        return lastMs;
+    }
+};
+
+// Linux drivers/input/keyboard/oneplus-pogo-keyboard.c (pogo_kb_rx_sync):
+// release stuck contacts on a 1 s heartbeat only after a malformed UART frame (tp_rx_err)
+// once touchpad packets have stopped arriving for at least 250 ms.
+constexpr uint64_t kHeartbeatReleaseIdleMs = 250;
+
+inline bool shouldReleaseOnHeartbeat(const erhaiwire::Contacts &delivered,
+                                     bool tpRxErr, uint64_t lastTouchMs, uint64_t nowMs) {
+    if (!delivered.occupied() || !tpRxErr) return false;
+    return nowMs >= lastTouchMs && nowMs - lastTouchMs >= kHeartbeatReleaseIdleMs;
+}
 }

@@ -59,8 +59,9 @@ struct Session {
     IOService *owner;
     erhaiwire::Parser parser;
     erhaiwire::KeyState keys;
-    bool hallClosed;
-    uint64_t touchEpoch;
+    bool hallClosed, touchRxErr;
+    uint64_t touchEpoch, lastTouchRx;
+    erhaimt::FrameClock touchClock;
     unsigned featureGets, featureSets, featureFailures;
     uint8_t lastKeys[9],lastMedia[5];
     Pending pending;
@@ -87,6 +88,7 @@ struct Session {
     unsigned touchpadChanges,touchpadReports,heartbeatLength;
     bool touchpadOnSent;
     erhaiwire::AttachState attach;
+    erhaiwire::TouchpadPolicy touchpadPolicy;
 };
 Session session;
 Session &coverSession() { return session; }
@@ -321,6 +323,7 @@ void counts() {
     auto state=[&](const char *name,int v){if(v>=0)count(name,unsigned(v));else session.owner->removeProperty(name);};
     state("CoverTouchpadDisabled",session.touchpadState);state("CoverTouchpadDisabledAtSync",session.touchpadAtSync);
     count("CoverTouchpadStateChanges",session.touchpadChanges);count("CoverTouchpadStatusReports",session.touchpadReports);
+    session.owner->setProperty("UserDisabledTouchpad",session.touchpadPolicy.userDisabled?kOSBooleanTrue:kOSBooleanFalse);
     count("CoverHeartbeatLength",session.heartbeatLength);
     count("TouchpadCrcErrors",session.parser.touchCrcErrors);count("TouchpadBadTrailers",session.parser.touchBadTail);
     count("TouchpadOfflineFrames",session.touchOffline);count("TouchpadRejectedFrames",session.touchRejected);
@@ -374,8 +377,10 @@ void deliverKey(const uint8_t *data,unsigned length) {
 bool deliverTouch(const erhaiwire::Contacts &last, const erhaiwire::Contacts &now) {
     auto *h = devices[1];
     if (!h) return false;
+    const uint64_t nowMs = erhaiuart::milliseconds();
+    const uint64_t elapsed = session.touchClock.next(nowMs >= session.touchEpoch ? nowMs - session.touchEpoch : 0);
     erhaimt::InputReport r;
-    r.encode(last, now, surface, erhaiuart::milliseconds() - session.touchEpoch);
+    r.encode(last, now, surface, elapsed);
     h->input->setLength(r.length);
     if (h->input->writeBytes(0, r.bytes, r.length) != r.length ||
         h->handleReport(h->input) != kIOReturnSuccess) {
@@ -389,6 +394,7 @@ bool deliverTouch(const erhaiwire::Contacts &last, const erhaiwire::Contacts &no
 }
 
 void releaseTouch() {
+    session.touchRxErr = false;
     if (devices[1]) devices[1]->pad.release(deliverTouch);
 }
 
@@ -464,6 +470,9 @@ bool publishHids() {
             h->input = IOBufferMemoryDescriptor::withCapacity(sizeof(erhaimt::InputReport::bytes),kIODirectionNone);
             if (!h->featureLock || !h->input) {h->release(); removeHids(); return false;}
             session.touchEpoch = erhaiuart::milliseconds();
+            session.touchClock.reset();
+            session.lastTouchRx = 0;
+            session.touchRxErr = false;
         }
         // The removable trackpad follows 613's TrackpadEmbedded=false and
         // DefaultMultitouchProperties["MT Built-In"]=false.
@@ -510,7 +519,7 @@ void frame(const uint8_t *f) {
         } else {
             ++session.generalFrames;
             const int v=erhaiwire::touchpadStatus(d,n);
-            if(v>=0){++session.touchpadReports;touchpad(v);}
+            if(v>=0){++session.touchpadReports;session.touchpadPolicy.onUserToggle(v);touchpad(v);}
         }
         const bool lcdState=cmd==0x3b && n==4 && d[0]==2 && d[1]==2;
         if(lcdState && d[2]==0 && d[3]==1)++session.awakeFrames;
@@ -552,7 +561,9 @@ void frame(const uint8_t *f) {
                     session.changed=r;session.awaitChange=false;
                 }
             }
-            releaseTouch();
+            if (devices[1] && erhaimt::shouldReleaseOnHeartbeat(devices[1]->pad.delivered, session.touchRxErr,
+                                                                session.lastTouchRx, session.lastRx))
+                releaseInput();
         }
         return;
     }
@@ -570,7 +581,11 @@ void frame(const uint8_t *f) {
         auto publish = [](const erhaiwire::Contacts &next) {
             devices[1]->pad.publish(next, deliverTouch);
         };
-        if (devices[1]->pad.raw.update(d, n, publish)) ++session.touchPackets;
+        if (devices[1]->pad.raw.update(d, n, publish)) {
+            ++session.touchPackets;
+            session.lastTouchRx = session.lastRx;
+            session.touchRxErr = false;
+        }
         else {
             ++session.touchRejected;session.rejectedTouchLength=n;
             memcpy(session.rejectedTouch,d,n);
@@ -583,7 +598,11 @@ void drain() {
         session.rxBytes+=n;
         for(unsigned i=0;i<n;++i) {
             if(session.traceTransfers && session.pending.command)session.pending.observe(scratch[i]);
+            const unsigned errBefore = session.parser.crcErrors + session.parser.badTail;
             if(session.parser.push(scratch[i]))frame(session.parser.frame);
+            else if(session.parser.crcErrors + session.parser.badTail != errBefore &&
+                    devices[1] && devices[1]->pad.delivered.occupied())
+                session.touchRxErr = true;
         }
     }
 }
@@ -860,6 +879,7 @@ void worker(void *,wait_result_t) {
                     if(session.online){
                         removeHids();
                         setCoverAttached(false);
+                        session.touchpadPolicy.onDisconnect();
                         clearControls("disconnected");
                     }
                 }
@@ -871,6 +891,7 @@ void worker(void *,wait_result_t) {
                 session.pending={};session.lastRx=poweredAt=erhaiuart::milliseconds();rxBefore=session.rxBytes;
                 session.powerOn=poweredAt;session.lastCommand=0;
                 session.touchpadState=session.touchpadAtSync=-1;
+                session.lastTouchRx=0;session.touchRxErr=false;
                 handshakeAttempted=false;powered=true;
                 erhaiuart::power(true);session.owner->setProperty("CoverSupplyEnabled",kOSBooleanTrue);phase("powered, receiving sync");
                 continue;
@@ -895,13 +916,15 @@ void worker(void *,wait_result_t) {
             if(generation!=seenLeds || (session.heartbeat && session.capsSeen!=caps && now-lastLed>=1000)){
                 if(leds(generation,caps,generation!=seenLeds)){seenLeds=generation;lastLed=now;}
             }
-            // A confirmed awake exchange proves the line carries host frames.
-            if(session.knownAwake && !session.touchpadOnSent){switchTouchpadOn();counts();}
+            // A confirmed awake exchange proves the line carries host frames; respect an explicit user disable.
+            if(session.touchpadPolicy.shouldAutoEnable(session.knownAwake,session.touchpadOnSent)){
+                switchTouchpadOn();counts();
+            }
         }
         now=erhaiuart::milliseconds();
         if(now-poweredAt>=2000 && now-session.lastRx>=500){
             if(session.online)removeHids();
-            setCoverAttached(false);clearControls("disconnected");
+            setCoverAttached(false);session.touchpadPolicy.onDisconnect();clearControls("disconnected");
             erhaiuart::power(false);session.owner->setProperty("CoverSupplyEnabled",kOSBooleanFalse);
             if(!erhaiuart::stop()){phase("DMA quiescence unconfirmed");counts();return;}
             powered=false;recheck=true;senseKnown=false;highs=lows=0;

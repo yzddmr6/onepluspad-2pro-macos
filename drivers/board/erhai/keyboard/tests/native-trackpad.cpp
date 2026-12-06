@@ -265,6 +265,52 @@ static void lifecycle() {
     assert(input.delivered.occupied() && !input.resync);
 }
 
+static void clockAndHeartbeat() {
+    // FrameClock guarantees strictly increasing timestamps across split frames in the same millisecond
+    // and never moves backward, while catching up cleanly once real elapsed time advances.
+    FrameClock clk{};
+    assert(clk.next(0) == 0);
+    assert(clk.next(0) == 1);      // same-ms split frame gets +1 ms
+    assert(clk.next(0) == 2);
+    assert(clk.next(10) == 10);    // real clock catches up without drift
+    assert(clk.next(9) == 11);     // non-monotonic source never steps backward
+    clk.reset();
+    assert(clk.next(5) == 5);
+
+    // Split packet from Contacts::update through FrameClock produces strictly increasing MT2 timestamps.
+    Contacts raw{}, last{};
+    raw.slots[0] = {100, 100, 2};
+    last = raw;
+    clk.reset();
+    std::vector<unsigned> timestamps;
+    const std::vector<uint8_t> split = {0x00,0,0,0,0, 0x02,120,0,130,0, 2,0};
+    assert(raw.update(split.data(), split.size(), [&](const Contacts &now) {
+        InputReport r{};
+        const uint64_t ts = clk.next(42);
+        r.encode(last, now, cover, ts);
+        timestamps.push_back(bits(r.bytes + 9, 3, 21));
+        last = now;
+    }));
+    assert(timestamps.size() == 2 && timestamps[0] == 42 && timestamps[1] == 43);
+
+    // Linux oneplus-pogo-keyboard.c heartbeat rule: never release routine pauses without tp_rx_err;
+    // after a UART error, release stuck contacts once touchpad packets stop for >= 250 ms.
+    Contacts active{};
+    active.slots[0] = {500, 500, 3};
+    active.slots[1] = {700, 500, 3};
+    active.slots[2] = {900, 500, 3};
+    assert(!shouldReleaseOnHeartbeat(Contacts{}, true, 1000, 5000));  // nothing occupied
+    assert(!shouldReleaseOnHeartbeat(active, false, 1000, 5000));     // clean UART: keep long drag alive
+    assert(!shouldReleaseOnHeartbeat(active, true, 1000, 1000));      // 0 ms since last touch
+    assert(!shouldReleaseOnHeartbeat(active, true, 1000, 1249));      // 249 ms since last touch
+    assert(shouldReleaseOnHeartbeat(active, true, 1000, 1250));       // 250 ms + tp_rx_err: release
+    active.buttons = 1;
+    assert(!shouldReleaseOnHeartbeat(active, false, 1000, 5000));     // clean click held: keep alive
+    assert(shouldReleaseOnHeartbeat(active, true, 1000, 1250));       // stuck click after error: release
+    active.buttons = 0;
+    assert(!shouldReleaseOnHeartbeat(active, true, 2000, 1500));      // clock behind lastTouchMs: no release
+}
+
 int main() {
     static_assert(Surface::hundredthsOfMillimetre(1,3) == 33);
     static_assert(Surface::hundredthsOfMillimetre(2,3) == 67);
@@ -273,5 +319,6 @@ int main() {
     features();
     surfaceCorners();
     descriptor();
+    clockAndHeartbeat();
     puts("MT2 five-slot input, USB descriptor, feature handshake and bounds PASS");
 }
