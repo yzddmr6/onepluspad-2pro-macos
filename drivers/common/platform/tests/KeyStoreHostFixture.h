@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <openssl/evp.h>
 #include <set>
 #include <string>
@@ -22,6 +23,15 @@ constexpr IOReturn kIOReturnNoSpace = static_cast<IOReturn>(0xe00002d6);
 constexpr IOReturn kIOReturnNotReady = static_cast<IOReturn>(0xe00002d8);
 constexpr IOReturn kIOReturnNotPermitted = static_cast<IOReturn>(0xe00002e2);
 constexpr const char *kIOClientPrivilegeAdministrator = "root";
+
+struct IOLock { std::mutex m; };
+inline IOLock *IOLockAlloc() { return new IOLock; }
+inline void IOLockFree(IOLock *l) { delete l; }
+inline void IOLockLock(IOLock *l) { l->m.lock(); }
+inline void IOLockUnlock(IOLock *l) { l->m.unlock(); }
+
+inline thread_local uint32_t gCallerUid = 0;
+inline uint32_t kauth_getuid() { return gCallerUid; }
 
 struct MockTask {
     bool admin = false;
@@ -144,6 +154,7 @@ public:
     unsigned publications = 0, stops = 0;
     virtual bool start(IOService *) { return true; }
     virtual void stop(IOService *) { ++stops; }
+    virtual void free() {}
     void setName(const char *) {}
     bool setProperty(const char *, bool) { return true; }
     void registerService() { ++publications; }
