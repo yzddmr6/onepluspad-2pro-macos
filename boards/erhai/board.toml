@@ -41,6 +41,11 @@ lp-sip1 = 1
 sleep-disabled = 1
 vmm-present = 0
 
+[adt.product.u32]
+# MobileGestalt UniqueDeviceID v2 derives "%08X-%016llX" from /chosen/{chip-id,unique-chip-id}; without it,
+# legacy v0 requires /chosen/mac-address-bluetooth0 (absent under --no-bt-address) and returns NULL.
+udid-version = 2
+
 [adt.product.string]
 product-name = "OnePlus Pad 2 Pro"
 product-soc-name = "Snapdragon 8 Elite"
