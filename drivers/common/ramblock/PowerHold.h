@@ -9,7 +9,7 @@
 // are FUA: PersistOverlay.h writes a run of pages, then the bitmap blocks that name them, both durable before the request completes);
 // the store's SYNCHRONIZE CACHE then makes sure of anything the device might still cache. After it new requests wait (held) until
 // on(). A sync that fails vetoes the link's suspend (NativeUfs leaves the link up: its suspend is aborted) and the disk keeps
-// running, unheld, so this sleep goes on as without native-ufs-suspend. A second off() without an on() changes nothing.
+// running, unheld. In a guarded image the parent retains its root hold until the child syncs successfully.
 //   Store: bool sync(); void veto(const char *who);
 struct DataPowerHold {
   bool held = false;

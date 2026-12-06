@@ -32,6 +32,7 @@
 #include "ProjectDisk.h"
 #include <IOKit/storage/IOStorage.h>
 #include "PowerHold.h"
+#include "../block-io/StoragePower.h"
 #include "../block-io/BlockIOQueue.h"
 #include <PianoPowerContract.h>   // UniXNU-piano: the Data disk's part of a system sleep (native-ufs-suspend=1, PowerHold.h)
 
@@ -62,6 +63,9 @@ int native_ufs_store_unmap(uint64_t, uint64_t);
 // failed store sync sends it (its suspend then leaves the link up).
 IOService *native_ufs_power_parent(void);
 void native_ufs_power_veto(const char *who);
+void native_ufs_data_frozen(void);
+bool native_ufs_thaw_data(void);
+bool native_ufs_guarded_data(void);
 // Diagnostics. state: 0 off, 1 blank (read-only probe), 2 resumed, 3 fresh, 4 refused/failed, 5 degraded after an I/O error,
 // 6 resumed read-only (probe), 7 kept (another seed's store, untouched; Data volatile). header: persist::checkHeader result.
 // flags: the header's extension flags (1 self-contained); store_tag: the first 4 bytes of the store's seed digest;
@@ -1053,18 +1057,14 @@ IOReturn NativeRamBlock::unmap(IOBlockStorageDeviceExtent *extents, UInt32 exten
 // with Data volatile or read only (nothing of the disk is written to UFS), it takes no part, as before.
 void NativeRamBlock::joinPower()
 {
-  if (!gate || powerJoined || !overlay.active || overlay.readOnly) return;
+  if (!gate || powerJoined || (!native_ufs_guarded_data() && (!overlay.active || overlay.readOnly))) return;
   IOService *parent = native_ufs_power_parent();
   if (!parent) return;
-  PMinit();
-  parent->addPowerChild(this);
-  const IOReturn r = registerPowerDriver(this, pianopower::powerStates(), pianopower::kStateCount);
+  const IOReturn r = joinStoragePower(this, parent, pianopower::powerStates(), pianopower::kStateCount, pianopower::kOn);
   if (r != kIOReturnSuccess) {
-    IOLog("NativeRamBlock: power: registerPowerDriver failed (%#x): the Data disk takes no part in a system sleep\n", r);
-    PMstop();
+    IOLog("NativeRamBlock: power registration failed (%#x), writable Data remains unfrozen\n", r);
     return;
   }
-  changePowerStateTo(pianopower::kOn);
   powerJoined = true;
   IOLog("NativeRamBlock: power: native-ufs-suspend=1: the Data disk is NativeUfs's power child (a sleep syncs its store and holds "
         "its requests before the link goes down, and releases them once the link is back)\n");
@@ -1093,7 +1093,8 @@ IOReturn NativeRamBlock::setPowerState(unsigned long state, IOService *)
   } else if (state == pianopower::kOff) {
     const bool wasHeld = power.held;
     const uint64_t t0 = mach_absolute_time();
-    const bool held = power.off(store, overlay.active && !overlay.readOnly);
+    const bool held = power.off(store, native_ufs_guarded_data() || (overlay.active && !overlay.readOnly));
+    if (held) native_ufs_data_frozen();
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
     if (!wasHeld && held)
@@ -1102,7 +1103,7 @@ IOReturn NativeRamBlock::setPowerState(unsigned long state, IOService *)
     else if (!held)
       IOLog("NativeRamBlock: suspend: the store's cache sync FAILED (%llu us): the Data disk keeps running and NativeUfs leaves the "
             "link up for this sleep\n", ns / 1000);
-  } else if (power.on()) {
+  } else if (native_ufs_thaw_data() && power.on()) {
     IOLockWakeup(gate, &power, false);
     IOLog("NativeRamBlock: resume %u: requests released (%llu waits across the sleep)\n", power.holds, powerWaits);
   }

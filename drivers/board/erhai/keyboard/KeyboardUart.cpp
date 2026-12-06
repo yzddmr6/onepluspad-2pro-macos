@@ -70,7 +70,7 @@ IOService *transportOwner;
 uint8_t received[erhaikbdma::rxSize];
 unsigned rxAvailable,rxAt,lastRxLength,rxCompletions,rxBadLength,rxParity,rxBreak,rxAhb,txAhb;
 unsigned firstRxLength,rxDmaBits,txDmaBits,txMainBits;
-bool rxSubmitted,txSubmitted,halted;
+bool rxSubmitted,txSubmitted,halted,stopUnconfirmed;
 const char *ioFault;
 
 // Linux geni-se.h: command overrun/illegal/failure, UART GP0..3, FIFO read/write errors.
@@ -192,6 +192,7 @@ int hallOpen(){
 bool detected(){return !(detect.region.get(4)&1);}
 void power(bool enabled){supply.level(enabled);}
 bool start(IOService *owner) {
+    if(stopUnconfirmed)return false;
     if(!se.open(erhaiboard::uart,0x4000)||!wrapper.open(erhaiboard::wrapper,0x2000)||!gcc.open(erhaiboard::gcc,0x60000))return false;
     if(!votes(true)){IOLog("ErhaiKeyboard: QUP2 clock vote unavailable\n");return false;}
     clocked=true;
@@ -220,7 +221,7 @@ bool start(IOService *owner) {
     transportOwner=owner;
     if(halted)return false;
     if(se.get(kDmaDebug)&(kDmaTxActive|kDmaRxActive)){
-        owner->setProperty("QupDmaPhase","SE0 inherited active DMA");return false;
+        stopUnconfirmed=true;owner->setProperty("QupDmaPhase","SE0 inherited active DMA");return false;
     }
     se.set(kSeIrqEn,0);
     if(!cancel(kMCmdActive,kMCmdCtrl,kMIrqStatus,kMIrqClear)||!cancel(kSCmdActive,kSCmdCtrl,kSIrqStatus,kSIrqClear))return false;
@@ -306,6 +307,7 @@ bool stopRxDma(){
 }
 }
 bool stop() {
+    if(stopUnconfirmed)return false;
     if(receiver){
         auto interruptState=IOSimpleLockLockDisableInterrupt(irqLock);
         se.set(kSeIrqEn,0);receiver=false;
@@ -313,7 +315,7 @@ bool stop() {
         bool txIdle=!txSubmitted || (cancel(kMCmdActive,kMCmdCtrl,kMIrqStatus,kMIrqClear) && resetDma(true));
         bool rxIdle=stopRxDma();
         if(!txIdle || !rxIdle) {
-            halted=true;ioFault="DMA did not quiesce; backing and clocks held";publishDma(transportOwner);return false;
+            stopUnconfirmed=halted=true;ioFault="DMA did not quiesce; backing and clocks held";publishDma(transportOwner);return false;
         }
         txSubmitted=false;halted=false;
     }
@@ -323,11 +325,16 @@ bool stop() {
         if(programmedRcg) {
             unsigned r=erhaiboard::engine_rcg;
             for(unsigned i=1;i<4;++i)gcc.set(r+4+4*i,rcg[i]);
-            gcc.set(r+4,rcg[0]);updateClock();programmedRcg=false;
+            gcc.set(r+4,rcg[0]);
+            if(!updateClock()){stopUnconfirmed=true;return false;}
+            programmedRcg=false;
         }
         originalClockSaved=false;
     }
-    if(clocked){votes(false);clocked=false;}
+    if(clocked){
+        if(!votes(false)){stopUnconfirmed=true;return false;}
+        clocked=false;
+    }
     return true;
 }
 void publishDma(IOService *owner){

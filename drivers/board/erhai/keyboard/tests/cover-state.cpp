@@ -4,6 +4,8 @@
 // pogo_keyboard_mod_data_process and pogo_keyboard_set_touch_status.
 #include "../PogoProtocol.h"
 #include "../CoverAttach.h"
+#include "../CoverPower.h"
+#include "../HallSwitch.h"
 #include <cassert>
 #include <cstdio>
 #include <initializer_list>
@@ -21,6 +23,38 @@ static std::vector<uint8_t> cover(uint8_t cmd,std::initializer_list<uint8_t> pay
     return wire(erhaiwire::cover,erhaiwire::host,cmd,payload);
 }
 int main() {
+    for (bool fault : {false, true}) {
+        erhaiwire::CoverPower pm;
+        int holds = 0;
+        auto hold = [&] { ++holds; return true; };
+        auto release = [&] { --holds; };
+        assert(pm.enter(hold));
+        pm.sleeping = true;
+        if (fault) pm.parked(false, release); // otherwise the worker has not answered
+        assert(pm.owned && holds == 1 && !pm.enter(hold));
+        pm.sleeping = false;
+        assert(pm.enter(hold) == !fault && holds == 1); // no new owner on resume
+        pm.parked(true, release);
+        assert(pm.owned == fault && holds == int(fault));
+    }
+    erhaiwire::HallSwitch hall{5};
+    assert(!hall.update(1, 0));        // Boot closed with an initial transient open.
+    assert(!hall.update(0, 1));
+    assert(!hall.update(0, 5));
+    assert(hall.update(0, 6) && hall.published == 0);
+    assert(!hall.update(1, 10));
+    assert(!hall.update(0, 11));       // One open sample cannot wake the display.
+    assert(!hall.update(1, 12));
+    assert(!hall.update(-1, 13));      // Losing the reading breaks the observation.
+    assert(!hall.update(1, 20));
+    assert(!hall.update(1, 24));
+    assert(hall.update(1, 25) && hall.published == 1);
+    assert(!hall.update(1, 26));
+    assert(!hall.update(0, 30));
+    hall.discardPending();             // Time parked in sleep cannot qualify an edge.
+    assert(!hall.update(0, 100));
+    assert(hall.update(0, 105) && hall.published == 0);
+
     erhaiwire::Parser parser{};
     unsigned frames=0;
     auto feed=[&](const std::vector<uint8_t> &f){for(auto b:f)if(parser.push(b))++frames;};

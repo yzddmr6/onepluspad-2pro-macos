@@ -440,3 +440,104 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
 "$OUT/erhai-bench" stream 4 3 2
 "$OUT/erhai-bench" storage "$OUT" 4 100
 '''
+
+[[test]]
+name = "root-lid-retry"
+paths = ["kernel/patches/xnu-12377.121.6/local/0110", "tests/power/lid-retry.py"]
+needs = ["BUILD"]
+run = "python3 tests/power/lid-retry.py"
+
+[[test]]
+name = "system-sleep-guard"
+paths = ["kernel/patches/xnu-12377.121.6/", "tests/power/sleep-guard.c"]
+run = '''
+series="$PWD/kernel/patches/xnu-12377.121.6"
+git init -q "$OUT"
+while read -r item; do
+    [[ "$item" = *.patch ]] || continue
+    git -C "$OUT" apply --include='osfmk/arm64/piano_pm_policy.h' --include='osfmk/arm64/piano_s2idle_policy.h' "$series/$item"
+done < "$series/series"
+cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/osfmk/arm64" tests/power/sleep-guard.c -o "$OUT/guard"
+"$OUT/guard"
+'''
+
+[[test]]
+name = "iris-system-sleep"
+paths = ["drivers/soc/video/", "pins/video.lock.toml", "tests/power/video-service.cpp", "tests/power/video-irq.cpp", "tests/power/video-vt-clients.cpp"]
+needs = ["BUILD"]
+run = '''
+pin=$(python3 -c 'import tomllib; print(tomllib.load(open("pins/video.lock.toml","rb"))["source"]["commit"])')
+git -C "$BUILD/video-source" archive "$pin" package/PianoVideo package/include package/common | tar -xf - -C "$OUT"
+patch -s --batch --forward --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/video/erhai-video.patch"
+python3 drivers/soc/video/video-pin.py boards/erhai/board.toml pins/vendor-firmware.lock.toml "$OUT/ErhaiVideoBoard.h"
+vpu="$OUT/package/PianoVideo"
+flags=(-O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all)
+cc "${flags[@]}" -c "$vpu/QcomMdt.c" -o "$OUT/mdt.o"
+c++ -std=c++20 "${flags[@]}" -I"$OUT" -I"$OUT/package/include" -I"$vpu" "$vpu/tests/bringup_host.cpp" "$OUT/mdt.o" -o "$OUT/iris"
+"$OUT/iris"
+series="$PWD/kernel/patches/xnu-12377.121.6"
+git init -q "$OUT"
+while read -r item; do
+    [[ "$item" = *.patch ]] || continue
+    git -C "$OUT" apply --include='osfmk/arm64/piano_pm_policy.h' --include='osfmk/arm64/piano_s2idle_policy.h' "$series/$item"
+done < "$series/series"
+# Include the native lease, PM and client teardown methods verbatim. Only IOKit dispatch and hardware are substituted.
+sed -n '/^extern "C" bool piano_video_native_ready(void)$/,/^extern "C" int piano_video_native_prepare(/{ /^extern "C" int piano_video_native_prepare(/!p; }' "$vpu/PianoVideo.cpp" > "$OUT/video-methods.inc"
+sed -n '/^void PianoVideo::prepareVT(/,/^void PianoVideo::stop(/{ /^void PianoVideo::stop(/!p; }' "$vpu/PianoVideo.cpp" >> "$OUT/video-methods.inc"
+sed -n '/^void teardown(Session \*s) {$/,/^}/p' "$vpu/vt/PianoVideoVTHost.cpp" >> "$OUT/video-methods.inc"
+sed -n '/^  uint32_t leaseTicket(/,/^  IOService \*probe(/{ /^  IOService \*probe(/!p; }' "$vpu/PianoVideo.cpp" > "$OUT/video-lease.inc"
+sed -n '/^extern "C" int piano_video_native_poll(/,/^}/p' "$vpu/PianoVideo.cpp" >> "$OUT/video-methods.inc"
+sed -n '/{const int rc=piano_video_native_poll(s->native,/p' "$vpu/vt/PianoVideoVTHost.cpp" > "$OUT/video-worker-poll.inc"
+c++ -std=c++20 "${flags[@]}" -I"$OUT" -I"$OUT/osfmk/arm64" -I"$vpu" tests/power/video-service.cpp -o "$OUT/service"
+"$OUT/service"
+sed -n '/^struct IrisIrq {$/,/^\/\/ Level 6 uses the boot-lifetime core/{ /^\/\/ Level 6 uses the boot-lifetime core/!p; }' "$vpu/PianoVideo.cpp" > "$OUT/video-irq.inc"
+c++ -std=c++20 "${flags[@]}" -I"$OUT" -I"$vpu" tests/power/video-irq.cpp -o "$OUT/irq"
+"$OUT/irq"
+# Run the real selector and worker's deferred-error disposition against a host receive queue.
+vt="$vpu/vt"
+sed -n '/^struct droidvm_vtpv_record {$/,/^};/p' "$vt/PianoVideoVTParavirt.cpp" > "$OUT/vt-record.inc"
+sed -n '/^static void recordMessage(/,/^}/p; /^IOReturn AppleVideoToolboxParavirtualizationUserClient::message(/,/^}/p' "$vt/PianoVideoVTParavirt.cpp" > "$OUT/vt-selector.inc"
+sed -n '/^bool status(Client /,/^}/p' "$vt/PianoVideoVTHost.cpp" > "$OUT/vt-status.inc"
+sed -n '/^  \/\/ A deferred async selector/,/^  s->frames.cancel();IOLockUnlock(s->lock);/p' "$vt/PianoVideoVTHost.cpp" > "$OUT/vt-worker-exit.inc"
+c++ -std=c++20 "${flags[@]}" -pthread -I"$OUT" -I"$vpu" tests/power/video-vt-clients.cpp -o "$OUT/clients"
+"$OUT/clients"
+c++ -std=c++17 "${flags[@]}" -I"$vpu" -I"$vt" "$vpu/tests/vt_surface_host.cpp" -o "$OUT/surface"
+"$OUT/surface"
+'''
+
+[[test]]
+name = "ufs-system-sleep-veto"
+paths = ["drivers/soc/ufs/", "drivers/common/ramblock/", "drivers/common/block-io/StoragePower.h", "tests/power/ufs-veto.cpp", "tools/build"]
+needs = ["BUILD"]
+run = '''
+pin=$(python3 -c 'import tomllib; print(next(p["commit"] for p in tomllib.load(open("pins/kernel.lock.toml","rb"))["origin"] if p["name"] == "native"))')
+git -C "$BUILD/driver-inputs/native" archive "$pin" package/NativeUfs | tar -x -C "$OUT"
+cp drivers/soc/ufs/RootPower.h "$OUT/package/NativeUfs/"
+series="$PWD/kernel/patches/xnu-12377.121.6"
+git init -q "$OUT"
+while read -r item; do
+    [[ "$item" = *.patch ]] || continue
+    git -C "$OUT" apply --include='osfmk/arm64/piano_pm_policy.h' --include='osfmk/arm64/piano_s2idle_policy.h' "$series/$item"
+done < "$series/series"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -DNATIVE_UFS_SM8750=1 -DNATIVE_UFS_UNVERIFIED_ROOT=1 -isystem "$OUT/package/NativeUfs/tests" -I"$OUT/osfmk/arm64" tests/power/ufs-veto.cpp -o "$OUT/ufs"
+"$OUT/ufs"
+'''
+
+[[test]]
+name = "build-sleep-args"
+paths = ["tools/build", "tests/test_build_sleep.py"]
+run = "python3 tests/test_build_sleep.py"
+
+[[test]]
+name = "lid-policy"
+paths = ["drivers/common/policy/", "tools/build", "pins/kernel.lock.toml"]
+needs = ["BUILD"]
+run = '''
+pin=$(python3 -c 'import tomllib; print(next(p["commit"] for p in tomllib.load(open("pins/kernel.lock.toml", "rb"))["origin"] if p["name"] == "native"))')
+git -C "$BUILD/driver-inputs/native" archive "$pin" package/PianoPolicy package/PianoThermal/Governor.h | tar -x -C "$OUT"
+patch -s --batch --forward --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/common/policy/policy-hardening.patch"
+c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/package/PianoPolicy" "$OUT/package/PianoPolicy/tests/policy_host.cpp" -o "$OUT/t"
+"$OUT/t"
+c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/package/PianoPolicy" drivers/common/policy/tests/vt-lid.cpp -o "$OUT/vt-lid"
+"$OUT/vt-lid"
+'''

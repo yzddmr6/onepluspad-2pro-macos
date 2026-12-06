@@ -5,6 +5,8 @@
 // (UniXNU-xiaomipad8pro 3365412ecd7bfe63fd7a7c83e309a25c8bec6119).
 #include "KeyState.h"
 #include "CoverAttach.h"
+#include "CoverPower.h"
+#include "HallSwitch.h"
 #include "TrackpadFeatures.h"
 #include "KeyboardBoard.h"
 #include <IOKit/IOLocks.h>
@@ -18,6 +20,7 @@
 #include <IOKit/hid/IOHIDDevice.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <kern/thread.h>
+#include <kern/clock.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/sysctl.h>
@@ -90,7 +93,29 @@ struct Session {
 };
 Session session;
 Session &coverSession() { return session; }
-static volatile uint32_t sleepWant, sleepDone;
+extern "C" bool piano_sleep_enabled(void);
+extern "C" bool piano_s2idle_hold(void);
+extern "C" void piano_s2idle_release(void);
+extern "C" bool piano_s2idle_veto_held(const char *, const char *);
+extern "C" void piano_s2idle_hall_changed(bool, uint32_t debounceMs);
+static IOLock *powerLock;
+static erhaiwire::CoverPower coverPower;
+
+// Cover pin and UART operations share one worker. Its hold starts before
+// its first access and ends only after the worker confirms DMA quiescence.
+static bool enterWorker() {
+    IOLockLock(powerLock);
+    bool run = coverPower.enter([] { return !piano_sleep_enabled() || piano_s2idle_hold(); });
+    IOLockUnlock(powerLock);
+    return run;
+}
+
+static void parkWorker(bool stopped) {
+    IOLockLock(powerLock);
+    coverPower.parked(stopped, [] { if (piano_sleep_enabled()) piano_s2idle_release(); });
+    IOLockWakeup(powerLock, &coverPower.owned, false);
+    IOLockUnlock(powerLock);
+}
 static volatile int32_t attachSim = -1;
 static struct sysctl_oid gOidAttachSim{}, gOidInject{};
 static bool gAttachSimRegistered = false;
@@ -794,14 +819,20 @@ bool leds(uint64_t generation,bool target,bool output) {
 }
 void worker(void *,wait_result_t) {
     session.touchpadState=session.touchpadAtSync=-1;
-    if(!erhaiuart::setupPins()){phase("connector registers unavailable");return;}
+    while (!enterWorker()) {
+        unsigned seen = erhaiuart::generation();
+        if (!enterWorker()) erhaiuart::wait(seen, 200);
+    }
+    if(!erhaiuart::setupPins()){parkWorker(true);phase("connector registers unavailable");return;}
     setCoverAttached(false);
     session.owner->setProperty("ChargerReady",kOSBooleanFalse);
     bool watching=erhaicharger::subscribe();
     session.owner->setProperty("ChargerSubscription",watching?kOSBooleanTrue:kOSBooleanFalse);
     clearControls("disconnected");
     session.owner->setProperty("CoverSupplyEnabled",kOSBooleanFalse);
-    int lastHall=-1;
+    uint64_t debounceTicks;
+    nanoseconds_to_absolutetime(uint64_t(erhaiboard::hall_debounce_ms) * NSEC_PER_MSEC, &debounceTicks);
+    erhaiwire::HallSwitch hallSwitch{debounceTicks};
     unsigned lows=0,highs=0;
     uint64_t seenLeds=0;
     bool recheck=false,lastSense=false,senseKnown=false;
@@ -810,21 +841,24 @@ void worker(void *,wait_result_t) {
     phase("waiting for unpowered attach sense");
     for(;;) {
         unsigned seen=erhaiuart::generation();uint64_t now=erhaiuart::milliseconds();
-        if(__atomic_load_n(&sleepWant,__ATOMIC_ACQUIRE)){
+        if(!enterWorker()){
+            hallSwitch.discardPending();
             if(powered){
                 releaseInput();
                 erhaiuart::power(false);session.owner->setProperty("CoverSupplyEnabled",kOSBooleanFalse);
-                erhaiuart::stop();
+                if(!erhaiuart::stop()){
+                    parkWorker(false);phase("DMA quiescence unconfirmed");counts();return;
+                }
                 powered=false;recheck=false;senseKnown=false;highs=lows=0;
             }
-            __atomic_store_n(&sleepDone,1u,__ATOMIC_RELEASE);
+            parkWorker(true);
             erhaiuart::wait(seen,200);continue;
         }
         syncAttachSim();
         drainInject();
-        int hall=erhaiuart::hallOpen();
-        if(hall>=0 && hall!=lastHall){
-            lastHall=hall;
+        const int hall=erhaiuart::hallOpen();
+        if(hallSwitch.update(hall, mach_absolute_time())){
+            piano_s2idle_hall_changed(hall != 0, erhaiboard::hall_debounce_ms);
             session.hallClosed = !hall;
             if (!hall) releaseTouch();
             count("piano-keyboard-hall",unsigned(hall));
@@ -860,7 +894,7 @@ void worker(void *,wait_result_t) {
             }
             if(lows>=(recheck?12u:6u)){
                 ++session.powerCycles;phase("configuring SE0");
-                if(!erhaiuart::start(session.owner)){erhaiuart::stop();phase("UART setup failed");counts();return;}
+                if(!erhaiuart::start(session.owner)){parkWorker(erhaiuart::stop());phase("UART setup failed");counts();return;}
                 session.parser.reset();session.synced=session.heartbeat=session.restarted=false;
                 session.pending={};session.lastRx=poweredAt=erhaiuart::milliseconds();rxBefore=session.rxBytes;
                 session.powerOn=poweredAt;session.lastCommand=0;
@@ -897,7 +931,7 @@ void worker(void *,wait_result_t) {
             if(session.online)removeHids();
             setCoverAttached(false);clearControls("disconnected");
             erhaiuart::power(false);session.owner->setProperty("CoverSupplyEnabled",kOSBooleanFalse);
-            if(!erhaiuart::stop()){phase("DMA quiescence unconfirmed");counts();return;}
+            if(!erhaiuart::stop()){parkWorker(false);phase("DMA quiescence unconfirmed");counts();return;}
             powered=false;recheck=true;senseKnown=false;highs=lows=0;
             count("RXBytesLastPowerCycle",session.rxBytes-rxBefore);counts();
             phase("waiting for unpowered attach sense");continue;
@@ -915,35 +949,42 @@ public:
         uint32_t trace=0, sim=0;
         coverSession().traceTransfers=PE_parse_boot_argn("erhai-keyboard-trace",&trace,sizeof(trace)) && trace==1;
         if(PE_parse_boot_argn("erhai-keyboard-sim",&sim,sizeof(sim)) && sim==1) registerAttachSimSysctl();
-        coverSession().owner=this;thread_t t=THREAD_NULL;
-        if(kernel_thread_start(worker,nullptr,&t)!=KERN_SUCCESS){coverSession().owner=nullptr;return false;}
-        thread_deallocate(t);retain();
+        powerLock=IOLockAlloc();
+        if(!powerLock)return false;
+        coverSession().owner=this;
         static IOPMPowerState states[2]={
             {kIOPMPowerStateVersion1,0,0,0,0,0,0,0,0,0,0,0},
             {kIOPMPowerStateVersion1,kIOPMPowerOn|kIOPMDeviceUsable,kIOPMPowerOn,kIOPMPowerOn,0,0,0,0,0,0,0,0},
         };
         PMinit();
         if(auto *plat=IOService::getPlatform())plat->PMRegisterDevice(provider,this);
-        if(registerPowerDriver(this,states,2)==kIOReturnSuccess)changePowerStateTo(1);
+        thread_t t=THREAD_NULL;
+        if(registerPowerDriver(this,states,2)!=kIOReturnSuccess || changePowerStateTo(1)!=kIOReturnSuccess ||
+           kernel_thread_start(worker,nullptr,&t)!=KERN_SUCCESS){
+            PMstop();coverSession().owner=nullptr;IOLockFree(powerLock);return false;
+        }
+        thread_deallocate(t);retain();
         registerService();return true;
     }
     IOReturn setPowerState(unsigned long state,IOService *) override {
-        if(state==0){
-            __atomic_store_n(&sleepDone,0u,__ATOMIC_RELEASE);
-            __atomic_store_n(&sleepWant,1u,__ATOMIC_RELEASE);
-            erhaiuart::notify();
-            bool ack=false;
-            for(unsigned i=0;i<50;++i){
-                if(__atomic_load_n(&sleepDone,__ATOMIC_ACQUIRE)){ack=true;break;}
-                IOSleep(10);
+        IOLockLock(powerLock);
+        coverPower.sleeping = state == 0;
+        erhaiuart::notify();
+        if(coverPower.sleeping){
+            uint64_t deadline;
+            clock_interval_to_deadline(500,kMillisecondScale,&deadline);
+            while(coverPower.owned && !coverPower.fault){
+                if(IOLockSleepDeadline(powerLock,&coverPower.owned,deadline,THREAD_UNINT)==THREAD_TIMED_OUT)break;
             }
-            IOLog("ErhaiKeyboard: sleep %s\n",ack?"parked":"timeout");
+            if(coverPower.owned && piano_sleep_enabled()){
+                const char *why=coverPower.fault ? "UART DMA quiescence unconfirmed" : "cover worker still owns UART";
+                bool veto=piano_s2idle_veto_held("ErhaiKeyboard",why);
+                IOLog("ErhaiKeyboard: %s (%s)\n",why,veto?"transaction cancelled":"persistent hold");
+            }
         } else {
             __atomic_store_n(&attachSim,-1,__ATOMIC_RELEASE);
-            __atomic_store_n(&sleepWant,0u,__ATOMIC_RELEASE);
-            erhaiuart::notify();
-            IOLog("ErhaiKeyboard: wake\n");
         }
+        IOLockUnlock(powerLock);
         return kIOPMAckImplied;
     }
 };

@@ -1277,10 +1277,10 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
         args += f' piano-rtc=1 piano-rtc-sdam-offset={rtc_off:#x}'
         # piano-gpu-cohtest=1: the GPU self-test proves cached IO coherence (the Adreno SMMU is dma-coherent in Linux's
         # sm8750.dtsi) and then maps GPU-writable shared buffers cached and coherent instead of uncached.
-        args += (f' piano-policy=2 piano-policy-gpu-mhz=0 piano-sleep=1 piano-sleep-wake=0x3'
+        args += (f' piano-policy=2 piano-policy-gpu-mhz=0 piano-sleep=1 piano-sleep-cancel=1 piano-sleep-wake=0x3'
                  f' piano-policy-lid={int(sleep_cfg["lid_enabled"])} piano-policy-lid-sleep-ac=1'
                  f' piano-sleep-hall-gpio={sleep_cfg["hall_gpio"]} piano-sleep-kbd-gpio={sleep_cfg["kbd_gpio"]}'
-                 f' piano-gpu-suspend=1 piano-gpu-cohtest=1 native-ufs-suspend=1 piano-wifi-sleepoff=2 piano-bt=5')
+                 f' piano-gpu-suspend=1 piano-gpu-cohtest=1 native-ufs-suspend=1 native-ufs-suspend-cancel=1 piano-wifi-sleepoff=2 piano-bt=5')
         args += ' piano-dpu=2 piano-dpu-flip=4 native-gop-display-flip=1 native-gop-display-flip-lossless=1 native-gop-display-120=1 piano-dpu-pcc=1 piano-dpu-ahb-vote=1 piano-dpu-clean-skip=1 native-gop-display-night-shift=1 native-gop-display-shot=1 erhai-port-events=1 piano-torch=2 piano-dp=1'
         # Publish the SM8750 Iris VPU 3.5 decoder to VideoToolbox at boot (reserves the 256 MiB DMA arena and registers
         # the read/one-way-publish kern.piano_video_vt sysctl at stage 2). Set piano-video-vt=0 to stay on software

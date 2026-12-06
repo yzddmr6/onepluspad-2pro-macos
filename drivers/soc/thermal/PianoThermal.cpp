@@ -25,11 +25,18 @@ kern_return_t processor_info(processor_t, processor_flavor_t, host_t *, processo
 processor_t cpu_to_processor(int);
 void adreno830_dcvs_park(void);
 int32_t adreno830_thermal_state(uint32_t *flags);
-volatile int32_t piano_thermal_state;
+volatile int32_t piano_thermal_state = -1;
 int reboot_kernel(int howto, char *message);
 }
 
 namespace {
+constexpr int32_t protectionState(bool halting, bool parked, bool passive, bool valid) {
+    return halting ? 3 : (parked || passive) ? 2 : valid ? 0 : -1;
+}
+static_assert(protectionState(true, false, false, false) == 3);
+static_assert(protectionState(false, true, false, true) == 2);
+static_assert(protectionState(false, true, false, false) == 2);
+
 // Configuration is atomic; only the workloop owns the SCMI channel.
 // 0 restores the boot level, 1 fixes the requested kHz, 2 follows the CPU demand (Governor.h).
 int cpuMode=2, fixed0=0, fixed1=0, cap0=0, cap1=0, allClusters=1;
@@ -366,7 +373,7 @@ void PianoThermal::poll() {
     const bool log=!(polls++%600);
     applyClassPolicy();
     readLoad();
-    bool critical=false;
+    bool critical=false, haveTsens=false;
     for (unsigned c=0; c<4; ++c) {
         if (!tm[c].base) continue;
         int peak=-2049;
@@ -397,6 +404,7 @@ void PianoThermal::poll() {
             if (temp>=trip) active[c]|=1u<<s;
             if (temp<trip-hyst) active[c]&=~(1u<<s);
         }
+        if (valid) haveTsens=true;
         if (log || critical) {
             if (valid) IOLog("PianoThermal: TSENS%u peak s%u = %d deci-C (%u valid)\n",c,hottest,peak,valid);
             else IOLog("PianoThermal: TSENS%u no valid sensors\n",c);
@@ -404,7 +412,7 @@ void PianoThermal::poll() {
     }
     if (critical) {
         for (unsigned d=0; d<2; ++d) scaleCpu(d,2);
-        piano_thermal_state=3;
+        __atomic_store_n(&piano_thermal_state,3,__ATOMIC_RELAXED);
         adreno830_dcvs_park();
         if (!halting) {
             halting=true;
@@ -435,11 +443,13 @@ void PianoThermal::poll() {
         if (gpuCeiling(cap)) gpuKhz=cap;
         else if (cap) { adreno830_dcvs_park(); parked=true; }
     }
-    piano_thermal_state=(active[0] || active[1] || active[2] || xoStage) ? 2 : 0;
+    const bool passive=active[0] || active[1] || active[2] || xoStage;
+    const int32_t state=protectionState(halting, parked, passive, haveTsens);
+    __atomic_store_n(&piano_thermal_state,state,__ATOMIC_RELAXED);
     if (log) {
         uint32_t flags=0;
         int temperature=adreno830_thermal_state(&flags);
-        IOLog("PianoThermal: GPU %d deci-C flags %#x; thermal state %d\n",temperature,flags,piano_thermal_state);
+        IOLog("PianoThermal: GPU %d deci-C flags %#x; thermal state %d\n",temperature,flags,state);
     }
     timer->setTimeoutMS(sampleMs);
 }
@@ -506,5 +516,6 @@ void PianoThermal::stop(IOService *provider) {
         if (saved[d]>=0 && domains[d].canSet) scmi::levelSet(channel,domains[d],d,saved[d]);
     if (gpuKhz) gpuCeiling(0);
     cleanup();
+    __atomic_store_n(&piano_thermal_state,-1,__ATOMIC_RELAXED);
     IOService::stop(provider);
 }

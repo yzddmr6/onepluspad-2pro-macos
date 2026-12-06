@@ -4,7 +4,50 @@ Origin: lenzhang/UniXNU-xiaomipad8pro 9cea58ce65d37ee1dfacbe30ca534a69bb120c11 (
 diff -ruN a/package/PianoPolicy/PianoPolicy.cpp b/package/PianoPolicy/PianoPolicy.cpp
 --- a/package/PianoPolicy/PianoPolicy.cpp
 +++ b/package/PianoPolicy/PianoPolicy.cpp
-@@ -191,7 +191,8 @@
+@@ -18,8 +18,7 @@
+ //                     whose OID lacks CTLFLAG_KERN (0062-0064 before 2026-11-12) answers the read with EPERM: then the kernel's own
+ //                     boot arguments piano-sleep / piano-sleep-wake (Policy.h resolveSleep)
+ //   PianoA830         piano-gpu-ceiling-clients: >= 2, a ceiling slot per caller (docs/policy.md 5.3): ours is client 1
+-//   piano_thermal_state (PianoThermal, a library of the descriptor)   its protection state, only while PianoA830 has no slots
+-//                     (the one GPU ceiling slot shared with PianoThermal's passive trip)
++//   piano_thermal_state (PianoThermal)   current protection state for status and shared GPU ceiling arbitration
+ // Outputs (level 2):
+ //   IOPMrootDomain    receivePowerNotification: kIOPMClamshellClosed / Opened (with piano-policy-lid=1), kIOPMEnableClamshell /
+ //                     kIOPMDisableClamshell (closing sleeps or only locks), kIOPMSetACAdaptorConnected (the power source, so its
+@@ -76,6 +75,8 @@
+               kSetAcAdaptorConnected == kIOPMSetACAdaptorConnected, "Policy.h's IOPM message values");
+ 
+ extern "C" {
++bool piano_s2idle_lid_retry(bool consume);
++void piano_s2idle_reevaluate_clamshell(bool acDemand);
+ // PianoThermal's protection state (its Policy.h State: 0 normal, 1 warm, 2 passive, 3 critical), set at every policy update.
+ extern volatile int32_t piano_thermal_state;
+ // The kernel's sysctl by name (bsd/kern/kern_newsysctl.c).
+@@ -174,14 +175,20 @@
+ volatile uint32_t gLidArm;
+ volatile uint32_t gLpm;                 // machdep.piano_policy_lpm
+ IOLock *gStatusLock;
+-char gStatus[640] = "starting\n";
++char gStatus[640] = "starting";
+ void kickFromSysctl();
+ 
++Thermal protectionState()
++{
++  const int32_t state = __atomic_load_n(&piano_thermal_state, __ATOMIC_RELAXED);
++  return state >= 0 && state <= 3 ? Thermal(state) : Thermal::unknown;
++}
++
+ int sysctlStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+ {
+-  char buf[sizeof gStatus];
++  char buf[sizeof gStatus + sizeof("; thermal CRITICAL\n")];
+   IOLockLock(gStatusLock);
+-  strlcpy(buf, gStatus, sizeof buf);
++  snprintf(buf, sizeof buf, "%s; thermal %s\n", gStatus, thermalName(protectionState()));
+   IOLockUnlock(gStatusLock);
+   return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+ }
+@@ -191,7 +198,8 @@
    int v = int(__atomic_load_n(&gLpm, __ATOMIC_ACQUIRE));
    const int err = sysctl_handle_int(oidp, &v, 0, req);
    if (err || !req->newptr) return err;
@@ -14,7 +57,7 @@ diff -ruN a/package/PianoPolicy/PianoPolicy.cpp b/package/PianoPolicy/PianoPolic
    kickFromSysctl();
    return 0;
  }
-@@ -259,7 +260,7 @@
+@@ -259,7 +267,7 @@
    void run();
    void adoptDisplay(IOService *service);
    IOService *copyDisplay(bool *marked);
@@ -23,7 +66,7 @@ diff -ruN a/package/PianoPolicy/PianoPolicy.cpp b/package/PianoPolicy/PianoPolic
    void perform(const Actions &a, const Inputs &in, bool fromThread);
    Result call(const char *service, const char *function, uint32_t value);
    Result gpuCall(uint32_t khz, uint32_t *client);
-@@ -283,7 +284,6 @@
+@@ -283,7 +291,6 @@
    uint32_t fStatusRisesSeen = 0;
    bool fSleepOn = false;
    uint32_t fWakeMask = 0;
@@ -31,7 +74,7 @@ diff -ruN a/package/PianoPolicy/PianoPolicy.cpp b/package/PianoPolicy/PianoPolic
    // Counters.
    uint32_t fInputChanges = 0, fRootSent = 0, fUserActive = 0, fProfileCalls = 0, fGpuCalls = 0, fKeys = 0, fKbdWakes = 0, fChanges = 0;
    Inputs fLast;
-@@ -523,7 +523,7 @@
+@@ -523,9 +530,10 @@
  }
  
  // Every input, fresh. Cheap: a few registry property reads.
@@ -39,8 +82,11 @@ diff -ruN a/package/PianoPolicy/PianoPolicy.cpp b/package/PianoPolicy/PianoPolic
 +Inputs PianoPolicy::gather(bool readProfiles)
  {
    Inputs in;
++  in.lidRetry = piano_s2idle_lid_retry(false);
    IOService *kb = __atomic_load_n(&fKeyboard, __ATOMIC_ACQUIRE);
-@@ -547,9 +547,10 @@
+   const int hall = numberProperty(kb, "piano-keyboard-hall");
+   in.lidSleepArmed=__atomic_load_n(&gLidArm,__ATOMIC_ACQUIRE)!=0;
+@@ -547,9 +555,10 @@
    OSSafeReleaseNULL(display);
    in.screen = on < 0 ? Screen::unknown : on ? Screen::on : Screen::off;
    in.displayEvents = displayEvents(marked, __atomic_load_n(&fDisplayMessages, __ATOMIC_ACQUIRE));
@@ -52,7 +98,17 @@ diff -ruN a/package/PianoPolicy/PianoPolicy.cpp b/package/PianoPolicy/PianoPolic
    // PianoA830's slots (published before its service is: a service found has the property, or never will).
    IOService *gpu = __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE);
    if (!gpu) {
-@@ -599,12 +600,12 @@
+@@ -562,8 +571,7 @@
+   in.gpuClients = clients > 0 ? uint32_t(clients) : 0;
+   // PianoThermal's breadcrumb only while its passive ceiling and ours share one slot.
+   const bool shared = !fEngine.gpuOwnSlot() && !gpuOwnSlot(in.gpuClients);
+-  const int32_t t = fConfig.thermalOwnsGpu && shared ? piano_thermal_state : -1;
+-  in.thermal = t >= 0 && t <= 3 ? Thermal(t) : Thermal::unknown;
++  if (fConfig.thermalOwnsGpu && shared) in.thermal = protectionState();
+   return in;
+ }
+ 
+@@ -599,12 +607,15 @@
      const pianopolicy::Action &x = a.a[i];
      switch (x.kind) {
        case Kind::root:
@@ -61,14 +117,45 @@ diff -ruN a/package/PianoPolicy/PianoPolicy.cpp b/package/PianoPolicy/PianoPolic
          if (fConfig.act && root) root->receivePowerNotification(x.value);
          note("root domain: %s%s (%s)", would, rootName(x.value), x.why);
          break;
++      case Kind::retryLid:
++        if (fConfig.act) piano_s2idle_reevaluate_clamshell(x.value != 0);
++        break;
        case Kind::userActive:
 -        ++fUserActive;
 +        __atomic_add_fetch(&fUserActive, 1u, __ATOMIC_RELAXED);
          if (fConfig.act && root) root->requestUserActive(this, x.why);
          note("root domain: %s (%s): the display wakes", fConfig.act ? "user active requested" : "would request user active", x.why);
          break;
-@@ -663,8 +664,9 @@
-            screenName(in.screen), in.lpm ? 1u : 0u, in.sleepOn ? "on" : "off", in.wakeMask, thermalName(in.thermal),
+@@ -629,7 +640,7 @@
+         uint32_t client = x.client;
+         const Result r = fConfig.act ? gpuCall(x.value, &client) : Result::taken;
+         // The breadcrumb right after the write: only in the shared slot (the put-back's race); our own slot needs none.
+-        const int32_t after = fConfig.thermalOwnsGpu && client != kGpuClientPolicy ? piano_thermal_state : -1;
++        const Thermal after = fConfig.thermalOwnsGpu && client != kGpuClientPolicy ? protectionState() : Thermal::unknown;
+         if (r == Result::taken)
+           note("PianoA830: %sGPU ceiling %u MHz (%s; %s)", would, x.value / 1000, x.why,
+                client == kGpuClientPolicy ? "client 1, the power profile's slot" : "the shared slot");
+@@ -639,7 +650,7 @@
+                x.value / 1000, r == Result::absent ? "no PianoA830 service: inert without piano-gpu=2" : "no \"piano-gpu-ceiling\"");
+         }
+         if (!fromThread) break;
+-        const Actions back = fEngine.gpuDone(x.value, r, after >= 0 && after <= 3 ? Thermal(after) : Thermal::unknown, client);
++        const Actions back = fEngine.gpuDone(x.value, r, after, client);
+         for (unsigned j = 0; j < back.n; ++j) {   // (the shared slot only: gpuDone puts nothing back in our own)
+           const Result rr = fConfig.act ? call("PianoA830", "piano-gpu-ceiling", back.a[j].value) : Result::taken;
+           fEngine.gpuRestored(back.a[j].value, rr);
+@@ -656,15 +667,16 @@
+ {
+   IOLockLock(gStatusLock);
+   snprintf(gStatus, sizeof gStatus,
+-           "level %u (%s); cover %s, %sattached; %s; display %s; Low Power Mode %u; sleep %s, wake mask %#x; thermal %s; close: %s "
++           "level %u (%s); cover %s, %sattached; %s; display %s; Low Power Mode %u; sleep %s, wake mask %#x; close: %s "
+            "(%s); profile %s (%s); GPU ceiling %u MHz (written %u%s); keyboard wake %u, latch %u; sent: root %u, user-active %u, "
+-           "profile %u, gpu %u; power keys %u, keyboard wakes %u, input changes %u; display messages %u (%s), tick %u ms\n",
++           "profile %u, gpu %u; power keys %u, keyboard wakes %u, input changes %u; display messages %u (%s), tick %u ms",
+            gArgs.level, fConfig.act ? "acting" : "decisions only", lidName(in.lid), in.attached ? "" : "not ", powerName(in.power),
+-           screenName(in.screen), in.lpm ? 1u : 0u, in.sleepOn ? "on" : "off", in.wakeMask, thermalName(in.thermal),
++           screenName(in.screen), in.lpm ? 1u : 0u, in.sleepOn ? "on" : "off", in.wakeMask,
             closeName(v.close), v.closeWhy, profileName(v.profile), v.profileWhy, v.gpuKhz / 1000, fEngine.gpuWritten() / 1000,
             fEngine.gpuOwnSlot() ? ", client 1" : fEngine.gpuHeld() ? ", PianoThermal holds the slot" : ", shared slot",
 -           v.keyboardWake ? 1u : 0u, v.keyboardLatch ? 1u : 0u, fRootSent,
@@ -79,7 +166,7 @@ diff -ruN a/package/PianoPolicy/PianoPolicy.cpp b/package/PianoPolicy/PianoPolic
             in.displayEvents ? "events" : "polled", fEngine.tickMs(in));
    IOLockUnlock(gStatusLock);
  }
-@@ -722,7 +724,7 @@
+@@ -722,7 +734,7 @@
      IOLockUnlock(fLock);
  
      const uint64_t now = nowMs();
@@ -88,7 +175,7 @@ diff -ruN a/package/PianoPolicy/PianoPolicy.cpp b/package/PianoPolicy/PianoPolic
      const bool inputsChanged = !fHaveLast || in.lid != fLast.lid || in.attached != fLast.attached || in.power != fLast.power ||
                                 in.screen != fLast.screen || in.lpm != fLast.lpm || in.thermal != fLast.thermal ||
                                 in.gpuClients != fLast.gpuClients;
-@@ -741,7 +743,6 @@
+@@ -741,7 +753,6 @@
      }
      const Actions a = fEngine.step(in, now);
      perform(a, in, true);
@@ -96,7 +183,7 @@ diff -ruN a/package/PianoPolicy/PianoPolicy.cpp b/package/PianoPolicy/PianoPolic
      // gpio95 rising since the last turn: a display wake if the rules allow it.
      const uint32_t rises = __atomic_load_n(&fStatusRises, __ATOMIC_ACQUIRE);
      if (rises != fStatusRisesSeen) {
-@@ -787,7 +788,7 @@
+@@ -787,7 +798,7 @@
                                             void *param3, void *param4)
  {
    if (functionName && functionName->isEqualTo("piano-policy-power-key")) {
@@ -105,7 +192,7 @@ diff -ruN a/package/PianoPolicy/PianoPolicy.cpp b/package/PianoPolicy/PianoPolic
      Actions out;
      const char *why = "";
      const uint32_t held = uint32_t(uintptr_t(param1));
-@@ -800,8 +801,8 @@
+@@ -800,8 +811,8 @@
      return k == Key::passThrough ? kIOReturnUnsupported : kIOReturnSuccess;
    }
    if (functionName && functionName->isEqualTo("piano-policy-keyboard-wake")) {
@@ -119,7 +206,24 @@ diff -ruN a/package/PianoPolicy/PianoPolicy.cpp b/package/PianoPolicy/PianoPolic
 diff -ruN a/package/PianoPolicy/Policy.h b/package/PianoPolicy/Policy.h
 --- a/package/PianoPolicy/Policy.h
 +++ b/package/PianoPolicy/Policy.h
-@@ -179,14 +179,19 @@
+@@ -73,6 +73,7 @@
+ };
+ 
+ struct Inputs {
++  bool lidRetry = false;
+   Lid lid = Lid::unknown;        // PianoKeyboard piano-keyboard-hall (1 open, 0 closed); unknown without the service or the hall
+   bool attached = false;         // piano-keyboard-attached
+   Power power = Power::unknown;  // IOPMPowerSource ExternalConnected
+@@ -135,7 +136,7 @@
+   return v;
+ }
+ 
+-enum class Kind : uint8_t { root, userActive, thermalProfile, gpuCeiling };
++enum class Kind : uint8_t { root, retryLid, userActive, thermalProfile, gpuCeiling };
+ struct Action {
+   Kind kind;
+   uint32_t value;      // root: the message; thermalProfile: the mode; gpuCeiling: kHz (0 clears); userActive: unused
+@@ -179,14 +180,19 @@
      }
      const View v = view(c_, in, seenOpen_);
      if (pianopolicy::gpuOwnSlot(in.gpuClients)) ownSlotSeen();
@@ -145,7 +249,7 @@ diff -ruN a/package/PianoPolicy/Policy.h b/package/PianoPolicy/Policy.h
        if (in.power != Power::unknown) {
          const int ac = in.power == Power::external ? 1 : 0;
          if (ac_ != ac) {
-@@ -200,9 +205,7 @@
+@@ -200,16 +206,17 @@
        }
        const int closed = in.lid == Lid::closed ? 1 : 0;
        if (lid_ != closed) {
@@ -155,7 +259,18 @@ diff -ruN a/package/PianoPolicy/Policy.h b/package/PianoPolicy/Policy.h
          lid_ = closed;
        }
      }
-@@ -361,8 +364,10 @@
+     // AC desktop/clamshell masks are owned by powerd. Use the explicit demand
+     // request once per eligible closed epoch, after mirroring the real lid/AC.
+     const bool demand = c_.lidSleepAC && v.close == Close::sleep && in.power == Power::external && in.lid == Lid::closed;
+-    if (demand && !acDemand_) out.add(Kind::root, kSleepNow, "AC lid demand-sleep opted in");
++    if (in.lidRetry && allow && in.lid == Lid::closed)
++      out.add(Kind::retryLid, demand, "sleep blocker released");
++    else if (demand && !acDemand_)
++      out.add(Kind::root, kSleepNow | kClamshellClosed, "AC lid demand-sleep opted in");
+     acDemand_ = demand;
+     if (c_.profile) {
+       const uint32_t mode = in.lpm ? kThermalSaver : kThermalAuto;
+@@ -361,8 +368,10 @@
        const char ch = *p;
        const int d = ch >= '0' && ch <= '9' ? ch - '0' : ch >= 'a' && ch <= 'f' ? ch - 'a' + 10 : ch >= 'A' && ch <= 'F' ? ch - 'A' + 10 : -1;
        if (d < 0) break;
@@ -166,10 +281,26 @@ diff -ruN a/package/PianoPolicy/Policy.h b/package/PianoPolicy/Policy.h
      *mask = v;
      return;
    }
+@@ -407,6 +416,7 @@
+ inline const char *rootName(uint32_t m)
+ {
+   switch (m) {
++    case kSleepNow | kClamshellClosed: return "kIOPMSleepNow (closed lid)";
+     case kSleepNow: return "kIOPMSleepNow";
+     case kClamshellClosed: return "kIOPMClamshellClosed";
+     case kClamshellOpened: return "kIOPMClamshellOpened";
 diff -ruN a/package/PianoPolicy/tests/policy_host.cpp b/package/PianoPolicy/tests/policy_host.cpp
 --- a/package/PianoPolicy/tests/policy_host.cpp
 +++ b/package/PianoPolicy/tests/policy_host.cpp
-@@ -166,11 +166,54 @@
+@@ -26,6 +26,7 @@
+     const Action &x = a.a[i];
+     switch (x.kind) {
+       case Kind::root: s += std::string("root:") + rootName(x.value); break;
++      case Kind::retryLid: s += x.value ? "retry:ac" : "retry:dc"; break;
+       case Kind::userActive: s += "user"; break;
+       case Kind::thermalProfile: s += "profile:" + std::to_string(x.value); break;
+       case Kind::gpuCeiling: s += "gpu:" + std::to_string(x.value) + (x.client ? "@" + std::to_string(x.client) : ""); break;
+@@ -166,9 +167,52 @@
    in.lid = Lid::closed;
    CHECK(run(e, in) == "root:kIOPMDisableClamshell root:kIOPMSetACAdaptorConnected (none) root:kIOPMClamshellClosed");
    in.lid = Lid::open;
@@ -177,8 +308,8 @@ diff -ruN a/package/PianoPolicy/tests/policy_host.cpp b/package/PianoPolicy/test
 +  CHECK(run(e, in) == "root:kIOPMClamshellOpened user root:kIOPMEnableClamshell");
    in.lid = Lid::closed;
    CHECK(run(e, in) == "root:kIOPMClamshellClosed");
- }
- 
++}
++
 +static void coverRecovery()
 +{
 +  Engine e(actLid());
@@ -220,12 +351,10 @@ diff -ruN a/package/PianoPolicy/tests/policy_host.cpp b/package/PianoPolicy/test
 +  in.power = Power::battery;
 +  in.lid = Lid::open;
 +  CHECK(run(e, in) == "root:kIOPMClamshellOpened user root:kIOPMSetACAdaptorConnected (none) root:kIOPMEnableClamshell");
-+}
-+
+ }
+ 
  static void noSleep()
- {
-   // Without system sleep, or without the cover-open wake, the cover locks only, on battery too.
-@@ -601,6 +644,10 @@
+@@ -601,6 +645,10 @@
    CHECK(!on && mask == 0);
    parseSleep("on; wake mask 0X1f", &on, &mask);
    CHECK(on && mask == 0x1f);
@@ -236,7 +365,24 @@ diff -ruN a/package/PianoPolicy/tests/policy_host.cpp b/package/PianoPolicy/test
  }
  
  // machdep.piano_sleep's read resolved (2026-11-12, queue5 P10: every 0062-0064 kernel answered EPERM, the OID without CTLFLAG_KERN,
-@@ -672,6 +719,7 @@
+@@ -663,6 +711,16 @@
+   CHECK(run(e, in).empty());
+   in.lid = Lid::open; run(e, in); in.lid = Lid::closed;
+   CHECK(run(e, in).find("kIOPMSleepNow") != std::string::npos);
++  for (Power source : {Power::battery, Power::external}) {
++    in.power = source; run(e,in);
++    in.lidRetry = true;
++    CHECK(run(e,in) == (source == Power::external ? "retry:ac" : "retry:dc"));
++    CHECK(run(e,in) == (source == Power::external ? "retry:ac" : "retry:dc"));
++    in.lidRetry = false;
++    CHECK(run(e,in).empty());
++  }
++  in.lid = Lid::open; run(e,in); in.lidRetry = true;
++  CHECK(run(e,in).empty());
+   c.lidConflict = true; Engine conflict(c); in.lid = Lid::open; run(conflict, in); in.lid = Lid::closed;
+   CHECK(run(conflict, in).empty());
+ }
+@@ -672,6 +730,7 @@
    table();
    acDemandSleep();
    coverOnBattery();

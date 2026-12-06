@@ -454,6 +454,7 @@ def video_driver():
         run(sys.executable, video / 'video-pin.py', PROJECT / 'boards/erhai/board.toml',
             PROJECT / 'pins/vendor-firmware.lock.toml', root / 'ErhaiVideoBoard.h')
         package = root / 'package'
+        (root / 'piano_pm.h').symlink_to(WORK / 'out/k27/xnu/osfmk/arm64/piano_pm.h')
         vpu = package / 'PianoVideo'
         sources = [vpu / name for name in ('PianoVideo.cpp', 'QcomMdt.c', 'Sm8750Scm.c',
                    'vt/PianoVideoVTParavirt.cpp', 'vt/PianoVideoVTHost.cpp')]

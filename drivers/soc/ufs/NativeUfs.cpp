@@ -47,6 +47,8 @@ extern const uint8_t verified_root_key[];
 #include <PianoPowerContract.h>   // UniXNU-piano: native-ufs-suspend=1 (RootPower.h)
 #include "Erhai.h"
 #include "RootDiagnostics.h"
+#include "StorageSleep.h"
+#include "../../common/block-io/StoragePower.h"
 #include "RootUnmap.h"
 #include "TransferPoll.h"
 #include "SmmuTakeover.h"
@@ -2070,6 +2072,9 @@ static void ioLogThread (void *argument, wait_result_t)
 // native-ufs-suspend=1 joins NativeUfs to the power tree once the root windows are prepared (startRoot), so IOPMrootDomain takes it
 // to off before a system sleep and back on after; the Data disk (NativeRamBlock) joins as its power child, so it is held and synced
 // before the link goes down and released after the link is back. 0 (the default): not in the power tree at all, as before.
+extern "C" bool piano_s2idle_hold(void);
+extern "C" void piano_s2idle_release(void);
+static StorageSleep gStorageSleep;
 static uint32_t gPowerArg = 0;
 // native-ufs-suspend-cancel=1 (2026-11-12, default 0; docs/power.md §3.7): a suspend NativeUfs had to abort for a state the system
 // must not sleep in (RootPower.h ufsCancelWanted: the Data store not synced, I/O in flight, the cache not synced, a link that cannot
@@ -2103,10 +2108,11 @@ void NativeUfs::joinPower (void)
 #if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
   gPowerGcc = mapPhys (GCC_BASE + 0x77000, 0x1000, gPowerGccMap);
   gPowerPhyGdsc = mapPhys (GCC_BASE + GCC_UFS_MEM_PHY_GDSCR, 0x1000, gPowerPhyGdscMap);
-  const IOReturn r = pianopower::join (this);
+  IOService *parent = getPMRootDomain ();
+  const IOReturn r = parent ? joinStoragePower(this, parent, pianopower::powerStates(), pianopower::kStateCount,
+                                               pianopower::kOn) : kIOReturnNotReady;
   if (r != kIOReturnSuccess) {
-    IOLog ("NativeUfs: power: native-ufs-suspend=1 but registerPowerDriver failed (%#x): no part in a system sleep\n", r);
-    PMstop ();
+    IOLog ("NativeUfs: power registration failed (%#x), storage guard retained when enabled\n", r);
     gPowerJoin = -1;
     return;
   }
@@ -2129,7 +2135,7 @@ IOReturn NativeUfs::setPowerState (unsigned long state, IOService *)
   if (!fPowerJoined) return kIOPMAckImplied;
   if (state != pianopower::kOff) {
     fPowerSeenOn = true;   // IOKit's initial change is to on (the root domain supplies it): nothing to undo then
-    hostResume ();
+    if (gStorageSleep.active (piano_s2idle_hold) && hostResume ()) gStorageSleep.resumed ();
   } else if (!fPowerSeenOn) {
     IOLog ("NativeUfs: power: an off before the first on (not a system sleep): ignored\n");
   } else if (gAbortTest && gPower.state == UfsPower::On && gPower.suspends + 1 == gAbortTest) {
@@ -2141,8 +2147,15 @@ IOReturn NativeUfs::setPowerState (unsigned long state, IOService *)
     IOLog ("NativeUfs: power: suspend %u ABORTED by native-ufs-suspend-abort-test=%u (as I/O in flight; nothing held or touched)\n",
            gPower.suspends, gAbortTest);
     cancelSleep ();
-  } else if (hostSuspend ()) {
+  } else if (gStorageSleep.suspend (hostSuspend, piano_s2idle_release)) {
     powerClockLine ("suspended");
+  } else if (!gStorageSleep.ready ()) {
+    ++gPower.suspends;
+    ++gPower.aborts;
+    gPower.abortKind = UfsAbort::Veto;
+    gPower.lastStep = "Data fence";
+    gPower.lastWhy = "Data sync and I/O freeze unconfirmed";
+    cancelSleep ();
   } else if (gPower.state != UfsPower::Failed && ufsCancelWanted (gPower.abortKind)) {
     cancelSleep ();
   }
@@ -2182,11 +2195,17 @@ extern "C" IOService *native_ufs_power_parent (void)
   return __atomic_load_n (&gPowerJoin, __ATOMIC_ACQUIRE) == 1 ? gPowerOwner : nullptr;
 }
 
-// From a power child's off (NativeRamBlock: its store's cache sync failed): the next suspend leaves the link up and says who.
+// Called under the Data I/O gate. Only a successful sync and a closed gate
+// allow the parent to start its own hardware drain.
+extern "C" void native_ufs_data_frozen(void) { gStorageSleep.freezeData(); }
+extern "C" bool native_ufs_thaw_data(void) { return gStorageSleep.thawData(); }
+extern "C" bool native_ufs_guarded_data(void) { return gStorageSleep.managed && storeMode() == 2; }
+
+// Legacy unguarded images consume a one-shot child veto. Guarded images retain Writable until the child syncs and freezes.
 extern "C" void native_ufs_power_veto (const char *who)
 {
 #if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
-  gPowerVeto = who ? who : "a power child";
+  if (!gStorageSleep.managed) gPowerVeto = who ? who : "a power child";
 #else
   (void) who;
 #endif
@@ -2265,6 +2284,13 @@ bool NativeUfs::start (IOService *provider)
   unsigned diagnostic = 0;
   PE_parse_boot_argn ("native-ufs-diagnostics", &diagnostic, sizeof (diagnostic));
   gRootDiagnosticEnabled = diagnostic == 1;
+  gStorageSleep.managed = gCancelArg && piano_sleep_enabled ();
+  if (storeMode () == 2) gStorageSleep.thawData ();
+  if (!gStorageSleep.active (piano_s2idle_hold)) {
+    reads.stop ();
+    __atomic_store_n (&gReadThreads, 0, __ATOMIC_RELEASE);
+    return false;
+  }
   const bool started = startRoot (provider);
   if (gPowerJoin == 0) gPowerJoin = -1;
   if (!started) { reads.stop(); __atomic_store_n (&gReadThreads, 0, __ATOMIC_RELEASE); }

@@ -1,0 +1,616 @@
+From b69c42ade8cdbf3532ea0c601eeae2f9279b8532 Mon Sep 17 00:00:00 2001
+From: EnglandLobster <93986837+EnglandLobster@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 13:51:46 +0800
+Subject: [PATCH] arm64: check device sleep holds before platform supplies go
+ down
+
+Drivers take a hold before admitting a hardware owner. The root closes admission at its child notification and checks outstanding holds before entering platform sleep actions. Preserve paired sleep and wake actions when a child has already cancelled the transaction.
+
+Co-Authored-By: Codex (GPT-6) <noreply@openai.com>
+---
+ iokit/Kernel/IOCPU.cpp            |  12 +-
+ iokit/Kernel/IOPMrootDomain.cpp   |  51 +++++++-
+ osfmk/arm64/piano_pm.c            | 198 ++++++++++++++++++++++++++++--
+ osfmk/arm64/piano_pm.h            |  17 +++
+ osfmk/arm64/piano_pm_policy.h     |   9 ++
+ osfmk/arm64/piano_s2idle_policy.h |  63 +++++++++-
+ osfmk/kern/task.c                 |  10 ++
+ 7 files changed, 342 insertions(+), 18 deletions(-)
+
+diff --git a/iokit/Kernel/IOCPU.cpp b/iokit/Kernel/IOCPU.cpp
+index 381c057..acb6f01 100644
+--- a/iokit/Kernel/IOCPU.cpp
++++ b/iokit/Kernel/IOCPU.cpp
+@@ -268,6 +268,8 @@ extern "C" const char *piano_s2idle_reason_name(int reason);
+ /* k27 0064: a driver's cancel of this suspend (osfmk/arm64/piano_pm.c), its window and piano-sleep-cancel-test */
+ extern "C" void piano_s2idle_cancel_window(bool fresh);
+ extern "C" bool piano_s2idle_cancel_test_due(void);
++extern "C" bool piano_s2idle_platform_actions(void);
++extern "C" void piano_s2idle_complete(void);
+ 
+ static void
+ piano_quiesce_actions(void)
+@@ -287,7 +289,10 @@ piano_sleep_kernel(IOPMrootDomain *rootDomain)
+ 	printf("IOCPUSleepKernel enter (piano: suspend-to-idle)\n");
+ 	piano_s2idle_cancel_window(false);   /* k27 0064: the drivers' PreSleep may cancel (a cancel from their kOff stays) */
+ 	rootDomain->tracePoint( kIOPMTracePointSleepPlatformActions );
+-	IOPlatformActionsPreSleep();
++	const bool platform_actions = piano_s2idle_platform_actions();
++	if (platform_actions) {
++		IOPlatformActionsPreSleep();
++	}
+ 	if (piano_s2idle_cancel_test_due()) {
+ 		/* piano-sleep-cancel-test=N: this suspend cancelled at PreSleep, the way a driver asks (IOPMrootDomain's function) */
+ 		(void)static_cast<IOService *>(rootDomain)->callPlatformFunction("piano-sleep-cancel", false, (void *)"piano-sleep-cancel-test",
+@@ -307,7 +312,10 @@ piano_sleep_kernel(IOPMrootDomain *rootDomain)
+ 	rootDomain->start_watchdog_timer();
+ 	rootDomain->tracePoint( kIOPMTracePointWakeCPUs );
+ 	rootDomain->tracePoint( kIOPMTracePointWakePlatformActions );
+-	IOPlatformActionsPostResume();
++	if (platform_actions) {
++		IOPlatformActionsPostResume();
++	}
++	piano_s2idle_complete();
+ 
+ 	thread_kern_set_pri(self, old_pri);
+ 	printf("IOCPUSleepKernel exit (piano: %s)\n", piano_s2idle_reason_name(reason));
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+index 885b969..fb63a67 100644
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -536,6 +536,19 @@ extern "C" bool piano_sleep_enabled(void);
+ extern "C" int piano_s2idle_last_reason(void);
+ extern "C" const char *piano_s2idle_reason_name(int reason);
+ extern "C" void piano_sleep_system_up(void (*request_sleep)(void));
++extern "C" bool piano_s2idle_cancelled(void);
++extern "C" void piano_s2idle_lid_request(bool lid);
++extern "C" void piano_s2idle_consume_lid_retry(void);
++extern "C" bool piano_s2idle_lid_retry(bool consume);
++extern "C" void piano_s2idle_reevaluate_clamshell(bool acDemand);
++extern "C" void
++piano_s2idle_reevaluate_clamshell(bool acDemand)
++{
++	if (gRootDomain) {
++		gRootDomain->receivePowerNotification(kLocalEvalClamshellCommand | kIOPMClamshellClosed |
++		    (acDemand ? kIOPMSleepNow : 0));
++	}
++}
+ /* k27 0064: a driver's cancel of the suspend in progress (piano-sleep-cancel=1) */
+ extern "C" int piano_s2idle_cancel(const char *who, const char *why);
+ extern "C" void piano_s2idle_cancel_window(bool fresh);
+@@ -3427,10 +3440,13 @@ IOPMrootDomain::powerChangeDone( unsigned long previousPowerState )
+ 			snprintf(piano_name, sizeof(piano_name), "piano.%s", piano_reason);
+ 			setProperty(kIOPMRootDomainWakeReasonKey, piano_name);
+ 			setProperty("piano-wake-reason", piano_reason);
+-			claimSystemWakeEvent(this, kIOPMWakeEventSource, piano_name, NULL);
+-			wranglerTickled = true;
+-			fullWakeReason = kFullWakeReasonLocalUser;
+-			requestUserActive(this, piano_name);
++			if (!piano_s2idle_cancelled()) {
++				piano_s2idle_consume_lid_retry();
++				claimSystemWakeEvent(this, kIOPMWakeEventSource, piano_name, NULL);
++				wranglerTickled = true;
++				fullWakeReason = kFullWakeReasonLocalUser;
++				requestUserActive(this, piano_name);
++			}
+ 			piano_sleep_system_up(&piano_request_sleep);
+ 		} else
+ #endif
+@@ -4554,6 +4570,7 @@ IOPMrootDomain::willNotifyPowerChildren( IOPMPowerStateIndex newPowerState )
+ 	if (SLEEP_STATE == newPowerState) {
+ #if defined(XNU_VM_GUEST) && defined(__arm64__)
+ 		/* piano (k27 0064): the drivers go down next; from here until the freeze one of them may cancel this suspend */
++		piano_s2idle_lid_request(lastSleepReason == kIOPMSleepReasonClamshell);
+ 		piano_s2idle_cancel_window(true);
+ #endif
+ 		notifierThread = current_thread();
+@@ -8924,6 +8941,19 @@ IOPMrootDomain::handlePowerNotification( UInt32 msg )
+ 	/*
+ 	 * Local (IOPMrootDomain only) eval clamshell command
+ 	 */
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++	// An asynchronous retry consumes a still-pending lid request on the root gate.
++	// Redundant queued evaluations and retries after a genuine wake expire here.
++	if ((msg & (kLocalEvalClamshellCommand | kIOPMClamshellClosed)) ==
++	    (kLocalEvalClamshellCommand | kIOPMClamshellClosed)) {
++		if (!piano_s2idle_lid_retry(true) || !clamshellClosed) return;
++		if (acAdaptorConnected) {
++			if (msg & kIOPMSleepNow) privateSleepSystem(kIOPMSleepReasonClamshell);
++			return;
++		}
++		msg = kLocalEvalClamshellCommand;
++	}
++#endif
+ 	if (msg & kLocalEvalClamshellCommand) {
+ 		if ((gClamshellFlags & kClamshell_WAR_47715679) && isRTCAlarmWake) {
+ 			eval_clamshell_alarm = true;
+@@ -8958,6 +8988,16 @@ IOPMrootDomain::handlePowerNotification( UInt32 msg )
+ 	 * Sleep Now!
+ 	 */
+ 	if (msg & kIOPMSleepNow) {
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++		if (piano_sleep_enabled() && (msg & kIOPMClamshellClosed)) {
++			if (clamshellClosed && acAdaptorConnected) {
++				privateSleepSystem(kIOPMSleepReasonClamshell);
++			} else if (clamshellClosed) {
++				eval_clamshell = true;
++			}
++			msg &= ~kIOPMClamshellClosed;
++		} else
++#endif
+ 		privateSleepSystem(kIOPMSleepReasonSoftware);
+ 	}
+ 
+@@ -8994,6 +9034,9 @@ IOPMrootDomain::handlePowerNotification( UInt32 msg )
+ 	 * Clamshell OPEN
+ 	 */
+ 	if (msg & kIOPMClamshellOpened) {
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++		piano_s2idle_consume_lid_retry();
++#endif
+ 		DLOG("Clamshell opened\n");
+ 		// Received clamshel open message from clamshell controlling driver
+ 		// Update our internal state and tell general interest clients
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index 8b08979..946f897 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -1364,6 +1364,148 @@ piano_cancel_lock_drop(boolean_t istate)
+ 	ml_set_interrupts_enabled(istate);
+ }
+ 
++/* The root owns the reason for this transition. A Hall sample published by
++ * the cover worker remains valid across the handoff to TLMM polling. */
++static bool piano_lid_request;
++static int piano_confirmed_hall = -1;
++static uint32_t piano_hall_debounce_ms;
++static bool piano_lid_retry_pending;
++void
++piano_s2idle_consume_lid_retry(void)
++{
++	boolean_t istate = piano_cancel_lock_take();
++	piano_lid_retry_pending = false;
++	piano_cancel_lock_drop(istate);
++}
++static struct piano_guest_clock piano_guest_clock;
++
++bool piano_s2idle_cancelled(void) { return piano_sleep_last_reason == PIANO_WAKE_CANCELLED; }
++void piano_s2idle_lid_request(bool lid) { os_atomic_store(&piano_lid_request, lid, release); }
++void
++piano_s2idle_hall_changed(bool open, uint32_t debounce_ms)
++{
++	os_atomic_store(&piano_hall_debounce_ms, debounce_ms, relaxed);
++	os_atomic_store(&piano_confirmed_hall, open, release);
++}
++void
++piano_s2idle_retry_lid(void)
++{
++	boolean_t istate = piano_cancel_lock_take();
++	if (os_atomic_load(&piano_lid_request, acquire) && piano_cancel.cancelled) {
++		piano_lid_retry_pending = true;
++	}
++	piano_cancel_lock_drop(istate);
++}
++
++bool
++piano_s2idle_lid_retry(bool consume)
++{
++	boolean_t istate = piano_cancel_lock_take();
++	bool ready = piano_lid_retry_pending && !piano_guest_clock.paused_at &&
++	    piano_cancel.window == PIANO_WINDOW_CLOSED;
++	if (consume && ready) piano_lid_retry_pending = false;
++	piano_cancel_lock_drop(istate);
++	return ready;
++}
++
++/* Guest protocol deadlines advance only while userspace can answer. Use
++ * the same monotonic clock for the beginning and the end of every wait. */
++void
++piano_s2idle_guest_pause(bool pause)
++{
++	boolean_t istate = piano_cancel_lock_take();
++	piano_guest_pause(&piano_guest_clock, pause, mach_absolute_time());
++	piano_cancel_lock_drop(istate);
++}
++
++uint64_t
++piano_s2idle_guest_time(void)
++{
++	boolean_t istate = piano_cancel_lock_take();
++	uint64_t now = piano_guest_time(&piano_guest_clock, mach_absolute_time());
++	piano_cancel_lock_drop(istate);
++	return now;
++}
++
++bool
++piano_s2idle_hold(void)
++{
++	if (!piano_sleep_on) {
++		return false;
++	}
++	boolean_t istate = piano_cancel_lock_take();
++	/* Physical ownership excludes rail withdrawal even in images without
++	 * optional diagnostic cancellation. */
++	bool held = piano_cancel_hold(&piano_cancel, true);
++	piano_cancel_lock_drop(istate);
++	return held;
++}
++
++void
++piano_s2idle_release(void)
++{
++	boolean_t istate = piano_cancel_lock_take();
++	assert(piano_cancel.holds);
++	piano_cancel.holds--;
++	piano_cancel_lock_drop(istate);
++}
++
++/* A live hold is already a veto at the last safe point. Record its owner in
++ * an open 0064 transaction. With no transaction this is a local PM change;
++ * the hold still covers a subsequent system sleep without a second kOff. */
++bool
++piano_s2idle_veto_held(const char *owner, const char *reason)
++{
++	boolean_t istate = piano_cancel_lock_take();
++	assert(piano_cancel.holds);
++	bool transaction = piano_cancel_veto_held(&piano_cancel, owner, reason);
++	assert(piano_cancel.window == PIANO_WINDOW_CLOSED || transaction);
++	piano_cancel_lock_drop(istate);
++	return transaction;
++}
++
++/* The PM client stores the accepted attempt in the current device transition.
++ * Only the completed cancellation can admit its leased hardware again. */
++uint32_t
++piano_s2idle_claim_veto(const char *owner, const char *reason)
++{
++	boolean_t istate = piano_cancel_lock_take();
++	uint32_t ticket = piano_sleep_cancel_on == 1 && piano_cancel_veto_held(&piano_cancel, owner, reason) ?
++	    piano_cancel.attempt : 0;
++	piano_cancel_lock_drop(istate);
++	return ticket;
++}
++
++uint32_t
++piano_s2idle_veto_ticket(bool completed)
++{
++	boolean_t istate = piano_cancel_lock_take();
++	uint32_t ticket = piano_cancel.cancelled &&
++	    (!completed || piano_cancel.window == PIANO_WINDOW_CLOSED) ? piano_cancel.attempt : 0;
++	piano_cancel_lock_drop(istate);
++	return ticket;
++}
++
++void
++piano_s2idle_wait_veto(uint32_t ticket)
++{
++	boolean_t istate = piano_cancel_lock_take();
++	bool wait = ticket && piano_cancel.attempt == ticket && piano_cancel.cancelled &&
++	    piano_cancel.window != PIANO_WINDOW_CLOSED;
++	if (wait) assert_wait((event_t)&piano_cancel.window, THREAD_UNINT);
++	piano_cancel_lock_drop(istate);
++	if (wait) thread_block(THREAD_CONTINUE_NULL);
++}
++
++bool
++piano_s2idle_platform_actions(void)
++{
++	boolean_t istate = piano_cancel_lock_take();
++	bool run = piano_cancel_platform_actions(&piano_cancel);
++	piano_cancel_lock_drop(istate);
++	return run;
++}
++
+ void
+ piano_s2idle_cancel_window(bool fresh)
+ {
+@@ -1414,11 +1556,14 @@ piano_s2idle_cancel(const char *who, const char *why)
+ 
+ /* The suspend's own look at the window: SHUT also shuts it (the freeze, or a return before it). True when it is cancelled;
+  * then the first caller's name and reason in WHO / WHY. */
++enum piano_cancel_point { BEFORE_PARK, DURING_PARK, FREEZE };
++
+ static bool
+-piano_cancel_take(bool shut, char *who, char *why)
++piano_cancel_take(enum piano_cancel_point point, char *who, char *why)
+ {
+ 	boolean_t istate = piano_cancel_lock_take();
+-	const bool cancelled = shut ? piano_cancel_shut(&piano_cancel) : piano_cancel_pending(&piano_cancel);
++	const bool cancelled = point == FREEZE ? piano_cancel_shut(&piano_cancel) :
++	    point == BEFORE_PARK ? piano_cancel_before_park(&piano_cancel) : piano_cancel_pending(&piano_cancel);
+ 	if (cancelled) {
+ 		memcpy(who, piano_cancel.who, PIANO_CANCEL_WHO);
+ 		memcpy(why, piano_cancel.why, PIANO_CANCEL_WHY);
+@@ -1427,12 +1572,13 @@ piano_cancel_take(bool shut, char *who, char *why)
+ 	return cancelled;
+ }
+ 
+-static void
+-piano_cancel_end(void)
++void
++piano_s2idle_complete(void)
+ {
+ 	boolean_t istate = piano_cancel_lock_take();
+ 	piano_cancel_close(&piano_cancel);
+ 	piano_cancel_lock_drop(istate);
++	thread_wakeup((event_t)&piano_cancel.window);
+ }
+ /* ==== k27 0064 end ==== */
+ 
+@@ -1458,13 +1604,12 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	const uint32_t n = ++piano_sleep_count;
+ 	/* k27 0064: cancelled already (a driver's kOff or PreSleep): nothing is suspended, nothing armed */
+ 	char cancel_who[PIANO_CANCEL_WHO], cancel_why[PIANO_CANCEL_WHY];
+-	if (piano_cancel_take(true, cancel_who, cancel_why)) {
++	if (piano_cancel_take(BEFORE_PARK, cancel_who, cancel_why)) {
+ 		piano_sleep_last_ms = 0;
+ 		piano_sleep_last_reason = PIANO_WAKE_CANCELLED;
+ 		piano_sleep_reasons[PIANO_WAKE_CANCELLED]++;
+ 		printf("piano-sleep: suspend %u cancelled before the park by %s (%s): nothing suspended, a normal wake follows\n", n,
+ 		    cancel_who, cancel_why);
+-		piano_cancel_end();
+ 		thread_bind(prev);
+ 		thread_block(THREAD_CONTINUE_NULL);
+ 		return PIANO_WAKE_CANCELLED;
+@@ -1486,6 +1631,23 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	}
+ 	struct piano_pm_wake base;
+ 	piano_wake_baseline(&base);
++	bool lid_sleep = os_atomic_load(&piano_lid_request, acquire) && (piano_sleep_wake & PIANO_SRC_LID);
++	if (lid_sleep && piano_hall) {
++		const bool open = os_atomic_load(&piano_confirmed_hall, acquire) == 1;
++		/* A stable reopen between the worker parking and this baseline
++		 * aborts before CPU park. Use the cover driver's board debounce. */
++		bool sample = (piano_hall[1] & 1) != 0;
++		if (!open && sample) delay_for_interval(os_atomic_load(&piano_hall_debounce_ms, relaxed), NSEC_PER_MSEC);
++		if (piano_pm_lid_handoff(&base, open, sample, (piano_hall[1] & 1) != 0)) {
++			(void)piano_cancel_take(FREEZE, cancel_who, cancel_why);
++			piano_sleep_last_ms = 0;
++			piano_sleep_last_reason = PIANO_WAKE_LID;
++			piano_sleep_reasons[PIANO_WAKE_LID]++;
++			thread_bind(prev);
++			thread_block(THREAD_CONTINUE_NULL);
++			return PIANO_WAKE_LID;
++		}
++	}
+ 	piano_wdt_arm();
+ 	printf("piano-sleep: suspend %u: CPUs down to %s, wake on%s%s%s%s%s%s, poll %u ms, watchdog %s\n", n,
+ 	    piano_idle_e[level].name, base.src & PIANO_SRC_POWER ? " power-key" : "", base.src & PIANO_SRC_LID ? " cover-open" : "",
+@@ -1518,7 +1680,7 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	uint64_t deadline;
+ 	clock_interval_to_deadline(1000, NSEC_PER_MSEC, &deadline);
+ 	while ((os_atomic_load(&piano_parked, acquire) & want) != want) {
+-		if (piano_cancel_take(false, cancel_who, cancel_why)) {   /* k27 0064: a driver's cancel while the others park */
++		if (piano_cancel_take(DURING_PARK, cancel_who, cancel_why)) {   /* k27 0064: a driver's cancel while the others park */
+ 			abort_why = "cancelled";
+ 			break;
+ 		}
+@@ -1535,7 +1697,7 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	boolean_t istate = ml_set_interrupts_enabled(FALSE);
+ 	const uint64_t frq = __builtin_arm_rsr64("CNTFRQ_EL0");
+ 	/* k27 0064: the cancel window shuts here; from now on no other thread runs before the wake */
+-	const bool cancelled = piano_cancel_take(true, cancel_who, cancel_why);
++	const bool cancelled = piano_cancel_take(FREEZE, cancel_who, cancel_why);
+ 	if (cancelled && abort_why == NULL) {
+ 		abort_why = "cancelled";
+ 	}
+@@ -1571,7 +1733,6 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 		}
+ 		piano_sleep_last_reason = why;
+ 		piano_sleep_reasons[why]++;
+-		piano_cancel_end();
+ 		thread_bind(prev);
+ 		thread_block(THREAD_CONTINUE_NULL);
+ 		piano_wdt_window();
+@@ -1651,7 +1812,6 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	if (stuck != 0) {
+ 		panic("piano-sleep: CPUs %#x did not come back from the park after suspend %u", stuck, n);
+ 	}
+-	piano_cancel_end();   /* k27 0064 */
+ 	piano_wdt_window();
+ 	return reason;
+ }
+@@ -1690,7 +1850,6 @@ piano_sleep_system_up(void (*request_sleep)(void))
+ 		return;
+ 	}
+ 	piano_sleep_request = request_sleep;
+-	piano_cancel_end();   /* k27 0064: awake: no suspend in progress */
+ 	piano_park_setup();
+ 	if (piano_sleep_test_s == 0 || piano_sleep_tests >= piano_sleep_test_count) {
+ 		return;
+@@ -1871,6 +2030,23 @@ piano_sleep_system_up(void (*request_sleep)(void) __unused)
+ /* ==== k27 0062 stubs end ==== */
+ 
+ /* ==== k27 0064 stubs ==== */
++bool piano_s2idle_hold(void) { return false; }
++void piano_s2idle_release(void) { }
++void piano_s2idle_complete(void) { }
++bool piano_s2idle_cancelled(void) { return false; }
++void piano_s2idle_lid_request(bool lid __unused) { }
++void piano_s2idle_hall_changed(bool open __unused, uint32_t debounce_ms __unused) { }
++void piano_s2idle_guest_pause(bool pause __unused) { }
++uint64_t piano_s2idle_guest_time(void) { return mach_absolute_time(); }
++void piano_s2idle_retry_lid(void) { }
++void piano_s2idle_consume_lid_retry(void) { }
++uint32_t piano_s2idle_claim_veto(const char *owner __unused, const char *reason __unused) { return 0; }
++uint32_t piano_s2idle_veto_ticket(bool completed __unused) { return 0; }
++void piano_s2idle_wait_veto(uint32_t ticket __unused) { }
++bool piano_s2idle_lid_retry(bool consume __unused) { return false; }
++bool piano_s2idle_platform_actions(void) { return true; }
++bool piano_s2idle_veto_held(const char *who __unused, const char *why __unused) { return false; }
++
+ int
+ piano_s2idle_cancel(const char *who __unused, const char *why __unused)
+ {
+diff --git a/osfmk/arm64/piano_pm.h b/osfmk/arm64/piano_pm.h
+index 66c6c8a..e9f9585 100644
+--- a/osfmk/arm64/piano_pm.h
++++ b/osfmk/arm64/piano_pm.h
+@@ -57,6 +57,23 @@ void piano_sleep_system_up(void (*request_sleep)(void));
+ int piano_s2idle_cancel(const char *who, const char *why);
+ /* IOPMrootDomain (FRESH: the drivers about to go down) and IOCPUSleepKernel (before PreSleep): the window for the next suspend. */
+ void piano_s2idle_cancel_window(bool fresh);
++/* Acquire before granting device ownership; release after verified teardown. */
++bool piano_s2idle_hold(void);
++void piano_s2idle_release(void);
++bool piano_s2idle_platform_actions(void);
++bool piano_s2idle_cancelled(void);
++void piano_s2idle_lid_request(bool lid);
++void piano_s2idle_hall_changed(bool open, uint32_t debounce_ms);
++void piano_s2idle_guest_pause(bool pause);
++uint64_t piano_s2idle_guest_time(void);
++void piano_s2idle_retry_lid(void);
++void piano_s2idle_consume_lid_retry(void);
++uint32_t piano_s2idle_claim_veto(const char *owner, const char *reason);
++uint32_t piano_s2idle_veto_ticket(bool completed);
++void piano_s2idle_wait_veto(uint32_t ticket);
++bool piano_s2idle_lid_retry(bool consume);
++void piano_s2idle_complete(void);
++bool piano_s2idle_veto_held(const char *owner, const char *reason);
+ /* IOCPUSleepKernel: piano-sleep-cancel-test names the suspend about to happen. */
+ bool piano_s2idle_cancel_test_due(void);
+ 
+diff --git a/osfmk/arm64/piano_pm_policy.h b/osfmk/arm64/piano_pm_policy.h
+index 0815693..637ec12 100644
+--- a/osfmk/arm64/piano_pm_policy.h
++++ b/osfmk/arm64/piano_pm_policy.h
+@@ -139,6 +139,15 @@ piano_pm_wake_arm(struct piano_pm_wake *b, uint32_t wanted, bool pon_ok, uint8_t
+ 	}
+ }
+ 
++/* Only for a sleep requested by a confirmed clamshell close. Keep lid wake
++ * armed across the handoff even if the first kernel sample was open. */
++static inline bool
++piano_pm_lid_handoff(struct piano_pm_wake *b, bool published_open, bool first_open, bool second_open)
++{
++	b->src |= PIANO_SRC_LID;
++	return published_open || (first_open && second_open);
++}
++
+ #define PIANO_PM_WAKE_POWER_KEY    2
+ #define PIANO_PM_WAKE_LID          3
+ #define PIANO_PM_WAKE_USB          4
+diff --git a/osfmk/arm64/piano_s2idle_policy.h b/osfmk/arm64/piano_s2idle_policy.h
+index 943de85..745a384 100644
+--- a/osfmk/arm64/piano_s2idle_policy.h
++++ b/osfmk/arm64/piano_s2idle_policy.h
+@@ -76,7 +76,29 @@ piano_llcc_live_due(int seen, int *said)
+ #define PIANO_CANCEL_NONE       2   /* no system sleep in progress */
+ #define PIANO_CANCEL_LATE       3   /* the CPUs are frozen */
+ 
++struct piano_guest_clock {
++	uint64_t paused_at, excluded;
++};
++
++static inline void
++piano_guest_pause(struct piano_guest_clock *clock, bool pause, uint64_t now)
++{
++	if (pause && !clock->paused_at) {
++		clock->paused_at = now;
++	} else if (!pause && clock->paused_at) {
++		clock->excluded += now - clock->paused_at;
++		clock->paused_at = 0;
++	}
++}
++
++static inline uint64_t
++piano_guest_time(const struct piano_guest_clock *clock, uint64_t now)
++{
++	return (clock->paused_at ? clock->paused_at : now) - clock->excluded;
++}
++
+ struct piano_cancel {
++	uint32_t holds;                 /* live device owners, across sleep attempts */
+ 	uint32_t window;                /* PIANO_WINDOW_* */
+ 	uint32_t attempt;               /* the suspend the window is for (its number in machdep.piano_sleep) */
+ 	bool     cancelled;
+@@ -147,6 +169,37 @@ piano_cancel_pending(const struct piano_cancel *c)
+ 	return c->window == PIANO_WINDOW_OPEN && c->cancelled;
+ }
+ 
++/* Called under the cancel lock. A device holds once before admitting DMA and
++ * releases only after quiescence. Closing admission and sampling remaining
++ * owners precedes any platform action that can withdraw shared supplies. */
++static inline bool
++piano_cancel_hold(struct piano_cancel *c, bool enabled)
++{
++	if (!enabled || c->window != PIANO_WINDOW_CLOSED || c->holds == UINT32_MAX) {
++		return false;
++	}
++	c->holds++;
++	return true;
++}
++
++static inline bool
++piano_cancel_veto_held(struct piano_cancel *c, const char *owner, const char *reason)
++{
++	if (c->window == PIANO_WINDOW_OPEN) {
++		return piano_cancel_request(c, true, owner, reason) == PIANO_CANCEL_TAKEN;
++	}
++	return c->window == PIANO_WINDOW_SHUT && c->cancelled;
++}
++
++static inline bool
++piano_cancel_platform_actions(struct piano_cancel *c)
++{
++	if (c->holds && !piano_cancel_pending(c)) {
++		(void)piano_cancel_request(c, true, "device power guard", "device ownership not released before platform sleep");
++	}
++	return !piano_cancel_pending(c);
++}
++
+ /* The freeze, or the suspend's return before it: the window shuts; true when the suspend is cancelled (counted once). */
+ static inline bool
+ piano_cancel_shut(struct piano_cancel *c)
+@@ -159,7 +212,15 @@ piano_cancel_shut(struct piano_cancel *c)
+ 	return cancelled;
+ }
+ 
+-/* After the suspend (woken, aborted or cancelled) and at every system-up: closed until the next sleep. */
++/* Before park only consume a pending cancellation. The actual freeze closes
++ * the window unconditionally, including requests made while CPUs park. */
++static inline bool
++piano_cancel_before_park(struct piano_cancel *c)
++{
++	return piano_cancel_pending(c) && piano_cancel_shut(c);
++}
++
++/* End admission exclusion after paired platform resume actions. */
+ static inline void
+ piano_cancel_close(struct piano_cancel *c)
+ {
+diff --git a/osfmk/kern/task.c b/osfmk/kern/task.c
+index bac41b9..7417ad9 100644
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -3239,6 +3239,10 @@ task_terminate_internal(
+ 	return KERN_SUCCESS;
+ }
+ 
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++extern void piano_s2idle_guest_pause(bool pause);
++#endif
++
+ void
+ tasks_system_suspend(boolean_t suspend)
+ {
+@@ -3250,6 +3254,9 @@ tasks_system_suspend(boolean_t suspend)
+ 	lck_mtx_lock(&tasks_threads_lock);
+ 	assert(tasks_suspend_state != suspend);
+ 	tasks_suspend_state = suspend;
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++	if (suspend) piano_s2idle_guest_pause(true);
++#endif
+ 	queue_iterate(&tasks, task, task_t, tasks) {
+ 		if (task == kernel_task) {
+ 			continue;
+@@ -3259,6 +3266,9 @@ tasks_system_suspend(boolean_t suspend)
+ 		}
+ 		suspend ? task_suspend_internal(task) : task_resume_internal(task);
+ 	}
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++	if (!suspend) piano_s2idle_guest_pause(false);
++#endif
+ 	lck_mtx_unlock(&tasks_threads_lock);
+ }
+ 

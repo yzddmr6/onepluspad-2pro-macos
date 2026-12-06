@@ -283,6 +283,9 @@ default_level = 913
 keyboard_types = { "14441-8921-0" = 40, "20565-6900-0" = 40 }
 
 [keyboard]
+# switch-lid has no debounce-interval in sm8750-erhai.dts. gpio_keys.c uses 5 ms
+# in that case (linux-sm8750 658c139dd9f3f51acd019545febb65f7a7956be2).
+hall_debounce_ms = 5
 # Absolute axis limits and resolution from oneplus-pogo-keyboard.c, linux-sm8750 658c139dd9f3.
 touchpad_x_max = 2764
 touchpad_y_max = 1630
