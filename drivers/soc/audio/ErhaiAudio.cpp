@@ -12,10 +12,10 @@
 #include "PianoGpr.h"
 #include "PianoAdspContract.h"
 #include "PianoPowerContract.h"
+extern "C" void erhai_adsp_irq_counters(uint64_t *irqs,uint64_t *wakeups,uint64_t *fallbacks);
 namespace {
 using namespace erhai;
-// Linux AudioReach constrains playback periods to 480-frame (10 ms) steps (q6apm-dai.c).
-// Keeping depth=4 (40 ms in-flight) also provides 20 ms headroom over ErhaiAdsp's 20 ms poll slice.
+// Linux AudioReach constrains playback periods to 480-frame (10 ms) steps (q6apm-dai.c); depth=4 (40 ms in-flight).
 constexpr unsigned periodFrames=480, periodBytes=periodFrames*4*sizeof(int16_t), depth=4;
 constexpr unsigned queueSize=40, slots=16;
 static_assert(slots*periodBytes<=pcmDirectionBytes,"periods must fit their actual mapping");
@@ -44,6 +44,7 @@ struct PlaybackStats {
     uint32_t fifoMin, fifoMax;
 };
 PlaybackStats stats;
+uint64_t sessionIrqStart, sessionWakeStart, sessionFallbackStart;
 
 void setStreaming(bool on) {
     IOLockLock(lock);
@@ -179,6 +180,7 @@ void beginGraph(uint32_t epoch) {
     acquiringHeldClock=!tdmClockHeld && holdClock;
     unsigned n; auto *steps=ar_speaker_steps_held(tdmClockHeld?1:0,holdClock?1:0,&n);
     ar_seq_init(&seq,steps,n,AR_PORT_APM,AR_PORT_PRM,0x1000+(generation++%255)*0x200,&plan);
+    erhai_adsp_irq_counters(&sessionIrqStart,&sessionWakeStart,&sessionFallbackStart);
     openedEpoch=epoch;
     priming=false; primeHaveBase=false; readyNotified=false;
     started=true; setStreaming(false);
@@ -270,10 +272,15 @@ void advance(uint64_t now,bool output,bool allowCommand,uint32_t currentEpoch) {
         service->setProperty("PlaybackLastFifoMinFrames",snap.fifoMin,32);
         service->setProperty("PlaybackLastFifoMaxFrames",snap.fifoMax,32);
         service->setProperty("PlaybackLastMaxReturnUs",snap.maxReturnUs,64);
-        IOLog("ErhaiAudio: playback stats session %u periods %llu zero-pad %llu missing-frames %llu dropped-frames %llu fifo-min %u fifo-max %u max-return-us %llu\n",
+        uint64_t irqNow=0, wakeNow=0, fallbackNow=0;
+        erhai_adsp_irq_counters(&irqNow,&wakeNow,&fallbackNow);
+        IOLog("ErhaiAudio: playback stats session %u periods %llu zero-pad %llu missing-frames %llu dropped-frames %llu fifo-min %u fifo-max %u max-return-us %llu adsp-irqs %llu adsp-wakeups %llu adsp-fallbacks %llu\n",
               graphStarts,(unsigned long long)snap.periods,(unsigned long long)snap.zeroPadPeriods,
               (unsigned long long)snap.missingFrames,(unsigned long long)snap.droppedFrames,
-              snap.fifoMin,snap.fifoMax,(unsigned long long)snap.maxReturnUs);
+              snap.fifoMin,snap.fifoMax,(unsigned long long)snap.maxReturnUs,
+              (unsigned long long)(irqNow-sessionIrqStart),
+              (unsigned long long)(wakeNow-sessionWakeStart),
+              (unsigned long long)(fallbackNow-sessionFallbackStart));
         IOLog("ErhaiAudio: graph closed error %d step %s status %#x undo errors %u, returned periods %u, starts %u stops %u\n",
               seq.error,ar_seq_step_name(&seq,seq.failed_step),seq.error_status,seq.undo_errors,pump.returned,
               graphStarts,graphStops);
