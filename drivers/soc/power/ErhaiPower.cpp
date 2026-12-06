@@ -770,7 +770,8 @@ public:
     IOReturn setProperties(OSObject *properties) override {
         OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
         OSNumber *n = dict ? OSDynamicCast(OSNumber, dict->getObject("erhai-charge-limit")) : nullptr;
-        if (!n || n->unsigned64BitValue() > 80 || !erhaipower::ChargeModel::validLimit(n->unsigned32BitValue()))
+        if (!n || n->unsigned64BitValue() > erhaipower::ChargeModel::kLimitMax ||
+            !erhaipower::ChargeModel::validLimit(n->unsigned32BitValue()))
             return kIOReturnBadArgument;
         __atomic_store_n(&erhaipower::chargeLimit, n->unsigned32BitValue(), __ATOMIC_RELAXED);
         return kIOReturnSuccess;
