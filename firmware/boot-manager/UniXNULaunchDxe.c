@@ -7,12 +7,12 @@
 // update keeps as UniXNU.prev.efi. A firmware built without the UFS driver,
 // for a temporary RAM boot, carries the boot manager in its own volume.
 //
-// Consecutive unconfirmed starts are counted in the retained-memory mailbox
-// (+0x80 guard record): if UniXNU.efi fails twice in a row (including hangs
-// caught by the Gunyah watchdog), the launcher falls back to UniXNU.prev.efi.
-// If no copy starts, the first failure waits 30 s and cold-resets; on the
-// second consecutive failure it stays on the prompt page feeding the watchdog
-// until a key is pressed (power shuts down, volume restarts).
+// Consecutive unconfirmed starts are counted in PMIC SDAM2: if UniXNU.efi fails
+// twice in a row (including hangs caught by the Gunyah watchdog), the launcher
+// falls back to UniXNU.prev.efi. If no copy starts, the first failure waits
+// 30 s and cold-resets; on the second consecutive failure it stays on the
+// prompt page feeding the watchdog until a key is pressed (power shuts down,
+// volume restarts).
 #include <Uefi.h>
 #include <Guid/Gpt.h>
 #include <Library/ArmSmcLib.h>
@@ -21,6 +21,7 @@
 #include <Library/DevicePathLib.h>
 #include <Library/DxeServicesLib.h>
 #include <Library/HobLib.h>
+#include <Library/IoLib.h>
 #include <Library/MemoryAllocationLib.h>
 #include <Library/PrintLib.h>
 #include <Library/UefiBootServicesTableLib.h>
@@ -38,6 +39,8 @@
 #else
 #  include "../../../../package/UniXNUPkg/Library/UniXNULib/BootHandoff.h"
 #endif
+
+#include "ErhaiSdam.h"
 
 extern EFI_GUID gSiliciumEntryArgHobGuid;
 
@@ -89,8 +92,10 @@ STATIC VOID Note(CONST CHAR8 *Format, ...)
 
 STATIC VOID NoteLauncherAttemptOnce(VOID)
 {
-    if (!mCountedThisBoot && ERHAI_MAILBOX_BASE != 0) {
-        (VOID)stage0_guard_note_launcher((volatile void *)(UINTN)ERHAI_MAILBOX_BASE);
+    struct stage0_sdam_io Sdam;
+    UINT16                Apid = 0;
+    if (!mCountedThisBoot && !EFI_ERROR(ErhaiSdamInit(&Sdam, &Apid))) {
+        (VOID)stage0_sdam_guard_note_launcher(&Sdam);
         mCountedThisBoot = TRUE;
     }
 }
@@ -198,8 +203,10 @@ STATIC VOID FeedWatchdog(VOID)
 
 STATIC VOID ClearLauncherGuardForManualRetry(VOID)
 {
-    if (ERHAI_MAILBOX_BASE != 0) {
-        (VOID)stage0_guard_clear_launcher((volatile void *)(UINTN)ERHAI_MAILBOX_BASE);
+    struct stage0_sdam_io Sdam;
+    UINT16                Apid = 0;
+    if (!EFI_ERROR(ErhaiSdamInit(&Sdam, &Apid))) {
+        (VOID)stage0_sdam_guard_clear_launcher(&Sdam);
     }
 }
 
@@ -265,12 +272,14 @@ EFI_STATUS EFIAPI UniXNULaunchEntry(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *Sy
         mBox = (VOID *)(UINTN)*(UINT64 *)GET_GUID_HOB_DATA(Hob);
     }
 
-    struct stage0_record Guard;
-    stage0_record_zero(&Guard);
-    if (ERHAI_MAILBOX_BASE != 0) {
-        (VOID)stage0_guard_read((const volatile void *)(UINTN)ERHAI_MAILBOX_BASE, &Guard);
+    struct stage0_guard   Guard;
+    struct stage0_sdam_io Sdam;
+    UINT16                Apid = 0;
+    stage0_guard_zero(&Guard);
+    if (!EFI_ERROR(ErhaiSdamInit(&Sdam, &Apid))) {
+        (VOID)stage0_sdam_guard_read(&Sdam, &Guard);
     }
-    struct boot_launcher_plan Plan = boot_launcher_plan_for(Guard.target);
+    struct boot_launcher_plan Plan = boot_launcher_plan_for(Guard.launcher);
 
     EFI_HANDLE Esp = FindEsp();
     for (UINTN i = 0; Esp != NULL && i < ARRAY_SIZE(mEspPaths); ++i) {

@@ -4,9 +4,9 @@
  *   Linux: list, default <macos|linux|android>, next <macos|linux|android|menu>, clear-attempts
  *   macOS: next <macos|linux|android|menu>, clear-attempts
  *
- * Mailbox writes use `boot/stage0/handoff.h` (/dev/mem on Linux, ErhaiBootMailbox
- * IOKit service on macOS). On Linux, ESP operations verify `macos_esp` via `lsblk`
- * and delegate `unixnu.toml` parsing/updating to `boot/menu/config.py`.
+ * Mailbox writes use `boot/stage0/handoff.h` (PMIC SDAM2 nvmem sysfs on Linux,
+ * ErhaiBootMailbox IOKit service on macOS). On Linux, ESP operations verify `macos_esp`
+ * via `lsblk` and delegate `unixnu.toml` parsing/updating to `boot/menu/config.py`.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -16,12 +16,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #ifdef __linux__
+#include <dirent.h>
 #include <sys/mount.h>
 #endif
 
@@ -243,34 +243,113 @@ static int linux_esp_config_op(int is_write, const char *target_os)
     return rc;
 }
 
-static int linux_mailbox_op(const char *file_override, int op, unsigned target)
+#define SDAM_PERIPH_TYPE_OFFSET 0x44
+#define SDAM_PERIPH_TYPE_SDAM   0x04u
+
+static int compatible_contains(const char *path, const char *needle)
 {
-    const char *path = file_override ? file_override : "/dev/mem";
-    int fd = open(path, O_RDWR | O_CLOEXEC | (file_override ? 0 : O_SYNC));
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    char buf[512];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+    for (ssize_t i = 0; i < n; ) {
+        if (strstr(buf + i, needle) != NULL) return 1;
+        i += (ssize_t)strlen(buf + i) + 1;
+    }
+    return 0;
+}
+
+static int find_sdam_nvmem(char *out, size_t cap)
+{
+    const char *nvmem_dir = "/sys/bus/nvmem/devices";
+    if (getenv("PKEXEC_UID") == NULL) {
+        const char *override = getenv("BOOT_SWITCH_NVMEM_DIR");
+        if (override && override[0]) nvmem_dir = override;
+    }
+    char want_node[32];
+    snprintf(want_node, sizeof(want_node), "nvram@%04x", (BOOT_SWITCH_SDAM_PPID & 0xFFu) << 8);
+
+    DIR *dir = opendir(nvmem_dir);
+    if (!dir) {
+        fprintf(stderr, "boot-switch: open %s: %s\n", nvmem_dir, strerror(errno));
+        return -1;
+    }
+    int found = 0;
+    struct dirent *de;
+    while ((de = readdir(dir)) != NULL) {
+        if (strncmp(de->d_name, "spmi_sdam", 9) != 0) continue;
+        char of_link[PATH_MAX], of_real[PATH_MAX], compat[PATH_MAX];
+        if (snprintf(of_link, sizeof(of_link), "%s/%s/of_node", nvmem_dir, de->d_name) >= (int)sizeof(of_link))
+            continue;
+        if (!realpath(of_link, of_real)) continue;
+        char *slash = strrchr(of_real, '/');
+        if (!slash || strcmp(slash + 1, want_node) != 0) continue;
+        *slash = '\0';
+        if (snprintf(compat, sizeof(compat), "%s/compatible", of_real) >= (int)sizeof(compat))
+            continue;
+        if (!compatible_contains(compat, "qcom,pmk8550")) continue;
+        if (snprintf(out, cap, "%s/%s/nvmem", nvmem_dir, de->d_name) >= (int)cap) continue;
+        found = 1;
+        break;
+    }
+    closedir(dir);
+    if (!found) {
+        fprintf(stderr, "boot-switch: pmk8550 SDAM2 (%s) not found under %s\n", want_node, nvmem_dir);
+        return -1;
+    }
+    return 0;
+}
+
+static int sdam_pread8(void *ctx, stage0_u8 reg, stage0_u8 *val)
+{
+    int fd = *(const int *)ctx;
+    return pread(fd, val, 1, (off_t)reg) == 1 ? 0 : -1;
+}
+
+static int sdam_pwrite8(void *ctx, stage0_u8 reg, stage0_u8 val)
+{
+    int fd = *(const int *)ctx;
+    if (pwrite(fd, &val, 1, (off_t)reg) != 1) return -1;
+    stage0_u8 rb = (stage0_u8)~val;
+    if (pread(fd, &rb, 1, (off_t)reg) != 1 || rb != val) return -1;
+    return 0;
+}
+
+static int linux_sdam_op(const char *file_override, int op, unsigned target)
+{
+    char resolved[PATH_MAX];
+    const char *path = file_override;
+    if (!path) {
+        if (find_sdam_nvmem(resolved, sizeof(resolved)) != 0) return -1;
+        path = resolved;
+    }
+    int fd = open(path, O_RDWR | O_CLOEXEC);
     if (fd < 0) {
         fprintf(stderr, "boot-switch: open %s: %s\n", path, strerror(errno));
         return -1;
     }
-    struct stat st;
-    if (file_override && (fstat(fd, &st) != 0 || st.st_size < (off_t)STAGE0_MAILBOX_BYTES)) {
+    stage0_u8 sdam_type = 0;
+    if (pread(fd, &sdam_type, 1, SDAM_PERIPH_TYPE_OFFSET) != 1 || sdam_type != SDAM_PERIPH_TYPE_SDAM) {
+        fprintf(stderr, "boot-switch: %s failed SDAM type check (offset 0x44 = 0x%02x, expected 0x%02x)\n",
+                path, sdam_type, SDAM_PERIPH_TYPE_SDAM);
         close(fd);
         return -1;
     }
-    void *map = mmap(NULL, STAGE0_MAILBOX_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED,
-                     fd, file_override ? 0 : (off_t)BOOT_SWITCH_DEFAULT_MAILBOX);
-    close(fd);
-    if (map == MAP_FAILED) return -1;
+    struct stage0_sdam_io io = { sdam_pread8, sdam_pwrite8, &fd, (stage0_u8)BOOT_SWITCH_SDAM_OFFSET };
     int rc = 0;
     if (op == 1) {
-        rc = stage0_request_write((volatile void *)map, target);
-        if (rc == 0) (void)stage0_guard_clear((volatile void *)map);
+        rc = stage0_sdam_request_write(&io, target);
+        if (rc == 0) (void)stage0_sdam_guard_clear(&io);
     } else if (op == 2) {
-        rc = stage0_request_clear((volatile void *)map) ? 0 : -1;
+        rc = stage0_sdam_request_clear(&io) ? 0 : -1;
     } else {
-        rc = stage0_guard_clear((volatile void *)map);
+        rc = stage0_sdam_guard_clear(&io);
     }
-    if (file_override) msync(map, STAGE0_MAILBOX_BYTES, MS_SYNC);
-    munmap(map, STAGE0_MAILBOX_BYTES);
+    if (file_override) (void)fsync(fd);
+    close(fd);
     return rc;
 }
 
@@ -350,9 +429,9 @@ int main(int argc, char **argv)
             return 2;
         }
 #ifdef __linux__
-        if (linux_mailbox_op(opts.mailbox_file, 1, target_id) != 0) return 1;
+        if (linux_sdam_op(opts.mailbox_file, 1, target_id) != 0) return 1;
         if (!opts.no_reboot && trigger_os_reboot() != 0) {
-            (void)linux_mailbox_op(opts.mailbox_file, 2, 0);
+            (void)linux_sdam_op(opts.mailbox_file, 2, 0);
             return 1;
         }
         return 0;
@@ -365,7 +444,7 @@ int main(int argc, char **argv)
     }
 
 #ifdef __linux__
-    return linux_mailbox_op(opts.mailbox_file, 0, 0) == 0 ? 0 : 1;
+    return linux_sdam_op(opts.mailbox_file, 0, 0) == 0 ? 0 : 1;
 #elif defined(__APPLE__)
     return macos_kext_op("clear-attempts", kCFBooleanTrue) == 0 ? 0 : 1;
 #endif

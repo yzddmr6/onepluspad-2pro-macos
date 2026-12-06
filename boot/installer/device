@@ -3,6 +3,28 @@
 # Read-only inspection helpers for the host installation transaction.
 set -eu
 . /etc/installer-board
+
+sdam_nvmem() {
+    for d in /sys/bus/nvmem/devices/spmi_sdam*; do
+        [ -e "$d/of_node" ] || continue
+        node=$(readlink -f "$d/of_node" 2>/dev/null) || continue
+        case "$node" in
+            */"$SDAM_NODE") ;;
+            *) continue ;;
+        esac
+        compat=$(tr '\0' ' ' < "${node%/*}/compatible" 2>/dev/null || :)
+        case " $compat " in
+            *" qcom,pmk8550 "*) ;;
+            *) continue ;;
+        esac
+        hdr=$(dd if="$d/nvmem" bs=1 count=1 skip=68 status=none 2>/dev/null | base64 | tr -d '\n')
+        [ "$hdr" = "BA==" ] || continue
+        printf '%s/nvmem\n' "$d"
+        return 0
+    done
+    return 1
+}
+
 case "$1" in
 inspect)
     printf 'MODEL='; tr -d '\000' </sys/firmware/devicetree/base/model; echo
@@ -73,11 +95,19 @@ version)
     ;;
 clear-boot-state)
     rm -f /sys/fs/pstore/* 2>/dev/null || :
-    dd if=/dev/zero of=/dev/mem bs=4096 count=1 seek=$((MAILBOX_BASE / 4096)) conv=notrunc status=none
+    nv=$(sdam_nvmem) || { echo 'PMIC SDAM2 nvmem not found' >&2; exit 1; }
+    printf '\000\000\000\000\000\000\001\376' | dd of="$nv" bs=1 count=8 seek="$SDAM_OFFSET" conv=notrunc status=none
+    chk=$(dd if="$nv" bs=1 count=8 skip="$SDAM_OFFSET" status=none | base64 | tr -d '\n')
+    [ "$chk" = "AAAAAAAAAf4=" ] || { echo "SDAM2 trial sentinel readback mismatch: $chk" >&2; exit 1; }
+    ;;
+clear-sdam-guard)
+    nv=$(sdam_nvmem) || { echo 'PMIC SDAM2 nvmem not found' >&2; exit 1; }
+    dd if=/dev/zero of="$nv" bs=1 count=8 seek="$SDAM_OFFSET" conv=notrunc status=none
     ;;
 check-default-boot)
-    printf 'MAILBOX_B64='
-    dd if=/dev/mem bs=4096 count=1 skip=$((MAILBOX_BASE / 4096)) status=none | base64 | tr -d '\n'
+    nv=$(sdam_nvmem) || { echo 'PMIC SDAM2 nvmem not found' >&2; exit 1; }
+    printf 'SDAM_B64='
+    dd if="$nv" bs=1 count=8 skip="$SDAM_OFFSET" status=none | base64 | tr -d '\n'
     echo
     echo CONSOLE
     cat /sys/fs/pstore/console-ramoops* 2>/dev/null || :

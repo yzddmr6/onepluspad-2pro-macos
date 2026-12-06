@@ -52,7 +52,8 @@ def version():
         'darling': pin['darling'],
         'native': native,
         'boot_switch': {
-            'mailbox_base': board['boot']['stage0']['mailbox_base'],
+            'sdam_ppid': board['boot']['stage0']['sdam_ppid'],
+            'sdam_offset': board['boot']['stage0']['sdam_offset'],
             'esp_label': board.get('boot', {}).get('menu', {}).get('esp_label') or layout['ESP_NAME'],
         },
     }

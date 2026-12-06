@@ -60,30 +60,30 @@ static inline enum boot_darwin_bundle_choice boot_darwin_select_bundle(stage0_u3
 }
 
 /*
- * Record a DarwinBoot launch in `+0x80` right before ExitBootServices:
- *   - Clears `launcher_attempts` (`g.target = 0`) because UniXNU.efi reached OS handoff;
- *   - Increments `attempts[STAGE0_ATTEMPT_BOOT_BIN]` when booting primary BOOT.BIN, or
- *     latches it to at least BOOT_GUARD_PAUSE_ATTEMPTS when falling back to BOOT.PREV.BIN;
- *   - Increments `attempts[STAGE0_ID_MACOS]` on every macOS boot attempt.
+ * Record a DarwinBoot launch in PMIC SDAM2 right before ExitBootServices:
+ *   - Clears `launcher` because UniXNU.efi reached OS handoff;
+ *   - Increments `boot_bin` when booting primary BOOT.BIN, or latches it to
+ *     at least BOOT_GUARD_PAUSE_ATTEMPTS when falling back to BOOT.PREV.BIN;
+ *   - Increments `macos` on every macOS boot attempt.
  */
-static inline int boot_darwin_record_attempt(volatile void *mailbox_base, int used_prev)
+static inline int boot_darwin_record_attempt(const struct stage0_sdam_io *sdam, int used_prev)
 {
-    struct stage0_record g;
+    struct stage0_guard g;
 
-    if (!mailbox_base) {
+    if (!sdam) {
         return -1;
     }
-    (void)stage0_guard_read(mailbox_base, &g);
-    g.target = 0U;
+    (void)stage0_sdam_guard_read(sdam, &g);
+    g.launcher = 0U;
     if (used_prev) {
-        if (g.attempts[STAGE0_ATTEMPT_BOOT_BIN] < BOOT_GUARD_PAUSE_ATTEMPTS) {
-            g.attempts[STAGE0_ATTEMPT_BOOT_BIN] = BOOT_GUARD_PAUSE_ATTEMPTS;
+        if (g.boot_bin < BOOT_GUARD_PAUSE_ATTEMPTS) {
+            g.boot_bin = BOOT_GUARD_PAUSE_ATTEMPTS;
         }
     } else {
-        g.attempts[STAGE0_ATTEMPT_BOOT_BIN] = stage0_sat_inc(g.attempts[STAGE0_ATTEMPT_BOOT_BIN]);
+        g.boot_bin = stage0_sat_inc_u8(g.boot_bin);
     }
-    g.attempts[STAGE0_ID_MACOS] = stage0_sat_inc(g.attempts[STAGE0_ID_MACOS]);
-    return stage0_guard_write(mailbox_base, &g);
+    g.macos = stage0_sat_inc_u8(g.macos);
+    return stage0_sdam_guard_write(sdam, &g);
 }
 
 /* Result of applying the handoff record to the loaded menu configuration. */

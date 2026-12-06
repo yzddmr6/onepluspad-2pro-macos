@@ -23,6 +23,7 @@
   DevicePathLib
   DxeServicesLib
   HobLib
+  IoLib
   MemoryAllocationLib
   PrintLib
   UefiBootServicesTableLib

@@ -104,14 +104,6 @@ def split_boot_args(text):
     return head, tail
 
 
-def stage0_mailbox_size():
-    header = (ROOT / "boot/stage0/handoff.h").read_text(encoding="utf-8")
-    match = re.search(r"^#define\s+STAGE0_MAILBOX_BYTES\s+(\d+)u?\b", header, re.M)
-    if not match:
-        raise ValueError("STAGE0_MAILBOX_BYTES not found in boot/stage0/handoff.h")
-    return int(match[1])
-
-
 def write_identity_with_tail(src, dst, tail, persistent=False):
     """Copy board identity and inject firmware versions, /chosen/erhai-boot, and optional boot arguments.
 
@@ -121,7 +113,7 @@ def write_identity_with_tail(src, dst, tail, persistent=False):
     text = src.read_text()
     cfg = tomllib.loads(text)
     if "erhai-boot" in cfg.get("adt", {}).get("chosen", {}):
-        raise ValueError(f"{src}: /chosen/erhai-boot is derived from [boot.stage0] mailbox_base; do not duplicate it")
+        raise ValueError(f"{src}: /chosen/erhai-boot is derived from [boot.stage0]; do not duplicate it")
     if persistent:
         section = "[payload.adt]\n"
         if section not in text:
@@ -135,13 +127,12 @@ def write_identity_with_tail(src, dst, tail, persistent=False):
         raise ValueError(f"missing {needle.strip()} section in {src}")
     injected = ''.join(f'{key} = {json.dumps(value)}\n' for key, value in values.items())
     out = text.replace(needle, needle + injected, 1)
-    mailbox_base = cfg.get("boot", {}).get("stage0", {}).get("mailbox_base")
-    if mailbox_base is not None:
-        if isinstance(mailbox_base, bool) or not isinstance(mailbox_base, int) or mailbox_base <= 0 or (mailbox_base & 0xFFF):
-            raise ValueError(f"{src}: [boot.stage0] mailbox_base must be a non-zero 4 KiB-aligned integer")
-        mailbox_size = stage0_mailbox_size()
+    stage0 = cfg.get("boot", {}).get("stage0", {})
+    sdam_ppid = stage0.get("sdam_ppid")
+    sdam_offset = stage0.get("sdam_offset")
+    if sdam_ppid is not None or sdam_offset is not None:
         out = out.rstrip("\n") + (
-            f"\n\n[adt.chosen.erhai-boot.u64]\nmailbox-base = {mailbox_base:#x}\nmailbox-size = {mailbox_size:#x}\n"
+            f"\n\n[adt.chosen.erhai-boot.u64]\nsdam-ppid = {sdam_ppid:#x}\nsdam-offset = {sdam_offset:#x}\n"
         )
     dst.write_text(out)
 

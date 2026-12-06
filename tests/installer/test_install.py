@@ -218,7 +218,7 @@ class FakeSerial:
         self.files['/run/esp/' + identity.FILE] = INSTALLED_IDENTITY
         self.files['/sys/firmware/fdt'] = FDT_12
         self.sensors_fail = False
-        self.mailbox = bytearray(4096)
+        self.sdam = bytearray(8)
         self.pstore_console = ''
         self.trial_boot_mode = 'healthy'
 
@@ -245,12 +245,15 @@ class FakeSerial:
             self.files['/run/sensors/persist.tar'] = registry_tar()
             return SOCINFO
         if command == 'installer-device clear-boot-state':
-            self.mailbox = bytearray(4096)
+            self.sdam = bytearray(b'\x00\x00\x00\x00\x00\x00\x01\xfe')
             self.pstore_console = ''
             return ''
+        if command == 'installer-device clear-sdam-guard':
+            self.sdam = bytearray(8)
+            return ''
         if command == 'installer-device check-default-boot':
-            b64 = base64.b64encode(self.mailbox).decode('ascii') if self.mailbox is not None else 'bad!'
-            return f'MAILBOX_B64={b64}\nCONSOLE\n{self.pstore_console}'
+            b64 = base64.b64encode(self.sdam).decode('ascii') if self.sdam is not None else 'bad!'
+            return f'SDAM_B64={b64}\nCONSOLE\n{self.pstore_console}'
         test = re.fullmatch(r'if \[ -f (\S+) \]; then echo present; fi', command)
         if test:
             return 'present' if test[1] in self.files else ''
@@ -335,26 +338,26 @@ class FakeFastboot:
                         f'verify_boot_target must stage piano-reset-after={main.TRIAL_RESET_SECONDS} before trial boot'
                     )
                 mode = self.channel.trial_boot_mode
-                handoff_bytes = struct.pack('<II', 1, 2)
                 xnu_logs = (
                     f'[0.100] DarwinBoot XNU entry\n'
                     f'[0.500] piano-reset-after: reset at {main.TRIAL_RESET_SECONDS} s\n'
                 )
                 if mode == 'healthy':
-                    self.channel.mailbox = bytearray(4096)
-                    self.channel.mailbox[main.STAGE0_HANDOFF_BODY_START:main.STAGE0_HANDOFF_BODY_START + 8] = handoff_bytes
-                    self.channel.pstore_console = xnu_logs + f'[48.200] {main.BOOT_HEALTHY_MARKER}\n'
-                elif mode == 'missing_clear_log':
-                    self.channel.mailbox = bytearray(4096)
-                    self.channel.mailbox[main.STAGE0_HANDOFF_BODY_START:main.STAGE0_HANDOFF_BODY_START + 8] = handoff_bytes
-                    self.channel.pstore_console = xnu_logs
-                elif mode == 'missing_handoff':
-                    self.channel.mailbox = bytearray(4096)
-                    self.channel.pstore_console = xnu_logs + f'[48.200] {main.BOOT_HEALTHY_MARKER}\n'
-                elif mode == 'missing_xnu_marker':
-                    self.channel.mailbox = bytearray(4096)
-                    self.channel.mailbox[main.STAGE0_HANDOFF_BODY_START:main.STAGE0_HANDOFF_BODY_START + 8] = handoff_bytes
+                    self.channel.sdam = bytearray(8)
+                    self.channel.pstore_console = xnu_logs + '[48.200] ErhaiBootMailbox: clear-attempts ok\n'
+                elif mode == 'early_crash':
+                    self.channel.sdam = bytearray(b'\x00\x00\x00\x00\x00\x00\x01\xfe')
+                    self.channel.pstore_console = ''
+                elif mode == 'launcher_hang':
+                    self.channel.sdam = bytearray(b'\x00\x00\x01\xfe\x00\x00\x01\xfe')
                     self.channel.pstore_console = '[0.020] UniXNU halted before DarwinLoader\n'
+                elif mode == 'xnu_hang':
+                    self.channel.sdam = bytearray(b'\x00\x00\x00\x00\x11\xee\x01\xfe')
+                    self.channel.pstore_console = xnu_logs
+                elif mode == 'missing_sdam':
+                    self.channel.sdam = None
+                elif mode == 'short_sdam':
+                    self.channel.sdam = bytearray(4)
         if args == ('erase', 'boot_a'):
             self.channel.live['boot_a'] = bytes(4096)
         if 'flash' in args and args[-2] in self.channel.live:
@@ -635,7 +638,7 @@ class Acceptance(unittest.TestCase):
 
         modified_board = self.root / 'modified-board.toml'
         modified_board.write_text(
-            self.board_toml.read_text(encoding='utf-8').replace('mailbox_base = 0x9cb00000', 'mailbox_base = 0x9cb01000'),
+            self.board_toml.read_text(encoding='utf-8').replace('sdam_offset = 0x60', 'sdam_offset = 0x50'),
             encoding='utf-8',
         )
         resumed = self.app(action='resume', apply=True, layout='macos', table=app.channel.table, bundle=app.bundle)
@@ -652,16 +655,18 @@ class Acceptance(unittest.TestCase):
         self.assertEqual(sha(resumed.channel.live['boot_a']), new_sha)
 
     def test_trial_boot_failure_and_readback_mismatch_protect_boot_a(self):
-        for mode in ('missing_clear_log', 'missing_handoff', 'missing_xnu_marker'):
+        for mode in ('early_crash', 'launcher_hang', 'xnu_hang', 'missing_sdam', 'short_sdam'):
             with self.subTest(mode=mode):
                 app = self.app(apply=True, layout='android-macos', table=stock_table())
                 app.args.work = app.work = self.root / f'trial-fail-{mode}'
                 app.channel.trial_boot_mode = mode
-                with self.assertRaisesRegex(ValueError, 'Temporary boot of hooked boot_a did not record Stage 0 handoff'):
+                with self.assertRaisesRegex(ValueError, 'Temporary boot of hooked boot_a did not clear the PMIC SDAM2 guard counters'):
                     self.run_app(app)
                 # boot_a was NEVER flashed with boot-target.img; it still holds the parked RAM installer!
                 self.assertEqual(app.channel.live['boot_a'], self.installer_bytes)
                 self.assertEqual([c[-2] for c in app.fb.commands if 'flash' in c and c[-2] == 'boot_a'], ['boot_a'])
+                self.assertIn('installer-device clear-sdam-guard', app.channel.commands)
+                self.assertEqual(app.channel.sdam, bytearray(8))
                 self.assertNotIn(main.TRIAL_BOOT_ARGS,
                                  app.channel.files['/run/esp/EFI/UniXNU/unixnu.toml'].decode('utf-8'))
 

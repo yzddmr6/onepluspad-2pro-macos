@@ -637,7 +637,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertNotEqual(util_mod['version'](), u0)
         layout_file.write_text(orig_layout)
 
-        # Scoped board.toml: [boot.stage0] mailbox_base invalidates firmware + utilities and feeds ADT /chosen/erhai-boot;
+        # Scoped board.toml: [boot.stage0] sdam_offset invalidates firmware + utilities and feeds ADT /chosen/erhai-boot;
         # unrelated [thermal] invalidates neither.
         board_file = repo / 'boards/erhai/board.toml'
         orig_board = board_file.read_text()
@@ -647,21 +647,21 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             kc_mod['write_identity_with_tail'](board_file, id_out, None, persistent=True)
         id_cfg = tomllib.loads(id_out.read_text())
         self.assertEqual(id_cfg['adt']['chosen']['erhai-boot']['u64'],
-                         {'mailbox-base': 0x9cb00000, 'mailbox-size': 0x1000})
+                         {'sdam-ppid': 0x71, 'sdam-offset': 0x60})
 
         board_file.write_text(orig_board.replace('settle_us = 200', 'settle_us = 250'))
         self.assertEqual(build_mod['firmware_version'](True, mem), fw0_esp)
         self.assertEqual(util_mod['version'](), u0)
-        board_file.write_text(orig_board.replace('mailbox_base = 0x9cb00000', 'mailbox_base = 0x9cb01000'))
+        board_file.write_text(orig_board.replace('sdam_offset = 0x60', 'sdam_offset = 0x50'))
         self.assertNotEqual(build_mod['firmware_version'](False, mem), fw0_ram)
         self.assertNotEqual(build_mod['firmware_version'](True, mem), fw0_esp)
         self.assertNotEqual(util_mod['version'](), u0)
         with patch.dict(os.environ, {'PROJECT_REVISION': '000000000000'}):
             kc_mod['write_identity_with_tail'](board_file, id_out, None, persistent=False)
-        self.assertEqual(tomllib.loads(id_out.read_text())['adt']['chosen']['erhai-boot']['u64']['mailbox-base'], 0x9cb01000)
-        board_file.write_text(orig_board + '\n[adt.chosen.erhai-boot.u64]\nmailbox-base = 0x9cb00000\n')
+        self.assertEqual(tomllib.loads(id_out.read_text())['adt']['chosen']['erhai-boot']['u64']['sdam-offset'], 0x50)
+        board_file.write_text(orig_board + '\n[adt.chosen.erhai-boot.u64]\nsdam-offset = 0x60\n')
         with patch.dict(os.environ, {'PROJECT_REVISION': '000000000000'}), \
-                self.assertRaisesRegex(ValueError, 'derived from \\[boot.stage0\\] mailbox_base'):
+                self.assertRaisesRegex(ValueError, 'derived from \\[boot.stage0\\]'):
             kc_mod['write_identity_with_tail'](board_file, id_out, None, persistent=False)
         board_file.write_text(orig_board)
 

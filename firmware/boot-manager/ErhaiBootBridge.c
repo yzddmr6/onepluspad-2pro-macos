@@ -21,32 +21,16 @@
 #include "BootHandoff.h"
 #include "Handoff.h"
 #include "ErhaiBootBoard.h"
+#include "ErhaiSdam.h"
 #include "LinuxFdtTransplant.h"
 
 #define DARWIN_PREV_BUNDLE_PATH L"\\EFI\\DARWIN\\BOOT.PREV.BIN"
 
 extern EFI_GUID gSiliciumEntryArgHobGuid;
 
-#define SPMI_APID_MAP_OFFSET  0x2000U
-#define SPMI_MAX_APIDS        1024U
-#define SPMI_OBSV_STRIDE      0x20U
-#define SPMI_CHNL_STRIDE      0x1000U
-#define SPMI_REG_CMD          0x00U
-#define SPMI_REG_STATUS       0x08U
-#define SPMI_REG_WDATA0       0x10U
-#define SPMI_REG_RDATA0       0x18U
-#define SPMI_OP_EXT_WRITEL    0U
-#define SPMI_OP_EXT_READL     1U
-#define SPMI_STATUS_DONE      0x01U
-#define SPMI_STATUS_ERRORS    0x0EU
-
-// Linux drivers/spmi/spmi-pmic-arb.c pmic_arb_wait_for_done (1000 us ceiling).
-#define SPMI_POLL_LIMIT_US    1000U
-
-STATIC BOOLEAN              mHandoffSeen;
-STATIC BOOLEAN              mHaveAndroid;
-STATIC BOOLEAN              mSavedGuardValid;
-STATIC struct stage0_record mSavedGuard;
+STATIC BOOLEAN             mHandoffSeen;
+STATIC BOOLEAN             mHaveAndroid;
+STATIC struct stage0_guard mSavedGuard;
 
 STATIC struct mailbox *GetEntryMailbox(VOID)
 {
@@ -178,121 +162,62 @@ VOID ErhaiMenuWatchdogKick(VOID)
 
 VOID ErhaiMenuNoteHealthyExit(VOID)
 {
-    if (ERHAI_MAILBOX_BASE != 0) {
-        (VOID)stage0_guard_clear_launcher((volatile void *)(UINTN)ERHAI_MAILBOX_BASE);
+    struct stage0_sdam_io Sdam;
+    UINT16                Apid = 0;
+    if (!EFI_ERROR(ErhaiSdamInit(&Sdam, &Apid))) {
+        (VOID)stage0_sdam_guard_clear_launcher(&Sdam);
     }
 }
 
 VOID ErhaiBeforeStartEntry(CONST CHAR8 *EntryId)
 {
-    if (ERHAI_MAILBOX_BASE == 0) {
+    struct stage0_sdam_io Sdam;
+    UINT16                Apid = 0;
+    stage0_guard_zero(&mSavedGuard);
+    if (EFI_ERROR(ErhaiSdamInit(&Sdam, &Apid))) {
         return;
     }
-    volatile void *Mailbox = (volatile void *)(UINTN)ERHAI_MAILBOX_BASE;
-    mSavedGuardValid = stage0_guard_read(Mailbox, &mSavedGuard) != 0;
+    (VOID)stage0_sdam_guard_read(&Sdam, &mSavedGuard);
     if (EntryId != NULL && AsciiStrCmp(EntryId, "linux") == 0) {
-        (VOID)stage0_guard_note_attempt(Mailbox, STAGE0_ID_LINUX);
+        (VOID)stage0_sdam_guard_note_linux(&Sdam);
     } else {
-        (VOID)stage0_guard_clear_launcher(Mailbox);
+        (VOID)stage0_sdam_guard_clear_launcher(&Sdam);
     }
 }
 
 VOID ErhaiAfterEntryReturned(CONST CHAR8 *EntryId)
 {
     (VOID)EntryId;
-    if (ERHAI_MAILBOX_BASE == 0) {
+    struct stage0_sdam_io Sdam;
+    UINT16                Apid = 0;
+    if (EFI_ERROR(ErhaiSdamInit(&Sdam, &Apid))) {
         return;
     }
-    volatile void *Mailbox = (volatile void *)(UINTN)ERHAI_MAILBOX_BASE;
-    if (mSavedGuardValid) {
-        (VOID)stage0_guard_write(Mailbox, &mSavedGuard);
-    } else {
-        (VOID)stage0_guard_clear(Mailbox);
-    }
+    (VOID)stage0_sdam_guard_write(&Sdam, &mSavedGuard);
 }
 
 EFI_STATUS ErhaiBootActionAndroid(VOID)
 {
-    if (ERHAI_MAILBOX_BASE == 0) {
-        MenuCheckpoint("Menu android unavailable: no mailbox\n");
-        return EFI_UNSUPPORTED;
-    }
     if (mHandoffSeen && !mHaveAndroid) {
         MenuCheckpoint("Menu android unavailable: no Android kernel\n");
         return EFI_NOT_FOUND;
     }
-    volatile void *Mailbox = (volatile void *)(UINTN)ERHAI_MAILBOX_BASE;
-    // Only stage 0 clears the one-shot request before jumping to Android.
-    if (stage0_request_write(Mailbox, STAGE0_ID_ANDROID) != 0) {
-        MenuCheckpoint("Menu android failed: mailbox read-back\n");
-        return EFI_DEVICE_ERROR;
-    }
-    (VOID)stage0_guard_clear_launcher(Mailbox);
-    MenuCheckpoint("Menu android request written\n");
-    // PSCI SYSTEM_RESET, the reset Linux issues for a plain reboot; the mailbox
-    // was measured to survive it.
-    gRT->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, NULL);
-    return EFI_DEVICE_ERROR;
-}
-
-STATIC EFI_STATUS WaitSpmiChannel(UINTN ChannelBase)
-{
-    for (UINTN us = 0; us < SPMI_POLL_LIMIT_US; ++us) {
-        UINT32 Status = MmioRead32(ChannelBase + SPMI_REG_STATUS);
-        if ((Status & SPMI_STATUS_DONE) != 0) {
-            return (Status & SPMI_STATUS_ERRORS) != 0 ? EFI_DEVICE_ERROR : EFI_SUCCESS;
-        }
-        gBS->Stall(1);
-    }
-    return EFI_TIMEOUT;
-}
-
-STATIC EFI_STATUS FindEe0Apid(UINT16 Ppid, UINT16 *OutApid)
-{
-    UINT32 Version = MmioRead32(ERHAI_SPMI_CORE);
-    UINT32 Count   = MmioRead32(ERHAI_SPMI_CORE + 4U) & 0x7FFU;
-    if ((Version >> 28) != 7U || Count == 0 || Count > SPMI_MAX_APIDS) {
+    struct stage0_sdam_io Sdam;
+    UINT16                Apid = 0;
+    EFI_STATUS            Status = ErhaiSdamInit(&Sdam, &Apid);
+    if (EFI_ERROR(Status)) {
+        MenuCheckpoint("Menu android unavailable: no SDAM2\n");
         return EFI_UNSUPPORTED;
     }
-    for (UINT32 i = 0; i < Count; ++i) {
-        UINT32 Map = MmioRead32(ERHAI_SPMI_CORE + SPMI_APID_MAP_OFFSET + 4U * i);
-        if (Map == 0 || ((Map >> 8) & 0xFFFU) != Ppid) {
-            continue;
-        }
-        if ((MmioRead32(ERHAI_SPMI_CONFIG + 4U * i) & 0x7U) == 0) {
-            *OutApid = (UINT16)i;
-            return EFI_SUCCESS;
-        }
+    // Only stage 0 clears the one-shot request before jumping to Android.
+    if (stage0_sdam_request_write(&Sdam, STAGE0_ID_ANDROID) != 0) {
+        MenuCheckpoint("Menu android failed: SDAM2 read-back\n");
+        return EFI_DEVICE_ERROR;
     }
-    return EFI_NOT_FOUND;
-}
-
-STATIC EFI_STATUS PmicRead8(UINT16 Apid, UINT8 Offset, UINT8 *Value)
-{
-    UINTN Obsv = ERHAI_SPMI_OBSERVER + (UINTN)SPMI_OBSV_STRIDE * Apid;
-    MmioWrite32(Obsv + SPMI_REG_CMD, (SPMI_OP_EXT_READL << 27) | ((UINT32)Offset << 4));
-    EFI_STATUS Status = WaitSpmiChannel(Obsv);
-    if (!EFI_ERROR(Status)) {
-        *Value = (UINT8)MmioRead32(Obsv + SPMI_REG_RDATA0);
-    }
-    return Status;
-}
-
-STATIC EFI_STATUS PmicWriteVerified8(UINT16 Apid, UINT8 Offset, UINT8 Value)
-{
-    UINTN Chnl = ERHAI_SPMI_CHANNELS + (UINTN)SPMI_CHNL_STRIDE * Apid;
-    MmioWrite32(Chnl + SPMI_REG_WDATA0, Value);
-    MmioWrite32(Chnl + SPMI_REG_CMD, (SPMI_OP_EXT_WRITEL << 27) | ((UINT32)Offset << 4));
-    EFI_STATUS Status = WaitSpmiChannel(Chnl);
-    if (EFI_ERROR(Status)) {
-        return Status;
-    }
-    UINT8 ReadBack = (UINT8)~Value;
-    Status = PmicRead8(Apid, Offset, &ReadBack);
-    if (EFI_ERROR(Status)) {
-        return Status;
-    }
-    return ReadBack == Value ? EFI_SUCCESS : EFI_DEVICE_ERROR;
+    (VOID)stage0_sdam_guard_clear_launcher(&Sdam);
+    MenuCheckpoint("Menu android request written\n");
+    gRT->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, NULL);
+    return EFI_DEVICE_ERROR;
 }
 
 EFI_STATUS ErhaiBootActionFastboot(VOID)
@@ -304,21 +229,23 @@ EFI_STATUS ErhaiBootActionFastboot(VOID)
     }
     UINT16 Apid = 0;
     UINT8  Old  = 0;
-    EFI_STATUS Status = FindEe0Apid(ERHAI_REBOOT_REASON_PPID, &Apid);
+    EFI_STATUS Status = ErhaiSdamFindEe0Apid(ERHAI_REBOOT_REASON_PPID, &Apid);
     if (!EFI_ERROR(Status)) {
-        Status = PmicRead8(Apid, ERHAI_REBOOT_REASON_OFFSET, &Old);
+        Status = ErhaiSdamRead8(Apid, ERHAI_REBOOT_REASON_OFFSET, &Old);
     }
     if (!EFI_ERROR(Status)) {
         UINT8 Keep = (UINT8)((1U << ERHAI_REBOOT_REASON_SHIFT) - 1U);
         UINT8 Next = (UINT8)((Old & Keep) | (ERHAI_REBOOT_MODE_BOOTLOADER << ERHAI_REBOOT_REASON_SHIFT));
-        Status = PmicWriteVerified8(Apid, ERHAI_REBOOT_REASON_OFFSET, Next);
+        Status = ErhaiSdamWriteVerified8(Apid, ERHAI_REBOOT_REASON_OFFSET, Next);
     }
     if (EFI_ERROR(Status)) {
         MenuCheckpoint("Menu fastboot failed: reboot-reason write\n");
         return Status;
     }
-    if (ERHAI_MAILBOX_BASE != 0) {
-        (VOID)stage0_guard_clear((volatile void *)(UINTN)ERHAI_MAILBOX_BASE);
+    struct stage0_sdam_io Sdam;
+    UINT16                SdamApid = 0;
+    if (!EFI_ERROR(ErhaiSdamInit(&Sdam, &SdamApid))) {
+        (VOID)stage0_sdam_guard_clear(&Sdam);
     }
     MenuCheckpoint("Menu fastboot reason written\n");
     gRT->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, NULL);
@@ -363,13 +290,16 @@ STATIC BOOLEAN HasMacosFallbackBundle(CONST UNIXNU_CONFIG *Config)
 
 VOID ErhaiApplyStage0Handoff(UNIXNU_CONFIG *Config)
 {
-    if (Config == NULL || Config->EntryCount == 0 || ERHAI_MAILBOX_BASE == 0) {
+    if (Config == NULL || Config->EntryCount == 0) {
         return;
     }
 
-    volatile void *Mailbox = (volatile void *)(UINTN)ERHAI_MAILBOX_BASE;
-    struct stage0_record Handoff;
-    if (stage0_handoff_consume(Mailbox, &Handoff)) {
+    struct stage0_record  Handoff;
+    struct stage0_sdam_io Sdam;
+    struct stage0_guard   Guard;
+    UINT16                SdamApid = 0;
+    volatile void        *Mailbox  = ERHAI_MAILBOX_BASE != 0 ? (volatile void *)(UINTN)ERHAI_MAILBOX_BASE : NULL;
+    if (Mailbox != NULL && stage0_handoff_consume(Mailbox, &Handoff)) {
         mHandoffSeen = TRUE;
         mHaveAndroid = (Handoff.flags & STAGE0_HF_HAVE_ANDROID) != 0;
 
@@ -383,11 +313,12 @@ VOID ErhaiApplyStage0Handoff(UNIXNU_CONFIG *Config)
         if (!mHaveAndroid) {
             DropAndroidEntries(Config);
         }
-    } else if (stage0_guard_read(Mailbox, &Handoff)) {
+    } else if (!EFI_ERROR(ErhaiSdamInit(&Sdam, &SdamApid)) && stage0_sdam_guard_read(&Sdam, &Guard)) {
         // Temporary RAM boots enter UEFI without Stage 0; still honor active guard counts.
-        Handoff.target = STAGE0_ID_NONE;
-        Handoff.flags  = 0U;
-        Handoff.keys   = 0U;
+        stage0_record_zero(&Handoff);
+        Handoff.attempts[STAGE0_ATTEMPT_BOOT_BIN] = Guard.boot_bin;
+        Handoff.attempts[STAGE0_ID_MACOS]         = Guard.macos;
+        Handoff.attempts[STAGE0_ID_LINUX]         = Guard.linux_os;
         MenuCheckpoint("Menu handoff absent; guard record active\n");
     } else {
         MenuCheckpoint("Menu handoff absent\n");
