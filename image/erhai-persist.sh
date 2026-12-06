@@ -102,6 +102,52 @@ if [ ! -f "$dir/named" ]; then
     fi
 fi
 
+# Once per Data volume: earlier Data seeds disabled com.apple.apsd in disabled.plist and passed it to
+# org.erhai.offline-services.plist. On upgrade, re-enable com.apple.apsd and drop it from that job's
+# ProgramArguments while keeping com.apple.security.cryptexd disabled and respecting manual disables.
+offline_plist=/Library/LaunchDaemons/org.erhai.offline-services.plist
+apsd_plist=/System/Library/LaunchDaemons/com.apple.apsd.plist
+if [ ! -f "$dir/apsd-migrated" ]; then
+    if [ ! -f "$offline_plist" ]; then
+        /usr/bin/touch "$dir/apsd-migrated"
+    elif /usr/bin/plutil -convert xml1 -o "$dir/offline.xml" "$offline_plist" 2>/dev/null; then
+        /usr/bin/awk '
+            /<key>ProgramArguments<\/key>/ { seen_key = 1; print; next }
+            seen_key && /<array>/ { seen_key = 0; in_arr = 1; print; next }
+            seen_key && !/^[[:space:]]*$/ { seen_key = 0 }
+            in_arr && /<\/array>/ { in_arr = 0; print; next }
+            in_arr && /^[[:space:]]*<string>com\.apple\.apsd<\/string>[[:space:]]*$/ { removed = 1; next }
+            { print }
+            END { exit(removed ? 0 : 10) }
+        ' "$dir/offline.xml" > "$dir/offline.xml.new"
+        rc=$?
+        if [ "$rc" -eq 10 ]; then
+            /bin/rm -f "$dir/offline.xml" "$dir/offline.xml.new"
+            /usr/bin/touch "$dir/apsd-migrated"
+        elif [ "$rc" -eq 0 ] &&
+            /usr/bin/plutil -convert binary1 -o "$dir/offline.plist.new" "$dir/offline.xml.new" 2>/dev/null &&
+            /bin/chmod 644 "$dir/offline.plist.new"; then
+            if /bin/launchctl enable system/com.apple.apsd 2>/dev/null &&
+                /bin/mv -f "$dir/offline.plist.new" "$offline_plist"; then
+                if ! /bin/launchctl print system/com.apple.apsd >/dev/null 2>&1 && [ -f "$apsd_plist" ]; then
+                    /bin/launchctl bootstrap system "$apsd_plist" 2>/dev/null || true
+                fi
+                /usr/bin/touch "$dir/apsd-migrated"
+                say "re-enabled com.apple.apsd and updated $offline_plist (kept com.apple.security.cryptexd disabled)"
+            else
+                say "com.apple.apsd migration deferred (launchctl or plist update failed); retrying next boot"
+            fi
+            /bin/rm -f "$dir/offline.xml" "$dir/offline.xml.new" "$dir/offline.plist.new"
+        else
+            /bin/rm -f "$dir/offline.xml" "$dir/offline.xml.new" "$dir/offline.plist.new"
+            say "failed to prepare updated $offline_plist; left as it is"
+        fi
+    else
+        /bin/rm -f "$dir/offline.xml"
+        say "$offline_plist unreadable; com.apple.apsd left as it is"
+    fi
+fi
+
 trap 'save; /usr/bin/touch "$clock"; exit 0' TERM INT HUP
 /usr/bin/touch "$clock"
 ticks=0
