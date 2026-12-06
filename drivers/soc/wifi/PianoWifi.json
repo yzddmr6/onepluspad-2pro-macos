@@ -7,6 +7,10 @@
   "start": "_native_kext_start",
   "stop": "_native_kext_stop",
   "libraries": {
+    "com.apple.driver.corecapture": "1.0.0",
+    "com.apple.iokit.IO80211Family": "1.0.0",
+    "com.apple.iokit.IONetworkingFamily": "3.0.0",
+    "com.apple.iokit.IOSkywalkFamily": "1.0.0",
     "com.apple.kpi.bsd": "18.0.0",
     "com.apple.kpi.iokit": "18.0.0",
     "com.apple.kpi.libkern": "18.0.0",
@@ -23,6 +27,21 @@
       "IOProviderClass": "IOPlatformExpertDevice",
       "IOProbeScore": 100,
       "IOMatchCategory": "PianoWifi"
+    },
+    "PianoWifiStaStatus": {
+      "CFBundleIdentifier": "com.unixnu.driver.PianoWifi",
+      "IOClass": "PianoWifiStaStatus",
+      "IOProviderClass": "PianoWifi",
+      "IOMatchCategory": "PianoWifiExperimentStatus"
+    },
+    "ErhaiAppleWifiController": {
+      "CFBundleIdentifier": "com.unixnu.driver.PianoWifi",
+      "IOClass": "ErhaiAppleWifiController",
+      "IOProviderClass": "PianoWifi",
+      "IOPropertyMatch": {
+        "PianoWifiAppleControllerReady": true
+      },
+      "IOMatchCategory": "PianoWifiExperimentAppleController"
     }
   }
 }

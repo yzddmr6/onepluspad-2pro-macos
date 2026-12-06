@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+  IOReturn getSSID(apple80211_ssid_data*) override { if (probeState_) __atomic_fetch_add(&probeState_->protoCalls, 1u, __ATOMIC_RELAXED); return kIOReturnUnsupported; }
+  IOReturn getCHANNEL(apple80211_channel_data*) override { if (probeState_) __atomic_fetch_add(&probeState_->protoCalls, 1u, __ATOMIC_RELAXED); return kIOReturnUnsupported; }
+  IOReturn getBSSID(apple80211_bssid_data*) override { if (probeState_) __atomic_fetch_add(&probeState_->protoCalls, 1u, __ATOMIC_RELAXED); return kIOReturnUnsupported; }
+  IOReturn getSTATE(apple80211_state_data*) override { if (probeState_) __atomic_fetch_add(&probeState_->protoCalls, 1u, __ATOMIC_RELAXED); return kIOReturnUnsupported; }
+  IOReturn getAWDL_DEVICE_CAPABILITIES(apple80211_awdl_device_capabilities*) override { if (probeState_) __atomic_fetch_add(&probeState_->protoCalls, 1u, __ATOMIC_RELAXED); return kIOReturnUnsupported; }
+  IOReturn getAWDL_TXCAL_PERIOD(apple80211_awdl_txcal_period*) override { if (probeState_) __atomic_fetch_add(&probeState_->protoCalls, 1u, __ATOMIC_RELAXED); return kIOReturnUnsupported; }
+  IOReturn getAWDL_DEV_STATS(apple80211_awdl_dev_stats*) override { if (probeState_) __atomic_fetch_add(&probeState_->protoCalls, 1u, __ATOMIC_RELAXED); return kIOReturnUnsupported; }
+  IOReturn getAWDL_DFSP_CONFIG(apple80211_awdl_dfsp_config*) override { if (probeState_) __atomic_fetch_add(&probeState_->protoCalls, 1u, __ATOMIC_RELAXED); return kIOReturnUnsupported; }
+  IOReturn getAWDL_CCA(apple80211_awdl_cca*) override { if (probeState_) __atomic_fetch_add(&probeState_->protoCalls, 1u, __ATOMIC_RELAXED); return kIOReturnUnsupported; }
+  IOReturn getLLW_PARAMS(apple80211_llw_params*) override { if (probeState_) __atomic_fetch_add(&probeState_->protoCalls, 1u, __ATOMIC_RELAXED); return kIOReturnUnsupported; }
+  IOReturn setSSID(apple80211_ssid_data*) override { if (probeState_) __atomic_fetch_add(&probeState_->protoCalls, 1u, __ATOMIC_RELAXED); return kIOReturnUnsupported; }
+  IOReturn setCHANNEL(apple80211_channel_data*) override { if (probeState_) __atomic_fetch_add(&probeState_->protoCalls, 1u, __ATOMIC_RELAXED); return kIOReturnUnsupported; }
+  IOReturn setAWDL_OOB_REQUEST(apple80211_awdl_oob_request*) override { if (probeState_) __atomic_fetch_add(&probeState_->protoCalls, 1u, __ATOMIC_RELAXED); return kIOReturnUnsupported; }
+  IOReturn setAWDL_ENCRYPTION_KEYS(apple80211_key*) override { if (probeState_) __atomic_fetch_add(&probeState_->protoCalls, 1u, __ATOMIC_RELAXED); return kIOReturnUnsupported; }
+  IOReturn setAWDL_TXCAL_PERIOD(apple80211_awdl_txcal_period*) override { if (probeState_) __atomic_fetch_add(&probeState_->protoCalls, 1u, __ATOMIC_RELAXED); return kIOReturnUnsupported; }
+  IOReturn setAWDL_DFSP_CONFIG(apple80211_awdl_dfsp_config*) override { if (probeState_) __atomic_fetch_add(&probeState_->protoCalls, 1u, __ATOMIC_RELAXED); return kIOReturnUnsupported; }
+  IOReturn setAWDL_DFSP_UCSA_CONFIG(apple80211_awdl_dfsp_ucsa_config*) override { if (probeState_) __atomic_fetch_add(&probeState_->protoCalls, 1u, __ATOMIC_RELAXED); return kIOReturnUnsupported; }
+  IOReturn setCOMPANION_SKYWALK_IF_CREATE(apple80211_companion_skywalk_if_create*) override { if (probeState_) __atomic_fetch_add(&probeState_->protoCalls, 1u, __ATOMIC_RELAXED); return kIOReturnUnsupported; }
+  IOReturn setAWDL_OOB_SEC_PAYLOAD_REQUEST(apple80211_awdl_af_sec_payload_request*) override { if (probeState_) __atomic_fetch_add(&probeState_->protoCalls, 1u, __ATOMIC_RELAXED); return kIOReturnUnsupported; }
+  IOReturn setLLW_PARAMS(apple80211_llw_params*) override { if (probeState_) __atomic_fetch_add(&probeState_->protoCalls, 1u, __ATOMIC_RELAXED); return kIOReturnUnsupported; }
+  IOReturn setTX_RATE(apple80211_tx_rate*) override { if (probeState_) __atomic_fetch_add(&probeState_->protoCalls, 1u, __ATOMIC_RELAXED); return kIOReturnUnsupported; }
+  IOReturn setAWDL_CONFIG(apple80211_awdl_config_request*) override { if (probeState_) __atomic_fetch_add(&probeState_->protoCalls, 1u, __ATOMIC_RELAXED); return kIOReturnUnsupported; }
+  IOReturn setAWDL_RTG_PEER_STATS_CONFIG(apple80211_rtg_peer_stats_cfg*) override { if (probeState_) __atomic_fetch_add(&probeState_->protoCalls, 1u, __ATOMIC_RELAXED); return kIOReturnUnsupported; }
+  IOReturn setAGGRESSIVE_EDCA(apple80211_aggressive_edca*) override { if (probeState_) __atomic_fetch_add(&probeState_->protoCalls, 1u, __ATOMIC_RELAXED); return kIOReturnUnsupported; }

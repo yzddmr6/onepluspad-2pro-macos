@@ -32,8 +32,8 @@ def stage(output, tree, kernel):
     work = output / 'wifi'
     work.mkdir(exist_ok=True)
     destination = work / ('kernel-source' if kernel else 'user-source')
-    patch = KEXT / 'erhai-wifi.patch' if kernel else SERVICES / 'erhai-interface.patch'
-    version = LOCK['source']['commit'] + hashlib.sha256(patch.read_bytes()).hexdigest()
+    patches = [KEXT / 'erhai-wifi.patch', KEXT / 'erhai-wifi-native.patch'] if kernel else [SERVICES / 'erhai-interface.patch']
+    version = LOCK['source']['commit'] + ''.join(hashlib.sha256(p.read_bytes()).hexdigest() for p in patches)
     stamp = destination / '.source-version'
     if stamp.is_file() and stamp.read_text() == version:
         return destination
@@ -49,7 +49,8 @@ def stage(output, tree, kernel):
             subprocess.run(['tar', '-xf', '-', '-C', root], stdin=git.stdout, check=True)
             if git.wait():
                 raise RuntimeError('Exporting the pinned Wi-Fi source failed')
-        subprocess.run(['patch', '--batch', '--fuzz=0', '-p1', '-i', patch], cwd=root, check=True)
+        for patch in patches:
+            subprocess.run(['patch', '--batch', '--fuzz=0', '-p1', '-i', patch], cwd=root, check=True)
         (root / '.source-version').write_text(version)
         if destination.exists():
             shutil.rmtree(destination)
@@ -64,8 +65,11 @@ def board():
 def kext_version():
     digest = hashlib.sha256()
     digest.update(runpy.run_path(str(PROJECT / 'tools/build-support/audio.py'))['compiler_inputs']())
-    for path in [PROJECT / 'pins/wifi.lock.toml', PROJECT / 'tools/build-support/wifi-kexts.py',
-                 *sorted(p for p in KEXT.iterdir() if p.is_file() and p.suffix != '.license')]:
+    tests_root = KEXT / 'native/tests'
+    for path in [PROJECT / 'pins/wifi.lock.toml', PROJECT / 'tools/build-support/wifi.py',
+                 PROJECT / 'tools/build-support/wifi-kexts.py',
+                 *sorted(p for p in KEXT.rglob('*') if p.is_file() and p.suffix != '.license'
+                         and not p.is_relative_to(tests_root))]:
         digest.update(path.relative_to(PROJECT).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
     digest.update(json.dumps(board(), sort_keys=True).encode())
     return digest.hexdigest()

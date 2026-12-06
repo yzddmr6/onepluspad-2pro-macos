@@ -29,3 +29,5 @@ com.apple.UVCService
 com.apple.iokit.IOSCSIBlockCommandsDevice
 com.apple.driver.AppleActuatorDriver
 com.apple.driver.AppleCredentialManager
+com.apple.driver.corecapture
+com.apple.iokit.IO80211Family

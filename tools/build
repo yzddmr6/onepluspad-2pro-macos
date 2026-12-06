@@ -1265,6 +1265,7 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
         args += ' acm_fastsim=1'
         args += ' piano-wifi=8 piano-wifi-l8status=0 piano-wifi-iova=1 piano-wifi-apple80211=1 piano-wifi-native-boot=1 piano-wifi-phy=2 piano-wifi-sheng=0x7b'
         args += f' piano-wifi-country={wifi_country(output)}'
+        args += ' piano-apple-wifi-controller=1 piano-apple-wifi-native-infra=1 piano-apple-wifi-bsd-sta=1'
         args += (' data-persist=2 data-store-flatten=1' if persistent
                  else f' data-persist=0 data-volatile-mib={volatile_data_mib(memory_map)} data-volatile-reserve-mib=512')
         board = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())

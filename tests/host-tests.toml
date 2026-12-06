@@ -435,3 +435,29 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
 "$OUT/erhai-bench" stream 4 3 2
 "$OUT/erhai-bench" storage "$OUT" 4 100
 '''
+
+[[test]]
+name = "wifi-awdl-radio"
+paths = ["drivers/soc/wifi/native/"]
+run = "c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/wifi/native -Idrivers/soc/wifi/native/adoption -Idrivers/soc/wifi/native/infra drivers/soc/wifi/native/tests/test-awdl-radio.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "wifi-awdl-control"
+paths = ["drivers/soc/wifi/native/"]
+run = "c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/wifi/native -Idrivers/soc/wifi/native/adoption -Idrivers/soc/wifi/native/infra drivers/soc/wifi/native/tests/test-awdl-control.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "wifi-native-m1h"
+paths = ["drivers/soc/wifi/", "pins/wifi.lock.toml"]
+needs = ["BUILD"]
+run = '''
+c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/wifi.lock.toml | head -n1)
+git -C "$BUILD/wifi-upstream" archive "$c" package/PianoWifi | tar -x -C "$OUT"
+for p in erhai-wifi erhai-wifi-native; do
+  patch -s --batch --forward --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/wifi/$p.patch"
+done
+for t in test-m1h test-driver-available test-wcl-join; do
+  c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/package/PianoWifi" -Idrivers/soc/wifi/native -Idrivers/soc/wifi/native/adoption -Idrivers/soc/wifi/native/infra "drivers/soc/wifi/native/tests/$t.cpp" -o "$OUT/$t"
+  "$OUT/$t"
+done
+'''
