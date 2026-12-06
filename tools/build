@@ -280,7 +280,7 @@ def ensure_collection_env(output, inputs):
 def storage_version():
     # Storage and common drivers share headers and kext compiler inputs.
     state = hashlib.sha256(audio_tools()['compiler_inputs']())
-    files = [REPO / 'pins/keystore.lock.toml', REPO / 'boot/stage0/handoff.h']
+    files = [REPO / 'pins/keystore.lock.toml', REPO / 'pins/software-aes.lock.toml', REPO / 'boot/stage0/handoff.h']
     for folder in ('drivers/common', 'drivers/soc/ufs'):
         files += sorted(f for f in (REPO / folder).rglob('*')
                         if f.is_file() and f.suffix in ('.cpp', '.c', '.h', '.inc', '.hpp', '.patch', '.json', '.py'))
@@ -606,6 +606,9 @@ def ensure_driver_groups(output, inputs, groups, versions, persistent=False):
     ensure_driver_compile_env(output, inputs)
     wifi = wifi_tools()
     wifi_staged = False
+    if 'storage' in missing:
+        pin = tomllib.loads((REPO / 'pins/software-aes.lock.toml').read_text())['source']
+        checkout('software-aes', pin, inputs, output / 'software-aes-upstream', objects_only=True)
     if 'backlight' in missing:
         pin = tomllib.loads((REPO / 'pins/camera.lock.toml').read_text())['source']
         source = output / 'wifi-upstream'

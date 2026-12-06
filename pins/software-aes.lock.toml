@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+[source]
+url = "https://github.com/UniXNU/SoftwareAES.git"
+commit = "e060206f9128b40569edf12b46991828fa4633d3"
+license = "BSD-2-Clause-Patent"
+
+[source.sha256]
+"NativeAES.cpp" = "84ff85ab76455324126b7c1e2016c2f9e843a6130426abaecb58de0dbb808a5c"
+"OriginalAESABI.h" = "2b3f65a6244a20b23429725d16cdff87e36331602b893e863ebc44578a74dcf7"
+"LICENSE" = "03a8ab50f4b3b4c65f070d07302a3522e7badbf54dde090cca59bb3e746bba3f"

@@ -3,6 +3,7 @@
 """Compile the board's native driver objects against this build of XNU."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -530,6 +531,23 @@ def thermal_driver():
     compile_driver('PianoThermal', [thermal / 'PianoThermal.cpp'], [INCLUDE], descriptor=thermal / 'PianoThermal.json')
 
 
+def software_aes():
+    pin = tomllib.loads((PROJECT / 'pins/software-aes.lock.toml').read_text())['source']
+    with stage_dir('software-aes') as stage:
+        archive = stage / 'software-aes.tar'
+        run('git', '-C', '/build/software-aes-upstream', 'archive', '--output', archive, pin['commit'],
+            *pin['sha256'].keys())
+        with tarfile.open(archive) as files:
+            files.extractall(stage, filter='data')
+        for rel, expected in pin['sha256'].items():
+            actual = hashlib.sha256((stage / rel).read_bytes()).hexdigest()
+            if actual != expected:
+                raise ValueError(f'SoftwareAES {rel}: digest {actual} != pinned {expected}')
+        compile_driver('SoftwareAES', [stage / 'NativeAES.cpp'], [stage],
+                       defines=['NATIVE_AES_DARWIN26=1'],
+                       descriptor=DRIVERS / 'common/crypto/SoftwareAES.json')
+
+
 def storage_group(persistent=False):
     platform_standin()
     storage_driver(persistent=persistent)
@@ -537,7 +555,7 @@ def storage_group(persistent=False):
                    [INCLUDE, WORK / 'out/x12377/xnu-m/osfmk'], ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'])
     # drivers/common, like the storage drivers: the same stamp (tools/build storage_version) covers it.
     null_ethernet()
-    compile_driver('SoftwareAES', [PACKAGE / 'SoftwareAES/NativeAES.cpp'])
+    software_aes()
     run(sys.executable, DRIVERS / 'common/boot-mailbox/compile.py')
 
 

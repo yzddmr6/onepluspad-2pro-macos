@@ -555,7 +555,9 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         for rel in (
             'drivers/common/platform/KeyStoreStandIn.cpp',
             'drivers/common/platform/ARMPlatformStandIn.json',
+            'drivers/common/crypto/SoftwareAES.json',
             'pins/keystore.lock.toml',
+            'pins/software-aes.lock.toml',
         ):
             p = repo / rel
             orig = p.read_text()

@@ -586,6 +586,12 @@ Native peripheral and display integration:
   replacing its local SHA-256 implementation with XNU libkern SHA-256, wiring
   IOMemoryDescriptor output buffers, and restricting open and selectors to the
   system keybag for root secd and bluetoothd.
+- ArmVirtPlatform contributors, https://github.com/UniXNU/SoftwareAES,
+  e060206f9128b40569edf12b46991828fa4633d3, BSD-2-Clause-Patent
+  (pins/software-aes.lock.toml):
+  the build fetches NativeAES.cpp and OriginalAESABI.h directly from upstream
+  and verifies their SHA-256 digests against the lockfile, replacing the older
+  copy from UniXNU-xiaomipad8pro.
 
 Stock redistribution status
   pins/stock-license-status.lock.toml enumerates every bundled OTA member,
