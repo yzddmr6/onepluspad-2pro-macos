@@ -1277,7 +1277,12 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
         args += f' piano-rtc=1 piano-rtc-sdam-offset={rtc_off:#x}'
         # piano-gpu-cohtest=1: the GPU self-test proves cached IO coherence (the Adreno SMMU is dma-coherent in Linux's
         # sm8750.dtsi) and then maps GPU-writable shared buffers cached and coherent instead of uncached.
-        args += (f' piano-policy=2 piano-policy-gpu-mhz=0 piano-sleep=1 piano-sleep-wake=0x3'
+        # Sleep defaults aligned with Linux sm8750.dtsi (domain_ss3 0x0200c354: 7.2 ms entry+exit, 10.15 ms min-residency;
+        # OSI enabled via piano-cpuidle=2) and drivers/soc/qcom/llcc-qcom.c (LLCC_ISLAND1 SCID 12). Keep piano-llcc-island=0
+        # (read-only in PianoA830, which starts after ADSP auth_and_reset where writing LLCC_TRP_ATTR0 raises an SError) with
+        # piano-llcc-island-live=1 re-reading SCID 12 at suspend entry; pass piano-llcc-early=1 to test pre-ADSP reservation.
+        args += (f' piano-policy=2 piano-policy-gpu-mhz=0 piano-sleep=1 piano-sleep-state=3 piano-sleep-poll=250'
+                 f' piano-llcc-island=0 piano-llcc-island-live=1 piano-sleep-wake=0x3'
                  f' piano-policy-lid={int(sleep_cfg["lid_enabled"])} piano-policy-lid-sleep-ac=1'
                  f' piano-sleep-hall-gpio={sleep_cfg["hall_gpio"]} piano-sleep-kbd-gpio={sleep_cfg["kbd_gpio"]}'
                  f' piano-gpu-suspend=1 piano-gpu-cohtest=1 native-ufs-suspend=1 piano-wifi-sleepoff=2 piano-bt=5')
