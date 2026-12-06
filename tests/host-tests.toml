@@ -12,6 +12,11 @@ paths = ["tools/build-support/collection.py", "tests/collection/"]
 run = "python3 -m unittest discover -s tests/collection"
 
 [[test]]
+name = "collection-keep-list"
+paths = ["kernel/config/desktop-kc-keep.txt", "tests/collection/test_keep_list.py"]
+run = "python3 -m unittest tests/collection/test_keep_list.py"
+
+[[test]]
 name = "keyboard-cover-state"
 paths = ["drivers/board/erhai/keyboard/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all drivers/board/erhai/keyboard/tests/cover-state.cpp -o $OUT/t && $OUT/t"
