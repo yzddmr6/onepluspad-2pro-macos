@@ -1,0 +1,78 @@
+SPDX-License-Identifier: MIT
+Origin: local adaptation on metal-compositor-worker-scheduling.patch
+
+Adapt compositor worker scheduling to the pinned metal2vulkan@46e7cc96 runtime
+and this macOS frontend:
+1. Raise RenderWorkerScheduling.h's bounded slot count from 4 to 32 (default
+   template parameter) because metal2vulkan@46e7cc96 runs 7 steady-state
+   compositor-path workers (scheduler, queue-wait, handlers, lowering,
+   begin-ahead, room, frees) plus on-demand steps/handlers/caller-signals.
+2. Check isRenderServer() in native_bridge_metal_open so explicit plugin
+   identification (native_bridge_metal_set_render_server) matches the rest of
+   the frontend and metal-encode-thread-handshake.patch.
+3. Try Mach THREAD_TIME_CONSTRAINT_POLICY before pthread_getschedparam in
+   encodeAdoptReference() so the no-encode-priority debug fallback can also
+   adopt and propagate a real-time CoreAnimation thread's policy.
+
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index 4e95208..9464400 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -3358,6 +3358,18 @@ static void encodeAdoptReference() {
+  const pthread_t reference=gEncodeReference.load(std::memory_order_acquire);
+  if(!reference)return;
+  adopted=true;
++ const thread_t refMach=pthread_mach_thread_np(reference);
++ if(refMach!=MACH_PORT_NULL) {
++  thread_time_constraint_policy_data_t tc{};
++  mach_msg_type_number_t count=THREAD_TIME_CONSTRAINT_POLICY_COUNT;
++  boolean_t getDefault=FALSE;
++  if(thread_policy_get(refMach,THREAD_TIME_CONSTRAINT_POLICY,(thread_policy_t)&tc,&count,&getDefault)==KERN_SUCCESS &&
++     !getDefault && tc.period>0 && tc.computation>0) {
++   if(thread_policy_set(mach_thread_self(),THREAD_TIME_CONSTRAINT_POLICY,(thread_policy_t)&tc,
++                        THREAD_TIME_CONSTRAINT_POLICY_COUNT)==KERN_SUCCESS)
++    return;
++  }
++ }
+  int policy=SCHED_OTHER;sched_param param{};
+  if(pthread_getschedparam(reference,&policy,&param) || policy==SCHED_OTHER)return;
+  (void)pthread_setschedparam(pthread_self(),policy,&param);
+@@ -7019,7 +7031,7 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
+   }
+  }
+  const char *cachePath=cache ? cache : "";
+- gDevice=nativeIsRenderServer()?nmb_device_open_with_worker_start(loader,cachePath,renderWorkerStart):nmb_device_open(loader,cachePath);
++ gDevice=isRenderServer()?nmb_device_open_with_worker_start(loader,cachePath,renderWorkerStart):nmb_device_open(loader,cachePath);
+  if(loader)gLoaderPath=loader;
+  if(diagOn() && loader) {
+   if(gpuTraceOn())if(void *library=dlopen(loader,RTLD_NOW|RTLD_NOLOAD))
+diff --git a/RenderWorkerScheduling.h b/RenderWorkerScheduling.h
+index f982dea..7b70e41 100644
+--- a/RenderWorkerScheduling.h
++++ b/RenderWorkerScheduling.h
+@@ -2,16 +2,21 @@
+ #pragma once
+ #include <array>
+ #include <atomic>
++#include <cstddef>
+ #include <mutex>
+ 
+-// Own the four device workers' thread rights until process exit. A failed device
+-// open can leave dead rights, which the next registration replaces.
++// Own the device workers' thread rights until process exit. A failed device
++// open or retired on-demand worker can leave dead rights, which the next
++// registration replaces. metal2vulkan-runtime at 46e7cc96 runs 7 steady-state
++// compositor workers (scheduler, queue-wait, handlers, lowering, begin-ahead,
++// room, frees) plus on-demand steps/handlers/caller-signals, so Capacity=32
++// replaces the 4-slot bound of the reduced 4-worker runtime.
+ namespace render_scheduling {
+-template<class Host> class Workers {
++template<class Host, size_t Capacity=32> class Workers {
+  using Thread=typename Host::Thread;
+  struct Slot {Thread thread{};bool applied=false;};
+  std::mutex lock;
+- std::array<Slot,4> slots{};
++ std::array<Slot,Capacity> slots{};
+  typename Host::Policy policy{};
+  bool captured=false;
+  std::atomic<bool> settled{false};

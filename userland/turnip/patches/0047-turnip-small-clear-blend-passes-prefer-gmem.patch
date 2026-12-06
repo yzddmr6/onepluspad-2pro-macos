@@ -1,0 +1,43 @@
+SPDX-License-Identifier: MIT
+Against Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811 with the patches before it in this series.
+
+tu_autotune::get_optimal_mode() unconditionally forces render passes with
+drawcall_count < 5 to SYSMEM via ignore_small_rp unless TU_AUTOTUNE_FLAGS=
+tune_small is set. Core Animation compositing with Liquid Glass and shadows
+issues many 1..4 draw passes that clear and write/blend stored surfaces or
+use unstored single-sample depth/stencil attachments: in SYSMEM each clear
+streams the full render target to DDR before the draws write/blend DDR again,
+whereas GMEM clears and blends on chip and stores once.
+
+Apply the exact bandwidth_algo::get_optimal_mode() inequality at 1x per-draw
+coverage to decide whether a 1..4 draw pass can beat SYSMEM in GMEM. Passes
+that cannot (such as 0-draw clears, single-draw unblended DONT_CARE->STORE
+blits, or single-draw LOAD->STORE blends) remain on ignore_small_rp with zero
+autotune query overhead; passes with clear/blend/overdraw or unstored depth/
+stencil DDR amplification enter bandwidth_algo so measured sample coverage
+selects GMEM when it saves DDR bandwidth and SYSMEM when draws are tiny or
+disjoint.
+
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -1899,7 +1899,20 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+     *
+     * Note: If we detect a small RP to be latency sensitive, we enable the autotuner for it anyway.
+     */
++   /* Let small passes (1..4 draws) enter bandwidth_algo when their static per-pixel bandwidth can
++    * beat GMEM at 1x per-draw coverage (matching bandwidth_algo::get_optimal_mode()'s inequality),
++    * e.g. CLEAR+draw, blended multi-draw, or unstored depth/stencil passes. Single-draw unblended
++    * DONT_CARE->STORE overwrites and single-draw LOAD->STORE blends fail this test and stay on
++    * SYSMEM with zero autotune query overhead.
++    */
++   const bool small_rp_may_prefer_gmem =
++      rp_state->drawcall_count > 0 &&
++      (static_cast<uint64_t>(pass->sysmem_bandwidth_per_pixel) +
++       rp_state->drawcall_bandwidth_per_sample_sum) * 10 >
++      static_cast<uint64_t>(pass->gmem_bandwidth_per_pixel) * 11 +
++      rp_state->drawcall_bandwidth_per_sample_sum;
+    bool ignore_small_rp = !config.test(mod_flag::TUNE_SMALL) && rp_state->drawcall_count < 5 &&
++                          !small_rp_may_prefer_gmem &&
+                           (!latency_info || !latency_info->seen_latency_spike);
+ 
+    if (!enabled)

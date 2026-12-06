@@ -1,0 +1,191 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
+
+--- a/package/PianoA830/adreno830/A830Fence.cpp
++++ b/package/PianoA830/adreno830/A830Fence.cpp
+@@ -12,7 +12,10 @@ extern "C" ErhaiTraceRing erhai_trace_gpu;
+ namespace {
+ A830Fence *gInstance;
+ uint64_t gIrqCompletedWaits;
+-constexpr uint32_t kWatchdogPeriodMs=500,kHangMs=2000;   /* ARCHITECTURE 4.13.4 */
++/* Linux erhai-v1.0.2 drivers/gpu/drm/msm/msm_gpu.h:240-241, msm_gpu.c:1032-1040, msm_ringbuffer.h:89-94,
++ * a6xx_gpu.c:2962 / a8xx_gpu.c:1336 (a8xx_progress): DRM_MSM_HANGCHECK_DEFAULT_PERIOD = 500 ms, halved to
++ * 250 ms when CP progress is probed, with at most DRM_MSM_HANGCHECK_PROGRESS_RETRIES = 3 extra expirations. */
++constexpr uint32_t kWatchdogPeriodMs=250,kHangMs=500,kHangProgressRetries=3;
+ constexpr uint32_t kSliceUs=A830_FENCE_WAIT_SLICE_US;   /* 16 ms, ARCHITECTURE 4.13.3 */
+ /* Queue meter stamps (4.13.5): the low 40 bits of mach time (about 15 h at 19.2 MHz: differences stay exact across the
+  * wrap), whose work it is (NativeAdrenoRingSource*, 2 bits), the depth it saw (7 bits, saturating: only depths below
+@@ -212,7 +215,7 @@ void A830Fence::armWatchdog()
+     if(__atomic_exchange_n(&watchdog_armed_,true,__ATOMIC_ACQ_REL))return;
+     while(__atomic_exchange_n(&wd_lock_,1u,__ATOMIC_ACQUIRE)) {}
+     /* A fresh run: the signature restarts from the first look. */
+-    wd_stalled_ms_=0;wd_fence_=completed();wd_rptr_shadow_=__atomic_load_n(&config_.memptrs[0],__ATOMIC_RELAXED);
++    wd_stalled_ms_=0;wd_progress_retries_=0;wd_fence_=completed();wd_rptr_shadow_=__atomic_load_n(&config_.memptrs[0],__ATOMIC_RELAXED);
+     wd_rptr_=~0u;wd_ib1_base_=~0ull;wd_ib1_rem_=~0u;
+     ++wd_stats_.armed;
+     __atomic_store_n(&wd_lock_,0u,__ATOMIC_RELEASE);
+@@ -233,12 +236,21 @@ void A830Fence::watchdogTick()
+         uint32_t rptr=wd_rptr_,rem=wd_ib1_rem_;
+         uint64_t base=wd_ib1_base_;
+         const bool probed=config_.irq && config_.irq->probe(&rptr,&base,&rem);
+-        /* Any change of fence, RPTR (shadow or register), IB1 base or IB1 remaining size is progress. */
+-        const bool progressed=fence!=wd_fence_ || shadow!=wd_rptr_shadow_ ||
+-                              (probed && (rptr!=wd_rptr_ || base!=wd_ib1_base_ || rem!=wd_ib1_rem_));
++        const bool firstSample=probed && wd_rptr_==~0u;
++        const bool fenceProgressed=fence!=wd_fence_;
++        const bool cpProgressed=shadow!=wd_rptr_shadow_ ||
++                                (probed && !firstSample && (rptr!=wd_rptr_ || base!=wd_ib1_base_ || rem!=wd_ib1_rem_));
+         wd_fence_=fence;wd_rptr_shadow_=shadow;
+         if(probed) {wd_rptr_=rptr;wd_ib1_base_=base;wd_ib1_rem_=rem;}
+-        wd_stalled_ms_=progressed?0:wd_stalled_ms_+config_.watchdog_period_ms;
++        if(fenceProgressed) {
++            wd_stalled_ms_=0;
++            wd_progress_retries_=0;
++        } else if(cpProgressed && wd_progress_retries_<kHangProgressRetries) {
++            ++wd_progress_retries_;
++            wd_stalled_ms_=0;
++        } else {
++            wd_stalled_ms_+=config_.watchdog_period_ms;
++        }
+         stalled=wd_stalled_ms_;
+         wd_stats_.stalled_ms=stalled;wd_stats_.last_fence=fence;wd_stats_.last_rptr=probed?rptr:shadow;
+         wd_stats_.last_ib1_base=base;wd_stats_.last_ib1_rem=rem;
+
+--- a/package/PianoA830/adreno830/A830Fence.h
++++ b/package/PianoA830/adreno830/A830Fence.h
+@@ -53,8 +53,8 @@ enum : uint32_t {A830FenceQueueStamps=64,A830FenceQueueSlowUs=16000,A830FenceQue
+ struct A830FenceConfig {
+     volatile uint32_t *memptrs;   /* CPU view of the memptrs page: +0 BR RPTR shadow, +4 BR fence, +8 BV RPTR, +12 BV fence */
+     A830Irq *irq;                 /* watchdog probe and escalation; retire kick while 332 is off; may be null (no watchdog MMIO) */
+-    uint32_t watchdog_period_ms;  /* 0: 500 */
+-    uint32_t hang_ms;             /* 0: 2000 */
++    uint32_t watchdog_period_ms;  /* 0: 250 (Linux msm DRM_MSM_HANGCHECK_DEFAULT_PERIOD / 2) */
++    uint32_t hang_ms;             /* 0: 500 (2 * watchdog_period_ms; max 1000 ms with 3 progress retries) */
+     uint32_t slice_ms;            /* 0: 16 (A830_FENCE_WAIT_SLICE_US) */
+ };
+ /* How one wait went (optional output). */
+@@ -85,7 +85,7 @@ class A830Fence final {
+     /* watchdog progress signature */
+     uint32_t wd_fence_=0,wd_rptr_shadow_=0,wd_rptr_=0,wd_ib1_rem_=0;
+     uint64_t wd_ib1_base_=0;
+-    uint32_t wd_stalled_ms_=0;
++    uint32_t wd_stalled_ms_=0,wd_progress_retries_=0;
+     A830WatchdogStats wd_stats_{};
+     uint32_t wd_lock_=0;
+     /* queue meter (4.13.5) */
+
+--- a/package/PianoA830/adreno830/A830Recovery.cpp
++++ b/package/PianoA830/adreno830/A830Recovery.cpp
+@@ -53,7 +53,7 @@ IOReturn A830Recovery::init(const A830RecoveryConfig &config,const A830PowerIo &
+     safeOff_=false;
+     qualificationSafeLow_=false;
+     for(auto &start:history_)start=0;
+-    wdArmed_=false;
++    wdArmed_=false;wdProgressRetries_=0;
+     power_->setFaultSink(sinkReport,this);
+     initialized_=true;
+     __atomic_store_n(&gRecovery,this,__ATOMIC_RELEASE);
+@@ -483,7 +483,7 @@ IOReturn A830Recovery::recoverLocked(uint8_t cause,uint64_t detail)
+     if(stats_.lastMs>stats_.maxMs)stats_.maxMs=stats_.lastMs;
+     stats_.lastUs=uint32_t((end-begin)/1000);
+     if(stats_.lastUs>stats_.maxUs)stats_.maxUs=stats_.lastUs;
+-    wdArmed_=false;
++    wdArmed_=false;wdProgressRetries_=0;
+     if(qualification_)__atomic_store_n(&qualificationSafeLow_,true,__ATOMIC_RELEASE);
+     if(qualificationR3b_)power_->holdQualificationLow(false);
+     power_->blockQualification(false);
+@@ -513,13 +513,20 @@ bool A830Recovery::watchdogTick(uint64_t now)
+     }
+     power_->accessEnd(true);
+     const uint64_t ib1=uint64_t(hi)<<32|lo;
+-    /* Any change of the fence, the ring read pointer or the BR IB1 position is progress. */
+-    if(!wdArmed_ || fence!=wdFence_ || rptr!=wdRptr_ || ib1!=wdIb1_ || rem!=wdIb1Rem_) {
+-        wdArmed_=true;wdFence_=fence;wdRptr_=rptr;wdIb1_=ib1;wdIb1Rem_=rem;wdLastProgress_=now;
++    constexpr uint32_t kHangProgressRetries=3;  /* Linux erhai-v1.0.2 msm_gpu.h:241 DRM_MSM_HANGCHECK_PROGRESS_RETRIES */
++    if(!wdArmed_ || fence!=wdFence_) {
++        wdArmed_=true;wdFence_=fence;wdRptr_=rptr;wdIb1_=ib1;wdIb1Rem_=rem;
++        wdLastProgress_=now;wdProgressRetries_=0;
+         return false;
+     }
++    if((rptr!=wdRptr_ || ib1!=wdIb1_ || rem!=wdIb1Rem_) && wdProgressRetries_<kHangProgressRetries) {
++        wdRptr_=rptr;wdIb1_=ib1;wdIb1Rem_=rem;
++        wdLastProgress_=now;++wdProgressRetries_;
++        return false;
++    }
++    wdRptr_=rptr;wdIb1_=ib1;wdIb1Rem_=rem;
+     if(now-wdLastProgress_<uint64_t(config_.watchdogLimitMs)*NsPerMs)return false;
+-    wdArmed_=false;
++    wdArmed_=false;wdProgressRetries_=0;
+     report(A830FaultWatchdog,uint64_t(rptr)<<32|fence);
+     return true;
+ }
+
+--- a/package/PianoA830/adreno830/A830Recovery.h
++++ b/package/PianoA830/adreno830/A830Recovery.h
+@@ -104,8 +104,10 @@ struct A830RecoveryConfig {
+     bool replay=true;               /* the replay ops are used (and adreno830_recovery_set_replay did not turn it off) */
+     uint32_t windowMs=60000;        /* the 3rd report within this window is final */
+     uint8_t maxInWindow=2;          /* recoveries allowed within the window */
+-    uint32_t watchdogPeriodMs=500;  /* progress check period while work is in flight */
+-    uint32_t watchdogLimitMs=2000;  /* no progress for this long = hang */
++    /* Linux erhai-v1.0.2 msm_gpu.h:240-241, msm_gpu.c:1032-1040, msm_ringbuffer.h:89-94, a8xx_gpu.c:1336:
++     * DRM_MSM_HANGCHECK_DEFAULT_PERIOD (500 ms) halved to 250 ms with CP progress probing, 500 ms no-progress limit. */
++    uint32_t watchdogPeriodMs=250;  /* progress check period while work is in flight */
++    uint32_t watchdogLimitMs=500;   /* no progress for this long = hang */
+     uint32_t gbifTimeoutUs=100000;  /* each GBIF halt acknowledgement */
+ };
+ 
+@@ -216,7 +218,7 @@ private:
+     uint64_t history_[4]={};            /* start times of the recent recoveries */
+     /* watchdog */
+     uint64_t wdLastProgress_=0;
+-    uint32_t wdFence_=0,wdRptr_=0,wdIb1Rem_=0;
++    uint32_t wdFence_=0,wdRptr_=0,wdIb1Rem_=0,wdProgressRetries_=0;
+     uint64_t wdIb1_=0;
+     bool wdArmed_=false;
+ };
+
+--- a/package/PianoA830/board/PianoA830.cpp
++++ b/package/PianoA830/board/PianoA830.cpp
+@@ -55,6 +55,7 @@ extern "C" { bool erhai_gpu_diagnostics = false; }
+ #include "A830Dcvs.h"
+ #include "Adreno830Status.h"
+ #include "Adreno830Device.h"
++#include "A830Recovery.h"
+ #include "NativeAdrenoPublish.h"
+ #include "NativeAdrenoMemory.h"
+ #include "A830GpuTier.h"
+@@ -657,12 +658,12 @@ extern "C" void boot_progress_gpu_event(const char *text)
+   if (text) ringPush("gpu ", text, RingBytes);
+ }
+ // piano-gpu-hang-ms=<ms>: the time without progress (fence, ring read pointer, BR's IB1) the fence and recovery watchdogs call a hang;
+-// absent or 0: their 2000 ms. Kept in 1000..60000.
++// absent or 0: their 500 ms default (Linux msm hangcheck). Kept in 250..60000.
+ extern "C" uint32_t adreno830_board_hang_ms(void)
+ {
+   const uint32_t ms = bootArg("piano-gpu-hang-ms", 0);
+   if (!ms) return 0;
+-  return ms < 1000 ? 1000 : ms > 60000 ? 60000 : ms;
++  return ms < 250 ? 250 : ms > 60000 ? 60000 : ms;
+ }
+ 
+ // The kernel-wide secure-call lock (package/include/PianoScmLock.h, docs/scm-lock.md). PianoA830 owns the word, as it owns the DRV-2
+@@ -2319,6 +2320,19 @@ IOReturn PianoA830::callPlatformFunction(const OSSymbol *functionName, bool wait
+     if (!param1 || !param2) return kIOReturnBadArgument;
+     return native_adreno_fences(static_cast<uint32_t *>(param1), static_cast<uint32_t *>(param2)) ? kIOReturnSuccess : kIOReturnNotReady;
+   }
++  // Display fence timeout escalation: NativeGopDisplay reports Verdict::Unfinished on a swap after fGpuFenceWaitMs;
++  // route an unretired fence into the GPU fault/recovery path alongside hardware hang detection.
++  if (functionName && functionName->isEqualTo("piano-gpu-fence-timeout")) {
++    const uint32_t fence = uint32_t(uintptr_t(param1));
++    const uint32_t waitMs = uint32_t(uintptr_t(param2));
++    uint32_t submitted = 0, retired = 0;
++    if (native_adreno_fences(&submitted, &retired) && static_cast<int32_t>(retired - fence) < 0) {
++      gpuLine("display fence timeout: fence %u of %u submitted (retired %u) after %u ms",
++              fence, submitted, retired, waitMs);
++      adreno830_recovery_report(A830FaultWatchdog, (uint64_t(waitMs) << 32) | fence);
++    }
++    return kIOReturnSuccess;
++  }
+   // Display fence deadline boost (Linux msm dma_fence_set_deadline -> msm_devfreq_boost): param1 = GPU fence seqno,
+   // param2 = target deadline in mach absolute time. Non-blocking; callable from the display workloop or copy thread.
+   if (functionName && functionName->isEqualTo("piano-gpu-fence-deadline")) {

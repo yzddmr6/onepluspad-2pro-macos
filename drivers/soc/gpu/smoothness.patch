@@ -2,7 +2,33 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
 
 --- a/package/PianoA830/adreno830/A830Dcvs.cpp
 +++ b/package/PianoA830/adreno830/A830Dcvs.cpp
-@@ -96,18 +96,22 @@
+@@ -17,6 +17,7 @@ __attribute__((weak)) volatile uint32_t pagani_screen_state;
+ namespace {
+ constexpr uint64_t NsPerMs=1000000,NsPerS=1000000000;
+ A830Dcvs *gDcvs;
++uint32_t gDeadlineBoostEnabled=1;
+ #ifdef ADRENO830_MACOS
+ uint32_t gExternalCeilingKhz;   /* UniXNU-piano: adreno830_dcvs_set_ceiling's kHz (any thread), read by init and the service tick */
+ #endif
+@@ -29,6 +30,7 @@ static_assert(ticksToNs(A830_XO_HZ)==NsPerS,"XO tick length");
+ uint64_t ms(uint32_t value) {return uint64_t(value)*NsPerMs;}
+ uint8_t max8(uint8_t a,uint8_t b) {return a>b?a:b;}
+ uint8_t min8(uint8_t a,uint8_t b) {return a<b?a:b;}
++bool fencePassed(uint32_t retired,uint32_t fence) {return uint32_t(retired-fence)<0x80000000u;}
+ 
+ void threadBody(void *argument) {static_cast<A830Dcvs *>(argument)->run();}
+ }
+@@ -79,6 +81,9 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
+     nextStatus_=nextWatchdog_=0;residencyStart_=statusStart_=lastAccount_=0;statusBusyNs_=statusNs_=0;
+     for(auto &ns:residencyNs_)ns=0;
+     underrunStreak_=0;underrunAt_=0;busMax_=floorRaised_=false;
++    for(auto &slot:deadlineInbox_)slot={};
++    for(auto &entry:deadlines_)entry={};
++    deadlineBoostEnabled_=1;deadlineBoostUntil_=0;deadlineBoostLevel_=0;deadlineBoostActive_=false;
+ #ifdef ADRENO830_MACOS
+     /* UniXNU-piano: a ceiling set before S10 holds from the first vote (pagani-gpu-dcvs=0's at start included). */
+     {
+@@ -96,18 +101,22 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
  void A830Dcvs::setAcd(bool running)
  {
      config_.acd=running;
@@ -31,9 +57,311 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
      knobCeiling_=levelAtMost(maxKhz);
      if(floor_>knobCeiling_)floor_=knobCeiling_;
  }
+@@ -122,6 +131,8 @@ IOReturn A830Dcvs::start()
+     nextWatchdog_=now+(recovery_?ms(recovery_->config().watchdogPeriodMs):0);
+     /* pagani-gpu-dcvs=0: one vote of pagani-gpu-perf now (S10, M7); the thread keeps it under the ceilings. */
+     if(!config_.governor)vote(now,fixedLevel(),busOf(fixedLevel()),0);
++    if(!__atomic_load_n(&gDeadlineBoostEnabled,__ATOMIC_ACQUIRE))
++        __atomic_store_n(&deadlineBoostEnabled_,0u,__ATOMIC_RELEASE);
+     __atomic_store_n(&gDcvs,this,__ATOMIC_RELEASE);
+     started_=true;
+     if(!env_.startThread)return kIOReturnSuccess;   /* host tests drive serviceTick() themselves */
+@@ -235,6 +246,32 @@ void A830Dcvs::noteVsync()
+ 
+ void A830Dcvs::noteLateFrame(uint32_t) {__atomic_fetch_add(&late_,1u,__ATOMIC_RELAXED);}
+ 
++void A830Dcvs::noteFenceDeadline(uint32_t fence,uint64_t deadlineNs)
++{
++    if(!initialized_ || !fence || !deadlineNs)return;
++    if(!__atomic_load_n(&deadlineBoostEnabled_,__ATOMIC_ACQUIRE))return;
++    if(fencePassed(power_->retiredSeqno(),fence))return;
++    const uint64_t lead=ms(config_.deadlineLeadMs);
++    const uint64_t triggerNs=deadlineNs>lead?deadlineNs-lead:0;
++    for(unsigned i=0;i<kDeadlineInboxSize;++i) {
++        uint32_t expected=0;
++        if(__atomic_compare_exchange_n(&deadlineInbox_[i].state,&expected,1u,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED)) {
++            deadlineInbox_[i].fence=fence;
++            deadlineInbox_[i].triggerNs=triggerNs;
++            __atomic_store_n(&deadlineInbox_[i].state,2u,__ATOMIC_RELEASE);
++            env_.wake(env_.context);
++            return;
++        }
++    }
++    env_.wake(env_.context);
++}
++
++void A830Dcvs::setDeadlineBoostEnabled(bool enabled)
++{
++    __atomic_store_n(&deadlineBoostEnabled_,enabled?1u:0u,__ATOMIC_RELEASE);
++    if(initialized_)env_.wake(env_.context);
++}
++
+ uint32_t A830Dcvs::boostCap(uint64_t now) const
+ {
+     const uint32_t cap=__atomic_load_n(&boostCapKhz_,__ATOMIC_ACQUIRE);
+@@ -343,20 +380,27 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
+         const bool teMode=!config_.kgsl && __atomic_load_n(&vsyncs_,__ATOMIC_ACQUIRE) &&
+                           now-__atomic_load_n(&lastVsyncNs_,__ATOMIC_ACQUIRE)<ms(config_.teTimeoutMs);
+         const uint32_t vsyncs=__atomic_load_n(&vsyncs_,__ATOMIC_ACQUIRE);
+-#ifdef ADRENO830_MACOS
+-        /* UniXNU-piano: idle at the floor, the window stretches (A830DcvsConfig::idleWindowMs); the next submission wakes the thread
+-         * and its steer applies at once. */
+-        const uint32_t windowMs=__atomic_load_n(&idle_,__ATOMIC_ACQUIRE) && config_.idleWindowMs?config_.idleWindowMs:config_.windowMs;
++#if defined(ADRENO830_MACOS) || defined(ADRENO830_HOST_TEST)
++        /* Idle at the floor stretches the window to idleWindowMs; when a submission arrives after a full active window has
++         * elapsed, close the idle span before steer() clears idle_ so the first active window is not diluted by idle time
++         * and does not trigger a 1 ms catch-up wakeup. */
++        const bool wasIdle=__atomic_load_n(&idle_,__ATOMIC_ACQUIRE);
++        const bool waking=wasIdle && config_.idleWindowMs &&
++                          __atomic_load_n(&submits_,__ATOMIC_RELAXED)!=seenSubmits_ &&
++                          now>=lastWindow_ && now-lastWindow_>=ms(config_.windowMs);
++        const uint32_t windowMs=wasIdle && config_.idleWindowMs?config_.idleWindowMs:config_.windowMs;
+         const bool due=teMode?vsyncs-windowVsyncs_>=2u || now-lastWindow_>=ms(config_.teTimeoutMs)
+-                             :now-lastWindow_>=ms(windowMs);
++                             :now-lastWindow_>=ms(windowMs) || waking;
+ #else
+         const bool due=teMode?vsyncs-windowVsyncs_>=2u || now-lastWindow_>=ms(config_.teTimeoutMs)
+                              :now-lastWindow_>=ms(config_.windowMs);
+ #endif
+         if(due || !haveSample_)window(now);
+-        /* Boosts can start between windows (first submission after idle, a touch): apply them right away. */
++        uint64_t nextDeadlineTrigger=0;
++        checkDeadlineBoost(now,&nextDeadlineTrigger);
++        /* Boosts can start between windows (first submission after idle, a touch, a fence deadline): apply them right away. */
+         steer(now);
+-#ifdef ADRENO830_MACOS
++#if defined(ADRENO830_MACOS) || defined(ADRENO830_HOST_TEST)
+         /* After the window and the steer: the window may have begun the idle, a submission the steer saw ended it. */
+         const uint32_t nextMs=__atomic_load_n(&idle_,__ATOMIC_ACQUIRE) && config_.idleWindowMs?config_.idleWindowMs:config_.windowMs;
+         const uint64_t windowNext=lastWindow_+ms(teMode?config_.teTimeoutMs:nextMs);
+@@ -364,6 +408,8 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
+         const uint64_t windowNext=lastWindow_+ms(teMode?config_.teTimeoutMs:config_.windowMs);
+ #endif
+         if(windowNext<next)next=windowNext;
++        if(nextDeadlineTrigger && nextDeadlineTrigger<next)next=nextDeadlineTrigger;
++        if(deadlineBoostUntil_>now && deadlineBoostUntil_<next)next=deadlineBoostUntil_;
+ #ifdef ADRENO830_MACOS
+         /* gpu-boost342c: the input hold and a boost end on time, not at the stretched idle window (up to 250 ms later). */
+         if(__atomic_load_n(&inputFloorKhz_,__ATOMIC_ACQUIRE)) {
+@@ -379,6 +425,11 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
+         haveSample_=false;
+         account(now);
+         policy_=floor_;down_=saturated_=0;raisedLast_=false;
++        deadlineBoostUntil_=0;deadlineBoostLevel_=0;deadlineBoostActive_=false;
++        for(unsigned i=0;i<kDeadlineInboxSize;++i)
++            if(__atomic_load_n(&deadlineInbox_[i].state,__ATOMIC_ACQUIRE)==2u)
++                __atomic_store_n(&deadlineInbox_[i].state,0u,__ATOMIC_RELEASE);
++        for(auto &entry:deadlines_)entry={};
+         publishThermal(false);   /* no sensor read while asleep: the CPU governor sees no GPU limit */
+         __atomic_store_n(&idle_,true,__ATOMIC_RELEASE);
+         const uint8_t level=wanted(now);
+@@ -552,6 +603,73 @@ uint8_t A830Dcvs::decide(uint64_t now,uint32_t busyPermille,bool active)
+     return policy;
+ }
+ 
++void A830Dcvs::checkDeadlineBoost(uint64_t now,uint64_t *nextTrigger)
++{
++    *nextTrigger=0;
++    const bool enabled=__atomic_load_n(&deadlineBoostEnabled_,__ATOMIC_ACQUIRE)!=0;
++    if(!enabled) {
++        for(unsigned i=0;i<kDeadlineInboxSize;++i)
++            if(__atomic_load_n(&deadlineInbox_[i].state,__ATOMIC_ACQUIRE)==2u)
++                __atomic_store_n(&deadlineInbox_[i].state,0u,__ATOMIC_RELEASE);
++        for(auto &entry:deadlines_)entry={};
++        deadlineBoostUntil_=0;deadlineBoostLevel_=0;deadlineBoostActive_=false;
++        return;
++    }
++    if(deadlineBoostActive_ && now>=deadlineBoostUntil_) {
++        deadlineBoostActive_=false;
++        deadlineBoostLevel_=0;
++        deadlineBoostUntil_=0;
++    }
++    const uint32_t retired=power_->retiredSeqno();
++    for(unsigned i=0;i<kDeadlineInboxSize;++i) {
++        if(__atomic_load_n(&deadlineInbox_[i].state,__ATOMIC_ACQUIRE)!=2u)continue;
++        const uint32_t fence=deadlineInbox_[i].fence;
++        const uint64_t triggerNs=deadlineInbox_[i].triggerNs;
++        __atomic_store_n(&deadlineInbox_[i].state,0u,__ATOMIC_RELEASE);
++        if(fencePassed(retired,fence))continue;
++        int match=-1,freeSlot=-1,latestSlot=-1;
++        for(unsigned j=0;j<kDeadlinePendingMax;++j) {
++            if(deadlines_[j].active && fencePassed(retired,deadlines_[j].fence))deadlines_[j].active=false;
++            if(deadlines_[j].active) {
++                if(deadlines_[j].fence==fence) {match=int(j);break;}
++                if(latestSlot<0 || deadlines_[j].triggerNs>deadlines_[latestSlot].triggerNs)latestSlot=int(j);
++            } else if(freeSlot<0) {
++                freeSlot=int(j);
++            }
++        }
++        if(match>=0) {
++            if(triggerNs<deadlines_[match].triggerNs)deadlines_[match].triggerNs=triggerNs;
++        } else if(freeSlot>=0) {
++            deadlines_[freeSlot]={fence,triggerNs,true};
++        } else if(latestSlot>=0 && triggerNs<deadlines_[latestSlot].triggerNs) {
++            deadlines_[latestSlot]={fence,triggerNs,true};
++        }
++    }
++    bool triggered=false;
++    uint64_t earliest=0;
++    for(unsigned j=0;j<kDeadlinePendingMax;++j) {
++        if(!deadlines_[j].active)continue;
++        if(fencePassed(retired,deadlines_[j].fence)) {deadlines_[j].active=false;continue;}
++        if(now>=deadlines_[j].triggerNs) {
++            deadlines_[j].active=false;
++            triggered=true;
++        } else if(!earliest || deadlines_[j].triggerNs<earliest) {
++            earliest=deadlines_[j].triggerNs;
++        }
++    }
++    if(triggered && config_.governor) {
++        const uint8_t baseLevel=max8(level_,wanted(now));
++        const uint64_t doubledKhz=uint64_t(khz(baseLevel))*2u;
++        const uint32_t targetKhz=doubledKhz>0xFFFFFFFFull?0xFFFFFFFFu:uint32_t(doubledKhz);
++        const uint8_t boost=min8(levelAtLeast(targetKhz),ceiling());
++        deadlineBoostLevel_=max8(deadlineBoostActive_?deadlineBoostLevel_:uint8_t(0),boost);
++        deadlineBoostUntil_=now+ms(config_.deadlineBoostHoldMs);
++        deadlineBoostActive_=true;
++        ++stats_.deadlineBoosts;
++    }
++    *nextTrigger=earliest;
++}
++
+ void A830Dcvs::steer(uint64_t now)
+ {
+     /* Wake boost: the first submission after idle -> >= 525 MHz for 50 ms. */
+@@ -565,7 +683,8 @@ void A830Dcvs::steer(uint64_t now)
+         }
+     }
+     const uint8_t level=wanted(now);
+-    vote(now,level,busOf(level),lastBusyPermille_);
++    const uint8_t bus=deadlineBoostActive(now) && level>=1 && level<=table_.count?table_.levels[level-1].bus_max:busOf(level);
++    vote(now,level,bus,lastBusyPermille_);
+ }
+ 
+ uint8_t A830Dcvs::wanted(uint64_t now) const
+@@ -575,6 +694,7 @@ uint8_t A830Dcvs::wanted(uint64_t now) const
+     if(now<wakeUntil_)level=max8(level,levelAtLeast(config_.wakeBoostKhz));
+     if(now<touchUntil_)level=max8(level,levelAtLeast(config_.touchBoostKhz));
+     if(now<lateUntil_)level=max8(level,lateLevel_);
++    if(deadlineBoostActive(now))level=max8(level,deadlineBoostLevel_);
+     if(now<__atomic_load_n(&boostUntilNs_,__ATOMIC_ACQUIRE))level=max8(level,levelAtLeast(__atomic_load_n(&boostKhz_,__ATOMIC_ACQUIRE)));
+     const uint32_t input=__atomic_load_n(&inputFloorKhz_,__ATOMIC_ACQUIRE);
+     if(input && now-__atomic_load_n(&lastSubmitNs_,__ATOMIC_ACQUIRE)<ms(config_.inputHoldMs))level=max8(level,levelAtLeast(input));
+@@ -855,6 +975,30 @@ extern "C" void adreno830_dcvs_late_frame(uint32_t late_us)
+     if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->noteLateFrame(late_us);
+ }
+ 
++extern "C" void adreno830_dcvs_fence_deadline(uint32_t fence,uint64_t deadline_ns)
++{
++    if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->noteFenceDeadline(fence,deadline_ns);
++}
++
++extern "C" void adreno830_dcvs_set_deadline_boost(uint32_t enabled)
++{
++    const uint32_t on=enabled?1u:0u;
++    __atomic_store_n(&gDeadlineBoostEnabled,on,__ATOMIC_RELEASE);
++    if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->setDeadlineBoostEnabled(on!=0);
++}
++
++extern "C" uint32_t adreno830_dcvs_deadline_boost_enabled(void)
++{
++    if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))return dcvs->deadlineBoostEnabled()?1u:0u;
++    return __atomic_load_n(&gDeadlineBoostEnabled,__ATOMIC_ACQUIRE);
++}
++
++extern "C" uint32_t adreno830_dcvs_idle(void)
++{
++    A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE);
++    return dcvs && dcvs->isIdle()?1u:0u;
++}
++
+ extern "C" int adreno830_dcvs_set_input_floor(uint32_t mhz)
+ {
+     if(mhz && (mhz<160 || mhz>1100))return -2;
+--- a/package/PianoA830/adreno830/A830Dcvs.h
++++ b/package/PianoA830/adreno830/A830Dcvs.h
+@@ -121,6 +121,8 @@ struct A830DcvsConfig {
+     uint32_t touchBoostKhz=525000,touchHoldMs=300;
+     uint16_t lateBusyPermille=500;
+     uint32_t lateHoldMs=100;
++    uint32_t deadlineLeadMs=3;          /* Linux msm_fence: trigger boost this long before a display fence deadline */
++    uint32_t deadlineBoostHoldMs=50;    /* Linux msm_gpu_devfreq: hold the doubled clock and bus-max before handing back */
+     uint32_t acdOffMaxKhz=734000;
+     uint32_t sustainKhz=734000;         /* the highest level a burst reaches; 0 = none (every level at once) */
+     uint16_t sustainWindows=12;         /* saturated windows in a row at that level or above for one level more */
+@@ -136,7 +138,7 @@ struct A830DcvsConfig {
+     uint32_t voteRetryMs=1000;
+     uint32_t underrunHoldMs=10000;      /* bus-max and the raised host floor end after this long without growth */
+     uint32_t statusMs=1000;             /* status rows, fault poll, memory row, underrun check */
+-#ifdef ADRENO830_MACOS
++#if defined(ADRENO830_MACOS) || defined(ADRENO830_HOST_TEST)
+     /* UniXNU-piano (A830Idle.h, piano-gpu-idle >= 1): the window while the governor idles at the floor (0: windowMs); a submission wakes
+      * the thread anyway (noteSubmit). */
+     uint32_t idleWindowMs=0;
+@@ -171,7 +173,7 @@ struct A830DcvsOps {
+ };
+ 
+ struct A830DcvsStats {
+-    uint32_t windows,votes,voteFailures,wakeBoosts,touchBoosts,lateBoosts,lateFrames,thermalCaps,busMaxEntries,floorRaises;
++    uint32_t windows,votes,voteFailures,wakeBoosts,touchBoosts,lateBoosts,deadlineBoosts,lateFrames,thermalCaps,busMaxEntries,floorRaises;
+     uint32_t boostRequests;             /* requestBoost calls (piano-gpu-boost: input kexts, the CPU agent) */
+     /* gpu-boost342c (machdep.piano_gpu_busy): bursts begun (a submission after the input hold ran out), submissions inside a burst
+      * while the lowest level was voted, bursts sent to the top (burstTopMs); GPU busy time in all and at the lowest level (each
+@@ -212,6 +214,14 @@ public:
+     void forceQualificationVote() {__atomic_store_n(&forceVote_,true,__ATOMIC_RELEASE);env_.wake(env_.context);}
+     void noteVsync();                   /* a display TE */
+     void noteLateFrame(uint32_t lateUs);/* a swap after its target TE */
++    /* Display fence deadline (Linux msm dma_fence_set_deadline -> msm_devfreq_boost): non-blocking, lock-free.
++     * If `fence` has not retired by `deadlineNs - deadlineLeadMs`, double the clock and raise bus to bus-max for
++     * `deadlineBoostHoldMs`, then hand back to normal DCVS. */
++    void noteFenceDeadline(uint32_t fence,uint64_t deadlineNs);
++    void setDeadlineBoostEnabled(bool enabled);
++    bool deadlineBoostEnabled() const {return __atomic_load_n(&deadlineBoostEnabled_,__ATOMIC_ACQUIRE)!=0;}
++    bool deadlineBoostActive(uint64_t now) const {return deadlineBoostUntil_ && now<deadlineBoostUntil_;}
++    bool isIdle() const {return __atomic_load_n(&idle_,__ATOMIC_ACQUIRE);}
+     void setInputFloor(uint32_t khz) {__atomic_store_n(&inputFloorKhz_,khz,__ATOMIC_RELEASE);env_.wake(env_.context);}
+     /* A boost floor of khz (0: the touch boost's level) for holdMs (0: the touch hold), from any thread (piano-gpu-boost). Requests
+      * combine: the highest floor until the latest end; every ceiling (knob, thermal, guard, external slots, Low Power Mode) wins. */
+@@ -262,6 +272,7 @@ private:
+     bool thermalPressure() const;       /* design: filtered temperature at or above target - band */
+     void publishThermal(bool active);   /* the word adreno830_thermal_state() reads */
+     void sampleTouch(uint64_t now);
++    void checkDeadlineBoost(uint64_t now,uint64_t *nextTrigger);
+     void periodic(uint64_t now);
+     bool readBusy(uint64_t *ticks);
+     void account(uint64_t now);
+@@ -321,6 +332,17 @@ private:
+     uint32_t underrunStreak_=0;
+     uint64_t underrunAt_=0;
+     bool busMax_=false,floorRaised_=false;
++    /* fence deadline boost (Linux msm dma_fence_set_deadline -> msm_devfreq_boost) */
++    struct DeadlineInboxSlot {uint32_t state;uint32_t fence;uint64_t triggerNs;};
++    struct DeadlineEntry {uint32_t fence;uint64_t triggerNs;bool active;};
++    static constexpr unsigned kDeadlineInboxSize=8;
++    static constexpr unsigned kDeadlinePendingMax=4;
++    DeadlineInboxSlot deadlineInbox_[kDeadlineInboxSize]={};
++    DeadlineEntry deadlines_[kDeadlinePendingMax]={};
++    uint32_t deadlineBoostEnabled_=1;
++    uint64_t deadlineBoostUntil_=0;
++    uint8_t deadlineBoostLevel_=0;
++    bool deadlineBoostActive_=false;
+ };
+ 
+ extern "C" {
+@@ -328,6 +350,10 @@ extern "C" {
+  * without this driver). All are interrupt-safe and do nothing before S10. */
+ void adreno830_dcvs_vsync(void);                   /* each panel TE */
+ void adreno830_dcvs_late_frame(uint32_t late_us);
++void adreno830_dcvs_fence_deadline(uint32_t fence,uint64_t deadline_ns);
++void adreno830_dcvs_set_deadline_boost(uint32_t enabled);
++uint32_t adreno830_dcvs_deadline_boost_enabled(void);
++uint32_t adreno830_dcvs_idle(void);
+ int adreno830_dcvs_set_input_floor(uint32_t mhz);   /* 0 off, else 160..1100 MHz; -1 before the DCVS runs */
+ uint32_t adreno830_dcvs_input_floor(void);           /* MHz in force, 0 off */
+ /* piano-gpu-boost (PianoGpuBoost.h): mhzOrLevel 0 = the touch boost's level, 1..16 a GMU level, else MHz; holdMs 0 = the touch
 --- a/package/PianoA830/adreno830/A830Irq.cpp
 +++ b/package/PianoA830/adreno830/A830Irq.cpp
-@@ -254,6 +254,26 @@
+@@ -254,6 +254,26 @@ IOReturn A830Irq::attach(uint32_t intid)
      return result;
  }
  
@@ -62,7 +390,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
      RecoveryAccess access(*this);
 --- a/package/PianoA830/adreno830/A830Irq.h
 +++ b/package/PianoA830/adreno830/A830Irq.h
-@@ -211,6 +211,7 @@
+@@ -211,6 +211,7 @@ class A830Irq final {
      uint32_t lost_kind_=0;        /* a global loss raised from the top half (AHB fence), handled by lostWork */
      uint32_t self_lock_=0;        /* aperture serialization without a hook */
      bool started_=false,gx_on_=true,ifpc_=false,fatal_masked_=false,loss_active_=false;
@@ -70,7 +398,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
      bool polled_=false;           /* fallBack(): 332 stays off for the boot, restore() leaves it off */
      uint32_t recoveryUsers_=0;
      bool recoveryQuiesced_=false;
-@@ -254,7 +255,7 @@
+@@ -254,7 +255,7 @@ public:
       * not woken by it): 332 off for the rest of the boot (device-side mask 0, SPI disabled, irq_off bit 0), so waiters poll
       * their 16 ms slice and the DCVS thread retires, as in the first round. restore() leaves it off. Thread context. */
      void fallBack();
@@ -79,7 +407,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
      /* The top half (ARCHITECTURE 4.12.3); handler context = this. */
      void primary();
      static void primary(void *context) {static_cast<A830Irq *>(context)->primary();}
-@@ -286,6 +287,8 @@
+@@ -286,6 +287,8 @@ public:
      IOReturn quiesceForRecovery(); // host IRQs only, safe even when GX is unreachable
      bool recoveryUsersDrained() const {return !__atomic_load_n(&recoveryUsers_,__ATOMIC_SEQ_CST);}
      IOReturn restore();
@@ -88,6 +416,16 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
      /* IFPC (P2, M13): the top half and the snapshot keep GX alive (GMU KEEPALIVE, AHB fence poll 100 x 1 us). */
      void setIfpc(bool on) {__atomic_store_n(&ifpc_,on,__ATOMIC_RELEASE);}
      bool ifpc() const {return __atomic_load_n(&ifpc_,__ATOMIC_ACQUIRE);}
+--- a/package/PianoA830/adreno830/A830PowerState.h
++++ b/package/PianoA830/adreno830/A830PowerState.h
+@@ -312,6 +312,7 @@ public:
+     uint8_t votedLevel() const {return __atomic_load_n(&votedLevel_,__ATOMIC_RELAXED);}
+     uint8_t votedBus() const {return __atomic_load_n(&votedBus_,__ATOMIC_RELAXED);}
+     uint32_t submittedSeqno() const {return ops_.lastSubmitted(ops_.context);}
++    uint32_t retiredSeqno() const {return ops_.retired(ops_.context);}
+     /* Work submitted and not yet retired (memptrs fence behind the last seqno written). */
+     bool inFlight() const {return ops_.retired(ops_.context)!=ops_.lastSubmitted(ops_.context);}
+     uint32_t holders() const {return __atomic_load_n(&refs_,__ATOMIC_SEQ_CST);}
 --- a/package/PianoA830/adreno830/Adreno830Start.cpp
 +++ b/package/PianoA830/adreno830/Adreno830Start.cpp
 @@ -27,6 +27,7 @@
@@ -98,7 +436,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
  #ifdef ADRENO830_MACOS
  #include "A830Idle.h"
  #include "A830Suspend.h"
-@@ -1244,7 +1245,7 @@
+@@ -1244,7 +1245,7 @@ IOReturn stageInputs(Adreno830Device *d,Adreno830Failure *f)
       * pagani-gpu-maxlevel: the annibale profile keeps the whole selected table too (A830VotesFullTable). */
      adreno830_status_step(A830S0StepVotes);
      const uint32_t options=((b->knobs.hfi&1u)?uint32_t(A830VotesLinuxDependency):0u)|
@@ -107,7 +445,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
      if((r=A830Votes::build(d->rpmh,*b,d->levels,options,&d->votes))!=kIOReturnSuccess)
          return refuse(f,A830S0StepVotes,A830ReasonCmdDb,d->votes.error_resource,
                        uint64_t(d->votes.error_step)<<16|(d->votes.error_value&0xffff),0,r);
-@@ -2218,7 +2219,7 @@
+@@ -2218,7 +2219,7 @@ IOReturn stageFence(Adreno830Device *d,Adreno830Failure *f)
                 irqErrorNoted};
      /* annibale with pagani-gpu-irq=1: its hw_init masks every RBBM interrupt; A830Irq unmasks the fence one itself while 332
       * is attached (after the attach below, again after every re-initialization of the device side). */
@@ -116,7 +454,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
      irq.softwareFaultSnapshot=b->qualification_r3b==1;
      IOReturn r=d->irq.start(irq);
      if(r!=kIOReturnSuccess)return refuse(f,A830S8StepStart,A830ReasonNoMemory,0,r,0,r);
-@@ -2820,13 +2821,15 @@
+@@ -2820,13 +2821,15 @@ uint64_t dcvsIdleTick(void *,uint64_t now,bool quiet,uint64_t lastSubmit)
      return next;
  }
  #endif
@@ -133,7 +471,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
  }
  void dcvsMemoryRow(void *,uint32_t *pool,uint32_t *used,uint32_t *imports,uint32_t *coherent)
  {
-@@ -3041,6 +3044,7 @@
+@@ -3041,6 +3044,7 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
          return refuse(f,A830S10StepDcvs,A830ReasonArgument,0,b->qualification_daily,1,kIOReturnBadArgument);
      if(b->qualification_fullopp && (!fullopp || !config.qualificationR3b))
          return refuse(f,A830S10StepDcvs,A830ReasonArgument,0,b->qualification_fullopp,1,kIOReturnBadArgument);
@@ -141,7 +479,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
      config.governor=b->knobs.dcvs!=0;
      /* gpu/fullopp1 (ANALYSIS.md 3.2): pagani-gpu-governor=2, KGSL's open constants: 10 ms windows on the timer (no TE windows), the idle
       * rule at 80 ms (the idle timer), no 734 MHz sustain limit, the race to the top without needing the input floor. */
-@@ -3058,7 +3062,11 @@
+@@ -3058,7 +3062,11 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
      config.maxLevel=uint8_t(b->knobs.maxlevel);   /* pagani-gpu-maxlevel: the ceiling level (S0 checked <= 16) */
      config.thermalTargetDeci=int32_t(b->knobs.ttarget)*10;   /* pagani-gpu-ttarget (S0 checked 50..100 C) */
      config.fixedLevel=uint8_t(b->knobs.perf);
@@ -154,7 +492,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
      config.abVote=d->hfi.abSupported();
      config.initialLevel=d->level;config.initialBus=d->bus;
      config.hostBootKbps=adreno830_ddr_kbps(b->knobs.ddr_boot);
-@@ -3067,7 +3075,7 @@
+@@ -3067,7 +3075,7 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
  #ifdef ADRENO830_MACOS
      /* UniXNU-piano (A830Idle.h): from piano-gpu-idle=1 on no wake boost (an isolated frame runs at the floor) and the idle window;
       * from 2 on the idle votes. */
@@ -163,7 +501,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
      gIdleVotes=A830IdleVotes{};gIdleReport=IdleReport{};
      gIdleDdrFloorKbps=config.hostFloorKbps;
      /* Mode 2: the boot bandwidth vote goes now that the GMU votes the GPU's own (S5, and at every wake): the host DDR vote falls to
-@@ -3432,3 +3440,17 @@
+@@ -3432,3 +3440,17 @@ extern "C" size_t adreno830_gpu_state(char *out,size_t size)
      else {strlcpy(out,gGpuState[at],size);}
      return strlen(out);
  }
@@ -191,7 +529,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
  #include "NativeAdrenoMapLines.h"   /* UniXNU-piano */
  #include "NativeAdrenoPagedLine.h"   /* UniXNU-piano: GPU-PAGED P1 */
  #include "NativeAdrenoPoolBypass.h"   /* UniXNU-piano: GPU-PAGED P0b */
-@@ -1860,7 +1861,7 @@
+@@ -1860,7 +1861,7 @@ extern "C" unsigned native_adreno_client_tick(Adreno830StatusClients *out)
      static ClientEntry entries[NativeAdrenoMaxClients];
      unsigned listed=0;
      uint32_t signature=2166136261u;
@@ -200,7 +538,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
          AGXDeviceUserClient *connection=g.slots[s].connection;
          CoreBox *box=connection?connection->box():nullptr;
          if(!box)continue;
-@@ -1880,7 +1881,7 @@
+@@ -1880,7 +1881,7 @@ extern "C" unsigned native_adreno_client_tick(Adreno830StatusClients *out)
      {
          static uint32_t ticks,printedAt,printedSignature;
          ++ticks;
@@ -209,7 +547,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
              printedAt=ticks;printedSignature=signature;
              char line[150];   /* the board's ring keeps 159 characters with its "gpu " */
              int at=snprintf(line,sizeof line,"clients %u (peak %u, refused for want of a slot %u):",listed,native_adreno_slot_pressure[0],
-@@ -1955,7 +1956,8 @@
+@@ -1955,7 +1956,8 @@ extern "C" unsigned native_adreno_client_tick(Adreno830StatusClients *out)
              NativeAdrenoVmPagedStats ps;
              g.vm->pagedStats(&ps);
              const uint64_t signature=NativeAdrenoPagedSignature(ps);
@@ -221,7 +559,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
                      char line[NativeAdrenoMapLineBytes];
 --- a/package/PianoA830/adreno830/platform/sm8750/Sm8750SocInfo.c
 +++ b/package/PianoA830/adreno830/platform/sm8750/Sm8750SocInfo.c
-@@ -337,13 +337,13 @@
+@@ -337,13 +337,13 @@ Sm8750SocInfoStatus Sm8750GpuLevelsSelect(const Sm8750GpuBin *bins, unsigned cou
      out->bin = (int8_t)bin;
      if (!fused || bin < 0)
          return Sm8750SocInfoOk;
@@ -242,7 +580,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
  }
 --- a/package/PianoA830/adreno830/platform/sm8750/Sm8750SocInfo.h
 +++ b/package/PianoA830/adreno830/platform/sm8750/Sm8750SocInfo.h
-@@ -128,7 +128,7 @@
+@@ -128,7 +128,7 @@ typedef struct {
      uint8_t count;
      uint8_t initial;                           /* index into levels; GMU level = index + 1 */
      int8_t bin;                                /* matched bin, -1 = none */
@@ -251,7 +589,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
  } Sm8750GpuLevelTable;
  
  /* KGSL adreno_of_get_pwrlevels: index of the first bin whose qcom,speed-bin equals speed_bin, or whose
-@@ -139,10 +139,9 @@
+@@ -139,10 +139,9 @@ int Sm8750GpuBinMatch(const Sm8750GpuBin *bins, unsigned count, uint32_t speed_b
   * gives. initial is the slowest level any bin starts at. bin = -1, fused = 0. */
  Sm8750SocInfoStatus Sm8750GpuLevelsCommon(const Sm8750GpuBin *bins, unsigned count, Sm8750GpuLevelTable *out);
  
@@ -267,7 +605,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
  
 --- a/package/PianoA830/adreno830/tests/test_a830irq.cpp
 +++ b/package/PianoA830/adreno830/tests/test_a830irq.cpp
-@@ -523,6 +523,23 @@
+@@ -523,6 +523,23 @@ void ownMaskAndFallBack()
      ++ownMaskCases;
  }
  
@@ -291,7 +629,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
  void mmioDirect()
  {
      uint32_t window[4]={1,2,3,4};
-@@ -536,6 +553,7 @@
+@@ -536,6 +553,7 @@ void mmioDirect()
  int main()
  {
      a830HostManualCalls(true);
@@ -316,7 +654,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
  #include "PianoA830.h"
  #include "VendorFirmware.h"
  #include "PianoA830Rows.h"
-@@ -240,7 +246,6 @@
+@@ -240,7 +246,6 @@ uint32_t bootArg(const char *name, uint32_t fallback)
    if (!PE_parse_boot_argn(name, &value, sizeof value)) value = fallback;
    return value;
  }
@@ -324,7 +662,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
  
  const char *stageName(unsigned stage)
  {
-@@ -1697,6 +1702,45 @@
+@@ -1697,6 +1702,45 @@ void registerGpuThrottle()
    state.oid_version = SYSCTL_OID_VERSION; sysctl_register_oid(&state);
  }
  }  // namespace
@@ -370,7 +708,35 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
  
  // ---- the system suspend (A830Suspend.h, piano-gpu-suspend=1) --------------------------------------------------------------------
  // kOff and kOn on a thread call (acknowledgeSetPowerState when done: the wait for quiet and a recovery can take seconds); the host
-@@ -2062,6 +2106,9 @@
+@@ -1992,6 +2036,27 @@ void run(void *, wait_result_t)
+ // Lock-free, any thread context.
+ extern "C" bool native_adreno_fences(uint32_t *submitted, uint32_t *retired);
+ 
++namespace {
++int sysctlGpuDeadlineBoost(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
++{
++  int value = int(adreno830_dcvs_deadline_boost_enabled());
++  const int err = sysctl_handle_int(oidp, &value, 0, req);
++  if (err || !req->newptr) return err;
++  if (value != 0 && value != 1) return EINVAL;
++  adreno830_dcvs_set_deadline_boost(uint32_t(value));
++  return 0;
++}
++void registerGpuDeadlineBoost()
++{
++  static struct sysctl_oid oid;
++  oid.oid_parent = &sysctl__machdep_children; oid.oid_number = OID_AUTO;
++  oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
++  oid.oid_name = "piano_gpu_deadline_boost"; oid.oid_handler = sysctlGpuDeadlineBoost; oid.oid_fmt = "I";
++  oid.oid_descr = "Display fence deadline GPU clock and bus boost (0/1)";
++  oid.oid_version = SYSCTL_OID_VERSION; sysctl_register_oid(&oid);
++}
++}  // namespace
++
+ class PianoA830 : public IOService {
+   OSDeclareDefaultStructors(PianoA830)
+ public:
+@@ -2062,6 +2127,9 @@ IOReturn PianoA830::setProperties(OSObject *properties)
  
  bool PianoA830::start(IOService *provider)
  {
@@ -380,7 +746,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
    if (!IOService::start(provider)) return false;
    static bool started;
    if (started) return true;
-@@ -2099,7 +2146,8 @@
+@@ -2099,7 +2167,8 @@ bool PianoA830::start(IOService *provider)
    // piano_a830_note: start() runs before the line ring exists (gpu-boost342a lost these two through gpuLine).
    if (gBoostArg) piano_a830_note("boost: piano-gpu-boost=1: the input kexts and callPlatformFunction(\"piano-gpu-boost\") raise a floor "
                                   "under every ceiling (machdep.piano_gpu_boost)");
@@ -390,7 +756,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
      registerGpuSweepCeiling();
      piano_a830_note("fullopp: piano-gpu-fullopp=1: Android's bin-2 curve on the R3b line (ANALYSIS gpu-fullopp); "
                      "machdep.piano_gpu_sweep_ceiling (root, test only) sets ceiling slot 2");
-@@ -2108,8 +2156,7 @@
+@@ -2108,8 +2177,7 @@ bool PianoA830::start(IOService *provider)
      registerGpuThrottle();
      piano_a830_note("throttle: skin table %s (piano-gpu-skin-table, machdep.piano_gpu_skin_table); machdep.piano_gpu_state; "
                      "android-curve preset %s (piano-gpu-android-curve)", adreno830_skin_table() ? "docked" : "android normal",
@@ -400,14 +766,35 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
    }
    if (const uint32_t floorMhz = bootArg("piano-gpu-input-floor", 0))
      piano_a830_note("input floor: piano-gpu-input-floor=%u MHz, held 80 ms after each submission, a 50 ms busy burst to the top (machdep.piano_gpu_input_floor)", floorMhz);
-@@ -2127,6 +2174,7 @@
+@@ -2127,6 +2195,8 @@ bool PianoA830::start(IOService *provider)
                      "machdep.piano_gpu_fault_hold (root, a pid) stops the CP in that process's next job");
    }
    gCeilingLock = IOLockAlloc();
 +  registerGpuControls();
++  registerGpuDeadlineBoost();
    setProperty("piano-gpu-ceiling-clients", pianogpu::kCeilingClients, 32);   // docs/policy.md §5.3: one slot per caller
    suspendConfigure(gLevel);
    if (gSuspendConfig.enabled) {
+@@ -2215,6 +2285,19 @@ IOReturn PianoA830::callPlatformFunction(const OSSymbol *functionName, bool wait
+     if (!param1 || !param2) return kIOReturnBadArgument;
+     return native_adreno_fences(static_cast<uint32_t *>(param1), static_cast<uint32_t *>(param2)) ? kIOReturnSuccess : kIOReturnNotReady;
+   }
++  // Display fence deadline boost (Linux msm dma_fence_set_deadline -> msm_devfreq_boost): param1 = GPU fence seqno,
++  // param2 = target deadline in mach absolute time. Non-blocking; callable from the display workloop or copy thread.
++  if (functionName && functionName->isEqualTo("piano-gpu-fence-deadline")) {
++    const uint32_t fence = uint32_t(uintptr_t(param1));
++    const uint64_t deadlineAbs = uint64_t(uintptr_t(param2));
++    if (!fence) return kIOReturnSuccess;
++    if (!deadlineAbs) return kIOReturnBadArgument;
++    if (!adreno830_dcvs_deadline_boost_enabled()) return kIOReturnSuccess;
++    uint64_t deadlineNs = 0;
++    absolutetime_to_nanoseconds(deadlineAbs, &deadlineNs);
++    adreno830_dcvs_fence_deadline(fence, deadlineNs);
++    return kIOReturnSuccess;
++  }
+   // PianoThermal's passive trip (docs/drivers/thermal.md §10.5) and the power profile (PianoPolicy, docs/policy.md §5.3): a reversible
+   // DCVS ceiling, param1 = kHz (0 clears), param2 = the caller's slot (null: 0, thermal; 1 the power profile; 2..3 free). The lowest
+   // non-zero slot is the ceiling (PianoGpuCeiling.h, adreno830_dcvs_set_ceiling; one set before S10 applies when the DCVS starts). A line
 --- a/package/PianoA830/board/PianoA830Board.cpp
 +++ b/package/PianoA830/board/PianoA830Board.cpp
 @@ -23,7 +23,6 @@
@@ -418,7 +805,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
  
  namespace {
  Adreno830Board board;
-@@ -123,15 +122,6 @@
+@@ -123,15 +122,6 @@ void fillBoard(Adreno830Board *b)
  }
  
  // The driver's names (Adreno830KnobTable) are "pagani-gpu-*", "pagani-screenoff", "pagani-diag": piano's are the same with "piano-".
@@ -434,7 +821,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
  bool bootArgument(void *, const char *name, uint32_t *value)
  {
    char piano[48];
-@@ -152,14 +142,14 @@
+@@ -152,14 +142,14 @@ bool bootArgument(void *, const char *name, uint32_t *value)
      *value = 0;
      return true;
    }

@@ -1,0 +1,44 @@
+SPDX-License-Identifier: MIT
+Origin: https://github.com/Thxsry/unixnu-elden f1609a8 (introduced in 07f558214c57ed651e75227e763ea5b6a12387c5) gpu-metal/mesa-patches/turnip-r40-linear-cost-autotune.patch
+Authors: Thxsry <25449955+Thxsry@users.noreply.github.com>, 2026-12-01
+Rebased onto Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811 and this series: extracted only the lazy attachment rp_key normalization (omitting the elden-specific TU_LINEAR_SYSMEM=2 linear-pass heuristic) and adapted from packed_att_properties.iova to packed_att_properties.img_id.
+
+diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
+index c75fdfb..ce0d7c2 100644
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -854,14 +854,31 @@ tu_autotune::rp_key::rp_key(const struct tu_render_pass *pass,
+       *ptr++ = framebuffer->layers;
+ 
+       for (unsigned i = 0; i < pass->attachment_count; i++) {
++         const struct tu_image_view *iview = cmd->state.attachments[i];
++         const struct tu_image *img = iview->image;
+          /* Every image reaching a render pass must have an identity (see
+           * tu_image_id_mode); 0 means a new image path missed assigning one.
+           */
+-         assert(cmd->state.attachments[i]->image->id != 0);
++         assert(img->id != 0);
++
++         uint64_t att_key;
++         if (!(img->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&
++             img->mem && img->mem->lazy) {
++            /* Lazy/transient attachments have a fresh monotonic image->id when
++             * recreated across frames; normalize by (format, width, height) with
++             * bit 63 set so recreated transient attachments share one rp_history.
++             */
++            att_key = (1ull << 63) |
++                      ((uint64_t)(uint32_t)img->vk.format << 32) |
++                      ((uint64_t)(img->vk.extent.width & 0xffffu) << 16) |
++                      (uint64_t)(img->vk.extent.height & 0xffffu);
++         } else {
++            att_key = img->id;
++         }
+ 
+          packed_att_properties props = {
+-            .img_id = cmd->state.attachments[i]->image->id,
+-            .view_offset = cmd->state.attachments[i]->view.offset,
++            .img_id = att_key,
++            .view_offset = iview->view.offset,
+             .load = pass->attachments[i].load,
+             .store = pass->attachments[i].store,
+             .load_stencil = pass->attachments[i].load_stencil,

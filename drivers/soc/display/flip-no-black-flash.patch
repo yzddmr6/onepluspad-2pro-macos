@@ -1,0 +1,200 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+--- a/package/NativeGopDisplay/GopCompose.h
++++ b/package/NativeGopDisplay/GopCompose.h
+@@ -739,6 +739,34 @@ inline Verdict verdict(const Job &job, bool retired, uint32_t policy, bool cover
+   return Verdict::Draw;
+ }
+ 
++// Flip mode returning to the boot framebuffer on Verdict::Unfinished: pure flip mode never composes into the boot framebuffer, so
++// switching the DPU directly back to it exposes the cleared black boot screen (or a stale copy) until the GPU finishes. Before
++// releasing the currently scanned surface and flipping the DPU to nullptr, compose that last completed surface (whole panel, no
++// cursor) into the boot framebuffer when available.
++struct UnfinishedBootBack {
++  bool bootBack = false;  // flip mode was scanning a WindowServer surface: switch DPU back to the boot framebuffer
++  bool preserve = false;  // compose flippedSurface into the boot framebuffer before switching back
++  Plan plan;              // whole-panel plan (no damage, no cursor) when preserve is true
++  Job job;                // full-frame job carrying flippedSurface and its flippedGeometry when preserve is true
++};
++inline UnfinishedBootBack unfinishedBootBack(const PanelState &panel, bool refresh, const void *flippedSurface,
++                                             const BaseGeometry &flippedGeometry, const Rect &whole)
++{
++  UnfinishedBootBack out;
++  if (refresh || !panel.flipped) return out;
++  out.bootBack = true;
++  if (!flippedSurface || whole.empty()) return out;
++  out.preserve = true;
++  out.plan.rect[0] = whole;
++  out.plan.count = 1;
++  out.plan.full = true;
++  out.plan.bootBack = true;
++  out.job.kind = Job::kFull;
++  out.job.geometry = flippedGeometry;
++  out.job.base = flippedSurface;
++  return out;
++}
++
+ // ------------------------------------------------------------------------------------------------------- the work loop's side
+ // Under the family's gate: the layers as the swaps left them, the jobs they need, the refresh countdown, the swap that waits.
+ struct Pipeline {
+
+--- a/package/NativeGopDisplay/NativeGopDisplay.cpp
++++ b/package/NativeGopDisplay/NativeGopDisplay.cpp
+@@ -526,14 +526,17 @@ private:
+     // PianoA830's registered service is found by class and asked with callPlatformFunction("native-adreno-fences"),
+     // so neither kext links against the other; without it, or with boot-arg native-gop-display-gpu-fence=0, nothing waits.
+     // Since 2026-11-12 a frame the GPU has not finished is never copied (50 ms before, then copied anyway: the login's white bands):
+-    // native-gop-display-gpu-fence-ms (default 1000, 10..10000) is only the hang guard; a job whose wait hits it is left undrawn (the
+-    // previous frame stays), its swap completes, and the ticks retry until the GPU retired the fence (GopCompose.h verdict).
++    // native-gop-display-gpu-fence-ms (default 2000, 10..10000) is the hang guard; it stays longer than PianoA830's hangcheck
++    // watchdog (Linux erhai-v1.0.2 msm_ringbuffer.h:94 max 1000 ms + recovery, cf. drm_atomic_helper.c:1840-1865,1965 10*HZ)
++    // so GPU recovery fires first. A job whose wait hits it is counted, reported to PianoA830's fault path, left undrawn, and
++    // retried on the next ticks until the GPU retired the fence.
+     uint32_t fGpuFenceWaitMs;
+     bool fGpuFences;
+     IOService *fGpu;                  // retained once found (written once, by the swap path)
+     const OSSymbol *fGpuFenceSymbol;
+     uint64_t fGpuLookupNext;          // mach time of the next lookup while none was found
+     uint64_t fGpuWaits, fGpuWaitNs, fGpuWaitMaxNs, fGpuTimeouts;
++    uint64_t fUnfinishedTotal = 0;
+     uint32_t fGpuFencePollMode = gopfence::Unavailable;  // atomic, sampled once per wait
+     struct sysctl_oid fGpuFencePollOid = {};
+     struct FencePollTiming {
+@@ -608,6 +611,9 @@ private:
+     // The switch is also machdep.native_gop_flip_lossless (root writes 0/1, flip mode only): one boot compares copied and flipped frames.
+     bool fLosslessLayoutLogged;
+     uint64_t fLosslessFlips;
++    IOSurface *fFlippedSurface = nullptr;         // copy thread: last flipped base surface (retained while DPU scans it)
++    gopcompose::BaseGeometry fFlippedGeometry{};  // copy thread: geometry used when fFlippedSurface was flipped
++    void setFlippedSurface(IOSurface *surface, const gopcompose::BaseGeometry &geometry);
+     bool dpuFlip(IOSurface *surface, PianoDpuFlipRequest *request, bool producerComplete = false, const gopcompose::BaseGeometry *geometry = nullptr);
+     // The PianoDpu callouts (docs/drivers/dpu.md §4.3-4.5), each off without its boot argument (and then nothing of this runs):
+     //   piano-dpu-pcc=1|2       swap_set_color_matrix / set_gamma_table: logged (their raw bytes, B1d-0) and handed to PianoDpu's
+@@ -656,6 +662,7 @@ private:
+     bool waitGpuFence(uint32_t fence, bool *answered);
+     bool gpuRetired(uint32_t fence);
+     const OSSymbol *fGpuDeadlineSymbol = nullptr;
++    const OSSymbol *fGpuTimeoutSymbol = nullptr;
+     const OSSymbol *fDpuVsyncSymbol = nullptr;
+     IOInterruptEventSource *fVsyncEvent = nullptr;
+     bool fDpuVsyncRegistered = false;
+@@ -940,10 +947,10 @@ bool NativeGopDisplay::start(IOService *provider)
+     // layer's origin, 2 the whole cursor surface (should IOSurface's extents ever be wrong).
+     fCursorMode = 1;
+     PE_parse_boot_argn("native-gop-display-cursor", &fCursorMode, sizeof(fCursorMode));
+-    fGpuFenceWaitMs = 1000;
++    fGpuFenceWaitMs = 2000;
+     PE_parse_boot_argn("native-gop-display-gpu-fence-ms", &fGpuFenceWaitMs, sizeof(fGpuFenceWaitMs));
+     if (fGpuFenceWaitMs < 10 || fGpuFenceWaitMs > 10000)
+-        fGpuFenceWaitMs = 1000;
++        fGpuFenceWaitMs = 2000;
+     fThumbPeriod = 30;
+     PE_parse_boot_argn("native-gop-display-thumb", &fThumbPeriod, sizeof(fThumbPeriod));
+     fThumbLimit = 3;   // the console ring is 7 MiB and a thumbnail is about 3 KB: a few say what the panel showed
+@@ -953,6 +960,7 @@ bool NativeGopDisplay::start(IOService *provider)
+     fGpuFences = gpuFence != 0;
+     fGpuFenceSymbol = OSSymbol::withCStringNoCopy("native-adreno-fences");
+     fGpuDeadlineSymbol = OSSymbol::withCStringNoCopy("piano-gpu-fence-deadline");
++    fGpuTimeoutSymbol = OSSymbol::withCStringNoCopy("piano-gpu-fence-timeout");
+     fDpuVsyncSymbol = OSSymbol::withCStringNoCopy(kPianoDpuVsyncFunction);
+     PE_parse_boot_argn("native-gop-display-copy", &fCopyMode, sizeof(fCopyMode));
+     fCopyThreads = 6;
+@@ -1265,6 +1273,7 @@ void NativeGopDisplay::stop(IOService *provider)
+     OSSafeReleaseNULL(fGpu);
+     OSSafeReleaseNULL(fGpuFenceSymbol);
+     OSSafeReleaseNULL(fGpuDeadlineSymbol);
++    OSSafeReleaseNULL(fGpuTimeoutSymbol);
+     OSSafeReleaseNULL(fDpu);
+     OSSafeReleaseNULL(fDpuFlipSymbol);
+     OSSafeReleaseNULL(fDpuVsyncSymbol);
+@@ -2277,6 +2286,16 @@ void NativeGopDisplay::program_hardware_gated()
+     swap_complete_gated();
+ }
+ 
++void NativeGopDisplay::setFlippedSurface(IOSurface *surface, const gopcompose::BaseGeometry &geometry)
++{
++    if (surface)
++        reinterpret_cast<OSObject *>(surface)->retain();
++    if (fFlippedSurface)
++        reinterpret_cast<OSObject *>(fFlippedSurface)->release();
++    fFlippedSurface = surface;
++    fFlippedGeometry = surface ? geometry : gopcompose::BaseGeometry{};
++}
++
+ // PianoDpu's "PianoDpuFlip" (the copy thread only): surface on the panel, or with nullptr the boot framebuffer back. True once the
+ // hardware latched it. PianoDpu's service is looked up once a second until found (it registers only with piano-dpu=2).
+ bool NativeGopDisplay::dpuFlip(IOSurface *surface, PianoDpuFlipRequest *request, bool producerComplete,
+@@ -2518,25 +2537,46 @@ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
+     case gopcompose::Verdict::NotNeeded:
+         fRefreshSkipped++;   // the GPU had finished the frame before its copy read it; the last refresh still runs
+         return;
+-    case gopcompose::Verdict::Unfinished:   // the previous composition stays on the panel; the ticks retry (swap_begin_gated)
++    case gopcompose::Verdict::Unfinished: { // the previous composition stays on the panel; the ticks retry (swap_begin_gated)
++        ++fUnfinishedTotal;
++        setProperty("frames-unfinished", fUnfinishedTotal, 64);
++        bool bootBack = false, preserved = false;
+         if (!job.refresh) {
+             fPanel.current = false;   // the next job composes the whole panel
+             fUnfinishedJobs++;
+-            if (fPanel.flipped) {     // flip mode: the swap completes, so the surface the DPU scans must not stay on the panel
++            const Rect whole = gopcompose::panelRect(uint32_t(fVideo.v_width), uint32_t(fVideo.v_height));
++            const gopcompose::UnfinishedBootBack fallback =
++                gopcompose::unfinishedBootBack(fPanel, job.refresh, fFlippedSurface, fFlippedGeometry, whole);
++            bootBack = fallback.bootBack;
++            if (fallback.bootBack) {  // flip mode: the swap completes, so the surface the DPU scans must not stay on the panel
++                if (fallback.preserve)
++                    compose(fallback.plan, fallback.job, fFlippedSurface, nullptr, gopcompose::Overlay{}, Rect{}, &preserved);
+                 PianoDpuFlipRequest request;
+                 dpuFlip(nullptr, &request);
++                setFlippedSurface(nullptr, {});
+                 fPanel.flipped = false;
+                 fPanel.cursor = Rect();
+-                GOPLOG("flip mode: the boot framebuffer (an older frame) is back until the GPU finishes the frame\n");
++                GOPLOG("flip mode: the boot framebuffer (%s) is back until the GPU finishes the frame\n",
++                       preserved ? "last flipped frame copied" : "an older frame");
+             }
++            if (IOService *gpu = __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE))
++                if (fGpuTimeoutSymbol)
++                    gpu->callPlatformFunction(fGpuTimeoutSymbol, false,
++                                              reinterpret_cast<void *>(uintptr_t(job.fence)),
++                                              reinterpret_cast<void *>(uintptr_t(fGpuFenceWaitMs)),
++                                              nullptr, nullptr);
+             static unsigned undrawn;
+             if (++undrawn <= 8 || undrawn % 100 == 0)
+                 GOPLOG("the GPU had not finished %s after %u ms (fence %u): not copied, the previous frame stays; retried at the next "
+                        "ticks (%u so far)\n", job.kind == Job::kFull ? "a frame" : "the frame under a cursor move", fGpuFenceWaitMs,
+                        job.fence, undrawn);
+         }
++        erhaiTrace(fTrace, kErhaiTraceUnfinished, uint32_t(job.content), job.refresh ? fNeedFence : job.fence,
++                   (job.refresh ? 1u : 0u) | (bootBack ? 2u : 0u) | (preserved ? 4u : 0u) |
++                   (uint32_t(fUnfinishedTotal) << 8));
+         __atomic_store_n(&fUnfinished, true, __ATOMIC_RELEASE);
+         return;
++    }
+     case gopcompose::Verdict::Draw:
+         break;
+     }
+@@ -2573,6 +2613,7 @@ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
+             *flipped = true;
+             latched = request.latched != 0;
+             fFlips++;
++            setFlippedSurface(base, geometry);
+             if (scaled)
+                 setProperty("frames-dpu-scaled", ++fHardwareScaledFrames, 64);
+         } else if (scaled) {
+@@ -2605,6 +2646,7 @@ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
+     if (!*flipped && plan.count) {
+         if (plan.bootBack && (fDpu || fPanel.flipped)) { // Count the copy only after the boot target is back on the panel.
+             if (!dpuFlip(nullptr, &request)) return;
++            setFlippedSurface(nullptr, {});
+         }
+         if (job.flip && (plan.full || plan.damage) && !job.refresh) {
+             fFlipCopies++;
+@@ -3059,6 +3101,7 @@ void NativeGopDisplay::stopCopies()
+     IOLockUnlock(fCopyLock);
+     if (left)
+         releaseJob(job);
++    setFlippedSurface(nullptr, {});
+     IOLockFree(fCopyLock);
+     fCopyLock = nullptr;
+ }

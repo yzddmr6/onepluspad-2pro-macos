@@ -1,0 +1,262 @@
+SPDX-License-Identifier: MIT
+Copyright (c) 2026 NativeMetal contributors
+Author: allenwdk <15620209105@163.com>
+Origin: https://github.com/UniXNU/AdrenoMetal bfb49d4e7230e03898a51dea0d51c2ba79e69645
+(PR #84: 68c8ea37080ef8fb8beab9595ce7f8c50a58b350, 72966031a3aad144941ef6f163374388223ca035,
+ 401a23fe907da922bbab72b0ffb5d1fbb497e7f3; bridge/patches/0096-consumer-worker-start.patch)
+
+Port AdrenoMetal's consumer worker-start runtime hook to the pinned
+metal2vulkan 46e7cc96 translator and wire it into build-metal-bridge-macos.py's
+patch stack. Applies to BUILDER (macOS-DroidVM 854aac22).
+
+diff --git a/patches/metal2vulkan-macos/0011-consumer-worker-start.patch b/patches/metal2vulkan-macos/0011-consumer-worker-start.patch
+new file mode 100644
+index 0000000..b0b3f03
+--- /dev/null
++++ b/patches/metal2vulkan-macos/0011-consumer-worker-start.patch
+@@ -0,0 +1,232 @@
++SPDX-License-Identifier: MIT
++Copyright (c) 2026 NativeMetal contributors
++Author: allenwdk <15620209105@163.com>
++Origin: https://github.com/UniXNU/AdrenoMetal bfb49d4e7230e03898a51dea0d51c2ba79e69645
++(bridge/patches/0096-consumer-worker-start.patch from commits 68c8ea37080ef8fb8beab9595ce7f8c50a58b350,
++ 72966031a3aad144941ef6f163374388223ca035 and 401a23fe907da922bbab72b0ffb5d1fbb497e7f3)
++
++Add DeviceOptions::worker_start and invoke it at the start of compositor-facing
++runtime workers (spawn_user_interactive, device/room.rs and free_thread.rs)
++while keeping compiler, warm and cache helper threads on their own scheduling
++policy. Ported to metal2vulkan development 46e7cc96.
++
++diff --git a/crates/metal2vulkan-runtime/src/device/adopt.rs b/crates/metal2vulkan-runtime/src/device/adopt.rs
++index 7836397..5d367f9 100644
++--- a/crates/metal2vulkan-runtime/src/device/adopt.rs
+++++ b/crates/metal2vulkan-runtime/src/device/adopt.rs
++@@ -369,6 +369,7 @@ impl Device {
++             record_executions: false,
++             load_no_dynamic_library_file: raw.load_no_dynamic_library_file,
++             pipeline_records: raw.pipeline_records,
+++            worker_start: None,
++             fail_in_place_check: false,
++             #[cfg(test)]
++             view_facts: Some(std::collections::BTreeSet::new()),
++diff --git a/crates/metal2vulkan-runtime/src/device/create.rs b/crates/metal2vulkan-runtime/src/device/create.rs
++index b8cd3d3..f979c2e 100644
++--- a/crates/metal2vulkan-runtime/src/device/create.rs
+++++ b/crates/metal2vulkan-runtime/src/device/create.rs
++@@ -280,6 +280,11 @@ pub struct DeviceOptions {
++     /// devices of one option (it is compared by identity, as [`messages`](Self::messages) is).
++     /// No Metal counterpart: Metal keeps its own compiled pipelines in the OS's caches.
++     pub pipeline_records: Option<Arc<dyn Fn(crate::PipelineRecord) + Send + Sync>>,
+++    /// Runs once on each compositor-facing device worker before its work begins.
+++    /// The process-lifetime callback must be thread-safe, return promptly and
+++    /// avoid calling back into this device. `None` keeps host defaults.
+++    /// Compiler and cache helper threads retain their own scheduling policy.
+++    pub worker_start: Option<Arc<dyn Fn() + Send + Sync>>,
++     /// Queues each device makes for the caller beside its own, one per entry, of a family whose
++     /// flags contain the entry's (`VIDEO_DECODE_KHR` for a consumer's video decode, for
++     /// example), which [`DeviceHandles::extra_queues`](crate::DeviceHandles::extra_queues)
++@@ -431,6 +436,7 @@ impl std::fmt::Debug for DeviceOptions {
++             withheld_attachment_formats,
++             color_attachment_limit,
++             pipeline_records,
+++            worker_start,
++             extra_queues,
++             reserved_queues,
++             queue_limits,
++@@ -472,6 +478,7 @@ impl std::fmt::Debug for DeviceOptions {
++                 "pipeline_records",
++                 &pipeline_records.as_ref().map(|_| "hook"),
++             )
+++            .field("worker_start", &worker_start.as_ref().map(|_| "hook"))
++             .field(
++                 "extra_queues",
++                 &(extra_queues.iter())
++@@ -518,6 +525,7 @@ impl Default for DeviceOptions {
++             withheld_attachment_formats: Default::default(),
++             color_attachment_limit: Default::default(),
++             pipeline_records: Default::default(),
+++            worker_start: Default::default(),
++             extra_queues: Default::default(),
++             reserved_queues: Default::default(),
++             queue_limits: default_queue_limits(),
++@@ -2594,6 +2602,7 @@ pub(super) fn create_on(
++         record_executions: options.record_executions,
++         load_no_dynamic_library_file: options.load_no_dynamic_library_file,
++         pipeline_records: options.pipeline_records.clone(),
+++        worker_start: options.worker_start.clone(),
++         fail_in_place_check: options.fail_in_place_check,
++         #[cfg(test)]
++         view_facts: options.view_facts.clone(),
++@@ -2735,6 +2744,8 @@ struct Made {
++     options: DeviceOptions,
++     /// The options' pipeline records' hook, which each of the group's devices holds.
++     records: Option<std::sync::Weak<dyn Fn(crate::PipelineRecord) + Send + Sync>>,
+++    /// The options' worker-start hook, compared by identity without retaining it past the devices.
+++    worker_start: Option<std::sync::Weak<dyn Fn() + Send + Sync>>,
++     instance: Weak<InstanceShared>,
++     devices: Vec<(vk::PhysicalDevice, Weak<Line>)>,
++ }
++@@ -2753,7 +2764,13 @@ impl Made {
++             (Some(asked), Some(made)) => std::sync::Weak::ptr_eq(&Arc::downgrade(asked), made),
++             _ => false,
++         };
++-        (sinks && records && same_options(&self.options, options)).then_some(instance)
+++        let worker_start = match (&options.worker_start, &self.worker_start) {
+++            (None, None) => true,
+++            (Some(asked), Some(made)) => std::sync::Weak::ptr_eq(&Arc::downgrade(asked), made),
+++            _ => false,
+++        };
+++        (sinks && records && worker_start && same_options(&self.options, options))
+++            .then_some(instance)
++     }
++ 
++     /// The live device of `physical`, if the group has one: a root handle of its line.
++@@ -2813,6 +2830,7 @@ fn same_options(a: &DeviceOptions, b: &DeviceOptions) -> bool {
++         withheld_attachment_formats,
++         color_attachment_limit,
++         pipeline_records: _,
+++        worker_start: _,
++         extra_queues,
++         reserved_queues,
++         queue_limits,
++@@ -2871,9 +2889,11 @@ fn group(
++         options: DeviceOptions {
++             messages: None,
++             pipeline_records: None,
+++            worker_start: None,
++             ..options.clone()
++         },
++         records: options.pipeline_records.as_ref().map(Arc::downgrade),
+++        worker_start: options.worker_start.as_ref().map(Arc::downgrade),
++         instance: Arc::downgrade(&instance),
++         devices: Vec::new(),
++     });
++diff --git a/crates/metal2vulkan-runtime/src/device/mod.rs b/crates/metal2vulkan-runtime/src/device/mod.rs
++index 8814ee4..790321a 100644
++--- a/crates/metal2vulkan-runtime/src/device/mod.rs
+++++ b/crates/metal2vulkan-runtime/src/device/mod.rs
++@@ -2311,6 +2311,8 @@ pub(super) struct Parts {
++     pub(super) load_no_dynamic_library_file: bool,
++     /// Where its pipeline records go (`DeviceOptions::pipeline_records`, `warm/record.rs`).
++     pub(super) pipeline_records: Option<crate::warm::RecordHook>,
+++    /// Process-lifetime callback invoked on compositor-facing device workers (`DeviceOptions::worker_start`).
+++    pub(super) worker_start: Option<Arc<dyn Fn() + Send + Sync>>,
++     /// Its check of the first move over host pages fails whatever the moves did
++     /// (`DeviceOptions::fail_in_place_check`).
++     pub(super) fail_in_place_check: bool,
++@@ -2434,6 +2436,7 @@ impl Device {
++             record_executions,
++             load_no_dynamic_library_file,
++             pipeline_records,
+++            worker_start,
++             fail_in_place_check,
++             #[cfg(test)]
++             view_facts,
++@@ -2513,6 +2516,7 @@ impl Device {
++         // its queue, where the driver runs a queue's submissions one after another anyway
++         // (`batch_order.rs`).
++         let by_ends = crate::batch_order::by_ends(compile.policy(), description.driver_id);
+++        crate::exit_guard::set_worker_start(worker_start);
++         let threads =
++             Contexts::start(contexts::device_limit()).and_then(|contexts| match Completion::start(
++                 queue_places.len(),
++diff --git a/crates/metal2vulkan-runtime/src/device/room.rs b/crates/metal2vulkan-runtime/src/device/room.rs
++index 531abcf..eaabdf6 100644
++--- a/crates/metal2vulkan-runtime/src/device/room.rs
+++++ b/crates/metal2vulkan-runtime/src/device/room.rs
++@@ -59,7 +59,10 @@ impl Room {
++         let weak = device.downgrade();
++         match exit_guard::spawn(
++             std::thread::Builder::new().name("metal2vulkan-room".into()),
++-            move || run(&shared, &weak),
+++            move || {
+++                exit_guard::run_worker_start();
+++                run(&shared, &weak)
+++            },
++         ) {
++             Ok(handle) => *thread = Some(handle),
++             Err(_) => {
++diff --git a/crates/metal2vulkan-runtime/src/exit_guard.rs b/crates/metal2vulkan-runtime/src/exit_guard.rs
++index 82b9b0f..3445f76 100644
++--- a/crates/metal2vulkan-runtime/src/exit_guard.rs
+++++ b/crates/metal2vulkan-runtime/src/exit_guard.rs
++@@ -1265,6 +1265,30 @@ where
++ /// buffer's take of a pool. A thread one of them starts (a program's
++ /// thread made in a handler) does not take either: it starts at the default class on macOS
++ /// ([`spawn`]), and with no floor on Linux.
+++/// Optional consumer hook installed by [`DeviceOptions::worker_start`](crate::DeviceOptions::worker_start)
+++/// and run once at the start of compositor-facing runtime workers.
+++static WORKER_START: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>> =
+++    std::sync::Mutex::new(None);
+++
+++/// Install or clear the process-wide callback run at compositor-facing worker start.
+++pub(crate) fn set_worker_start(hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
+++    let mut slot = WORKER_START
+++        .lock()
+++        .unwrap_or_else(std::sync::PoisonError::into_inner);
+++    *slot = hook;
+++}
+++
+++/// Run the installed worker-start callback, if any, outside the lock.
+++pub(crate) fn run_worker_start() {
+++    let hook = WORKER_START
+++        .lock()
+++        .unwrap_or_else(std::sync::PoisonError::into_inner)
+++        .clone();
+++    if let Some(hook) = hook {
+++        hook();
+++    }
+++}
+++
++ pub(crate) fn spawn_user_interactive<F, T>(
++     builder: std::thread::Builder,
++     f: F,
++@@ -1277,6 +1301,7 @@ where
++     let on_start = ON_START.with(|on_start| on_start.borrow().clone());
++     spawn(builder, move || {
++         run_at_user_interactive();
+++        run_worker_start();
++         #[cfg(test)]
++         if let Some(on_start) = on_start {
++             on_start();
++diff --git a/crates/metal2vulkan-runtime/src/free_thread.rs b/crates/metal2vulkan-runtime/src/free_thread.rs
++index 3c6b449..0d5978b 100644
++--- a/crates/metal2vulkan-runtime/src/free_thread.rs
+++++ b/crates/metal2vulkan-runtime/src/free_thread.rs
++@@ -374,7 +374,10 @@ impl FreeThread {
++             }
++             let shared = Arc::clone(&self.shared);
++             let builder = std::thread::Builder::new().name("metal2vulkan-frees".into());
++-            let Ok(handle) = exit_guard::spawn(builder, move || run(&shared)) else {
+++            let Ok(handle) = exit_guard::spawn(builder, move || {
+++                exit_guard::run_worker_start();
+++                run(&shared)
+++            }) else {
++                 return false;
++             };
++             *thread = Some(handle);
++diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
++index 0a27e58..29e3f49 100644
++--- a/crates/metal2vulkan/tests/api_signatures.tsv
+++++ b/crates/metal2vulkan/tests/api_signatures.tsv
++@@ -2265,6 +2265,7 @@ field	metal2vulkan-runtime::DeviceOptions.withheld_extensions	pub withheld_exten
++ field	metal2vulkan-runtime::DeviceOptions.withheld_features	pub withheld_features: BTreeSet<VkFeature>
++ field	metal2vulkan-runtime::DeviceOptions.withhold_generated_commands	pub withhold_generated_commands: bool
++ field	metal2vulkan-runtime::DeviceOptions.withhold_view_reinterpretation	pub withhold_view_reinterpretation: bool
+++field	metal2vulkan-runtime::DeviceOptions.worker_start	pub worker_start: Option<Arc<dyn Fn() + Send + Sync>>
++ field	metal2vulkan-runtime::DeviceProperties.api_version	pub api_version: ApiVersion
++ field	metal2vulkan-runtime::DeviceProperties.argument_buffers_support	pub argument_buffers_support: ArgumentBuffersTier
++ field	metal2vulkan-runtime::DeviceProperties.description	pub description: DeviceDescription
+diff --git a/scripts/build-metal-bridge-macos.py b/scripts/build-metal-bridge-macos.py
+index befeeee..0cf8e73 100644
+--- a/scripts/build-metal-bridge-macos.py
++++ b/scripts/build-metal-bridge-macos.py
+@@ -47,6 +47,8 @@ PATCHES = (_MAIN[-1:] or sorted((NATIVE / 'bridge/patches').glob('*.patch'))) +
+     ROOT / 'patches/metal2vulkan-macos/0009-reimport-partly-held-pages-where-imports-pin-apart.patch',
+     # IOSurface texture alignment: what the runtime takes (16), not what every format needs in place (256): CoreAnimation refused 64-byte rows
+     ROOT / 'patches/metal2vulkan-macos/0010-iosurface-alignment-is-what-the-runtime-takes.patch',
++    # Compositor worker scheduling hook (DeviceOptions::worker_start) on metal2vulkan 46e7cc96
++    ROOT / 'patches/metal2vulkan-macos/0011-consumer-worker-start.patch',
+ ]
+ pin = '46e7cc96a284150bdf19b4a6a7890b0a8bc0ef71'
+ if _MAIN and not PATCHES[0].stem.endswith(pin[:8]):

@@ -1,0 +1,207 @@
+SPDX-License-Identifier: MIT
+Copyright (c) 2026 NativeMetal contributors
+Author: allenwdk <15620209105@163.com>
+Origin: https://github.com/UniXNU/AdrenoMetal bfb49d4e7230e03898a51dea0d51c2ba79e69645
+(PR #84: 68c8ea37080ef8fb8beab9595ce7f8c50a58b350 "Run compositor runtime workers in the interactive scheduling class", 2026-11-30;
+ 2e4d5192f4032d538d1597c178f7a84f13753cea "Propagate the compositor encoder scheduling policy to runtime workers", 2026-12-01)
+
+Expose nmb_device_open_with_worker_start across the C/Rust Metal bridge, install
+user-interactive QoS on compositor runtime workers at startup, and propagate the
+compositor encoding thread's Mach time-constraint or fixed-priority scheduling
+policy to registered runtime workers via RenderWorkerScheduling.h.
+Companion runtime hook: metal-runtime-worker-start.patch.
+Local sizing and render-server hook adaptation: metal-compositor-worker-adapt.patch.
+
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index 9067144..4e95208 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -51,6 +51,7 @@
+ #include "bridge/NativeMetalObjects.h"
+ #include "SharedShaderCache.h"
+ #include "QueuePriority.h"
++#include "RenderWorkerScheduling.h"
+ #include "NativeBridgeMetalFrontend.h"
+ #include "NativeGpuTrace.h"
+ #include "NativeGpuLatency.h"
+@@ -3310,6 +3311,47 @@ static bool encodePriorityWanted() {
+ static bool gEncodePriority;
+ static int gEncodePolicy=SCHED_RR;static sched_param gEncodeParam={};
+ static std::atomic<int> gEncodePriorityStatus{-1};
++struct RenderSchedulingHost {
++ using Thread=thread_t;
++ struct Policy {
++  bool realtime=false;
++  thread_time_constraint_policy_data_t time{};
++  thread_extended_policy_data_t extended{};
++  thread_precedence_policy_data_t precedence{};
++ };
++ static Thread current(){return mach_thread_self();}
++ static void release(Thread thread){mach_port_deallocate(mach_task_self(),thread);}
++ static bool alive(Thread thread){mach_port_type_t type=0;return mach_port_type(mach_task_self(),thread,&type)==KERN_SUCCESS && (type&MACH_PORT_TYPE_SEND);}
++ static bool capture(pthread_t reference,Policy &p) {
++  const thread_t thread=pthread_mach_thread_np(reference);
++  if(thread==MACH_PORT_NULL)return false;
++  boolean_t def=FALSE;mach_msg_type_number_t count=THREAD_TIME_CONSTRAINT_POLICY_COUNT;
++  if(thread_policy_get(thread,THREAD_TIME_CONSTRAINT_POLICY,(thread_policy_t)&p.time,&count,&def)==KERN_SUCCESS && !def && p.time.period && p.time.computation){p.realtime=true;return true;}
++  int scheduling=SCHED_OTHER;sched_param param{};
++  if(pthread_getschedparam(reference,&scheduling,&param) || scheduling==SCHED_OTHER)return false;
++  count=THREAD_EXTENDED_POLICY_COUNT;def=FALSE;
++  if(thread_policy_get(thread,THREAD_EXTENDED_POLICY,(thread_policy_t)&p.extended,&count,&def)!=KERN_SUCCESS)return false;
++  count=THREAD_PRECEDENCE_POLICY_COUNT;def=FALSE;
++  return thread_policy_get(thread,THREAD_PRECEDENCE_POLICY,(thread_policy_t)&p.precedence,&count,&def)==KERN_SUCCESS;
++ }
++ static bool apply(Thread thread,const Policy &p) {
++  if(p.realtime)return thread_policy_set(thread,THREAD_TIME_CONSTRAINT_POLICY,(thread_policy_t)&p.time,THREAD_TIME_CONSTRAINT_POLICY_COUNT)==KERN_SUCCESS;
++  thread_extended_policy_data_t oldExtended{};thread_precedence_policy_data_t oldPrecedence{};
++  mach_msg_type_number_t count=THREAD_EXTENDED_POLICY_COUNT;boolean_t def=FALSE;
++  if(thread_policy_get(thread,THREAD_EXTENDED_POLICY,(thread_policy_t)&oldExtended,&count,&def)!=KERN_SUCCESS)return false;
++  count=THREAD_PRECEDENCE_POLICY_COUNT;def=FALSE;
++  if(thread_policy_get(thread,THREAD_PRECEDENCE_POLICY,(thread_policy_t)&oldPrecedence,&count,&def)!=KERN_SUCCESS)return false;
++  if(thread_policy_set(thread,THREAD_EXTENDED_POLICY,(thread_policy_t)&p.extended,THREAD_EXTENDED_POLICY_COUNT)!=KERN_SUCCESS)return false;
++  if(thread_policy_set(thread,THREAD_PRECEDENCE_POLICY,(thread_policy_t)&p.precedence,THREAD_PRECEDENCE_POLICY_COUNT)==KERN_SUCCESS)return true;
++  (void)thread_policy_set(thread,THREAD_EXTENDED_POLICY,(thread_policy_t)&oldExtended,THREAD_EXTENDED_POLICY_COUNT);
++  (void)thread_policy_set(thread,THREAD_PRECEDENCE_POLICY,(thread_policy_t)&oldPrecedence,THREAD_PRECEDENCE_POLICY_COUNT);
++  return false;
++ }
++};
++static render_scheduling::Workers<RenderSchedulingHost> &renderWorkers() {
++ static auto *workers=new render_scheduling::Workers<RenderSchedulingHost>;
++ return *workers;
++}
+ static void encodeAdoptReference() {
+  static bool adopted=false;
+  if(adopted)return;
+@@ -3341,6 +3383,7 @@ static EncodeThread &encodeThread() {
+     lock.unlock();tEncodeBatchId=batch->serial;
+     if(gEncodePriority){static bool said;if(!said){said=true;NBLOG(@"native-metal: encode thread policy %d priority %d: %d",gEncodePolicy,gEncodeParam.sched_priority,gEncodePriorityStatus.load());}}
+     else encodeAdoptReference();
++    renderWorkers().adopt(pthread_self());
+     batchStage(batch->serial,2,batch->enqueuedUs,tasks,depth);
+     const uint64_t cpuBefore=diagOn()?threadCpuUs():0;
+     @autoreleasepool {batch->run();}
+@@ -6946,6 +6989,12 @@ static void logClientMemory() {
+  dispatch_resume(timer);
+ }
+ 
++static void renderWorkerStart() {
++ // The display and encoder wait on these workers. A default-priority submit,
++ // completion or allocator worker can otherwise sit runnable behind app work.
++ (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE,0);
++ renderWorkers().add();
++}
+ extern "C" bool native_bridge_metal_system_cache(const char *reader,const uint32_t *owners,unsigned count,bool writer) {
+  if(gDeviceObject)return false;
+  nmb_cache_readable_by_all(writer);
+@@ -6969,7 +7018,8 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
+    if(fd!=STDERR_FILENO){dup2(fd,STDERR_FILENO);close(fd);}
+   }
+  }
+- gDevice=nmb_device_open(loader,cache ? cache : "");
++ const char *cachePath=cache ? cache : "";
++ gDevice=nativeIsRenderServer()?nmb_device_open_with_worker_start(loader,cachePath,renderWorkerStart):nmb_device_open(loader,cachePath);
+  if(loader)gLoaderPath=loader;
+  if(diagOn() && loader) {
+   if(gpuTraceOn())if(void *library=dlopen(loader,RTLD_NOW|RTLD_NOLOAD))
+diff --git a/RenderWorkerScheduling.h b/RenderWorkerScheduling.h
+new file mode 100644
+index 0000000..f982dea
+--- /dev/null
++++ b/RenderWorkerScheduling.h
+@@ -0,0 +1,48 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <array>
++#include <atomic>
++#include <mutex>
++
++// Own the four device workers' thread rights until process exit. A failed device
++// open can leave dead rights, which the next registration replaces.
++namespace render_scheduling {
++template<class Host> class Workers {
++ using Thread=typename Host::Thread;
++ struct Slot {Thread thread{};bool applied=false;};
++ std::mutex lock;
++ std::array<Slot,4> slots{};
++ typename Host::Policy policy{};
++ bool captured=false;
++ std::atomic<bool> settled{false};
++ void apply() {
++  bool done=true;
++  for(auto &slot:slots)if(slot.thread && !slot.applied) {
++   if(!Host::alive(slot.thread)){Host::release(slot.thread);slot={};continue;}
++   slot.applied=Host::apply(slot.thread,policy);done=done&&slot.applied;
++  }
++  settled.store(done,std::memory_order_release);
++ }
++public:
++ void add() {
++  const Thread self=Host::current();
++  std::lock_guard<std::mutex> guard(lock);
++  for(auto &slot:slots) {
++   if(slot.thread && !Host::alive(slot.thread)){Host::release(slot.thread);slot={};}
++   if(slot.thread==self){Host::release(self);return;}
++  }
++  for(auto &slot:slots)if(!slot.thread) {
++   slot={self,false};settled.store(false,std::memory_order_release);
++   if(captured)apply();
++   return;
++  }
++  Host::release(self);
++ }
++ template<class Reference> void adopt(Reference reference) {
++  if(settled.load(std::memory_order_acquire))return;
++  std::lock_guard<std::mutex> guard(lock);
++  if(!captured){if(!Host::capture(reference,policy))return;captured=true;}
++  apply();
++ }
++};
++}
+diff --git a/bridge/NativeMetalObjects.h b/bridge/NativeMetalObjects.h
+index bc8b3f6..f9bad56 100644
+--- a/bridge/NativeMetalObjects.h
++++ b/bridge/NativeMetalObjects.h
+@@ -39,6 +39,10 @@ const void *nmb_function_constant_air(size_t *length);
+ void nmb_set_panic_note(void (*note)(const char *what));
+ /* loader: a library exporting vkGetInstanceProcAddr (Turnip on the tablet). cache: a writable directory for translated shaders. */
+ NmbDevice *nmb_device_open(const char *loader, const char *cache);
++/* Device workers call this once before starting work. The callback must be
++ * thread-safe, return promptly and remain callable for the process lifetime.
++ * A null callback preserves the ordinary device-open scheduling. */
++NmbDevice *nmb_device_open_with_worker_start(const char *loader, const char *cache, void (*worker_start)(void));
+ void nmb_device_release(NmbDevice *);
+ size_t nmb_device_name(const NmbDevice *, char *out, size_t size);
+ uint64_t nmb_device_max_buffer_length(const NmbDevice *);
+diff --git a/bridge/NativeMetalObjects.rs b/bridge/NativeMetalObjects.rs
+index 8e89e95..8af7d16 100644
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -633,6 +633,18 @@ fn flow_bits() -> u32 {
+ /// `loader` and `cache` are C strings.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn nmb_device_open(loader: *const c_char, cache: *const c_char) -> *mut NmbDevice {
++    // SAFETY: unchanged loader/cache contract, with default worker scheduling.
++    unsafe { nmb_device_open_with_worker_start(loader, cache, None) }
++}
++
++/// # Safety
++/// `loader` and `cache` are C strings; `worker_start` is a process-lifetime, thread-safe callback.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nmb_device_open_with_worker_start(
++    loader: *const c_char,
++    cache: *const c_char,
++    worker_start: Option<extern "C" fn()>,
++) -> *mut NmbDevice {
+     guard(std::ptr::null_mut(), || {
+         if loader.is_null() || cache.is_null() {
+             return Err("loader and cache are required".into());
+@@ -641,6 +653,9 @@ pub unsafe extern "C" fn nmb_device_open(loader: *const c_char, cache: *const c_
+         let (loader, cache) = unsafe { (CStr::from_ptr(loader), CStr::from_ptr(cache)) };
+         let mut options = DeviceOptions::default();
+         options.loader = Some(PathBuf::from(loader.to_string_lossy().into_owned()));
++        options.worker_start = worker_start.map(|start| {
++            std::sync::Arc::new(move || start()) as std::sync::Arc<dyn Fn() + Send + Sync>
++        });
+         if !cache.to_bytes().is_empty() {
+             options.shader_cache = metal2vulkan_runtime::ShaderCacheOptions::in_directory(cache.to_string_lossy().into_owned());
+         }
