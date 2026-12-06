@@ -1,0 +1,33 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Run on Linux with chroot privileges and the root/ from tools/installer-build.
+set -eu
+root=$(mktemp -d)
+trap 'rm -rf "$root"' EXIT
+mkdir -p "$root/etc" "$root/dev" "$root/sys/fs/pstore"
+cp -R "$1/bin" "$root/"
+cp "$1/etc/installer-board" "$root/etc/"
+console="$root/sys/fs/pstore/console-ramoops-0"
+echo 'previous boot' > "$console"
+
+check_clear_failure() {
+    status=0
+    chroot "$root" /bin/installer-device clear-boot-state >"$root/out" 2>"$root/err" || status=$?
+    test "$status" -eq 1
+    test ! -s "$root/out"
+    test "$(cat "$root/err")" = "$1"
+    test "$(cat "$console")" = 'previous boot'
+}
+
+check_clear_failure 'open /dev/mem: errno 2'
+# installer-server sends both descriptors over the same serial channel.
+report=$(chroot "$root" /bin/installer-device check-default-boot 2>&1)
+test "$report" = 'open /dev/mem: errno 2
+MAILBOX_B64=
+CONSOLE
+previous boot'
+mkdir "$root/dev/mem"
+check_clear_failure 'open /dev/mem: errno 21'
+rmdir "$root/dev/mem"
+mkfifo "$root/dev/mem"
+check_clear_failure 'mmap /dev/mem: errno 19'

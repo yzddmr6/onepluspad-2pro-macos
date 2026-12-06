@@ -368,6 +368,42 @@ class FakeFastboot:
         self.run('-S', '256M', 'flash', name, str(path))
 
 
+class MailboxReport(unittest.TestCase):
+    def test_device_mailbox_commands(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            page = bytes(range(256)) * 16
+            (root / 'page').write_bytes(page)
+            (root / 'pstore').mkdir()
+            console = root / 'pstore/console-ramoops-0'
+            console.write_text('trial boot\n')
+            helper = root / 'mailbox-page'
+            helper.write_text('#!/bin/sh\n'
+                              'test "$#" -eq 1 || exit 2\n'
+                              'test -f page || exit 1\n'
+                              'case "$1" in read) cat page;; clear) :;; *) exit 2;; esac\n')
+            helper.chmod(0o755)
+            script = (REPO / 'boot/installer/device').read_text()
+            script = (script.replace('/etc/installer-board', '/dev/null').replace('/sys/fs/pstore', 'pstore')
+                      .replace('/dev/mem', 'mem'))
+
+            def run(command):
+                return subprocess.run(['sh', '-c', script, 'installer-device', command], cwd=root,
+                                      env={**os.environ, 'PATH': directory + ':' + os.environ['PATH']},
+                                      capture_output=True)
+
+            report = run('check-default-boot')
+            self.assertEqual(report.returncode, 0, report.stderr)
+            self.assertEqual(report.stdout, b'MAILBOX_B64=' + base64.b64encode(page) + b'\nCONSOLE\ntrial boot\n')
+            (root / 'page').unlink()
+            self.assertEqual(run('check-default-boot').stdout, b'MAILBOX_B64=\nCONSOLE\ntrial boot\n')
+            self.assertNotEqual(run('clear-boot-state').returncode, 0)
+            self.assertTrue(console.exists())
+            (root / 'page').touch()
+            self.assertEqual(run('clear-boot-state').returncode, 0)
+            self.assertFalse(console.exists())
+
+
 class Acceptance(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

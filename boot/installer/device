@@ -72,14 +72,14 @@ version)
     umount /run/esp
     ;;
 clear-boot-state)
+    mailbox-page clear
     rm -f /sys/fs/pstore/* 2>/dev/null || :
-    dd if=/dev/zero of=/dev/mem bs=4096 count=1 seek=$((MAILBOX_BASE / 4096)) conv=notrunc status=none
     ;;
 check-default-boot)
-    printf 'MAILBOX_B64='
-    dd if=/dev/mem bs=4096 count=1 skip=$((MAILBOX_BASE / 4096)) status=none | base64 | tr -d '\n'
-    echo
-    echo CONSOLE
+    # The serial channel merges stderr and stdout. Finish the read before
+    # printing the header so a failed read still leaves an empty mailbox field.
+    mailbox=$(mailbox-page read | base64 | tr -d '\n')
+    printf 'MAILBOX_B64=%s\nCONSOLE\n' "$mailbox"
     cat /sys/fs/pstore/console-ramoops* 2>/dev/null || :
     ;;
 *) echo 'Unknown installer operation' >&2; exit 1 ;;

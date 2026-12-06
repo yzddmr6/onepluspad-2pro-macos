@@ -86,21 +86,22 @@ def native(work):
     # released kernel's socinfo module, which its RAM image does not load.
     (root / 'lib/modules').mkdir()
     shutil.copyfile(REPO / 'boot/installer/socinfo.ko', root / 'lib/modules/socinfo.ko')
-    subprocess.run(['clang', '--target=aarch64-linux-gnu', '-nostdlib', '-static', '-fuse-ld=lld', '-Wl,-s',
-                    '-Wl,--build-id=none', REPO / 'boot/installer/reboot-bootloader.S', '-o', root / 'bin/reboot-bootloader'],
-                   check=True)
-    board = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())
-    config = board['installer']
-    mailbox = board['boot']['stage0']['mailbox_base']
+    board = REPO / 'boards/erhai/board.toml'
+    config = tomllib.loads(board.read_text())['installer']
+    hook = runpy.run_path(str(REPO / 'tools/boot-hook.py'))
+    mailbox = hook['load_board_config'](board)['mailbox_base']
+    cc = ['clang', '--target=aarch64-linux-gnu', '-nostdlib', '-static', '-fuse-ld=lld', '-Wl,-s', '-Wl,--build-id=none']
+    subprocess.run([*cc, REPO / 'boot/installer/reboot-bootloader.S', '-o', root / 'bin/reboot-bootloader'], check=True)
+    subprocess.run([*cc, '-Os', '-ffreestanding', f'-DMAILBOX_BASE={mailbox:#x}UL',
+                    REPO / 'boot/installer/mailbox-page.c', '-o', root / 'bin/mailbox-page'], check=True)
     options = json.loads((work / 'options.json').read_text())
     seconds = options['session_seconds']
     (root / 'etc/installer-board').write_text(
         f'DISK={config["disk"]}\nUSB_VENDOR={config["usb_vendor"]}\nUSB_PRODUCT={config["usb_product"]}\n'
-        f'MAILBOX_BASE={mailbox:#x}\nSESSION_SECONDS={seconds}\n')
+        f'SESSION_SECONDS={seconds}\n')
     runnable(root)
     newc(root, work / 'initramfs.cpio.gz')
     (work / 'initramfs.list').write_text('\n'.join(str(p.relative_to(root)) for p in sorted(root.rglob('*'))) + '\n')
-    hook = runpy.run_path(str(REPO / 'tools/boot-hook.py'))
     cmdline = b'rdinit=/init erhai.installer=1 console=tty0 panic=10 softlockup_panic=1 cpuidle.off=1'
     # Disable deep idle in this short maintenance boot so the hypervisor does
     # not freeze the watchdog while the entire guest is idle.
