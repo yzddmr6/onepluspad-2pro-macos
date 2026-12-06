@@ -9,6 +9,7 @@
 #include "UsbcPan.h"
 #include "ChargeModel.h"
 #include "PumpLink.h"
+#include "UsbcWake.h"
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSDictionary.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
@@ -57,6 +58,8 @@ struct PumpLinkState {
     PumpPower power;
 };
 static PumpLinkState pumpLink;
+static erhaipower::UsbcWakeSlot usbcWake;
+static erhaipower::UsbcWakeTracker usbcWakeTracker;
 // While a pump session is wanted or closing the battery manager is read this often: the session takes the gauge
 // on its 250 ms tick (sc8547a's attach work) and counts a reading older than 1 s as failed.
 constexpr uint64_t pumpPeriodMs = 250;
@@ -89,6 +92,13 @@ extern "C" bool erhai_power_pump_attach(void (*wake)(void *), void *ctx) {
 extern "C" void erhai_power_pump_detach(void) {
     __atomic_store_n(&pumpLink.wake, nullptr, __ATOMIC_SEQ_CST);
     while (__atomic_load_n(&pumpLink.calls, __ATOMIC_SEQ_CST)) IODelay(10);
+}
+extern "C" bool piano_usbc_wake_attach(void (*wake)(void *), void *ctx) {
+    return usbcWake.attach(wake, ctx);
+}
+extern "C" void piano_usbc_wake_detach(void) {
+    // Matches erhai_power_pump_detach: wait for in-flight callback before returning.
+    usbcWake.detach([] { IODelay(10); });
 }
 
 static uint64_t uptimeMs() {
@@ -653,10 +663,22 @@ static void worker(void *, wait_result_t) {
         if (ready) pump(now);
         feedPump(now);
         IOLockLock(runtime.lock);
+        bool notifyUsbc = false;
         if (portEvents && runtime.epoch == session.epoch) {
             observation = piano_usbc_observe(&session.contract, true, ready, now);
             observation.generation = observationGeneration;
             observationPD = session.pd;
+            const erhaipower::UsbcWakeKey key = {
+                ready, session.pd, observationGeneration, session.contract.updated_ms,
+                session.contract.status_flags, session.contract.rdo,
+                session.contract.connected != 0, session.contract.sink != 0,
+            };
+            notifyUsbc = usbcWakeTracker.observe(key);
+        }
+        if (notifyUsbc) {
+            IOLockUnlock(runtime.lock);
+            usbcWake.notify();
+            IOLockLock(runtime.lock);
         }
         if (!runtime.count && !runtime.wake) {
             uint64_t deadline;
@@ -727,6 +749,7 @@ static bool start(IOService *service) {
     if (!ch) return false;
     __atomic_store_n(&snapshotLock, runtime.lock, __ATOMIC_RELEASE);
     wakePump();   // a pump that attached before this start hands its report over now
+    usbcWake.notify();
     service->registerService();
     return true;
 }

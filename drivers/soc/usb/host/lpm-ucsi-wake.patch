@@ -1,0 +1,74 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+Applies after handoff-cancel.patch on lenzhang/UniXNU-xiaomipad8pro 3365412ecd7bfe63fd7a7c83e309a25c8bec6119.
+Disable SM8750-incompatible USB 2.0 hardware LPM (HLC/BLC, PORTPMSC.HLE, UsbHostControllerUSB2LPMPolicy)
+and switch UCSI observation in portManager() from 1 s polling to ErhaiPower event-driven wakeups.
+
+diff --git a/package/PianoUsbHost/PianoUsbHost.cpp b/package/PianoUsbHost/PianoUsbHost.cpp
+--- a/package/PianoUsbHost/PianoUsbHost.cpp
++++ b/package/PianoUsbHost/PianoUsbHost.cpp
+@@ -67,6 +67,7 @@
+ #include <Sm8750SmmuLock.h>
+ #include "AppleDmaReadback.h"
+ #include "NubInterrupt.h"
++#include "UsbHostLpm.h"
+ #include "SmmuStream.h"
+ #include "ChargerPmic.h"
+ #include "../common/PianoIrq.h"
+@@ -696,11 +697,16 @@ void protocolLines(Xhci &x)
+   x.protocolCount = walk.protocolCount;
+   for (unsigned i = 0; i < walk.protocolCount; ++i) x.protocols[i] = walk.protocols[i];
+   for (unsigned i = 0; i < x.protocolCount; ++i) {
+-    const Protocol &p = x.protocols[i];
+-    char lpm[96] = "";
+-    if (p.major == 2)
+-      snprintf(lpm, sizeof lpm, "; USB 2 LPM: HLC %u BLC %u (Linux: hardware LPM off)", (p.ports & kProtoHlc) != 0,
+-               (p.ports & kProtoBlc) != 0);
++    Protocol &p = x.protocols[i];
++    char lpm[112] = "";
++    if (p.major == 2) {
++      const bool hlc = (p.ports & kProtoHlc) != 0, blc = (p.ports & kProtoBlc) != 0;
++      p.ports = pianousbhost::maskUsb2LpmCaps(p.major, p.ports);
++      unsigned cleared = 0;
++      for (unsigned j = 0; j < p.portCount && p.portOffset && p.portOffset + j <= x.maxPorts; ++j)
++        if (pianousbhost::disableUsb2PortLpm(gHal, portscAt(x, p.portOffset + j))) ++cleared;
++      snprintf(lpm, sizeof lpm, "; USB 2 LPM: HLC %u BLC %u -> disabled (cleared %u ports)", hlc, blc, cleared);
++    }
+     note("xHCI protocol USB %x.%02x ports %u..%u: dword 2 %08x%s", p.major, p.minor, p.portOffset,
+          p.portCount ? p.portOffset + p.portCount - 1 : p.portOffset, p.ports, lpm);
+   }
+@@ -1217,6 +1223,8 @@ bool appleUp()
+     stage(-31, "the nub could not be made or attached");
+     return false;
+   }
++  // sm8750.dtsi snps,usb2-lpm-disable (XHCI_HW_LPM_DISABLE): keep AppleUSBXHCI off USB 2.0 hardware LPM.
++  gNub->setProperty(pianousbhost::kUsb2LpmPolicyKey, uint64_t(pianousbhost::kUsb2LpmPolicyDisabled), 32);
+   note("nub: %s attached to the platform expert (memory %#llx + %#x, interrupt 0 = %s)", gNub->getName(), (unsigned long long)kXhci,
+        kXhciBytes, gArgs.irq ? "SPI 133 through ArmCpu, polled if PianoDwc3 has it" : "polled (piano-usbhost-irq=0)");
+   char what[160] = "nub only (piano-usbhost-attach=0)";
+@@ -1461,6 +1469,8 @@ bool rxPop(RelayMessage &out)
+   IOSimpleLockUnlock(gRx.lock);
+   return any;
+ }
++extern "C" bool piano_usbc_wake_attach(void (*wake)(void *), void *ctx);
++void usbcWake(void *) { gPortWake.kick(); }
+ // PianoPower's port events (PianoAdspContract.h): each port notification as received (at most its first 32 bytes, the whole of it).
+ void portEvent(void *, const PianoPortEvent *e)
+ {
+@@ -1748,6 +1758,8 @@ void portManager(IOService *self)
+   static const PianoPortClient portClient = {portEvent};
+   const int portSlot = piano_port_events(&portClient, nullptr);
+   note("port events: slot %d, %u seen", portSlot, piano_port_seen());
++  const bool usbcWakeAttached = ucsiOn && piano_usbc_wake_attach(usbcWake, nullptr);
++  if (ucsiOn) note("ucsi wake: %s", usbcWakeAttached ? "event-driven (ErhaiPower)" : "fallback 1000 ms poll");
+   const uint32_t usbLevel = bootArg("piano-usb", 0);
+   const bool dwc3Owns = usbLevel >= 2;
+   RoleSwitch rs;
+@@ -1874,6 +1886,7 @@ void portManager(IOService *self)
+     }
+     // Sleep until woken or the next deadline (none: no timer at all).
+-    uint64_t deadline = ucsiOn ? nowMs() + 1000 : 0;
++    const uint32_t ucsiPollMs = pianousbhost::ucsiPollIntervalMs(ucsiOn, usbcWakeAttached);
++    uint64_t deadline = ucsiPollMs ? nowMs() + ucsiPollMs : 0;
+     const auto earliest = [&deadline](uint64_t t) { if (t && (!deadline || t < deadline)) deadline = t; };
+     earliest(rs.deadline());
+     if (gLive.active) { earliest(gLive.nextPoll); earliest(gLoan.deadline); }
