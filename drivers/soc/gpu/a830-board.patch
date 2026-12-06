@@ -196,9 +196,27 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
  extern "C" void native_adreno_note_property_read(const char *key)
  {
      if(key && !strcmp(key,"MetalPluginName")) {
+diff --git a/package/PianoA830/adreno830/platform/sm8750/Sm8750Rpmh.c b/package/PianoA830/adreno830/platform/sm8750/Sm8750Rpmh.c
+index 0052024..815ce48 100644
 --- a/package/PianoA830/adreno830/platform/sm8750/Sm8750Rpmh.c
 +++ b/package/PianoA830/adreno830/platform/sm8750/Sm8750Rpmh.c
-@@ -441,6 +441,18 @@
+@@ -6,6 +6,15 @@
+  * name and type; the static kernel link coalesces the definitions into one word. */
+ extern volatile uint32_t sm8750_rpmh_drv2_owner;
++#ifndef ADRENO830_MACOS
+ __attribute__((weak)) volatile uint32_t sm8750_rpmh_drv2_owner;
++#else
++struct piano_rpmh_cmd {
++    uint32_t addr;
++    uint32_t data;
++    uint32_t wait;
++};
++int piano_rpmh_write_batch(uint32_t state, const struct piano_rpmh_cmd *cmds, unsigned count);
++#endif
+ 
+ /* DRV-2 registers outside the TCSes */
+ enum {
+@@ -441,6 +449,18 @@ static int command_ok(const Sm8750RpmhCmd *cmd)
      }
  }
  
@@ -217,7 +235,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
  static int transact(Ctx *c, const Sm8750RpmhCmd *cmds, unsigned n, uint32_t wait_mask, uint32_t *response)
  {
      Sm8750RpmhResult *r = c->result;
-@@ -473,9 +485,12 @@
+@@ -473,9 +493,12 @@ static int transact(Ctx *c, const Sm8750RpmhCmd *cmds, unsigned n, uint32_t wait
  
      r->step = Sm8750RpmhStepIrqMask;
      const uint32_t irq = r->irq_enable = rd(c, RscIrqEnable);
@@ -232,7 +250,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
  
      r->step = Sm8750RpmhStepProgram;
      for (unsigned i = 0; !rc && i < n; i++) {
-@@ -500,23 +515,18 @@
+@@ -500,23 +523,18 @@ static int transact(Ctx *c, const Sm8750RpmhCmd *cmds, unsigned n, uint32_t wait
          for (uint32_t p = 0; p < Sm8750RpmhPolls; p++) {
              c->io->delay(c->io->context, Sm8750RpmhPollUs);
              r->polls = p + 1;
@@ -263,7 +281,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
      }
  
      /* CMD_RESP_DATA follows CMD_STATUS for both RSC layouts. Copy it while
-@@ -528,12 +538,14 @@
+@@ -528,12 +546,14 @@ static int transact(Ctx *c, const Sm8750RpmhCmd *cmds, unsigned n, uint32_t wait
      r->step = Sm8750RpmhStepCleanup;
      if (wr_checked(c, base + l.control, Sm8750RpmhAmcEnable) || wr_checked(c, base + l.control, 0) ||
          wr_checked(c, base + l.enable, 0) || wr_checked(c, base + l.wait, 0))
@@ -283,6 +301,34 @@ SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
      if (!rc && response)
          *response = reply;
      return rc;
+@@ -553,6 +573,27 @@ static int run_active(const Sm8750RpmhIo *drv2, const Sm8750RpmhCmd *cmds, unsig
+     for (unsigned i = 0; i < n; i++)
+         if (!command_ok(&cmds[i]))
+             return Sm8750RpmhArgument;
++#ifdef ADRENO830_MACOS
++    if (!response) {
++        struct piano_rpmh_cmd batch[Sm8750RpmhMaxCommands];
++        for (unsigned i = 0; i < n; i++) {
++            batch[i].addr = cmds[i].addr;
++            batch[i].data = cmds[i].data;
++            batch[i].wait = (wait_mask >> i) & 1u;
++        }
++        result->step = Sm8750RpmhStepProgram;
++        const int kr = piano_rpmh_write_batch(0u, batch, n);
++        if (kr == 0) {
++            result->step = Sm8750RpmhStepDone;
++            return Sm8750RpmhOk;
++        }
++        if (kr == 49)
++            return Sm8750RpmhTimeout;
++        if (kr == 6)
++            return Sm8750RpmhBusy;
++        return Sm8750RpmhIoError;
++    }
++#endif
+     result->step = Sm8750RpmhStepLock;
+     int rc = Sm8750RpmhDrv2Acquire(drv2, Sm8750RpmhLockOwnerGpu, &result->lock_waits);
+     if (rc)
 --- a/package/PianoA830/adreno830/platform/sm8750/Sm8750Rpmh.h
 +++ b/package/PianoA830/adreno830/platform/sm8750/Sm8750Rpmh.h
 @@ -250,16 +250,16 @@

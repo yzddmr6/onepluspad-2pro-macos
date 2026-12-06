@@ -1,6 +1,8 @@
+diff --git a/package/PianoPower/PianoAdsp.cpp b/package/PianoPower/PianoAdsp.cpp
+index f7f833b..8a81bbc 100644
 --- a/package/PianoPower/PianoAdsp.cpp
 +++ b/package/PianoPower/PianoAdsp.cpp
-@@ -47,8 +47,8 @@
+@@ -47,8 +47,11 @@
  #define PIANO_SCM_LOCK_KERNEL 1
  #include <PianoScmLock.h>
  extern "C" {
@@ -8,10 +10,13 @@
 -void piano_a830_llcc_island4_run(bool ownsStart);
 +boolean_t pmap_valid_address(uint64_t addr);
 +void erhai_adsp_charger_transport_lost(void);
++struct piano_rpmh_cmd { uint32_t addr; uint32_t data; uint32_t wait; };
++int piano_rpmh_write_batch(uint32_t state, const struct piano_rpmh_cmd *cmds, uint32_t count);
++void piano_rpmh_adsp_handover(void);
  #include "QcomGlink.h"
  #include "QcomMdt.h"
  #include "QcomQmp.h"
-@@ -58,6 +58,7 @@
+@@ -58,6 +61,7 @@ void piano_a830_llcc_island4_run(bool ownsStart);
  #include "Sm8750Scm.h"
  #include "PianoAdsp.h"
  #include "AdspHealth.h"
@@ -19,7 +24,7 @@
  }
  
  namespace {
-@@ -66,9 +67,11 @@
+@@ -66,9 +70,11 @@ constexpr uint32_t kIpccSend = 0x0c, kIpccRecvId = 0x10, kIpccRecvEnable = 0x14,
  constexpr uint32_t kClientAop = 0, kClientLpass = 3, kSignalGlinkQmp = 0, kSignalSmp2p = 2;
  constexpr uint32_t ipccId(uint32_t client, uint32_t signal) { return client << 16 | (signal & 0xffff); }
  
@@ -28,13 +33,13 @@
 -constexpr uint64_t kAdspBase = 0xb8200000, kAdspSize = 0x5780000, kDtbBase = 0x9ed80000, kDtbSize = 0x80000;
 +constexpr uint64_t kSmem = ERHAI_ADSP_SMEM, kSmemSize = ERHAI_ADSP_SMEM_SIZE, kMutex = ERHAI_ADSP_MUTEX;
 +constexpr uint64_t kIpcc = ERHAI_ADSP_IPCC, kAoss = ERHAI_ADSP_AOSS, kRscDrv = ERHAI_ADSP_RSC_DRV;
-+constexpr uint64_t kRscTcs = ERHAI_ADSP_RSC_TCS_OFFSET, kCmdDb = ERHAI_ADSP_CMD_DB, kCmdDbSize = ERHAI_ADSP_CMD_DB_SIZE;
++constexpr uint64_t kCmdDb = ERHAI_ADSP_CMD_DB, kCmdDbSize = ERHAI_ADSP_CMD_DB_SIZE;
 +constexpr uint64_t kAdspBase = ERHAI_ADSP_IMAGE_BASE, kAdspSize = ERHAI_ADSP_IMAGE_SIZE;
 +constexpr uint64_t kDtbBase = ERHAI_ADSP_DTB_BASE, kDtbSize = ERHAI_ADSP_DTB_SIZE;
  constexpr uint32_t kPasAdsp = 1, kPasDtb = 36, kRemotePid = 2, kItemIn = 443, kItemOut = 429, kItemCrash = 423;
  constexpr uint32_t kItemGlinkDesc = 478, kItemGlinkTx = 479, kItemGlinkRx = 480, kGlinkFifo = 0x4000;
  constexpr uint32_t kFatal = 1u << 0, kReady = 1u << 1, kHandover = 1u << 2;
-@@ -81,7 +84,7 @@
+@@ -81,7 +87,7 @@ constexpr uint32_t kBringUpSliceMs = 2, kSteadySliceMs = 20;
  constexpr uint32_t kReplySliceMs = 1, kReplyFastMs = 100, kReplyTrackMs = 2000, kReplyReportMs = 30000;
  
  struct Knobs {uint32_t delay, stop, qmp, rpmh, trace, map, loadFirst;};
@@ -43,7 +48,7 @@
  int gCurrent;   // the step begun last
  
  struct Window {IOMemoryMap *map; volatile uint8_t *va;};
-@@ -111,7 +114,7 @@
+@@ -111,7 +117,7 @@ void say(const char *fmt, ...) {
      va_start(ap, fmt);
      vsnprintf(line, sizeof line, fmt, ap);
      va_end(ap);
@@ -52,7 +57,7 @@
  }
  void stage(int value) {gStage = value; say("step %d done: %s", value, piano_adsp_stage_name(value));}
  void fail(int step, int error) {
-@@ -129,7 +132,6 @@
+@@ -129,7 +135,6 @@ bool begin(int step, const char *detail) {
      }
      gCurrent = step;
      say("step %d (%s): begin%s%s", step, piano_adsp_stage_name(step), detail[0] ? ": " : "", detail);
@@ -60,7 +65,7 @@
      return true;
  }
  void note(const char *prefix, const char *text) {
-@@ -220,6 +222,13 @@
+@@ -220,6 +225,13 @@ bool replyHeader(const uint8_t *data, uint32_t length, uint32_t &header, uint32_
      header = ((w >> 4) & 15u) * 4; size = w >> 8;
      return !(w & 15u) && header >= 24 && header <= size && size <= length;
  }
@@ -74,7 +79,7 @@
  void replySent(PianoAdspChannel *c, const uint8_t *data, uint32_t length) {
      uint32_t header, size;
      if (strcmp(c->name, "adsp_apps") || !replyHeader(data, length, header, size) ||
-@@ -268,7 +277,12 @@
+@@ -268,7 +280,12 @@ uint32_t replyPollSlice(uint64_t now) {
      for (auto &r : gReplyWait) {
          if (!r.channel) continue;
          const uint64_t elapsed = now - r.sent;
@@ -88,7 +93,7 @@
          ++pending;
          fast |= elapsed < kReplyFastMs;
      }
-@@ -292,13 +306,17 @@
+@@ -292,13 +309,17 @@ void linkChanged() {__atomic_store_n(&gLinkGeneration, gLinkTrack.generation, __
  // Observation only, enabled by the existing level-4 sensor mode. Start at its first 514, not at an assumed local port number.
  // Each boundary has 64 records per port; edge doorbells have 64 records per direction. No payload/calibration values are printed.
  bool gTraceEnabled;
@@ -108,7 +113,7 @@
          cmd == QCOM_GLINK_RX_INTENT_REQ ? "intent-req" : "intent-ack", (unsigned long long)nowMs(),
          c ? c->name : "unknown", c ? c->lcid : 0, rcid, size, c ? c->intent_size : 0, granted, reason);
  }
-@@ -342,7 +360,7 @@
+@@ -342,7 +363,7 @@ void tracePacket(unsigned port, unsigned event, const char *name, uint32_t id, c
      if (n >= kTraceCap) return;
      ++n;
      // Bypass say's 200-byte stage buffer: all boundary fields must survive in the early console capture.
@@ -117,7 +122,7 @@
          "txn=%d qmi=%d msg=%d sns=%d owner=%u op=%u confirm=%u wh=%u th=%u tt=%u rh=%u rt=%u len=%u end=%llu read=%llu rc=%d\n",
          name, port ? "pmic" : "light", id, (unsigned long long)nowMs(), n, h.version, h.type, h.src_node, h.src_port,
          h.dst_node, h.dst_port, h.size, bytes, h.txn, h.qmi_type, h.msg, h.sns, h.owner, h.op, h.confirm, before,
-@@ -395,6 +413,9 @@
+@@ -395,6 +416,9 @@ uint32_t pollHardware() {
              else if (id == ipccId(kClientAop, kSignalGlinkQmp)) bits |= kEvAop;
          }
          if (bits) gDoorbells = gDoorbells + 1;
@@ -127,7 +132,7 @@
      }
      return bits;
  }
-@@ -529,17 +550,9 @@
+@@ -529,129 +553,22 @@ bool readCmdDb(uint8_t *copy) {
  QcomRpmhResource gLcx, gLmx;
  bool gVoted;
  
@@ -139,35 +144,43 @@
 -// Completion is polled every millisecond for at most 100 ms: the IRQ_STATUS bit and each command's CMD_STATUS (bit 8 issued, bit 16
 -// completed). A completed TCS is reclaimed (CMD_ENABLE 0, IRQ_CLEAR, CONTROL off); one that did not complete is left alone (touching
 -// a TCS in flight is what the hardware forbids). IRQ_ENABLE is put back as it was either way, so no later completion raises SPI 5.
-+// Apps RSC DRV-2 active slots 0..2 are shared with the GPU and Wi-Fi.
- constexpr unsigned kActiveTcs = 3;
- constexpr uint32_t kAmcEnable = 1u << 16, kAmcTrigger = 1u << 24, kMsgidWriteResp = 8u | 1u << 8 | 1u << 16;
+-constexpr unsigned kActiveTcs = 3;
+-constexpr uint32_t kAmcEnable = 1u << 16, kAmcTrigger = 1u << 24, kMsgidWriteResp = 8u | 1u << 8 | 1u << 16;
 -constexpr uint32_t kCmdIssued = 1u << 8, kCmdCompleted = 1u << 16;
- bool gTcsStuck[kActiveTcs];
- 
- // The DRV-2 owner word of PianoA830 (package/PianoA830/adreno830/platform/sm8750/Sm8750Rpmh.h §4.3.4): one 32-bit word, 0 = free,
-@@ -566,77 +579,81 @@
- void drv2Release() {__atomic_store_n(&sm8750_rpmh_drv2_owner, 0, __ATOMIC_RELEASE);}
- 
- uint32_t rscRead(uint64_t at) {return rd(gRsc, kRscTcs + at);}
+-bool gTcsStuck[kActiveTcs];
+-
+-// The DRV-2 owner word of PianoA830 (package/PianoA830/adreno830/platform/sm8750/Sm8750Rpmh.h §4.3.4): one 32-bit word, 0 = free,
+-// any other value = its owner's tag. The A830 driver holds it around its own TCS transactions, so the installed system (piano-gpu=2)
+-// and this driver cannot program the same TCS at once. PianoA830 is listed before PianoPower in configs/k27-native-kexts.txt, so the
+-// KC linker (which has no weak imports) resolves this to A830's single copy; PianoPower.json names PianoA830 as a library. The
+-// protocol is A830's: compare-exchange 0 for our tag, 10 us between tries, at most 2 s, and store 0 to release.
+-extern "C" volatile uint32_t sm8750_rpmh_drv2_owner;
+-constexpr uint32_t kDrv2Tag = 0x504f5752;   // "POWR"
+-constexpr unsigned kDrv2Steps = 200000, kDrv2StepUs = 10;
+-
+-// Takes the lock; *waits gets the 10 us waits. false: someone held it for 2 s (then nothing is programmed).
+-bool drv2Acquire(uint32_t *waits) {
+-    for (uint32_t n = 0;; ++n) {
+-        uint32_t expected = 0;
+-        if (__atomic_compare_exchange_n(&sm8750_rpmh_drv2_owner, &expected, kDrv2Tag, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+-            *waits = n;
+-            return true;
+-        }
+-        if (n == kDrv2Steps) {*waits = n; return false;}
+-        IODelay(kDrv2StepUs);
+-    }
+-}
+-void drv2Release() {__atomic_store_n(&sm8750_rpmh_drv2_owner, 0, __ATOMIC_RELEASE);}
+-
+-uint32_t rscRead(uint64_t at) {return rd(gRsc, kRscTcs + at);}
 -void rscWrite(uint64_t at, uint32_t value, const char *what) {
 -    if (gKnobs.trace) say("rsc: write %s (+%#llx) = %#x", what, (unsigned long long)(kRscTcs + at), value);
 -    wr(gRsc, kRscTcs + at, value);
 -    if (gKnobs.trace) say("rsc: written %s, reads %#x", what, rd(gRsc, kRscTcs + at));
-+void rscWrite(uint64_t at, uint32_t value) {wr(gRsc, kRscTcs + at, value);}
-+
-+// The caller owns DRV-2. CONTROL is synchronized into the RSC clock domain.
-+bool rscWriteSync(uint64_t at, uint32_t value, uint64_t deadline) {
-+    rscWrite(at, value);
-+    while (rscRead(at) != value)
-+        if (nowMs() >= deadline) return false;
-+    return true;
- }
- 
+-}
+-
 -int voteLocked(uint32_t lcx, uint32_t lmx, const char *why) {
-+int writeActiveLocked(const uint32_t *addresses, const uint32_t *values, unsigned count, const char *why) {
-+    if (!count || count > 3) return -22;
-     const QcomRscLayout &l = gLayout;
+-    const QcomRscLayout &l = gLayout;
 -    const uint32_t id = rd(gRsc, 0), major = (id >> 16) & 0xff;
 -    say("rsc: %s: lcx index %u, lmx index %u; DRV id %#x (version %u.%u: %s register layout)", why, lcx, lmx, id, major, (id >> 8) & 0xff,
 -        major >= 3 ? "v3" : "v2");
@@ -227,86 +240,42 @@
 -    } else {
 -        gTcsStuck[tcs] = true;
 -        say("rsc: TCS %d left as it is (in flight); not used again", tcs);
-+    constexpr unsigned order[] = {1, 2, 0};
-+    unsigned slot = kActiveTcs;
-+    for (unsigned t : order) {
-+        const uint32_t row = l.tcs_stride * t, bit = 1u << t;
-+        if (!gTcsStuck[t] && rscRead(row + l.status) == 1 &&
-+            !rscRead(row + l.cmd_enable) && !rscRead(row + l.wait_for_cmpl) &&
-+            !(rscRead(row + l.control) & kAmcTrigger) && !(rscRead(l.irq_status) & bit)) {
-+            slot = t;
-+            break;
-+        }
-+    }
-+    if (slot == kActiveTcs) {
-+        say("rsc: %s: no empty active TCS", why);
-+        return -16;
-     }
+-    }
 -    rscWrite(0, irqEnable, "IRQ_ENABLE (as it was)");
 -    say("rails: lcx index %u, lmx index %u%s", lcx, lmx, completed ? "" : " (completion not seen)");
 -    return completed ? 0 : -60;
-+
-+    const uint32_t row = l.tcs_stride * slot, bit = 1u << slot;
-+    const uint32_t ctrl = row + l.control, savedIrq = rscRead(0) & bit;
-+    for (unsigned i = 0; i < count; ++i) {
-+        const uint32_t cmd = row + l.cmd_stride * i;
-+        rscWrite(cmd + l.cmd_msgid, kMsgidWriteResp);
-+        rscWrite(cmd + l.cmd_addr, addresses[i]);
-+        rscWrite(cmd + l.cmd_data, values[i]);
-+    }
-+    // Each MSGID already requests a WRITE response. Keep WAIT_FOR_CMPL empty.
-+    rscWrite(row + l.cmd_enable, (1u << count) - 1);
-+    const uint64_t start = nowMs(), deadline = start + 100;
-+    const uint32_t control = rscRead(ctrl);
-+    bool synced = rscWriteSync(0, rscRead(0) | bit, deadline) &&
-+                  rscWriteSync(ctrl, control & ~kAmcTrigger, deadline) &&
-+                  rscWriteSync(ctrl, control & ~(kAmcTrigger | kAmcEnable), deadline) &&
-+                  rscWriteSync(ctrl, kAmcEnable, deadline);
-+    uint32_t irq = 0;
-+    if (synced) {
-+        rscWrite(ctrl, kAmcEnable | kAmcTrigger);
-+        do {
-+            irq = rscRead(l.irq_status);
-+            if (irq & bit) break;
-+        } while (nowMs() < deadline);
-+    }
-+
-+    // Only the new per-slot IRQ identifies this request. CMD_STATUS is diagnostic.
-+    const uint32_t s0 = rscRead(row + l.cmd_data + 4);
-+    const uint32_t s1 = count > 1 ? rscRead(row + l.cmd_stride + l.cmd_data + 4) : 0;
-+    bool reclaimed = false;
-+    if (irq & bit) {
-+        const uint32_t stopped = rscRead(ctrl) & ~kAmcTrigger;
-+        synced = rscWriteSync(ctrl, stopped, deadline) &&
-+                 rscWriteSync(ctrl, stopped & ~kAmcEnable, deadline);
-+        if (synced && rscWriteSync(row + l.cmd_enable, 0, deadline)) {
-+            rscWrite(l.irq_clear, bit);
-+            while ((rscRead(l.irq_status) & bit) && nowMs() < deadline) {}
-+            reclaimed = !(rscRead(l.irq_status) & bit) && !rscRead(row + l.wait_for_cmpl);
-+        }
-+    }
-+    if (!reclaimed) gTcsStuck[slot] = true;
-+    bool restored = rscWriteSync(0, (rscRead(0) & ~bit) | savedIrq, deadline);
-+    const bool proxy = count == 2 && addresses[0] == gLcx.address && addresses[1] == gLmx.address;
-+    say("rsc: %s TCS %u %s %u %s %u elapsed %llu ms irq %#x cmd %#x/%#x control %u reclaim %u irq-mask %u",
-+        why, slot, proxy ? "lcx" : "value0", values[0], proxy ? "lmx" : "value1", count > 1 ? values[1] : 0,
-+        (unsigned long long)(nowMs() - start), irq, s0, s1, synced, reclaimed, restored);
-+    return reclaimed && restored ? 0 : -60;
++// Apps RSC DRV-2 writes go through XNU's unified RPMh transport (piano_rpmh_write_batch).
++int writeBatch(const uint32_t *addresses, const uint32_t *values, unsigned count, const char *why) {
++    if (!count || count > 3) return -22;
++    piano_rpmh_cmd batch[3];
++    for (unsigned i = 0; i < count; ++i) batch[i] = {addresses[i], values[i], 1u};
++    const int kr = piano_rpmh_write_batch(0u, batch, count);
++    const int rc = kr == 0 ? 0 : kr == 6 ? -16 : kr == 49 ? -60 : -5;
++    say("rsc: %s count %u value0 %u value1 %u via piano_rpmh_write_batch rc %d (kr %d)",
++        why, count, values[0], count > 1 ? values[1] : 0, rc, kr);
++    return rc;
  }
  
- // Every vote of ours runs with PianoA830's DRV-2 owner word held, so a GPU vote cannot be programming the same TCS.
-@@ -649,7 +666,9 @@
-         return -16;
-     }
-     if (waits) say("rsc: DRV-2 lock taken after %u waits of %u us", waits, kDrv2StepUs);
+-// Every vote of ours runs with PianoA830's DRV-2 owner word held, so a GPU vote cannot be programming the same TCS.
+ int vote(uint32_t lcx, uint32_t lmx, const char *why) {
+-    uint32_t waits = 0;
+-    const uint32_t held = __atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE);
+-    if (held) say("rsc: the DRV-2 lock is held by %#x; waiting", held);
+-    if (!drv2Acquire(&waits)) {
+-        say("rsc: the DRV-2 lock stayed held by %#x for 2 s: no vote sent", __atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE));
+-        return -16;
+-    }
+-    if (waits) say("rsc: DRV-2 lock taken after %u waits of %u us", waits, kDrv2StepUs);
 -    const int rc = voteLocked(lcx, lmx, why);
+-    drv2Release();
+-    return rc;
 +    const uint32_t addresses[] = {gLcx.address, gLmx.address};
 +    const uint32_t values[] = {lcx, lmx};
-+    const int rc = writeActiveLocked(addresses, values, 2, why);
-     drv2Release();
-     return rc;
++    return writeBatch(addresses, values, 2, why);
  }
-@@ -740,23 +759,6 @@
+ 
+ // ---- secure world calls (Sm8750Scm: INTERRUPTED, WAITQ_SLEEP polled, EBUSY) ----
+@@ -740,23 +657,6 @@ IOOptionBits carveoutCache() {
  const char *carveoutCacheName() {
      return gKnobs.map == 1 ? "Device-nGnRE" : gKnobs.map == 2 ? "Device-nGnRnE" : "write-combined (Normal non-cacheable)";
  }
@@ -330,7 +299,7 @@
  // Stores of 8 aligned bytes (bytes at the ends), no memcpy/bzero: the copy works on every mapping type and uses no DC ZVA.
  void copyOut(volatile uint8_t *to, const uint8_t *from, uint64_t n) {
      while (n && (reinterpret_cast<uintptr_t>(to) & 7)) {*to++ = *from++; --n;}
-@@ -817,9 +819,15 @@
+@@ -817,9 +717,15 @@ int startImageHeld(Image &image, const char *name, uint32_t pas, uint64_t base,
      char what[64];
      uint64_t phys = 0;
      int rc;
@@ -347,7 +316,7 @@
      stage(firstStep);
      if (gKnobs.loadFirst) {   // piano-power-load-first: the segments before init_image and mem_setup
          if (!begin(firstStep + 3, name)) return 1;
-@@ -841,7 +849,7 @@
+@@ -841,7 +747,7 @@ int startImageHeld(Image &image, const char *name, uint32_t pas, uint64_t base,
      }
      if (!gKnobs.loadFirst) {
          if (!begin(firstStep + 3, name)) return 1;
@@ -356,7 +325,7 @@
          if ((rc = loadSegments(image, base, size))) return rc;
          stage(firstStep + 3);
      }
-@@ -875,6 +883,7 @@
+@@ -875,6 +781,7 @@ void serviceSmp2p() {
      gSlave = value;
      gSlaveBits = (int32_t)value;
      if ((changed & value & kFatal)) {
@@ -364,7 +333,12 @@
          // Every DSP crash puts the charger back on its defaults (Ubuntu #3: a sensor-framework loop restarted the ADSP about 8
          // times a minute; natively nothing serves the sensors' files). Nothing here restarts it: the count and the reason are logged.
          gRestarts = gRestarts + 1;
-@@ -890,6 +899,20 @@
+@@ -886,10 +793,25 @@ void serviceSmp2p() {
+         say("handover raised again (%u; a DSP power collapse): ignored, it is one-shot per DSP boot", gHandoverAgain);
+     if ((value & kHandover) && !gHandedOver) {
+         gHandedOver = true;
++        piano_rpmh_adsp_handover();
+         say("handover: the DSP holds its own votes now");
          if (gVoted) {vote(0, 0, "proxy votes off at handover"); gVoted = false;}
      }
  }
@@ -385,7 +359,7 @@
  
  void applyClients();
  void pumpSends();
-@@ -907,11 +930,15 @@
+@@ -907,11 +829,15 @@ void serviceGlink() {
      const bool agreed = gGlink.version_agreed;
      traceConsume();
      qcom_glink_poll(&gGlink);
@@ -402,7 +376,7 @@
      }
      pumpSends();
      const uint32_t retired = gGlink.done_retried + gGlink.reply_retried;
-@@ -938,7 +965,7 @@
+@@ -938,7 +864,7 @@ void serviceGlink() {
  void service(uint32_t bits) {
      ObserveWrite observing;
      if (bits & kEvAop) qcom_qmp_step(&gQmp);
@@ -411,7 +385,7 @@
      if (bits & (kEvGlink | kEvSend)) {applyClients(); serviceGlink();}
      piano_qrtr_poll();   // server changes a client's open asked for (PianoQrtr.c)
  }
-@@ -1015,6 +1042,22 @@
+@@ -1015,6 +941,22 @@ void pumpSends() {
              const uint32_t head = m->trace_id ? *gGlink.tx.head : 0, tail = gTraceTail;
              const uint64_t read = gTraceRead;
              const int rc = qcom_glink_send(&gGlink, c.glink, m->data, m->length);
@@ -434,7 +408,7 @@
              if (m->trace_id) {
                  const AdspTraceHeader h = atrHeader(m->data, m->length, !strcmp(c.name, "IPCRTR"), false);
                  const int port = tracePort(&c, h, false);
-@@ -1054,9 +1097,6 @@
+@@ -1054,9 +996,6 @@ void enableDoorbells() {
      gDoorbellsOn = true;
  }
  
@@ -444,7 +418,7 @@
  int openPair(Image &dtb, Image &adsp, const char *source, char *path, size_t size) {
      const bool modem = !strcmp(source, "modem:");
      snprintf(path, size, modem ? "%sadsp_dtb" : "%s/adsp_dtb.mbn", source);
-@@ -1089,21 +1129,6 @@
+@@ -1089,21 +1028,6 @@ void dropVotes() {
  }
  
  bool start() {
@@ -466,7 +440,7 @@
      char dir[80] = "";
      const bool chosen = PE_parse_boot_argn("piano-power-fw", dir, sizeof dir) && dir[0];
      char path[112];
-@@ -1233,21 +1258,16 @@
+@@ -1233,21 +1157,16 @@ bool startGlink() {
      gGlink.dynamic_intents = gIntentGrant == 1;
      gGlink.intent_alloc = allocIntent;
      gGlink.intent_free = freeIntent;
@@ -491,7 +465,7 @@
      __atomic_store_n(&gThread, current_thread(), __ATOMIC_RELEASE);
      if (!gStage) {
          if (!mapAll()) {fail(PianoAdspMapped, gError); return;}
-@@ -1271,11 +1291,31 @@
+@@ -1271,11 +1190,28 @@ void adspThread(void *, wait_result_t) {
      }
  }
  
@@ -514,17 +488,14 @@
 +    const uint32_t data[] = {millivolts, 7, 1};
 +    // Preserve programmable system regulators when millivolts is zero.
 +    const unsigned first = millivolts ? 0 : 1;
-+    uint32_t waits = 0;
-+    if (!drv2Acquire(&waits)) return -16;
-+    rc = writeActiveLocked(address + first, data + first, 3 - first, resource);
-+    drv2Release();
++    rc = writeBatch(address + first, data + first, 3 - first, resource);
 +    return rc;
 +}
 +
  extern "C" int piano_adsp_survey(PianoAdspSurvey *out) {
      if (!mapAll()) {*out = {}; out->mapped = gError; out->slave = -1; return -1;}
      if (!gStage) gStage = PianoAdspMapped;
-@@ -1346,7 +1386,11 @@
+@@ -1346,7 +1282,11 @@ extern "C" int piano_adsp_send_keep(PianoAdspChannel *c, const void *data, uint3
          }
      }
      c->count++;
@@ -536,7 +507,7 @@
      wake(kEvSend);
      return 0;
  }
-@@ -1400,24 +1444,8 @@
+@@ -1400,24 +1340,8 @@ extern "C" void piano_adsp_start(void) {
      gStarted = true;
      gScmLock = IOLockAlloc();
      if (!clientLock() || !gScmLock) {fail(PianoAdspMapped, -12); return;}
