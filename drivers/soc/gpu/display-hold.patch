@@ -1,0 +1,153 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
+
+--- a/package/PianoA830/adreno830/NativeAdrenoPublish.cpp	2026-12-06 09:26:39.807171417 +0800
++++ b/package/PianoA830/adreno830/NativeAdrenoPublish.cpp	2026-12-06 09:26:39.834160793 +0800
+@@ -28,6 +28,7 @@
+ #include <kern/sched_prim.h>
+ #include "NativeAdrenoUserClient.h"
+ #include "NativeAdrenoPublish.h"
++#include "DisplayHold.h"
+ #ifdef ADRENO830_MACOS
+ extern "C" bool erhai_gpu_diagnostics;
+ #include "NativeAdrenoMapLines.h"   /* UniXNU-piano */
+@@ -124,7 +125,8 @@
+  * empty default keeps the shell linkable without the governor; A830Dcvs.cpp's definition replaces it. */
+ extern "C" __attribute__((weak)) void adreno830_dcvs_submit(void) {}
+ enum : uint32_t {NativeAdrenoTunnelMagic=0x4e544e4c /* 'NTNL' */,NativeAdrenoExportMethod=0x7100,NativeAdrenoExportMaxPiece=3968,
+-                 NativeAdrenoMarkerDoorbell=0x7db0};
++                 NativeAdrenoDisplayHoldMethod=0x720a,NativeAdrenoMarkerDoorbell=0x7db0};
++static erhai_gpu::DisplayHoldTracker gDisplayHold;
+ extern "C" {volatile uint32_t native_adreno_export_stats[4];}   /* [0] pieces taken, [1] refused, [2] last generation, [3] its total bytes */
+ #ifdef ADRENO830_MACOS
+ static NativeAdrenoFailureRecord native_adreno_first_refusals[NativeAdrenoFailureEntries];
+@@ -731,6 +733,7 @@
+     AGXDeviceUserClient *mailbox=nullptr;
+     IOLockLock(g.lock);
+     if(gMailboxOwner==this) {mailbox=gMailboxOwner;gMailboxOwner=nullptr;gMailboxMapped=false;}
++    if(gDisplayHold.releaseOwner(this))IOLockWakeup(g.lock,&gDisplayHold,false);
+     IOLockUnlock(g.lock);
+     if(lock_) {
+         IOLockLock(lock_);
+@@ -1190,6 +1193,24 @@
+         adreno830_status_frontend(&frontend);
+         return kIOReturnSuccess;
+     }
++    if(method==NativeAdrenoDisplayHoldMethod) {
++        char caller[20]={};proc_selfname(caller,sizeof caller);
++        if(!input || input_size!=sizeof(uint64_t) || !output || output_size!=sizeof(uint64_t) ||
++            !isRenderServer(caller,sizeof caller) || !g.lock)
++            return kIOReturnBadArgument;
++        uint64_t req=0,reply=0;
++        memcpy(&req,input,sizeof req);
++        IOLockLock(g.lock);
++        if(!req) {
++            reply=gDisplayHold.take(this);
++        } else if(gDisplayHold.end(this,req)) {
++            reply=req;
++            IOLockWakeup(g.lock,&gDisplayHold,false);
++        }
++        IOLockUnlock(g.lock);
++        memcpy(output,&reply,sizeof reply);
++        return kIOReturnSuccess;
++    }
+     if(handoffOnly_)return kIOReturnUnsupported;   /* a hand-off connection mounts no GPU core */
+ #ifndef ADRENO830_MACOS
+     if(method==NativeAdrenoMethodBoImport)return importBo(input,input_size,output,output_size);
+@@ -1262,6 +1283,23 @@
+     native_adreno_metal_diag.ext_selector=selector;
+     native_adreno_metal_diag.ext_in=arguments?arguments->structureInputSize:0xffff;
+     native_adreno_metal_diag.ext_out=arguments?arguments->structureOutputSize:0xffff;
++    if(handoffOnly_ && arguments && arguments->structureInput && arguments->structureInputSize>=8 &&
++        !arguments->scalarInputCount && !arguments->scalarOutputCount &&
++        static_cast<const uint32_t *>(arguments->structureInput)[0]==NativeAdrenoTunnelMagic) {
++        const uint32_t *header=static_cast<const uint32_t *>(arguments->structureInput);
++        if(header[1]==0xffffffffu) {
++            native_adreno_metal_diag.probes=native_adreno_metal_diag.probes+1;
++            native_adreno_metal_diag.ext_status=uint32_t(kIOReturnSuccess);
++            return kIOReturnSuccess;
++        }
++        if(header[1]==NativeAdrenoDisplayHoldMethod) {
++            native_adreno_metal_diag.tunnel_calls=native_adreno_metal_diag.tunnel_calls+1;
++            const IOReturn tunneled=run(header[1],reinterpret_cast<const uint8_t *>(arguments->structureInput)+8,
++                arguments->structureInputSize-8,arguments->structureOutput,arguments->structureOutputSize);
++            native_adreno_metal_diag.ext_status=uint32_t(tunneled);
++            return tunneled;
++        }
++    }
+     if(selector<1 || selector>sizeof(table)/sizeof(table[0])) {
+         native_adreno_metal_diag.ext_status=uint32_t(kIOReturnUnsupported);
+         return kIOReturnUnsupported;
+@@ -1502,6 +1540,32 @@
+     return native_adreno_new_user_client(this,owningTask,securityID,type,properties,handler,0);
+ }
+ 
++extern "C" bool native_adreno_fences(uint32_t *submitted,uint32_t *retired);
++extern "C" uint64_t native_adreno_display_hold_watermark(void)
++{
++    if(!g.lock)return 0;
++    IOLockLock(g.lock);
++    const uint64_t mark=gDisplayHold.watermark();
++    IOLockUnlock(g.lock);
++    return mark;
++}
++extern "C" IOReturn native_adreno_display_hold_wait(uint64_t watermark,uint32_t timeout_ms,uint32_t *submitted,uint32_t *retired)
++{
++    if(watermark && g.lock) {
++        AbsoluteTime deadline=0;
++        clock_interval_to_deadline(timeout_ms?timeout_ms:1000u,kMillisecondScale,&deadline);
++        IOLockLock(g.lock);
++        while(!gDisplayHold.drained(watermark)) {
++            if(IOLockSleepDeadline(g.lock,&gDisplayHold,deadline,THREAD_UNINT)==THREAD_TIMED_OUT)break;
++        }
++        const bool done=gDisplayHold.drained(watermark);
++        IOLockUnlock(g.lock);
++        if(!done)return kIOReturnTimeout;
++    }
++    if(submitted && retired)return native_adreno_fences(submitted,retired)?kIOReturnSuccess:kIOReturnNotReady;
++    return kIOReturnSuccess;
++}
++
+ /* ---- Device-level fault plumbing (NativeAdrenoStatus.h) ------------------------------------------------------------------------ */
+ extern "C" bool native_adreno_note_page_fault(uint64_t far,uint32_t completed,uint32_t issued,bool sampled)
+ {
+--- a/package/PianoA830/adreno830/NativeAdrenoPublish.h	2026-11-29 23:27:24.000000000 +0800
++++ b/package/PianoA830/adreno830/NativeAdrenoPublish.h	2026-12-06 09:26:39.834330581 +0800
+@@ -741,6 +741,8 @@
+ IOService *native_adreno_accelerator_allocate(void);
+ unsigned native_adreno_accelerator_instance_size(void);
+ void native_adreno_accelerator_set_coherent_imports(IOService *accelerator,uint32_t level);
++uint64_t native_adreno_display_hold_watermark(void);
++IOReturn native_adreno_display_hold_wait(uint64_t watermark,uint32_t timeout_ms,uint32_t *submitted,uint32_t *retired);
+ #ifdef __cplusplus
+ }
+ #endif
+--- a/package/PianoA830/board/PianoA830.cpp	2026-12-06 09:26:39.809908065 +0800
++++ b/package/PianoA830/board/PianoA830.cpp	2026-12-06 09:26:39.834676139 +0800
+@@ -2063,6 +2063,9 @@
+ }
+ }  // namespace
+ 
++extern "C" uint64_t native_adreno_display_hold_watermark(void);
++extern "C" IOReturn native_adreno_display_hold_wait(uint64_t watermark, uint32_t timeout_ms, uint32_t *submitted, uint32_t *retired);
++
+ // The display's fence rule without a link dependency either way (the KC resolves a native kext's imports only from the natives linked
+ // before it, and NativeGopDisplay comes first): NativeGopDisplay finds this registered service by class (serviceMatching("PianoA830"))
+ // and calls callPlatformFunction("native-adreno-fences", false, uint32_t *submitted, uint32_t *retired), which answers with
+@@ -2289,6 +2292,17 @@
+ IOReturn PianoA830::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2, void *param3,
+                                          void *param4)
+ {
++  if (functionName && functionName->isEqualTo("native-adreno-display-hold")) {
++    if (!param1) return kIOReturnBadArgument;
++    if (!param2) {
++      *static_cast<uint64_t *>(param1) = native_adreno_display_hold_watermark();
++      return kIOReturnSuccess;
++    }
++    if (!param3) return kIOReturnBadArgument;
++    const uint64_t mark = *static_cast<const uint64_t *>(param1);
++    const uint32_t timeoutMs = static_cast<uint32_t>(uintptr_t(param4));
++    return native_adreno_display_hold_wait(mark, timeoutMs, static_cast<uint32_t *>(param2), static_cast<uint32_t *>(param3));
++  }
+   if (functionName && functionName->isEqualTo("piano-gpu-qualification-display")) {
+     adreno830_qualification_display(static_cast<const PianoGpuQualificationDisplay *>(param1));
+     return kIOReturnSuccess;

@@ -417,6 +417,11 @@ needs = ["BUILD"]
 run = "python3 tests/boot/test_boot_hook.py"
 
 [[test]]
+name = "gpu-display-hold"
+paths = ["drivers/soc/gpu/DisplayHold.h", "drivers/soc/gpu/tests/display-hold.cpp", "drivers/soc/gpu/display-hold.patch"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/gpu drivers/soc/gpu/tests/display-hold.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "display"
 paths = ["drivers/soc/display/", "drivers/soc/frametrace/", "boards/erhai/board.toml", "boards/erhai/gop.toml", "userland/gop-shot/GopShot.h", "pins/kernel.lock.toml", "pins/camera.lock.toml"]
 needs = ["BUILD"]
