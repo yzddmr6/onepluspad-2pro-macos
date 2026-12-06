@@ -1,0 +1,191 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+Applies after erhai-bluetooth.patch on lenzhang/UniXNU-xiaomipad8pro 3365412ecd7bfe63fd7a7c83e309a25c8bec6119.
+Replace the 1 ms idle poll in PianoBluetooth with QUP2 SE6 GIC SPI 461 (INTID 493)
+RX interrupt wakeups, expand QBT_TTY_FIFO_BYTES to 32 KiB, and raise H4Decoder::kMax
+to 4 + 2064 to match ErhaiBtHciShim::kTxBufBytes.
+
+diff --git a/package/PianoBluetooth/HciH4.h b/package/PianoBluetooth/HciH4.h
+--- a/package/PianoBluetooth/HciH4.h
++++ b/package/PianoBluetooth/HciH4.h
+@@ -50,7 +50,7 @@
+ // counted (resynchronisation); a packet longer than the buffer is skipped whole and counted.
+ class H4Decoder {
+  public:
+-  static constexpr size_t kMax = 4 + 1024;   // the longest header (ACL/ISO: 4) and 1024 payload bytes
++  static constexpr size_t kMax = 4 + 2064;   // header (4) + full-MTU A2DP ACL (ErhaiBtHciShim::kTxBufBytes)
+   struct Stats {
+     uint64_t packets = 0, ibs = 0, resyncs = 0, oversized = 0, bytes = 0;
+   };
+diff --git a/package/PianoBluetooth/PianoBluetooth.cpp b/package/PianoBluetooth/PianoBluetooth.cpp
+--- a/package/PianoBluetooth/PianoBluetooth.cpp
++++ b/package/PianoBluetooth/PianoBluetooth.cpp
+@@ -52,6 +52,7 @@
+ #include "BtFirmware.h"
+ #include "BtRpmh.h"
+ #include "ErhaiBtHciShim.h"
++#include "ErhaiBtUartIrq.h"
+ #include "GeniUart.h"
+ #include "HciH4.h"
+ #include "QcaCodec.h"
+@@ -998,6 +999,7 @@
+   H4Decoder fRxDecoder;
+   H4LeMaskPatcher fLeMask;
+   ErhaiBtHciShim *fShim = nullptr;
++  ErhaiBtUartIrq fUartIrq;
+   bool fSessionActive = false;
+   size_t fObserved = 0;
+ 
+@@ -1046,7 +1048,7 @@
+   note("level 1: loads only, nothing written (the SPMI observer's read command is the only store)");
+   setProperty("piano-bt", gArgs.level, 32);
+   fLock = IOLockAlloc();
+-  if (!fLock) {
++  if (!fLock || !fUartIrq.init(fLock, &fWant)) {
+     stage(-1, "no lock");
+     return true;
+   }
+@@ -1085,6 +1087,7 @@
+ 
+ void PianoBluetooth::stop(IOService *provider)
+ {
++  fUartIrq.destroy();
+   if (fTransport) qbt_transport_unregister_sysctls();
+   if (fShim) {
+     IOFreeData(fShim, sizeof(ErhaiBtHciShim));
+@@ -1132,10 +1135,7 @@
+ 
+ void PianoBluetooth::transportWake(void *context)
+ {
+-  PianoBluetooth *self = static_cast<PianoBluetooth *>(context);
+-  // The continuous worker polls at most 1 ms apart. Avoid taking fLock here:
+-  // transport_result calls this while that same worker owns fLock.
+-  IOLockWakeup(self->fLock, &self->fWant, true);
++  static_cast<PianoBluetooth *>(context)->fUartIrq.kick();
+ }
+ 
+ int PianoBluetooth::transportPower(void *context, bool enabled)
+@@ -1145,7 +1145,7 @@
+   IOLockLock(self->fLock);
+   if (self->fSuspended) { IOLockUnlock(self->fLock); return ENETDOWN; }
+   self->fPowerRequest = true;
+-  IOLockWakeup(self->fLock, &self->fWant, true);
++  self->fUartIrq.kick();
+   IOLockUnlock(self->fLock);
+   return 0;
+ }
+@@ -1153,7 +1153,7 @@
+ namespace {
+ // The owner retains bytes the tty cannot take. portPoll refuses to pop a FIFO
+ // snapshot unless it fits here, including when portSend polls RX while waiting.
+-uint8_t gStream[16384];
++uint8_t gStream[QBT_TTY_FIFO_BYTES];
+ }
+ 
+ void PianoBluetooth::transportResult()
+@@ -1166,7 +1166,14 @@
+       fObserved = 0;
+       fShim->resetController();
+     }
++    uint32_t rb = 0;
++    const bool wasAtt = fUartIrq.attached;
++    const IOReturn irc = fUartIrq.bindAndAttach(gWin[kWinSe].va, rb);
++    if (!wasAtt) note("bt-irq: spi=%u intid=%u rc=%#x readback=%#x", kSpiUart14, kSpiUart14 + 32u, irc, rb);
++  } else {
++    fUartIrq.mask(true);
+   }
++  setProperty("piano-bt-irq-active", fUartIrq.attached);
+   qbt_transport_boot_result(fBootError, gB.setup.build, kOperBaud);
+   setProperty("piano-bt-host-ready", fBootError == 0);
+   note("bt-path1: H4 controller %s error=%d (fixed 3200000, IBS disabled)", fBootError ? "unavailable" : "ready", fBootError);
+@@ -1301,6 +1308,7 @@
+       if (rc && rc != kBtCancelled) {
+         fBootError = EIO;
+         note("bt-path1: H4 TX failed (%d); endpoint unavailable", rc);
++        fUartIrq.mask(true);
+         safeOff(gB, gHw, bringupOptions(4, false));
+         fShim->resetController();
+         fSessionActive = false;
+@@ -1335,6 +1343,7 @@
+     setProperty("piano-bt-h4-le-mask-resyncs", fLeMask.stats().resyncs, 64);
+     setProperty("piano-bt-lemask", (unsigned long long)qbt_bt_lemask, 32);
+     setProperty("piano-bt-vsc-count", fShim->vscCount, 64);
++    fUartIrq.publish(this);
+     setProperty("piano-bt-h4-backpressure", p.backpressurePolls, 64);
+     const auto &framing = fRxDecoder.stats();
+     setProperty("piano-bt-h4-resyncs", framing.resyncs, 64);
+@@ -1549,10 +1558,28 @@
+       fPowerRequest = false;
+       transportResult();
+     }
+-    if (fTransport && !fBootError && gB.up && !__atomic_load_n(&gAbort, __ATOMIC_ACQUIRE)) pump();
+-    IOLockUnlock(fLock);
+-    IOSleep(1);  // bounded polled FIFO; hardware RTS/CTS supplies backpressure
+-    IOLockLock(fLock);
++    bool slept = false, fastYield = false;
++    if (fTransport && !fBootError && gB.up && !__atomic_load_n(&gAbort, __ATOMIC_ACQUIRE)) {
++      const uint32_t obs = fUartIrq.wake.load();
++      const uint64_t rxBefore = gB.port.rxBytes, txBefore = fTxPackets;
++      pump();
++      const bool rxPending = (detail::seRd(gB.port, kRxFifoStatus) & kRxWordsMask) != 0;
++      const bool drainPending = __atomic_load_n(&qbt_transport_drain_waiters, __ATOMIC_ACQUIRE) != 0;
++      const bool idle = !fWant && !fPowerRequest && !fSuspended && !fBootError &&
++                        !__atomic_load_n(&gAbort, __ATOMIC_ACQUIRE) &&
++                        !qbt_transport_tx_pending() && !drainPending;
++      slept = fUartIrq.sleepIfIdle(idle, obs, rxPending);
++      const bool rxNow = (detail::seRd(gB.port, kRxFifoStatus) & kRxWordsMask) != 0;
++      fastYield = !slept && (gB.port.rxBytes != rxBefore || fTxPackets != txBefore ||
++                             fWant || fPowerRequest || fSuspended ||
++                             fUartIrq.wake.load() != obs ||
++                             (rxNow && gB.port.rawHave < gB.port.rawCap));
++    }
++    if (!slept) {
++      IOLockUnlock(fLock);
++      if (!fastYield) IOSleep(1);  // GeniUart.h polled fallback if IRQ unattached, draining TX, or RX-backpressured
++      IOLockLock(fLock);
++    }
+   }
+ }
+ 
+@@ -1563,6 +1590,7 @@
+   __atomic_store_n(&gAbort, true, __ATOMIC_RELEASE);
+   IOLockLock(fLock);
+   const bool wasUp = gB.up;
++  fUartIrq.mask(true);
+   safeOff(gB, gHw, bringupOptions(gArgs.level, false));
+   gB.port.raw = nullptr;
+   gB.port.rawHave = 0;
+@@ -1594,7 +1622,7 @@
+     fWant = true;
+     fBootError = EAGAIN;
+     if (fTransport) qbt_transport_boot_pending();
+-    IOLockWakeup(fLock, &fWant, true);
++    fUartIrq.kick();
+     note("wake: the ladder climbs again to level %u", gArgs.level > 4 ? 4 : gArgs.level);
+   }
+   IOLockUnlock(fLock);
+diff --git a/package/PianoBluetooth/qbt_transport.h b/package/PianoBluetooth/qbt_transport.h
+--- a/package/PianoBluetooth/qbt_transport.h
++++ b/package/PianoBluetooth/qbt_transport.h
+@@ -12,7 +12,7 @@
+     /* Queue power transition on the UART worker; never call back inline. */
+     int (*power)(void *, bool);
+ };
+-#define QBT_TTY_FIFO_BYTES 8192u
++#define QBT_TTY_FIFO_BYTES 32768u
+ extern volatile uint32_t qbt_transport_activity[4];
+ extern bool qbt_bt_trace_enabled;
+ extern bool qbt_bt_wait_baseline;
+diff --git a/package/PianoBluetooth/tests/bt_host.cpp b/package/PianoBluetooth/tests/bt_host.cpp
+--- a/package/PianoBluetooth/tests/bt_host.cpp
++++ b/package/PianoBluetooth/tests/bt_host.cpp
+@@ -262,8 +262,8 @@
+   CHECK(seen.ibs.size() == 2 && seen.ibs[0] == kIbsSleepInd && seen.ibs[1] == kIbsWakeInd);
+   CHECK(dec.stats().resyncs == 1 && dec.stats().packets == 3 && dec.stats().ibs == 2);
+   // An ACL packet longer than the buffer is skipped whole; the next packet decodes.
+-  std::vector<uint8_t> big = {0x02, 0x01, 0x00, 0x00, 0x08};   // 2048 bytes
+-  big.resize(big.size() + 2048, 0x55);
++  std::vector<uint8_t> big = {0x02, 0x01, 0x00, 0x00, 0x0c};   // 3072 bytes (> kMax)
++  big.resize(big.size() + 3072, 0x55);
+   big.insert(big.end(), {0x04, 0x10, 0x01, 0x42});
+   seen = {};
+   dec.feed(big.data(), big.size(), sinkFor(seen));

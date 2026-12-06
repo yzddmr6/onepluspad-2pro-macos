@@ -13,6 +13,7 @@
     "com.apple.kpi.mach": "18.0.0",
     "com.apple.kpi.private": "18.0.0",
     "com.apple.kpi.unsupported": "18.0.0",
+    "com.unixnu.driver.ARMPlatformStandIn": "1.0.0",
     "com.unixnu.driver.NativeUfs": "1.0.0",
     "com.unixnu.driver.PianoA830": "1.0.0",
     "com.apple.iokit.IOBluetoothFamily": "9.0.0"

@@ -100,6 +100,11 @@ paths = ["drivers/soc/bluetooth/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/bluetooth drivers/soc/bluetooth/tests/hci_shim.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "bluetooth-uart-irq"
+paths = ["drivers/soc/bluetooth/"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/bluetooth drivers/soc/bluetooth/tests/uart_irq.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "bluetooth-nvm"
 paths = ["drivers/soc/bluetooth/", "pins/bluetooth.lock.toml"]
 needs = ["BUILD"]
@@ -107,6 +112,7 @@ run = '''
 c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/bluetooth.lock.toml | head -n1)
 git -C "$BUILD/bluetooth-upstream" archive "$c" package/PianoBluetooth | tar -x -C "$OUT"
 patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/bluetooth/erhai-bluetooth.patch"
+patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/bluetooth/se6-irq-fifo.patch"
 c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/package/PianoBluetooth" drivers/soc/bluetooth/tests/nvm.cpp -o "$OUT/t"
 "$OUT/t"
 '''
