@@ -81,6 +81,92 @@ static void assert_invalid_request_untouched(const struct stage0_record *bad, co
 	      "%s: invalid request slot must stay untouched", label);
 }
 
+static void test_request_recovery_after_reset(void)
+{
+	_Alignas(4) stage0_u8 request[STAGE0_RECORD_BYTES] = {0};
+	stage0_u8 expected[STAGE0_RECORD_BYTES];
+	struct stage0_record encodings[STAGE0_ID_MENU];
+	unsigned id, other, byte, bit;
+
+	CHECK(stage0_request_read_after_reset(request, NULL) == STAGE0_ID_NONE,
+	      "an empty slot cannot be recovered");
+	for (id = STAGE0_ID_ANDROID; id <= STAGE0_ID_MENU; ++id) {
+		CHECK(stage0_request_write(request, id) == 0, "encode target %u", id);
+		memcpy(&encodings[id - 1u], request, sizeof(request));
+	}
+	for (id = STAGE0_ID_ANDROID; id <= STAGE0_ID_MENU; ++id) {
+		for (other = id + 1u; other <= STAGE0_ID_MENU; ++other) {
+			const stage0_u8 *a = (const stage0_u8 *)&encodings[id - 1u];
+			const stage0_u8 *b = (const stage0_u8 *)&encodings[other - 1u];
+			unsigned distance = 0u;
+
+			for (byte = 0; byte < STAGE0_RECORD_BYTES; ++byte)
+				for (bit = 0; bit < 8u; ++bit)
+					distance += ((a[byte] ^ b[byte]) >> bit) & 1u;
+			CHECK(distance >= 15u, "targets %u and %u must be at least 15 bits apart", id, other);
+		}
+		CHECK(stage0_request_write(request, id) == 0, "write recovery target %u", id);
+		memcpy(expected, request, sizeof(expected));
+		for (byte = 0; byte < STAGE0_RECORD_BYTES; ++byte) {
+			for (bit = 0; bit < 8u; ++bit) {
+				request[byte] ^= (stage0_u8)(1u << bit);
+				CHECK(stage0_request_read_after_reset(request, NULL) ==
+				      (byte < sizeof(encodings[0].magic) ? STAGE0_ID_NONE : id),
+				      "decode target %u with flip at %u:%u", id, byte, bit);
+				request[byte] ^= (stage0_u8)(1u << bit);
+			}
+		}
+		CHECK(memcmp(expected, request, sizeof(expected)) == 0,
+		      "recovery must leave the record intact");
+		memset(request, 0, sizeof(stage0_u32));
+		CHECK(stage0_request_read_after_reset(request, NULL) == STAGE0_ID_NONE,
+		      "publication with the first magic word missing");
+		memcpy(request, expected, sizeof(request));
+		memset(request + sizeof(stage0_u32), 0, sizeof(stage0_u32));
+		CHECK(stage0_request_read_after_reset(request, NULL) == STAGE0_ID_NONE,
+		      "publication with the second magic word missing");
+		memcpy(request, expected, sizeof(request));
+		CHECK(stage0_request_clear(request) == 1, "consume recovery target %u", id);
+		CHECK(stage0_request_read_after_reset(request, NULL) == STAGE0_ID_NONE,
+		      "a consumed request cannot be recovered");
+	}
+
+	CHECK(stage0_request_write(request, STAGE0_ID_ANDROID) == 0, "write captured target");
+	/* XOR masks measured on OPD2413 between two boots of the RAM installer. */
+	request[0x26] ^= 0x02u;
+	request[0x3d] ^= 0x10u;
+	request[0x3e] ^= 0x80u;
+	request[0x3f] ^= 0x20u;
+	CHECK(stage0_request_read_after_reset(request, NULL) == STAGE0_ID_ANDROID,
+	      "recover the four flips observed on hardware");
+	{
+		struct stage0_in in = { 1, 1, 1, STAGE0_MODE_NORMAL, STAGE0_ID_NONE, 0u };
+		struct stage0_out out;
+		unsigned flags;
+		int recovered;
+
+		in.request_target = stage0_request_read_after_reset(request, &recovered);
+		CHECK(recovered && in.request_target == STAGE0_ID_ANDROID, "recovery identified");
+		stage0_decide(&in, &out);
+		CHECK(out.clear_request && out.dest == STAGE0_DEST_ANDROID,
+		      "recovered Android request must still be cleared before use");
+		flags = stage0_finish_request(&in, &out, 0, recovered);
+		CHECK(out.dest == STAGE0_DEST_UEFI && out.target == STAGE0_ID_NONE &&
+		      flags == STAGE0_HF_HAVE_ANDROID && in.request_target == STAGE0_ID_NONE,
+		      "failed clear of recovered request preserves the no-request boot");
+	}
+	request[48] ^= 1u;
+	CHECK(stage0_request_read_after_reset(request, NULL) == STAGE0_ID_NONE,
+	      "five errors in the measured pattern are outside every recovery radius");
+	CHECK(stage0_request_write(request, STAGE0_ID_ANDROID) == 0, "write nearest-pair sample");
+	request[0x14] ^= 0x03u;
+	request[0x3c] ^= 0x88u;
+	request[0x3d] ^= 0xb0u;
+	request[0x3e] ^= 0x04u;
+	CHECK(stage0_request_read_after_reset(request, NULL) == STAGE0_ID_NONE,
+	      "an eight-bit move toward macOS stays outside the bounded correction radius");
+}
+
 static void test_request_record(void)
 {
 	stage0_u8 mailbox[STAGE0_MAILBOX_BYTES];
@@ -624,6 +710,7 @@ int main(void)
 {
 	test_layout_invariants();
 	test_request_record();
+	test_request_recovery_after_reset();
 	test_handoff_record();
 	test_named_decisions_and_mailbox_flows();
 	test_exhaustive_decisions();

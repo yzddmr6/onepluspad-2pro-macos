@@ -271,7 +271,7 @@ static __attribute__((used, noinline)) int stage0_main(const void *fdt, const st
 {
 	struct stage0_in in;
 	struct stage0_out out;
-	int clear_ok = 0;
+	int clear_ok = 0, recovered = 0;
 	stage0_u32 hf_flags;
 
 	in.can_run = check_el1_mmu_off();
@@ -290,7 +290,8 @@ static __attribute__((used, noinline)) int stage0_main(const void *fdt, const st
 	if (in.can_run && !(in.boot_mode != STAGE0_MODE_NORMAL && in.have_android)) {
 		if (m->mailbox_base) {
 			cache_clean_inval(m->mailbox_base, STAGE0_MAILBOX_USED);
-			(void)stage0_request_read((const volatile void *)m->mailbox_base, &in.request_target);
+			in.request_target = stage0_request_read_after_reset((const volatile void *)m->mailbox_base,
+										   &recovered);
 		}
 		if (spmi_ready(m)) {
 			int pon = spmi_find(m, m->pon_ppid);
@@ -305,7 +306,7 @@ static __attribute__((used, noinline)) int stage0_main(const void *fdt, const st
 		clear_ok = stage0_request_clear((volatile void *)m->mailbox_base);
 		cache_clean_inval(m->mailbox_base + STAGE0_REQUEST_OFFSET, STAGE0_RECORD_BYTES);
 	}
-	hf_flags = stage0_finalize_decision(&in, &out, clear_ok);
+	hf_flags = stage0_finish_request(&in, &out, clear_ok, recovered);
 
 	if (out.dest == STAGE0_DEST_UEFI) {
 		cache_clean_inval(m->splash_base, m->splash_size);

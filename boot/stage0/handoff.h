@@ -260,6 +260,23 @@ static inline void stage0_record_write_mmio(
 	stage0_mb();
 }
 
+static inline void stage0_request_snapshot(const volatile void *mailbox_base,
+					   struct stage0_record *rec)
+{
+	const volatile stage0_u32 *src =
+		(const volatile stage0_u32 *)((const volatile stage0_u8 *)mailbox_base + STAGE0_REQUEST_OFFSET);
+	unsigned i;
+
+	for (i = 0u; i < STAGE0_RECORD_BYTES / 4u; ++i)
+		((stage0_word_a *)rec)[i] = src[i];
+}
+
+static inline void stage0_request_init(struct stage0_record *req, unsigned target)
+{
+	stage0_record_zero(req);
+	req->target = target;
+}
+
 /*
  * Shared writer for reboot requestors (UEFI boot menu, macOS kext, Linux tool):
  * writes a one-shot request (`target` in 1..4) at `mailbox_base + 0x00` with
@@ -269,52 +286,98 @@ static inline void stage0_record_write_mmio(
 static inline int stage0_request_write(volatile void *mailbox_base, unsigned target)
 {
 	volatile void *slot = stage0_request_slot(mailbox_base);
-	const volatile stage0_u32 *src = (const volatile stage0_u32 *)slot;
 	struct stage0_record req, verify;
-	unsigned i;
 
 	if (!slot || !stage0_id_is_request_target(target))
 		return -1;
-	stage0_record_zero(&req);
-	stage0_record_zero(&verify);
-	req.target = (stage0_u32)target;
+	stage0_request_init(&req, target);
 	stage0_record_write_mmio(slot, &req, STAGE0_REQUEST_MAGIC);
-	for (i = 0u; i < STAGE0_RECORD_BYTES / 4u; ++i)
-		((stage0_word_a *)&verify)[i] = src[i];
+	stage0_request_snapshot(mailbox_base, &verify);
 	if (!stage0_record_valid(&verify, STAGE0_REQUEST_MAGIC) || verify.target != target)
 		return -1;
 	return 0;
 }
 
+
 /*
- * Read and validate a pending one-shot request at `mailbox_base + 0x00` without
- * modifying memory. Sets `*target_out` to 1..4 and returns 1 when valid; sets
- * `*target_out` to STAGE0_ID_NONE and returns 0 when absent or invalid.
+ * The four canonical request records, including their CRCs, are at least
+ * 15 bits apart. Limit correction to the four body bit flips measured on
+ * OPD2413. Aliasing another target then takes at least 11 body bit flips.
+ * The publication marker must still match exactly after reset.
+ */
+#define STAGE0_REQUEST_CORRECTABLE_BITS 4u
+
+static inline unsigned stage0_request_recover(const struct stage0_record *rec)
+{
+	struct stage0_record candidate;
+	const stage0_u8 *received = (const stage0_u8 *)rec;
+	const stage0_u8 *expected = (const stage0_u8 *)&candidate;
+	unsigned target, i, distance;
+	stage0_u8 bits;
+
+	if (rec->magic != STAGE0_REQUEST_MAGIC)
+		return STAGE0_ID_NONE;
+	for (target = STAGE0_ID_ANDROID; stage0_id_is_request_target(target); ++target) {
+		stage0_request_init(&candidate, target);
+		stage0_record_seal(&candidate, STAGE0_REQUEST_MAGIC);
+		distance = 0u;
+		for (i = sizeof(rec->magic); i < STAGE0_RECORD_BYTES &&
+		     distance <= STAGE0_REQUEST_CORRECTABLE_BITS; ++i) {
+			bits = received[i] ^ expected[i];
+			while (bits != 0u) {
+				bits &= (stage0_u8)(bits - 1u);
+				++distance;
+			}
+		}
+		if (distance <= STAGE0_REQUEST_CORRECTABLE_BITS)
+			return target;
+	}
+	return STAGE0_ID_NONE;
+}
+
+/*
+ * Strictly validate a pending request without modifying memory. The writer
+ * and tools use this to verify requests while the machine is still running.
  */
 static inline int stage0_request_read(const volatile void *mailbox_base, unsigned *target_out)
 {
-	const volatile stage0_u32 *src;
 	struct stage0_record rec;
-	unsigned i;
 
 	if (target_out)
 		*target_out = STAGE0_ID_NONE;
 	if (!mailbox_base || !target_out)
 		return 0;
-	stage0_record_zero(&rec);
-	src = (const volatile stage0_u32 *)((const volatile stage0_u8 *)mailbox_base + STAGE0_REQUEST_OFFSET);
-	for (i = 0u; i < STAGE0_RECORD_BYTES / 4u; ++i)
-		((stage0_word_a *)&rec)[i] = src[i];
+	stage0_request_snapshot(mailbox_base, &rec);
 	if (!stage0_record_valid(&rec, STAGE0_REQUEST_MAGIC))
 		return 0;
 	*target_out = rec.target;
 	return 1;
 }
 
+/* Only the first consumer after reset can recover an otherwise invalid request. */
+static inline unsigned stage0_request_read_after_reset(const volatile void *mailbox_base,
+							int *recovered)
+{
+	struct stage0_record rec;
+	unsigned target;
+
+	if (recovered)
+		*recovered = 0;
+
+	if (!mailbox_base)
+		return STAGE0_ID_NONE;
+	stage0_request_snapshot(mailbox_base, &rec);
+	if (stage0_record_valid(&rec, STAGE0_REQUEST_MAGIC))
+		return rec.target;
+	target = stage0_request_recover(&rec);
+	if (recovered)
+		*recovered = target != STAGE0_ID_NONE;
+	return target;
+}
+
 /*
- * Clear the magic field of the request record at `mailbox_base + 0x00` and read
- * back both 32-bit halves to confirm clearing succeeded. Only Stage 0 calls this,
- * and only after `stage0_request_read` returned 1.
+ * Invalidate a one-shot request by clearing both magic words and verifying
+ * the clear. Stage 0 does this before acting on a decoded request.
  */
 static inline int stage0_request_clear(volatile void *mailbox_base)
 {
@@ -626,6 +689,17 @@ static inline stage0_u32 stage0_finalize_decision(
 	if (out->target == STAGE0_ID_MENU)
 		flags |= STAGE0_HF_FORCE_MENU;
 	return flags;
+}
+
+static inline stage0_u32 stage0_finish_request(struct stage0_in *in,
+					       struct stage0_out *out,
+					       int clear_ok, int recovered)
+{
+	if (recovered && !clear_ok) {
+		in->request_target = STAGE0_ID_NONE;
+		stage0_decide(in, out);
+	}
+	return stage0_finalize_decision(in, out, clear_ok);
 }
 
 /*
