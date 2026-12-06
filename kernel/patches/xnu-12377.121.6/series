@@ -108,3 +108,4 @@ local/0107-vm-align-64bit-user-va-and-image-slides-to-16k.patch
 local/0108-workloop-support-discover-only-owner-probe.patch
 local/0109-k27-sandbox-sysctlbyname-virtual-device.patch
 local/0110-arm64-s2idle-blocker-stats-and-early-llcc-island.patch
+local/0111-arm64-llcc-island-linux-views.patch

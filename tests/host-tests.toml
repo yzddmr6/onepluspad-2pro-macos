@@ -435,3 +435,18 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
 "$OUT/erhai-bench" stream 4 3 2
 "$OUT/erhai-bench" storage "$OUT" 4 100
 '''
+
+[[test]]
+name = "kernel-llcc-island"
+paths = ["kernel/patches/xnu-12377.121.6/local/0111-arm64-llcc-island-linux-views.patch", "tests/kernel/test_llcc_island.c"]
+run = '''
+git init -q "$OUT/xnu"
+git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_pm_blockers.h \
+  "$PWD/kernel/patches/xnu-12377.121.6/local/0110-arm64-s2idle-blocker-stats-and-early-llcc-island.patch" \
+  "$PWD/kernel/patches/xnu-12377.121.6/local/0111-arm64-llcc-island-linux-views.patch"
+! grep -qE '^\+.*(and_attr0|rb_and0|and_trp)' "$PWD/kernel/patches/xnu-12377.121.6/local/0111-arm64-llcc-island-linux-views.patch"
+grep -q 'PIANO_LLCC_BCAST_AND_PA + (PIANO_LLCC_ISLAND1_STAT' "$PWD/kernel/patches/xnu-12377.121.6/local/0111-arm64-llcc-island-linux-views.patch"
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_llcc_island.c -o "$OUT/t"
+"$OUT/t"
+'''
