@@ -373,6 +373,13 @@ gpio_vol_up_bit = 0x00
 # Linux sm8750-erhai.dts: pmk8550_sdam_2 rtc-offset@bc.
 sdam_offset = 0xbc
 
+[pon_log]
+# Under kernel_platform/qcom/opensource/devicetree/, oplus/erhai-24924-sun-overlay.dts
+# includes qcom/sun-mtp-v8-overlay.dts -> sun-mtp-v8.dtsi -> sun-mtp.dtsi -> sun-pmic-overlay.dtsi.
+source = "OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750@cc463675855afb8702a263f415330a240f5cd919: qcom/sun-pmic-overlay.dtsi (nvmem order), qcom/pmk8550.dtsi (USID, SDAM5/6 reg)"
+sid = 0
+sdam_bases = [0x7400, 0x7500]
+
 [sleep]
 # Linux sm8750-erhai.dts: switch-lid gpio97, pogo_kb_detect gpio96.
 hall_gpio = 97

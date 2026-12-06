@@ -8,6 +8,8 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
+#include <libkern/c++/OSArray.h>
+#include <libkern/c++/OSString.h>
 #include <kern/clock.h>
 #include <kern/thread_call.h>
 #include <sys/reboot.h>
@@ -16,6 +18,7 @@
 #include <machine/machine_routines.h>
 #include "Scmi.h"
 #include "PmicAdc.h"
+#include "PonObserver.h"
 #include "ErhaiThermalConnectors.h"   // generated from boards/erhai/board.toml [thermal] (board-header.py)
 #include "Governor.h"
 using namespace pianothermal;
@@ -176,7 +179,7 @@ class PianoThermal : public IOService {
     IOTimerEventSource *timer=nullptr;
     thread_call_t shutdownCall=nullptr;
     void initScmi();
-    void initAdc();
+    void initPmic();
     void readConnectors();
     void scaleCpu(unsigned domain,unsigned pressure);
     void poll();
@@ -223,12 +226,34 @@ void PianoThermal::initScmi() {
     }
 }
 
-void PianoThermal::initAdc() {
+static void publishPonLog(IOService *service, const adc::Io &io) {
+    ponlog::Snapshot snapshot{};
+    if (const char *error = ponlog::captureSpmi(io, snapshot)) {
+        service->setProperty("pmic-pon-log", error);
+        return;
+    }
+    OSArray *lines = OSArray::withCapacity(snapshot.count + 2);
+    const bool ok = lines && ponlog::appendLines(snapshot, [&](const char *line) {
+        OSString *s = OSString::withCString(line);
+        const bool inserted = s && lines->setObject(s);
+        OSSafeReleaseNULL(s);
+        return inserted;
+    });
+    if (!ok || !service->setProperty("pmic-pon-log", lines))
+        service->setProperty("pmic-pon-log", "snapshot allocation failed");
+    OSSafeReleaseNULL(lines);
+}
+
+void PianoThermal::initPmic() {
     using namespace adc;
     if (!spmi[0].open(kSpmiCore,kCoreBytes) || !spmi[1].open(kSpmiCnfg,kCnfgBytes) ||
-        !spmi[2].open(kSpmiObsv,kObsvBytes)) return;
+        !spmi[2].open(kSpmiObsv,kObsvBytes)) {
+        setProperty("pmic-pon-log", "SPMI observer mapping unavailable");
+        return;
+    }
     Io io={spmi, [](void *p,Win w,uint32_t o){return static_cast<Region *>(p)[unsigned(w)].read(o);},
           [](void *p,Win w,uint32_t o,uint32_t v){static_cast<Region *>(p)[unsigned(w)].write(o,v);},delayUs,nowUs};
+    publishPonLog(this, io);  // one boot snapshot, before opening the ADC owner channel
     if (adc.find(io)!=Err::none ||
         !spmi[3].open(kSpmiChnls+uint64_t(kChnlStride)*adc.where.apid,kChnlBytes)) return;
     Survey survey;
@@ -488,7 +513,7 @@ bool PianoThermal::start(IOService *provider) {
     }
     setProperty("task-demand",taskDemand);
     applyClassPolicy();
-    initAdc();
+    initPmic();
     IOLog("PianoThermal: XO conversion %s\n",adcReady?"available":"unavailable");
     timer->setTimeoutMS(1);
     registerService();

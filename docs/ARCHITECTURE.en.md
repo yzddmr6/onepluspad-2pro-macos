@@ -111,6 +111,12 @@ See [Contributing: Sources, data and storage](../CONTRIBUTING.en.md#sources-data
 | Cameras | macOS: AVFoundation; Linux: `qcom/camss`, `sc1300cs`, `sc820cs` | Fixed-focus front/rear PNG capture through `ErhaiCamera.app` / `erhai-camera`; autofocus, recording and system-wide camera interfaces are not provided | `drivers/soc/camera/`, `userland/camera/` |
 | Torch | Linux: `leds-qcom-flash` | Rear four-channel on/off, 400 mA by default and up to 1000 mA; controlled with the `piano-torch` command | `drivers/soc/torch/`, `userland/torch/` |
 
+### PMIC power-on and reset history
+
+After boot, `ioreg -r -c PianoThermal -l -w0 | grep pmic-pon-log` shows the PMK8550 FIFO captured at driver startup. The driver checks the capacity of each declared SDAM through its read-only SPMI observer before reading the FIFO. The first line gives the retained record count, FIFO capacity and next-write cursor. Each nonzero record has a numbered entry, oldest first. Supported power-on triggers, reset triggers, reset types and faults have descriptions. Other events show all four bytes in wire order, for example `#0 raw=0x00100040`. The last line gives up to eight recent raw records. A full FIFO may have overwritten older history. An undersized SDAM, changed cursor or failed read produces an error string in place of the snapshot.
+
+Compare snapshots from before a shutdown and after the next boot. For example, reset type `SHUTDOWN` followed by PON trigger `RTC_ALARM` identifies the PMIC-reported sequence. `PS_HOLD` identifies a signal, and its event field distinguishes a reset trigger from a power-on trigger. The register layout and event codes follow the [OnePlus driver](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8750/blob/fe7332c9b344a4000a3fc92bb72dcac76c4d7bc5/drivers/soc/qcom/pmic-pon-log.c).
+
 ## Where the names come from
 
 The OnePlus Pad 2 Pro's codename is `erhai`; drivers and tools written by this project use the `Erhai` / `erhai-` prefix.

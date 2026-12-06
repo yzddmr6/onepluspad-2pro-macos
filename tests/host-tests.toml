@@ -241,6 +241,16 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 '''
 
 [[test]]
+name = "pmic-pon-log"
+paths = ["drivers/soc/thermal/", "boards/erhai/board.toml", "pins/kernel.lock.toml"]
+needs = ["BUILD"]
+run = '''
+python3 drivers/soc/thermal/board-header.py boards/erhai/board.toml "$OUT/ErhaiThermalConnectors.h"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/thermal -I"$OUT" -I"$BUILD/driver-inputs/native/package/include" drivers/soc/thermal/tests/pon-log.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "torch-core"
 paths = ["drivers/soc/torch/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/torch drivers/soc/torch/tests/torch_host.cpp -o $OUT/t && $OUT/t"

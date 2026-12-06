@@ -111,6 +111,12 @@ fastboot -s DEVICE_SERIAL boot /path/to/macos-boot.img
 | 相机 | macOS: AVFoundation；Linux: `qcom/camss`、`sc1300cs`、`sc820cs` | 专用 `ErhaiCamera.app` / `erhai-camera` 前后摄固定焦点 PNG 抓帧；不含自动对焦、录像或系统通用摄像头接口 | `drivers/soc/camera/`、`userland/camera/` |
 | 手电筒 | Linux: `leds-qcom-flash` | 后置四通道开关，默认 400 mA，最高 1000 mA；`piano-torch` 命令行控制 | `drivers/soc/torch/`、`userland/torch/` |
 
+### PMIC 上电与复位历史
+
+开机后运行 `ioreg -r -c PianoThermal -l -w0 | grep pmic-pon-log`，可读取驱动启动时保存的 PMK8550 FIFO。驱动先通过只读 SPMI 观察通道核对每个已声明 SDAM 的容量，再读取 FIFO。首行给出保留的记录数、FIFO 容量和下一写入位置。每条非零记录按时间从早到晚编号。已支持的上电触发源、复位触发源、复位类型和故障显示解码结果，其他事件按硬件顺序显示全部四字节，例如 `#0 raw=0x00100040`。末行列出最近最多八条原始记录。环已满时较早的历史可能已被覆盖。SDAM 容量不足、采样期间游标变化或读取失败时，属性显示具体错误。
+
+可对照关机前与下次启动后的两份快照。例如，复位类型 `SHUTDOWN` 后出现上电触发源 `RTC_ALARM`，表示 PMIC 依次记录了关机和 RTC 闹钟上电。`PS_HOLD` 表示信号名，需按事件字段区分复位触发和上电触发。寄存器布局和事件码见[一加厂商驱动](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8750/blob/fe7332c9b344a4000a3fc92bb72dcac76c4d7bc5/drivers/soc/qcom/pmic-pon-log.c)。
+
 ## 名字的来历
 
 一加平板 2 Pro 的代号是 `erhai`，本项目自己写的驱动和工具用 `Erhai` / `erhai-` 前缀。
