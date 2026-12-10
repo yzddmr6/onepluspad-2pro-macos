@@ -470,7 +470,8 @@ def extra_version(name):
     if name == 'camera':
         cam_cfg = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())['camera']
         state.update(json.dumps(cam_cfg, sort_keys=True).encode())
-        files += [REPO / 'pins/camera.lock.toml', REPO / 'drivers/soc/camera/Sm8750Camera.json.license']
+        files += [REPO / 'pins/camera.lock.toml', REPO / 'drivers/soc/camera/Sm8750Camera.json.license',
+                  REPO / 'drivers/common/rpmh/mm-votes-reassert.patch']
     else:
         # torch and dp include the upstream headers in drivers/soc/power/include.
         files += sorted((REPO / 'drivers/soc/power/include').rglob('*.h'))
@@ -584,6 +585,8 @@ def _stage_camera_source(output, inputs):
         'package/PianoPower/SpmiObserver.h', 'package/PianoKeyboard/CmdDb.h', 'tooling/k27/NativeKextGlue.cpp')
     with tarfile.open(archive) as tar:
         tar.extractall(root, filter='data')
+    run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', root,
+        '-i', REPO / 'drivers/common/rpmh/mm-votes-reassert.patch')
 
 
 DRIVER_GROUPS = ('storage', 'gpu', 'usb', 'backlight', 'touch', 'input', 'thermal', 'policy',

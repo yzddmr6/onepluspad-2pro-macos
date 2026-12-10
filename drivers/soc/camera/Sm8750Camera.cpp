@@ -88,6 +88,13 @@ uint64_t gLiveMissed, gLiveSlotFull;
 IOBufferMemoryDescriptor *gLiveMemory;
 uint64_t gLiveToken;
 bool gLiveActive, gLiveStop, gSuspended, gHardwareUnsafe;
+uint32_t gVoteWithdrawals;   // gServeLock; only the single camera worker services them
+void recordWithdrawals(const StreamResult &r)
+{
+  if (r.retryMm1) gVoteWithdrawals |= 1u << PIANO_MM_MM1;
+  if (r.sensor.retryRails) gVoteWithdrawals |= (1u << PIANO_MM_MXC) | (1u << PIANO_MM_MMCX);
+  if (!r.cleanOff && !r.onlyVotesPending) gHardwareUnsafe = true;
+}
 bool gFrontProbePassed;   // camera worker, under gSequenceLock
 uint32_t gLiveSensor;
 
@@ -501,7 +508,40 @@ int mmUpdate(uint32_t mask, const uint32_t need[PIANO_MM_RESOURCES], const char 
   else
     note("votes: %s: %s; MM1 %08x (other clients %s it); %u command(s) sent", what, rc ? "FAILED" : "ok", gMm.level[PIANO_MM_MM1],
          gMm.others[PIANO_MM_MM1] ? "need" : "do not need", gMm.count);
+  if (rc) {
+    const uint32_t pending = piano_mm_load(&gMm.words[PIANO_MM_UNCONFIRMED]);
+    for (unsigned r = 0; r < PIANO_MM_RESOURCES; ++r)
+      if ((mask & (1u << r)) && !need[r] && ((pending & (1u << r)) || piano_mm_need(&gMm, r, PIANO_MM_CAMERA)))
+        return PianoMmUnconfirmed;
+  }
   return rc;
+}
+
+// Camera worker only. Once a user stop has returned (or a diagnostic is winding down),
+// retry only its withdrawn votes. No camera registers, locks or interrupts are held while parked.
+bool finishCameraWithdrawals()
+{
+  IOLockLock(gServeLock);
+  uint32_t pending = gVoteWithdrawals;
+  IOLockUnlock(gServeLock);
+  if (!pending) return false;
+  do {
+    pending = piano_mm_votes_retry_withdrawals(&gMm, pending);
+    if (pending) IOSleep(PianoMmDefaultBoundMs);
+  } while (pending);
+  IOLockLock(gServeLock);
+  gVoteWithdrawals = 0;
+  const bool safe = !gHardwareUnsafe;
+  if (safe) gLiveStatus.cleanOff = true;
+  IOLockUnlock(gServeLock);
+  return safe;
+}
+
+// run() exposes a const view of the worker-owned result in gWork. Update its teardown verdict after the synchronous retry.
+template <class Result>
+void confirmCameraWithdrawals(const Result &r)
+{
+  if (r.onlyVotesPending) const_cast<Result &>(r).cleanOff = true;
 }
 
 // --------------------------------------------------------------------------------------------------------------- the report
@@ -1362,12 +1402,18 @@ bool Sm8750Camera::sequence(char *verdict, size_t size)
     Stream<Ops> &stream = k.stream.make(ops, session, o);
     const StreamResult &r = stream.run(w, gLoader, gPmic, so, s);
     IOLockUnlock(gSequenceLock);
+    IOLockLock(gServeLock);
+    recordWithdrawals(r);
+    IOLockUnlock(gServeLock);
+    if (!gKeepFrame && finishCameraWithdrawals()) {
+      confirmCameraWithdrawals(r.sensor);
+      confirmCameraWithdrawals(r);
+    }
     reportResult(r.sensor);
     reportStream(r);
     if (gKeepFrame) {
       IOLockLock(gServeLock);
-      fillInfo(r);   // after reportStream: the description carries its result line
-      if (!r.cleanOff) gHardwareUnsafe = true;
+      fillInfo(r);
       IOLockUnlock(gServeLock);
     }
     setProperty("sm8750-camera-level3", gL3);
@@ -1397,6 +1443,13 @@ bool Sm8750Camera::sequence(char *verdict, size_t size)
       Session<Ops> &session = k.session.make(ops, po);   // a fresh session for each cycle, as before
       const SensorResult &r = session.run(w, gLoader, gPmic, so, s);
       IOLockUnlock(gSequenceLock);
+      if (r.retryRails) {
+        IOLockLock(gServeLock);
+        gVoteWithdrawals |= (1u << PIANO_MM_MXC) | (1u << PIANO_MM_MMCX);
+        if (!r.onlyVotesPending) gHardwareUnsafe = true;
+        IOLockUnlock(gServeLock);
+        if (finishCameraWithdrawals()) confirmCameraWithdrawals(r);
+      }
       reportResult(r);
       ++attempted[i];
       passed[i] += r.idOk && r.cleanOff;
@@ -1478,7 +1531,8 @@ void Sm8750Camera::serveLive(uint32_t sensor)
   gLiveStatus.smmuFault = result ? result->fault.fsr & iova::kFsrFaults : 0;
   gLiveStatus.aeSamples = result ? result->aeCount : 0;
   gLiveStatus.state = !result || result->ok ? kSm8750CameraStopped : kSm8750CameraFailed;
-  if (!gLiveStatus.cleanOff || gLiveStatus.guardFault || gLiveStatus.smmuFault) gHardwareUnsafe = true;
+  if (result) recordWithdrawals(*result);
+  if (gLiveStatus.guardFault || gLiveStatus.smmuFault) gHardwareUnsafe = true;
   note("abi2 live stopped sensor=%u state=%u clean=%u guard=%u smmu=%#x frames=%llu drops=%llu paced=%llu ae=%u failedStep=%d "
        "sof=%u bufdone=%u missed=%llu slotfull=%llu drained=%u targets=%u",
        sensor, gLiveStatus.state, gLiveStatus.cleanOff, gLiveStatus.guardFault, gLiveStatus.smmuFault,
@@ -1525,7 +1579,13 @@ void Sm8750Camera::serve()
   stage(7, "level 5: ready for captures (Sm8750CameraUserClient)");
   for (;;) {
     IOLockLock(gServeLock);
-    while ((!gRequestPending || gRequestDone) && !gLiveActive) IOLockSleep(gServeLock, &gRequestPending, THREAD_UNINT);
+    while ((!gRequestPending || gRequestDone) && !gLiveActive && !gVoteWithdrawals)
+      IOLockSleep(gServeLock, &gRequestPending, THREAD_UNINT);
+    if (gVoteWithdrawals) {
+      IOLockUnlock(gServeLock);
+      finishCameraWithdrawals();   // also during PM kOff: only DRV-2 needs to finish before collapse
+      continue;
+    }
     if (gLiveActive) {
       const uint32_t sensor = gLiveSensor;
       IOLockUnlock(gServeLock);
@@ -1643,7 +1703,7 @@ IOReturn Sm8750CameraUserClient::startLive(const Sm8750CameraLiveStartArgs &args
     return kIOReturnBadArgument;
   }
   IOLockLock(gServeLock);
-  if (closed_ || token_ || gRequestPending || gLiveActive || !gServing || gSuspended || gHardwareUnsafe) {
+  if (closed_ || token_ || gRequestPending || gLiveActive || !gServing || gSuspended || gHardwareUnsafe || gVoteWithdrawals) {
     note("abi2 start failed sensor=%u step=arbitration closed=%u token=%llu pending=%u active=%u serving=%u suspended=%u unsafe=%u result=%#x",
          args.sensor, closed_, (unsigned long long)token_, gRequestPending, gLiveActive, gServing, gSuspended, gHardwareUnsafe,
          kIOReturnBusy);
@@ -1668,7 +1728,7 @@ IOReturn Sm8750CameraUserClient::startLive(const Sm8750CameraLiveStartArgs &args
   // A new mapping can be read even before the first lease.
   memset(ring->getBytesNoCopy(), 0, ringBytes);
   IOLockLock(gServeLock);
-  if (closed_ || token_ || gRequestPending || gLiveActive || gSuspended || gHardwareUnsafe) {
+  if (closed_ || token_ || gRequestPending || gLiveActive || gSuspended || gHardwareUnsafe || gVoteWithdrawals) {
     note("abi2 start failed sensor=%u step=publish-arbitration closed=%u token=%llu pending=%u active=%u suspended=%u unsafe=%u result=%#x",
          args.sensor, closed_, (unsigned long long)token_, gRequestPending, gLiveActive, gSuspended, gHardwareUnsafe, kIOReturnBusy);
     IOLockUnlock(gServeLock);
@@ -1777,7 +1837,7 @@ static IOReturn capture(const Sm8750CameraCaptureArgs &args, Sm8750CameraFrameIn
     IOLockUnlock(gServeLock);
     return kIOReturnNotReady;
   }
-  if (gRequestPending || gLiveActive || gSuspended || gHardwareUnsafe) {
+  if (gRequestPending || gLiveActive || gSuspended || gHardwareUnsafe || gVoteWithdrawals) {
     IOLockUnlock(gServeLock);
     return kIOReturnBusy;
   }

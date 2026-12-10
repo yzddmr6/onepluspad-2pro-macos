@@ -1905,14 +1905,15 @@ void votesDown()
   }
   A830SuspendReport r{};
   const IOReturn result = adreno830_suspend_votes(uint8_t(scanout), &gSuspendConfig, &r);
-  gSuspend.votesDownDone(result == kIOReturnSuccess);
+  gSuspend.votesDownDone(result == kIOReturnSuccess, r.restorePending);
   if (result == kIOReturnSuccess)
     piano_a830_note("gpu suspend: votes down in %u us (scanout %s%s): DDR %u -> %u MB/s%s, CX %#x -> %#x, MX %#x -> %#x%s", r.votesUs,
                     scanoutName(scanout), waited ? " after waiting for the panel" : "", r.ddrBefore / 1000, r.ddrAfter / 1000,
                     r.ddrAfter ? " (the display's floor)" : " (keepalive minimum)", r.cxBefore, r.cxAfter, r.mxBefore, r.mxAfter,
                     r.cxAfter ? "" : " (the rails' votes gone)");
   else
-    piano_a830_note("gpu suspend: votes NOT lowered (rpmh %d, %#x): put back as they were; the GPU stays down", r.rpmh, unsigned(result));
+    piano_a830_note("gpu suspend: vote failed (rpmh %d, %#x): %s; the GPU stays down", r.rpmh, unsigned(result),
+                    r.restorePending ? "restore pending before wake" : "previous votes held");
   suspendPublish();
 }
 

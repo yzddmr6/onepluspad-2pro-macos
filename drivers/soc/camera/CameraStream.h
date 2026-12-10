@@ -209,6 +209,7 @@ struct FrameStats {
 
 struct StreamResult {
   bool attempted = false, streamed = false, ok = false, cleanOff = false, bufferFreed = false, wmStopped = false;
+  bool retryMm1 = false, onlyVotesPending = false;
   Sensor which = Sensor::rear;
   int failedStep = 0;
   StreamFailure failure = StreamFailure::none;
@@ -698,8 +699,8 @@ class Stream {
     if (stopHere(kStepL3Sensor)) return false;
 
     ops.step(kStepL3Bus, "MM1 on (the camera NoC; the shared multimedia votes)");
+    u_.mm1 = true;   // Unwind even if the on vote completes after a timeout.
     if (ops.mmBus(true)) return fail(kStepL3Bus, StreamFailure::votes);
-    u_.mm1 = true;
     checkpoint(kStepL3Bus);
     ops.step(kStepL3Axi, "GCC camera HF AXI on (where off; halt check skipped, as Linux)");
     const uint32_t axi = ops.rd(kGcc + kGccCameraHfAxi);
@@ -1553,8 +1554,11 @@ class Stream {
       u_.hfAxi = false;
     }
     if (u_.mm1) {
-      if (ops.mmBus(false)) ++r_.offWarnings;
-      else u_.mm1 = false;
+      const int rc = ops.mmBus(false);
+      if (rc) {
+        ++r_.offWarnings;
+        r_.retryMm1 = rc == -60;
+      } else u_.mm1 = false;
     }
     s.end();   // level 2's power-down: the sensor, its bus, TITAN_TOP collapsed, the MCLK, the rails, GCC, CAMCC's domains
     if (u_.dma) {
@@ -1567,9 +1571,12 @@ class Stream {
                  (unsigned long long)d_.pa, (unsigned long long)d_.bytes);
       }
     }
-    r_.cleanOff = s.result().cleanOff && !u_.mm1 && !u_.hfAxi && !u_.pll && !u_.route && !u_.dma && !u_.streaming && !u_.phy && !u_.wm;
-    for (bool b : u_.branch) r_.cleanOff = r_.cleanOff && !b;
-    for (bool b : u_.rcg) r_.cleanOff = r_.cleanOff && !b;
+    bool clean = !u_.hfAxi && !u_.pll && !u_.route && !u_.dma && !u_.streaming && !u_.phy && !u_.wm;
+    for (bool b : u_.branch) clean = clean && !b;
+    for (bool b : u_.rcg) clean = clean && !b;
+    r_.cleanOff = clean && !u_.mm1 && s.result().cleanOff;
+    r_.onlyVotesPending = !r_.cleanOff && clean && (!u_.mm1 || r_.retryMm1) &&
+                          (s.result().cleanOff || s.result().onlyVotesPending) && r_.offWarnings == unsigned(r_.retryMm1);
     ops.note("checkpoint step=340 sensor=%u route-released=%u dma-returned=%u clean=%u hf-axi=%08x", rear_ ? 1 : 2,
              !u_.route, r_.bufferFreed, r_.cleanOff, ops.rd(kGcc + kGccCameraHfAxi));
   }

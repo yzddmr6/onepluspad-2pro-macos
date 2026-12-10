@@ -21,6 +21,8 @@ static void testTargets()
     CHECK(A830SuspendDdrKbps(18597656,A830ScanoutStopped,6671875)==0);
     CHECK(A830SuspendDdrKbps(5285156,A830ScanoutRunning,6671875)==5285156);   /* below the floor already: kept */
     CHECK(A830SuspendDdrKbps(18597656,A830ScanoutRunning,0)==18597656);       /* no floor known: kept */
+    CHECK(A830SuspendDdrKbps(18597656,A830ScanoutUnknown,0)==18597656);
+    CHECK(A830SuspendDdrKbps(18597656,A830ScanoutStopped,0)==0);
     /* The rails' vlvl. */
     CHECK(A830SuspendRailVlvl(0x140,A830ScanoutRunning)==0x140 && A830SuspendRailVlvl(0,A830ScanoutRunning)==0x140);
     CHECK(A830SuspendRailVlvl(0,A830ScanoutUnknown)==0x140 && A830SuspendRailVlvl(0,A830ScanoutStopped)==0);
@@ -37,6 +39,12 @@ static void testTargets()
 
 static void testMachine()
 {
+    A830SuspendMachine partial{};
+    partial.sleepDone(A830SuspendOk);
+    partial.votesDownDone(false,true);
+    CHECK(partial.votesUpWanted() && !partial.wakeWanted() && partial.voteFailures==1);
+    partial.votesUpDone(true);
+    CHECK(partial.wakeWanted());
     /* The whole cycle: kOff, PreSleep, PostResume, kOn. */
     A830SuspendMachine m;
     CHECK(m.sleepWanted() && !m.votesDownWanted() && !m.votesUpWanted() && !m.wakeWanted());

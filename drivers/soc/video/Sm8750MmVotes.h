@@ -22,7 +22,7 @@
 //   piano_mm_votes[32]        need[r][c] at 4 r + c: client c's need of resource r (a rail: the vlvl, 0 = none; MM1: the BCM command
 //                             word, 0 = none); floor[r] at 12 + r (a rail's floor vlvl, the highest declared); sent[r] at 16 + r (a
 //                             rail: the hlvl DRV-2 holds from us; MM1: the word sent) with word 20's bit r saying sent[r] is valid;
-//                             21 updates, 22 transactions, 23 the last error, 24 the last client's tag. Changed only with the lock held.
+//                             21 updates, 22 transactions, 23 the last error, 24 the last client's tag, 25 resources awaiting reassertion. Changed only with the lock held.
 //
 // The protocol (this file implements it; nothing else writes the words):
 //   lock     compare-exchange 0 -> tag, 1 ms between tries (sleep_ms), at most bound_ms (default 5000); past it the update answers
@@ -34,7 +34,7 @@
 //            when nothing was sent yet and some client needs the resource (a resource never voted by us is not voted only to say
 //            "nothing": the boot's vote stays until a client needs it). All the changed resources go in one transaction. A failed
 //            transaction leaves the client's needs as they were before the call (and sent[] unchanged): the words describe what
-//            DRV-2 was last told, successfully.
+//            DRV-2 was last told, successfully. An unconfirmed send must be reasserted even if the new need is zero.
 //   one user the vote is exactly what that client alone would send: its need with its floor, only what changes, nothing for a
 //            resource it never needed (the rule Sm8750Video's VideoRpmh.h had before this helper).
 #ifndef SM8750_MM_VOTES_H
@@ -78,7 +78,7 @@ static inline unsigned sm8750_mm_need_index(unsigned r, unsigned c) { return 4u 
 static inline unsigned sm8750_mm_floor_index(unsigned r) { return 12u + r; }
 static inline unsigned sm8750_mm_sent_index(unsigned r) { return 16u + r; }
 enum { SM8750_MM_FLOOR0 = 12, SM8750_MM_SENT0 = 16, SM8750_MM_SENT_VALID = 20, SM8750_MM_UPDATES = 21, SM8750_MM_TRANSACTIONS = 22,
-       SM8750_MM_LAST_ERROR = 23, SM8750_MM_LAST_TAG = 24 };
+       SM8750_MM_LAST_ERROR = 23, SM8750_MM_LAST_TAG = 24, SM8750_MM_UNCONFIRMED = 25 };
 
 enum {
     Sm8750MmOk = 0,
@@ -86,6 +86,7 @@ enum {
     Sm8750MmNoLevel = -3,                      // no level of the rail's cmd-db table reaches the need (nothing sent)
     Sm8750MmNoResource = -4,                   // the resource has no cmd-db address (nothing sent)
     Sm8750MmSend = -5,                         // the transaction was refused or did not complete
+    Sm8750MmUnconfirmed = -60,                 // the send may still complete after the caller returns
     Sm8750MmBusy = -16,                        // the lock stayed held past the bound
 };
 
@@ -109,7 +110,7 @@ typedef struct Sm8750MmVotesOps {
     // A rail: the first hlvl whose vlvl reaches `vlvl` (vlvl 0: hlvl 0). 0, or negative (no level reaches it).
     int (*arc_level)(void *context, unsigned resource, uint32_t vlvl, uint32_t *hlvl);
     // One transaction of `count` (1..3) commands through an idle ACTIVE TCS of apps DRV-2, every command waited for; the callee
-    // takes the DRV-2 lock (sm8750_rpmh_drv2_owner) around it. 0, or negative.
+    // takes the DRV-2 lock (sm8750_rpmh_drv2_owner) around it. 0, Sm8750MmUnconfirmed when triggered without confirmation, or another negative error before issue.
     int (*send)(void *context, const Sm8750MmCmd *cmds, unsigned count);
     void (*sleep_ms)(void *context, uint32_t ms);           // blocks (thread context)
     void (*report)(void *context, uint32_t event, uint32_t a, uint32_t b);   // optional
@@ -235,6 +236,7 @@ static inline int sm8750_mm_votes_update(Sm8750MmVotes *v, uint32_t mask, const 
             sm8750_mm_store(&w[SM8750_MM_FLOOR0 + r], v->floor[r]);
     }
     const uint32_t valid = sm8750_mm_load(&w[SM8750_MM_SENT_VALID]);
+    const uint32_t pending = sm8750_mm_load(&w[SM8750_MM_UNCONFIRMED]);
     for (unsigned r = 0; r < SM8750_MM_RESOURCES && !rc; ++r) {
         if (!(mask & (1u << r))) continue;
         uint32_t needs[SM8750_MM_CLIENTS], highest = 0, others = 0;
@@ -261,7 +263,7 @@ static inline int sm8750_mm_votes_update(Sm8750MmVotes *v, uint32_t mask, const 
         v->level[r] = level;
         if (rc) break;
         const int was = (valid >> r) & 1u;
-        if (was ? sm8750_mm_load(&w[SM8750_MM_SENT0 + r]) == level : !needed) continue;
+        if (!(pending & (1u << r)) && (was ? sm8750_mm_load(&w[SM8750_MM_SENT0 + r]) == level : !needed)) continue;
         const uint32_t addr = v->ops->address(v->ops->context, r);
         if (!addr) {
             rc = Sm8750MmNoResource;
@@ -274,8 +276,13 @@ static inline int sm8750_mm_votes_update(Sm8750MmVotes *v, uint32_t mask, const 
     }
     if (!rc && v->count) {
         sm8750_mm_store(&w[SM8750_MM_LAST_TAG], v->tag);
-        if (v->ops->send(v->ops->context, v->cmds, v->count)) rc = Sm8750MmSend;
-        else {
+        const int sent = v->ops->send(v->ops->context, v->cmds, v->count);
+        if (sent) {
+            if (sent == Sm8750MmUnconfirmed)
+                sm8750_mm_store(&w[SM8750_MM_UNCONFIRMED], pending | v->sentMask);
+            rc = Sm8750MmSend;
+        } else {
+            sm8750_mm_store(&w[SM8750_MM_UNCONFIRMED], pending & ~v->sentMask);
             for (unsigned i = 0, r = 0; r < SM8750_MM_RESOURCES; ++r)
                 if (v->sentMask & (1u << r)) sm8750_mm_store(&w[SM8750_MM_SENT0 + r], v->cmds[i++].data);
             sm8750_mm_store(&w[SM8750_MM_SENT_VALID], valid | v->sentMask);
@@ -310,6 +317,15 @@ static inline int sm8750_mm_votes_bus(Sm8750MmVotes *v, int on)
 {
     const uint32_t need[SM8750_MM_RESOURCES] = {0, 0, on ? SM8750_MM_BCM_ON : 0u};
     return sm8750_mm_votes_update(v, 1u << SM8750_MM_MM1, need);
+}
+
+// Finish only the withdrawals this client requested. Keep the original bus/rails transaction boundaries.
+static inline uint32_t sm8750_mm_votes_retry_withdrawals(Sm8750MmVotes *v, uint32_t pending)
+{
+    const uint32_t bus = 1u << SM8750_MM_MM1, rails = (1u << SM8750_MM_MXC) | (1u << SM8750_MM_MMCX);
+    if ((pending & bus) && !sm8750_mm_votes_bus(v, 0)) pending &= ~bus;
+    if ((pending & rails) && !sm8750_mm_votes_rails(v, 0, 0)) pending &= ~rails;
+    return pending;
 }
 
 // ------------------------------------------------------------------------------------------------- cmd-db, for the rails

@@ -60,6 +60,7 @@ class Power {
   rpmh::Votes &votes;
   PowerState &st;
   int stopAt = 0;   // sm8750-video-stop: power everything down after this step
+  uint32_t withdrawals = 0;   // this video client has abandoned these requests
   bool traceOff = false;   // V3 only: raw observations, no change to the V2 power contract
 
   bool controllerReadable() const { return st.ctrlGdsc && st.axi1 && st.ctrlFreerun && st.ctrlClk; }
@@ -124,13 +125,25 @@ class Power {
         rc = kErrOffCheck;
       }
     }
+    if (st.busOn) withdrawals |= 1u << SM8750_MM_MM1;
+    if (st.railsUp) withdrawals |= (1u << SM8750_MM_MXC) | (1u << SM8750_MM_MMCX);
+    const int voteRc = releaseVotes();
+    return rc ? rc : voteRc;
+  }
+
+  int releaseVotes()
+  {
+    int rc = kOk;
     step(kStepVotesOff, "MM1 off, then the rails");
-    if (st.busOn && rpmh::bus(ops, res, votes, false) == kOk) st.busOn = false;
-    if (st.railsUp) {
-      if (rpmh::railsDown(ops, res, votes) == kOk) st.railsUp = false;
-      else rc = rc ? rc : kErrRpmh;
+    const uint32_t bus = 1u << SM8750_MM_MM1, rails = (1u << SM8750_MM_MXC) | (1u << SM8750_MM_MMCX);
+    if (withdrawals & bus) {
+      if (rpmh::bus(ops, res, votes, false) == kOk) { st.busOn = false; withdrawals &= ~bus; }
+      else rc = kErrRpmh;
     }
-    if (st.busOn) rc = rc ? rc : kErrRpmh;
+    if (withdrawals & rails) {
+      if (rpmh::railsDown(ops, res, votes) == kOk) { st.railsUp = false; withdrawals &= ~rails; }
+      else rc = kErrRpmh;
+    }
     return rc;
   }
 
@@ -257,13 +270,19 @@ class Power {
     // 10, 11: the votes
     step(kStepRails, "rails: MXC svs, MMCX at the display floor (RPMh, DRV-2 lock)");
     if (!st.railsUp) {
-      if (rpmh::railsUp(ops, res, votes)) return fail(kStepRails, kErrRpmh, votes.last.status);
+      if (rpmh::railsUp(ops, res, votes)) {
+        if (votes.mm.error == Sm8750MmSend && votes.last.step == rpmh::kTcsPoll) withdrawals |= votes.mm.sentMask;
+        return fail(kStepRails, kErrRpmh, votes.last.status);
+      }
       st.railsUp = true;
     }
     if (stopHere(kStepRails)) return fail(kStepRails, kErrStopped, 0);
     step(kStepBus, "bus: BCM MM1 on");
     if (!st.busOn) {
-      if (rpmh::bus(ops, res, votes, true)) return fail(kStepBus, kErrRpmh, votes.last.status);
+      if (rpmh::bus(ops, res, votes, true)) {
+        if (votes.mm.error == Sm8750MmSend && votes.last.step == rpmh::kTcsPoll) withdrawals |= votes.mm.sentMask;
+        return fail(kStepBus, kErrRpmh, votes.last.status);
+      }
       st.busOn = true;
     }
     if (stopHere(kStepBus)) return fail(kStepBus, kErrStopped, 0);

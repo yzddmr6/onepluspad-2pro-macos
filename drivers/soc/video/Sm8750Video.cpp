@@ -1806,25 +1806,28 @@ IOReturn Sm8750Video::setPowerState(unsigned long state, IOService *)
 {
   if (gArgs.level != 6 || !gCoreLock) return pianopower::kAckNow;
   IOLockLock(gCoreLock);
-  if (state == pianopower::kOff) {
-    gSystemSleeping = true;
+  gSystemSleeping = state == pianopower::kOff;
+  if (!gBringup.firstHfi || gBringup.quarantineReason) {
+    const int rc = gBringup.finishVoteWithdrawals();
+    note("sleep: state=%lu quarantine=%d vote-withdrawal rc=%d", state, gBringup.quarantineReason, rc);
+  } else if (gSystemSleeping) {
     int rc = kOk;
-    if (gBringup.firstHfi && !gBringup.residentCollapsed && !gBringup.quarantineReason) {
-      irisIrqDisable(gBringup);
+    if (!gBringup.residentCollapsed || gBringup.residentVotesPending()) {
+      if (!gBringup.residentCollapsed) irisIrqDisable(gBringup);
       rc = gBringup.suspendResident(freeZeroCopyPin);
       if (rc != kOk && !gBringup.residentCollapsed && gBringup.domainPowerReady()) irisIrqEnable();
     }
     note("sleep: kOff resident=%u collapsed=%u zc-active=%u rc=%d", unsigned(gBringup.firstHfi),
          unsigned(gBringup.residentCollapsed), gBringup.extSlots.activeCount(), rc);
   } else {
-    gSystemSleeping = false;
     int rc = kOk;
     if ((gNativeOwner || gNativeEncOwner) && gBringup.residentCollapsed) {
       rc = gBringup.resumeResident();
       if (!rc) irisIrqEnable();
       note("sleep: kOn active-session resume rc=%d", rc);
     } else {
-      note("sleep: kOn lazy collapsed=%u", unsigned(gBringup.residentCollapsed));
+      rc = gBringup.finishVoteWithdrawals();
+      note("sleep: kOn lazy collapsed=%u rc=%d", unsigned(gBringup.residentCollapsed), rc);
     }
   }
   IOLockUnlock(gCoreLock);

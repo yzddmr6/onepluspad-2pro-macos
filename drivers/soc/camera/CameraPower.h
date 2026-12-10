@@ -73,7 +73,7 @@ struct RailRecord {
 };
 
 struct SensorResult {
-  bool attempted = false, idOk = false, cleanOff = false;
+  bool attempted = false, idOk = false, cleanOff = false, retryRails = false, onlyVotesPending = false;
   Sensor which = Sensor::rear;
   const char *bus = "";
   uint32_t mclkHz = 0;
@@ -631,8 +631,8 @@ class Session {
                                           : "GCC: camera AHB, camera XO, MCLK controller AHB (on where off)")
                              : "GCC: camera XO, MCLK controller AHB (on where off)");
     if (camcc && opt.votes) {
+      u_.votes = true;   // Unwind even if the on vote completes after a timeout.
       if (ops.mmRails(true)) return fail(kStepGcc, Failure::votes);
-      u_.votes = true;
       r_.voted = true;
     }
     if (camcc && !gccBranchOn(0, kGccCameraAhb, "GCC camera AHB on")) return fail(kStepGcc, Failure::gcc);
@@ -686,14 +686,20 @@ class Session {
     gccBranchOff(2, kGccMclkAhb, "GCC MCLK controller AHB off (as found)");
     gccBranchOff(1, kGccCameraXo, "GCC camera XO off (as found)");
     gccBranchOff(0, kGccCameraAhb, "GCC camera AHB off (as found)");
+    const unsigned hardwareWarnings = r_.offWarnings;
     if (u_.votes) {   // CAMCC's domains last, as Linux's runtime suspend drops them after the clocks
-      if (ops.mmRails(false)) ++r_.offWarnings;
-      else u_.votes = false;
+      const int rc = ops.mmRails(false);
+      if (rc) {
+        ++r_.offWarnings;
+        r_.retryRails = rc == -60;   // outstanding camera withdrawal
+      } else u_.votes = false;
     }
     bool clean = true;
     for (bool b : u_.rail) clean = clean && !b;
     for (bool b : u_.pin) clean = clean && !b;
-    r_.cleanOff = clean && !r_.offWarnings && !u_.titan && !u_.mclkBranch && !u_.pll && !u_.cciUp && !u_.votes;
+    clean = clean && !hardwareWarnings && !u_.titan && !u_.mclkBranch && !u_.pll && !u_.cciUp;
+    r_.onlyVotesPending = clean && r_.retryRails;
+    r_.cleanOff = clean && !u_.votes;
     checkpoint(kStepDown);
   }
 

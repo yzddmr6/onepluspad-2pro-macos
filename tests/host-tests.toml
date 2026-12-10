@@ -272,6 +272,27 @@ ASAN_OPTIONS=detect_leaks=0 "$OUT/t"
 '''
 
 [[test]]
+name = "gpu-host-ddr"
+paths = [
+  "drivers/soc/gpu/", "kernel/patches/xnu-12377.121.6/local/arm64-aggregate-shared-bcm-floors.patch",
+  "tests/kernel/prepare_rpmh_host.sh",
+]
+run = '''
+sh tests/kernel/prepare_rpmh_host.sh
+h="$OUT/xnu/osfmk"
+a=drivers/soc/gpu/PianoA830/adreno830/platform/sm8750
+mkdir -p "$OUT/mach"
+# The GPU compiles its kernel KPI imports. Supply the same host return codes as the transport tests.
+sed -n '/^#ifndef KERN_SUCCESS/,/^#endif/p' "$h/arm64/piano_rpmh.h" > "$OUT/mach/kern_return.h"
+flags="-std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all"
+cc $flags -DKERNEL -DADRENO830_MACOS -I"$h" -I"$OUT" -c "$a/Sm8750Rpmh.c" -o "$OUT/driver.o"
+cc $flags -I"$a" -I"$h/arm64" -Idrivers/soc/gpu drivers/soc/gpu/tests/host-ddr.c "$OUT/driver.o" -o "$OUT/t"
+"$OUT/t"
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -DKERNEL -DADRENO830_MACOS -I"$h" -I"$OUT" -I"$a" -I"$a/../.." drivers/soc/gpu/tests/host-rails.cpp "$OUT/driver.o" -o "$OUT/rails"
+"$OUT/rails"
+'''
+
+[[test]]
 name = "gpu-bin-selection"
 paths = ["drivers/soc/gpu/"]
 run = '''
@@ -836,20 +857,13 @@ paths = [
   "kernel/patches/xnu-12377.121.6/local/arm64-withdraw-non-keepalive-BCMs-on-sleep-and-dump-RPMh-TCS.patch",
   "kernel/patches/xnu-12377.121.6/local/arm64-dump-DISP-RSC-status-and-TCSes-on-sleep-entry.patch",
   "kernel/patches/xnu-12377.121.6/local/arm64-preserve-mmcx-sleep-vote-and-log-ddr-stats.patch",
+  "kernel/patches/xnu-12377.121.6/local/arm64-aggregate-shared-bcm-floors.patch",
+  "tests/kernel/prepare_rpmh_host.sh",
+  "tests/kernel/test_rpmh_bw",
   "tests/kernel/test_rpmh_cache.c",
 ]
 run = '''
-git init -q "$OUT/xnu"
-git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_rpmh.h \
-  "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-add-unified-SM8750-RPMh-transport-sleep-cache-and-TCS-.patch"
-git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_rpmh.h \
-  "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-wait-for-fresh-IRQ-and-order-cleanup-in-RPMh-active-TC.patch"
-git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_rpmh.h \
-  "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-withdraw-non-keepalive-BCMs-on-sleep-and-dump-RPMh-TCS.patch"
-git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_rpmh.h \
-  "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-dump-DISP-RSC-status-and-TCSes-on-sleep-entry.patch"
-git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_rpmh.h \
-  "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-preserve-mmcx-sleep-vote-and-log-ddr-stats.patch"
+sh tests/kernel/prepare_rpmh_host.sh
 ! grep -qE '^\+.*(PIANO_RSC_TCS_CMD_WAIT|0x20u.*wr32|"mxa\.lvl")' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-add-unified-SM8750-RPMh-transport-sleep-cache-and-TCS-.patch" || exit 1
 ! grep -qE '^\+.*(PIANO_RSC_TCS_CMD_WAIT|0x20u.*wr32|PIANO_RSC_CMD_STATUS_COMPL)' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-wait-for-fresh-IRQ-and-order-cleanup-in-RPMh-active-TC.patch" || exit 1
 ! grep -q '__builtin_memcpy' "$OUT/xnu/osfmk/arm64/piano_rpmh.h" || exit 1
@@ -859,6 +873,26 @@ grep -q '"nsp2\.lvl"' "$OUT/xnu/osfmk/arm64/piano_rpmh.h"
 cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
   -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_rpmh_cache.c -o "$OUT/t"
 "$OUT/t"
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_rpmh_bw.c -o "$OUT/bw"
+"$OUT/bw"
+python3 tests/kernel/test_rpmh_bw_owner.py "$OUT/xnu/osfmk/arm64" "$OUT"
+'''
+
+[[test]]
+name = "kernel-rpmh-media"
+paths = [
+  "drivers/common/rpmh/", "drivers/soc/camera/", "drivers/soc/video/", "pins/camera.lock.toml",
+  "kernel/patches/xnu-12377.121.6/local/arm64-aggregate-shared-bcm-floors.patch",
+  "tests/kernel/test_rpmh_bw", "tests/kernel/prepare_rpmh_host.sh",
+]
+needs = ["BUILD"]
+run = '''
+c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/camera.lock.toml | head -n1)
+git -C "$BUILD/camera-upstream" archive "$c" package/include/PianoMmVotes.h | tar -x -C "$OUT"
+patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/common/rpmh/mm-votes-reassert.patch"
+sh tests/kernel/prepare_rpmh_host.sh
+python3 tests/kernel/test_rpmh_bw_owner.py "$OUT/xnu/osfmk/arm64" "$OUT" "$OUT/package/include"
 '''
 
 [[test]]
@@ -941,6 +975,7 @@ python3 tests/tools/test_read_sleep_forensics.py
 [[test]]
 name = "video-bringup"
 paths = [
+  "drivers/common/rpmh/mm-votes-reassert.patch",
   "drivers/soc/video/",
   "boards/erhai/board.toml",
   "pins/vendor-firmware.lock.toml",
@@ -1224,6 +1259,7 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 [[test]]
 name = "video-zerocopy"
 paths = [
+  "drivers/common/rpmh/mm-votes-reassert.patch",
   "drivers/soc/video/",
   "boards/erhai/board.toml",
   "pins/vendor-firmware.lock.toml",

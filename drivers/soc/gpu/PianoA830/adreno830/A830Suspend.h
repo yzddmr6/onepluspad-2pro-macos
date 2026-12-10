@@ -99,7 +99,11 @@ struct A830SuspendMachine {
      * running it when the CPUs would freeze). Busy, lost or off cost only the GPU's share of the saving: no cancel. */
     static bool cancelWanted(uint8_t outcome) {return outcome==A830SuspendFailed;}
     bool votesDownWanted() const {return phase==A830SuspendGpuDown;}
-    void votesDownDone(bool ok) {if(ok) {phase=A830SuspendVotesDown;++voteDowns;} else ++voteFailures;}
+    void votesDownDone(bool ok,bool restorePending=false)
+    {
+        if(ok || restorePending)phase=A830SuspendVotesDown;
+        if(ok)++voteDowns; else ++voteFailures;
+    }
     bool votesUpWanted() const {return phase==A830SuspendVotesDown;}
     void votesUpDone(bool ok) {if(ok)phase=A830SuspendGpuDown; else ++voteFailures;}
     /* kOn: the GPU comes back only with its votes back (a GPU powered up on rails that went to 0 is not safe: Sm8750GpuPowerOn
@@ -123,6 +127,7 @@ struct A830SuspendReport {
     uint32_t waitedUs,entryUs,wakeUs,votesUs;
     uint32_t warnings;           /* Sm8750GpuPowerOff warnings of the entry (Sm8750GpuOffCxStillOn: another voter kept CX) */
     uint32_t ddrBefore,ddrAfter,cxBefore,cxAfter,mxBefore,mxAfter;
+    bool restorePending;         /* the original host votes still need restoring before wake */
     bool cxCollapsed;            /* the entry's CX power-off completed */
     bool alreadyAsleep;          /* the GPU was in a full slumber already (piano-gpu-idle=2) */
 };

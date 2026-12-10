@@ -8,6 +8,7 @@ extern volatile uint32_t sm8750_rpmh_drv2_owner;
 #ifndef ADRENO830_MACOS
 __attribute__((weak)) volatile uint32_t sm8750_rpmh_drv2_owner;
 #else
+#include <arm64/sm8750_bw.h>
 struct piano_rpmh_cmd {
     uint32_t addr;
     uint32_t data;
@@ -629,6 +630,21 @@ static int transact(Ctx *c, const Sm8750RpmhCmd *cmds, unsigned n, uint32_t wait
     return rc;
 }
 
+#ifdef ADRENO830_MACOS
+static int rpmh_result(kern_return_t kr, Sm8750RpmhResult *result)
+{
+    if (kr == KERN_SUCCESS) {
+        result->step = Sm8750RpmhStepDone;
+        return Sm8750RpmhOk;
+    }
+    if (kr == KERN_OPERATION_TIMED_OUT)
+        return Sm8750RpmhTimeout;
+    if (kr == KERN_RESOURCE_SHORTAGE)
+        return Sm8750RpmhBusy;
+    return Sm8750RpmhIoError;
+}
+#endif
+
 static int run_active(const Sm8750RpmhIo *drv2, const Sm8750RpmhCmd *cmds, unsigned n,
     uint32_t wait_mask, Sm8750RpmhResult *result, uint32_t *response)
 {
@@ -653,15 +669,7 @@ static int run_active(const Sm8750RpmhIo *drv2, const Sm8750RpmhCmd *cmds, unsig
         }
         result->step = Sm8750RpmhStepProgram;
         const int kr = piano_rpmh_write_batch(0u, batch, n);
-        if (kr == 0) {
-            result->step = Sm8750RpmhStepDone;
-            return Sm8750RpmhOk;
-        }
-        if (kr == 49)
-            return Sm8750RpmhTimeout;
-        if (kr == 6)
-            return Sm8750RpmhBusy;
-        return Sm8750RpmhIoError;
+        return rpmh_result(kr, result);
     }
 #endif
     result->step = Sm8750RpmhStepLock;
@@ -716,10 +724,44 @@ static int host_send(Sm8750RpmhHost *host, const Sm8750RpmhRequest *request)
     return result;
 }
 
+enum { RailsConfirmed, RestoreMxFirst, RestoreCxFirst };
+
+static int send_rails(Sm8750RpmhHost *host, uint32_t mx, uint32_t cx, int mx_first)
+{
+    Sm8750RpmhRequest request;
+    int rc = Sm8750RpmhRailRequest(host->res, mx, cx, mx_first, &request);
+    return rc ? rc : host_send(host, &request);
+}
+
+static int host_rails(Sm8750RpmhHost *host, uint32_t mx, uint32_t cx)
+{
+    const int held = (host->held & Sm8750RpmhHeldRails) != 0;
+    /* A late ARC write may still lower the rails. The transport drains it before
+     * accepting an overlapping write. Reassert the confirmed pair in the order
+     * required to undo the attempted change, even when the target is unchanged. */
+    if (host->rail_restore) {
+        int rc = send_rails(host, host->mx_hlvl, host->cx_hlvl, host->rail_restore == RestoreMxFirst);
+        if (rc)
+            return rc;
+        host->rail_restore = RailsConfirmed;
+    }
+    if (held && mx == host->mx_hlvl && cx == host->cx_hlvl)
+        return Sm8750RpmhOk;
+    int rc = send_rails(host, mx, cx, !held || mx > host->mx_hlvl || cx > host->cx_hlvl);
+    if (rc) {
+        if (held && (rc == Sm8750RpmhTimeout || rc == Sm8750RpmhIoError))
+            host->rail_restore = mx < host->mx_hlvl || cx < host->cx_hlvl ? RestoreMxFirst : RestoreCxFirst;
+        return rc;
+    }
+    host->mx_hlvl = mx;
+    host->cx_hlvl = cx;
+    host->held |= Sm8750RpmhHeldRails;
+    return Sm8750RpmhOk;
+}
+
 int Sm8750RpmhHostRails(Sm8750RpmhHost *host, int highest)
 {
     uint32_t mx = 0, cx = 0;
-    Sm8750RpmhRequest request;
     if (!host || !host->res)
         return Sm8750RpmhArgument;
     const Sm8750RpmhResources *res = host->res;
@@ -728,16 +770,7 @@ int Sm8750RpmhHostRails(Sm8750RpmhHost *host, int highest)
         rc = highest ? Sm8750RpmhArcTop(&res->cx, &cx) : Sm8750RpmhArcLevel(&res->cx, Sm8750RpmhLowSvs, &cx);
     if (rc)
         return rc;
-    int held = (host->held & Sm8750RpmhHeldRails) != 0;
-    if (held && mx == host->mx_hlvl && cx == host->cx_hlvl)
-        return Sm8750RpmhOk;
-    int raise = !held || mx > host->mx_hlvl || cx > host->cx_hlvl;
-    if ((rc = Sm8750RpmhRailRequest(res, mx, cx, raise, &request)) || (rc = host_send(host, &request)))
-        return rc;
-    host->mx_hlvl = mx;
-    host->cx_hlvl = cx;
-    host->held |= Sm8750RpmhHeldRails;
-    return Sm8750RpmhOk;
+    return host_rails(host, mx, cx);
 }
 
 int Sm8750RpmhHostCn0(Sm8750RpmhHost *host)
@@ -760,10 +793,31 @@ int Sm8750RpmhHostDdr(Sm8750RpmhHost *host, uint32_t kbps)
     int rc;
     if (!host || !host->res)
         return Sm8750RpmhArgument;
-    if ((host->held & Sm8750RpmhHeldDdr) && host->ddr_kbps == kbps)
+    if ((host->held & Sm8750RpmhHeldDdr) && !host->ddr_unconfirmed && host->ddr_kbps == kbps)
         return Sm8750RpmhOk;
-    if ((rc = Sm8750RpmhHostDdrRequest(host->res, kbps, &request)) || (rc = host_send(host, &request)))
+    if ((rc = Sm8750RpmhHostDdrRequest(host->res, kbps, &request)))
         return rc;
+#ifdef ADRENO830_MACOS
+    struct piano_bw_votes votes = {0};
+    static const enum piano_bw_resource ids[] = {BW_SH0, BW_MC0, BW_ACV};
+    for (unsigned i = 0; kbps && i < request.count; i++) {
+        const uint32_t data = request.cmd[i].data;
+        votes.active[ids[i]] = votes.wake[ids[i]] = (struct piano_bw_xy){
+            (data >> 14) & Sm8750RpmhBcmVoteMask, data & Sm8750RpmhBcmVoteMask};
+    }
+    host->request = request;
+    host->last = (Sm8750RpmhResult){.step = Sm8750RpmhStepProgram, .tcs = UINT32_MAX};
+    host->sent++;
+    rc = rpmh_result(piano_rpmh_set_bw(PIANO_BW_GPU_HOST, &votes), &host->last);
+    host->ddr_unconfirmed = rc != Sm8750RpmhOk;
+    if (rc) {
+        host->failures++;
+        return rc;
+    }
+#else
+    if ((rc = host_send(host, &request)))
+        return rc;
+#endif
     host->ddr_kbps = kbps;
     host->held |= Sm8750RpmhHeldDdr;
     return Sm8750RpmhOk;
@@ -781,41 +835,24 @@ static uint32_t idle_level(const Sm8750RpmhArc *arc, uint32_t held, uint32_t vlv
 
 int Sm8750RpmhHostRailsIdle(Sm8750RpmhHost *host, uint32_t vlvl)
 {
-    Sm8750RpmhRequest request;
-    int rc;
     if (!host || !host->res)
         return Sm8750RpmhArgument;
     if (!(host->held & Sm8750RpmhHeldRails) || !vlvl)
         return Sm8750RpmhOk;
     const uint32_t mx = idle_level(&host->res->mx, host->mx_hlvl, vlvl);
     const uint32_t cx = idle_level(&host->res->cx, host->cx_hlvl, vlvl);
-    if (mx == host->mx_hlvl && cx == host->cx_hlvl)
-        return Sm8750RpmhOk;
-    if ((rc = Sm8750RpmhRailRequest(host->res, mx, cx, 0, &request)) || (rc = host_send(host, &request)))
-        return rc;
-    host->mx_hlvl = mx;
-    host->cx_hlvl = cx;
-    return Sm8750RpmhOk;
+    return host_rails(host, mx, cx);
 }
 
 /* UniXNU-piano: the system suspend's rails (A830Suspend.h). */
 int Sm8750RpmhHostRailsSet(Sm8750RpmhHost *host, uint32_t mx_hlvl, uint32_t cx_hlvl)
 {
-    Sm8750RpmhRequest request;
-    int rc;
     if (!host || !host->res)
         return Sm8750RpmhArgument;
     if (!(host->held & Sm8750RpmhHeldRails))
         return Sm8750RpmhOk;
     if (mx_hlvl >= host->res->mx.count || cx_hlvl >= host->res->cx.count)
         return Sm8750RpmhArgument;
-    if (mx_hlvl == host->mx_hlvl && cx_hlvl == host->cx_hlvl)
-        return Sm8750RpmhOk;
-    const int raise = mx_hlvl > host->mx_hlvl || cx_hlvl > host->cx_hlvl;
-    if ((rc = Sm8750RpmhRailRequest(host->res, mx_hlvl, cx_hlvl, raise, &request)) || (rc = host_send(host, &request)))
-        return rc;
-    host->mx_hlvl = mx_hlvl;
-    host->cx_hlvl = cx_hlvl;
-    return Sm8750RpmhOk;
+    return host_rails(host, mx_hlvl, cx_hlvl);
 }
 #endif

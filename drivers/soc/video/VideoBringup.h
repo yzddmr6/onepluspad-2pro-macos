@@ -114,7 +114,7 @@ class Bringup {
   int teardownRc = kOk;
   int quarantineReason = kOk; // native safety latch; dependencies live until boot reset
   bool firstHfi = false;
-  bool residentCollapsed = false;
+  bool residentCollapsed = false, residentWithdrawalPending = false;
   bool customLayout = false;
   session::Layout layout;
   session::Result v4;
@@ -1009,7 +1009,11 @@ class Bringup {
     if (hw.scmRemoteState(kRemoteStateSuspend)) return kErrScm;
     hw.stage(kStepCollapsed, "power off (the firmware stays in the carveout)");
     const int rc = off();
-    if (rc) return rc;
+    if (rc) {
+      // Firmware is suspended and both domains are off. Only their DRV-2 votes still need withdrawing.
+      if (rc == kErrRpmh && opt.level == 6) residentCollapsed = residentWithdrawalPending = true;
+      return rc;
+    }
     ++rep.collapses;
     hw.note("V3: collapsed after %u ms idle (collapse %u); the firmware kept", opt.idleMs, rep.collapses);
     return checkFault();
@@ -1036,11 +1040,28 @@ class Bringup {
     hw.note("V3 resume ping PASS cycle %u version %u", rep.resumesOk + 1, unsigned(r.version));
     return kOk;
   }
+  bool residentVotesPending() const { return residentWithdrawalPending; }
+  int finishVoteWithdrawals()
+  {
+    // Cold start and resident wake both roll back failed rail/bus requests in power.on().
+    // Finish only its recorded withdrawals; quarantine, SMMU routes and DMA stay latched.
+    if (quarantineReason == kErrRpmh && (residentCollapsed || (!firstHfi && !routed.bank && !fst.initDone)) &&
+        (pst.failedStep == kStepRails || pst.failedStep == kStepBus))
+      return power.withdrawals ? power.releaseVotes() : kOk;
+    if (quarantineReason) return quarantineReason;
+    if (!residentVotesPending()) return kOk;
+    if (extSlots.activeCount()) return quarantineReason = kErrSmmu;
+    if (const int rc = power.releaseVotes()) return rc;
+    residentWithdrawalPending = false;
+    ++rep.collapses;
+    return quarantineReason = checkFault();   // same post-collapse check as a synchronous off
+  }
   // Linux iris_vpu_prepare_pc + SET_REMOTE_STATE(0) + iris_vpu_power_off: collapse idle resident VPU on system sleep.
   template <class ReleaseFn>
   int suspendResident(ReleaseFn &&releaseHandle)
   {
-    if (opt.level != 6 || !firstHfi || !fst.loaded || residentCollapsed || quarantineReason) return kOk;
+    if (opt.level != 6 || !firstHfi || !fst.loaded || quarantineReason) return kOk;
+    if (residentCollapsed) return finishVoteWithdrawals();
     if (extSlots.activeCount() != 0) {
       // Never unmap L1[1] or power off VPU while firmware still holds an external buffer.
       if (extSlots.anyInFlight()) return kErrPc;
@@ -1053,7 +1074,7 @@ class Bringup {
       return kOk;
     }
     // Busy (!WFI / !IDLE -> kErrPc) before SET_REMOTE_STATE/off leaves power untouched (Linux -EAGAIN).
-    if (rc == kErrPc) return rc;
+    if (rc == kErrPc || (rc == kErrRpmh && residentVotesPending())) return rc;
     quarantineReason = rc;
     return rc;
   }
@@ -1066,6 +1087,7 @@ class Bringup {
       quarantineReason = kErrSmmu;
       return kErrSmmu;
     }
+    if (const int rc = finishVoteWithdrawals()) return rc;
     const int rc = resume(false);
     if (rc == kOk) {
       // Invalidate context-bank TLB on wake so no stale L1[1] mappings survive power collapse.

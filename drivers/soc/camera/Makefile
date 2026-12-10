@@ -10,7 +10,12 @@ HEADERS := $(wildcard *.h)
 .PHONY: test
 $(OUT)/ErhaiCameraBoard.h: board-header.py $(BOARD)
 	python3 board-header.py $(BOARD) $@
-$(OUT)/camera_host: tests/camera_host.cpp $(HEADERS) $(OUT)/ErhaiCameraBoard.h
+$(OUT)/plan-worker-source.inc: Sm8750Camera.cpp | $(OUT)/ErhaiCameraBoard.h
+	sed -n -e '/^struct Args {/,/^Args gArgs;/p' \
+	  -e '/^void recordWithdrawals(/,/^}/p' -e '/ finishCameraWithdrawals()$$/,/^}/p' \
+	  -e '/^template <class Result>$$/,/^}/p' -e '/^char gResult\[/,/^\/\/ Level 5: the last capture/p' \
+	  -e '/^template <class T>$$/,/^Work gWork;/p' -e '/^bool Sm8750Camera::sequence(/,/^}/p' $< > $@
+$(OUT)/camera_host: tests/camera_host.cpp tests/plan-worker.inc $(HEADERS) $(OUT)/ErhaiCameraBoard.h $(OUT)/plan-worker-source.inc
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
 $(OUT)/camera_sensor_host: tests/camera_sensor_host.cpp $(HEADERS) $(OUT)/ErhaiCameraBoard.h
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@

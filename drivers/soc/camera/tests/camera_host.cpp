@@ -1061,11 +1061,11 @@ struct TestOps {
   }
   // Level 3's additions.
   std::vector<bool> mmBusCalls;
-  bool mmBusFail = false;
+  bool mmBusFail = false, mmOffPending = false;
   int mmBus(bool on)
   {
     mmBusCalls.push_back(on);
-    if (mmBusFail) return -5;
+    if ((mmBusFail && on) || (mmOffPending && !on)) return -60;
     if (!on && b.mm1On) {   // the camera NoC's vote withdrawn: nothing may still use it
       b.events.push_back("mm1 off");
       if (b.wmEnabled()) b.violations.push_back("MM1 withdrawn with the write master enabled");
@@ -1287,6 +1287,8 @@ struct Rig {
   }
 };
 
+#include "plan-worker.inc"
+
 static void verify(const Board &b) {
   for (const auto &v:b.violations) std::printf("violation: %s\n",v.c_str());
   CHECK(b.violations.empty());
@@ -1353,16 +1355,21 @@ static void testStream(bool front, bool live, bool full=false) {
   verify(r.b);
 }
 static void testFailures() {
-  for (unsigned which=0;which<4;++which) {
+  for (unsigned which=0;which<6;++which) {
     Rig r; Survey survey=r.survey(); PowerOptions po; Session<TestOps> session(r.ops,po);
     StreamOptions opt; opt.ae=false; opt.timeoutMs=100; opt.firstFrameMs=100;
     if(which==0) r.b.sensorMute=true;
     if(which==1) r.b.dmaFail=true;
     if(which==2) r.b.memPa=0;
     if(which==3) r.b.csidResetStuck=true;
+    if(which>=4) r.ops.mmBusFail=true;
+    if(which==5) r.ops.mmOffPending=true;
     Stream<TestOps> stream(r.ops,session,opt);
     const auto &res=stream.run(Sensor::rear,r.loader,r.pmic,r.so,survey);
     CHECK(!res.ok && res.failedStep && !r.b.rearReleased);
+    if (which >= 4) CHECK((r.ops.mmBusCalls == std::vector<bool>{true, false}));
+    if (which == 4) CHECK(res.cleanOff && !res.retryMm1);
+    if (which == 5) CHECK(!res.cleanOff && res.retryMm1 && res.onlyVotesPending);
     CHECK(!r.b.railOn(kRailRearVddd) && !r.b.railOn(kRailRearVddio) && !r.b.railOn(kRailRearAfvdd));
     CHECK(r.b.railOn(kRailL3i) && r.b.railOn(kRailCsiphy1p2));
     CHECK(!r.b.windowLive() && r.b.allocs==r.b.frees);
@@ -1602,6 +1609,7 @@ static void testLiveTargets() {
   }
 }
 int main() {
+  planWorker::test();
   testBoard(); testSensors(); testClient(); testFailures();
   testStream(false,false); testStream(true,false); testStream(false,true); testStream(true,true); testStream(false,false,true); testStream(true,false,true);
   testPairLayout(); testLiveTargets();

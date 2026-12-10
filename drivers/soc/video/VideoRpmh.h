@@ -258,6 +258,7 @@ int send(O &ops, const Cmd *cmds, unsigned n, uint32_t waitMask, bool stuck[kRsc
     r->step = kTcsDone;
     return kOk;
   }
+  if (kr == 49) r->step = kTcsPoll;   // KERN_OPERATION_TIMED_OUT after issue
   return kErrRpmh;
 #else
   r->step = kTcsLock;
@@ -329,7 +330,8 @@ struct MmContext {
     Cmd out[SM8750_MM_RESOURCES];
     for (unsigned i = 0; i < n && i < SM8750_MM_RESOURCES; ++i) out[i] = {cmds[i].addr, cmds[i].data};
     ++k.v->requests;
-    return send(*k.ops, out, n, (1u << n) - 1, k.v->stuck, &k.v->last) ? -1 : 0;
+    const int rc = send(*k.ops, out, n, (1u << n) - 1, k.v->stuck, &k.v->last);
+    return rc && k.v->last.step == kTcsPoll ? Sm8750MmUnconfirmed : rc;
   }
   static void sleepMs(void *c, uint32_t ms) { static_cast<MmContext *>(c)->ops->hw.sleepMs(ms); }
   static void report(void *c, uint32_t event, uint32_t a, uint32_t b)

@@ -160,7 +160,7 @@ static void sha256(const uint8_t *p, uint64_t n, uint8_t out[32]) { CC_SHA256(p,
 // ------------------------------------------------------------------------------------------------------------------ the SoC
 struct Faults {
   bool gccStuck = false, gdscStuck = false, codecGdscStuck = false, pllNoLock = false, rcgStuck = false,
-       branchStuck = false, wrongDivider = false, rpmhNoComplete = false, drv2Busy = false, rscReadback = false, lpiDeny = false,
+       branchStuck = false, wrongDivider = false, rpmhNoComplete = false, mm1NoComplete = false, drv2Busy = false, rscReadback = false, lpiDeny = false,
        cpuLpiStuck = false, notIdle = false, noCmdDb = false, noFile = false, dmaFail = false, fwNoBoot = false, fwBadUc = false,
        fwNoReply = false, fwInitFail = false, fwSysError = false, fwNoVersion = false, fwNotIdle = false, smmuExisting = false,
        smmuNoBank = false, tlbStuck = false, sepFaults = true, s1BadTcr = false, s1BadSctlr = false,
@@ -338,7 +338,7 @@ struct Model {
     for (unsigned t = 0; t < 3; ++t) {
       const uint32_t b = kRscTcsBlock + t * kRscTcsStride;
       if (o != b + 0x24 || v != (rpmh::kAmcEnable | rpmh::kAmcTrigger)) continue;
-      if (f.rpmhNoComplete) {
+      if (f.rpmhNoComplete || (f.mm1NoComplete && R(kRscDrv2 + b + 0x38) == kAddrMm1)) {
         tcsBusy[t] = true;
         return;
       }
@@ -1190,7 +1190,11 @@ static void testV1Faults()
       std::printf("  case %s: rc %d (%s) step %d\n", c.name, rc, errorName(rc), x.b->rep.failedStep);
     CHECK(rc == c.error && x.b->rep.failedStep == c.step);
     CHECK(x.m->allOff());
-    if (x.m->f.rpmhNoComplete) CHECK(x.b->votes.stuck[0] + x.b->votes.stuck[1] + x.b->votes.stuck[2] == 1 && x.m->mxc == 0);
+    if (x.m->f.rpmhNoComplete) {
+      // This register model never completes either the on request or the power-off reassertion.
+      CHECK(x.b->votes.stuck[0] && x.b->votes.stuck[1] && x.m->mxc == 0);
+      CHECK(sm8750_mm_load(&x.b->votes.mm.words[SM8750_MM_UNCONFIRMED]) == ((1u << SM8750_MM_MXC) | (1u << SM8750_MM_MMCX)));
+    }
     quiet(*x.m, c.name);
     CHECK(std::strstr(x.b->rep.summary, "V1 FAILED"));
   }
@@ -2119,6 +2123,42 @@ static void testResidentSleepResume()
     CHECK(x.b->suspendResident() == kErrPc && !x.b->residentCollapsed && x.b->pst.on && !x.b->quarantineReason);
     x.m->fw.wfi = true; x.m->fw.idle = true;
     CHECK(x.b->teardown() == kOk && x.m->allOff());
+  }
+  for (bool resident : {false, true}) {
+    Run x(6);
+    if (resident) {
+      CHECK(x.go() == kOk && x.b->suspendResident() == kOk);
+      CHECK(x.b->residentCollapsed && x.b->routed.bank && x.b->fst.loaded);
+    }
+    x.m->f.mm1NoComplete = true;
+    CHECK((resident ? x.b->resumeResident() : x.go()) == kErrRpmh && x.b->pst.failedStep == kStepBus);
+    const uint32_t mm1 = 1u << SM8750_MM_MM1;
+    CHECK(x.b->power.withdrawals == mm1 && x.m->mmWords()[SM8750_MM_UNCONFIRMED] == mm1);
+    CHECK(x.b->quarantineReason == kErrRpmh && x.b->firstHfi == resident && x.b->routed.bank == resident);
+    x.m->f.drv2Busy = true;   // DRV-2 still refuses the withdrawal
+    CHECK(x.b->finishVoteWithdrawals() == kErrRpmh && x.b->power.withdrawals == mm1);
+    x.m->f.drv2Busy = x.m->f.mm1NoComplete = false;
+    x.m->mm1 = kBcmMm1On;   // the original on has reached hardware after the failure
+    const unsigned requests = x.b->votes.requests, smmuWrites = x.m->smmuWrites;
+    CHECK(x.b->finishVoteWithdrawals() == kOk && x.m->mm1 == kBcmMm1Off && !x.b->power.withdrawals);
+    CHECK(x.b->finishVoteWithdrawals() == kOk && x.b->votes.requests == requests + 1);
+    CHECK(!x.m->mmWords()[SM8750_MM_UNCONFIRMED] && x.b->quarantineReason == kErrRpmh && x.b->dmaHeld);
+    CHECK(x.m->smmuWrites == smmuWrites && x.b->routed.bank == resident && x.b->fst.initDone == resident);
+    if (resident) CHECK(x.b->residentCollapsed && x.b->prepareResidentSession() == kErrRpmh && !x.b->pst.on);
+  }
+  for (bool lateFault : {false, true}) {
+    Run x(6);
+    CHECK(x.go() == kOk && x.b->firstHfi);
+    const unsigned remote = x.m->count("scm remote0");
+    x.m->f.rpmhNoComplete = true;
+    CHECK(x.b->suspendResident() == kErrRpmh && x.b->residentVotesPending() && !x.b->quarantineReason);
+    x.m->f.rpmhNoComplete = false;
+    // The next PM transition finishes just the votes, without another SET_REMOTE_STATE or GDSC teardown.
+    if (lateFault) x.m->R(kSmmu + x.b->plan.cb() + vsmmu::kFsr) |= 2;
+    CHECK(x.b->suspendResident() == (lateFault ? kErrFault : kOk));
+    CHECK(!x.b->residentVotesPending() && x.b->residentCollapsed && x.m->allOff());
+    CHECK(x.m->count("scm remote0") == remote + 1);
+    if (lateFault) CHECK(x.b->quarantineReason == kErrFault && x.b->resumeResident() == kErrFault);
   }
   // Sleep with active L1[1] zero-copy buffers: refuse while inFlight, unbind before power-off when idle, and leave no stale mappings on wake.
   {

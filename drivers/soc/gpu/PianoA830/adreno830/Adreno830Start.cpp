@@ -2794,12 +2794,12 @@ void idleEvent(A830IdleEvent event)
 }
 /* Down: the DDR vote to the display's floor (only lower than what is held), then the rails to the idle level (lowering only, cx first:
  * Sm8750RpmhHostRailsIdle). Up: the rails as S1 chose them (pagani-gpu-rails: the top), then the DDR floor S5 left (pagani-gpu-ddr-floor,
- * = the boot level). Every one of them goes through Sm8750RpmhWriteActive, which takes the DRV-2 lock, as for every vote of this driver. */
+ * = the boot level). The XNU DRV-2 owner serializes both the shared DDR floor and the raw rail votes. */
 int idleVotesDown()
 {
     const uint32_t floor=adreno830_ddr_kbps(gIdle.ddrLevel);
-    int rc=Sm8750RpmhOk;
-    if(floor && floor<g830.host.ddr_kbps)rc=Sm8750RpmhHostDdr(&g830.host,floor);
+    const uint32_t ddr=A830SuspendDdrKbps(g830.host.ddr_kbps,A830ScanoutUnknown,floor);
+    int rc=Sm8750RpmhHostDdr(&g830.host,ddr);
     if(!rc)rc=Sm8750RpmhHostRailsIdle(&g830.host,gIdle.railVlvl);
     return rc;
 }
@@ -2807,7 +2807,7 @@ int idleVotesUp()
 {
     const Adreno830Board *b=g830.board;
     int rc=Sm8750RpmhHostRails(&g830.host,int(b->knobs.rails));
-    const int ddr=g830.host.ddr_kbps==gIdleDdrFloorKbps?int(Sm8750RpmhOk):Sm8750RpmhHostDdr(&g830.host,gIdleDdrFloorKbps);
+    const int ddr=Sm8750RpmhHostDdr(&g830.host,gIdleDdrFloorKbps);
     return rc?rc:ddr;
 }
 uint64_t dcvsIdleTick(void *,uint64_t now,bool quiet,uint64_t lastSubmit)
@@ -2853,7 +2853,7 @@ uint64_t dcvsIdleTick(void *,uint64_t now,bool quiet,uint64_t lastSubmit)
             e.kind=A830IdleEventDown;e.count=gIdleVotes.downs;e.ms=(now-lastSubmit)/1000000u;
             if(A830IdleLogged(e.count))idleEvent(e);
         } else {
-            (void)idleVotesUp();   /* best effort: what went down comes back */
+            if(idleVotesUp()!=Sm8750RpmhOk)gIdleVotes.down=true;   /* retry the restore on activity */
             e.kind=A830IdleEventFailed;e.result=rc;e.count=gIdleVotes.failures;
             idleEvent(e);
         }
@@ -3379,8 +3379,9 @@ extern "C" int32_t adreno830_suspend_votes(uint8_t scanout,const A830SuspendConf
     gSaved={true,h.held,h.mx_hlvl,h.cx_hlvl,h.ddr_kbps};
     int rc=Sm8750RpmhOk;
     if(h.held&Sm8750RpmhHeldDdr) {
-        const uint32_t ddr=A830SuspendDdrKbps(h.ddr_kbps,scanout,adreno830_ddr_kbps(config->ddrFloorLevel));
-        if(ddr!=h.ddr_kbps)rc=Sm8750RpmhHostDdr(&h,ddr);
+        const uint32_t floor=adreno830_ddr_kbps(config->ddrFloorLevel);
+        const uint32_t ddr=A830SuspendDdrKbps(h.ddr_kbps,scanout,floor);
+        rc=Sm8750RpmhHostDdr(&h,ddr);
     }
     if(!rc && (h.held&Sm8750RpmhHeldRails)) {
         const uint32_t vlvl=A830SuspendRailVlvl(config->railVlvl,scanout);
@@ -3390,9 +3391,10 @@ extern "C" int32_t adreno830_suspend_votes(uint8_t scanout,const A830SuspendConf
     }
     if(rc) {
         /* What went down comes back (rails first, then the DDR), best effort; the suspend goes on with the votes as they were. */
-        (void)Sm8750RpmhHostRailsSet(&h,gSaved.mx,gSaved.cx);
-        if((gSaved.held&Sm8750RpmhHeldDdr) && h.ddr_kbps!=gSaved.ddr)(void)Sm8750RpmhHostDdr(&h,gSaved.ddr);
-        gSaved.valid=false;
+        const int rails=Sm8750RpmhHostRailsSet(&h,gSaved.mx,gSaved.cx);
+        int ddr=Sm8750RpmhOk;
+        if(gSaved.held&Sm8750RpmhHeldDdr)ddr=Sm8750RpmhHostDdr(&h,gSaved.ddr);
+        r->restorePending=gSaved.valid=rails || ddr;
         r->rpmh=rc;r->result=kIOReturnIOError;
     }
     r->votesUs=uint32_t(nowUs()-begin);
@@ -3413,7 +3415,7 @@ extern "C" int32_t adreno830_resume_votes(A830SuspendReport *report)
     const uint64_t begin=nowUs();
     reportVotes(r,false);
     int rc=Sm8750RpmhHostRailsSet(&h,gSaved.mx,gSaved.cx);
-    if(!rc && (gSaved.held&Sm8750RpmhHeldDdr) && h.ddr_kbps!=gSaved.ddr)rc=Sm8750RpmhHostDdr(&h,gSaved.ddr);
+    if(!rc && (gSaved.held&Sm8750RpmhHeldDdr))rc=Sm8750RpmhHostDdr(&h,gSaved.ddr);
     if(!rc)gSaved.valid=false;
     r->rpmh=rc;r->result=rc?kIOReturnIOError:kIOReturnSuccess;
     r->votesUs=uint32_t(nowUs()-begin);

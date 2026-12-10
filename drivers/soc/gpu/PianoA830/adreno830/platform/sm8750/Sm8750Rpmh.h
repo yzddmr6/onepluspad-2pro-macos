@@ -299,6 +299,8 @@ typedef struct Sm8750RpmhHost {
     uint32_t held;                          /* Sm8750RpmhHeld* voted by us */
     uint32_t mx_hlvl, cx_hlvl;              /* while Sm8750RpmhHeldRails */
     uint32_t ddr_kbps;                      /* while Sm8750RpmhHeldDdr (0 = keepalive minimum) */
+    uint8_t rail_restore;                   /* order to restore the last confirmed MX/CX after an uncertain send */
+    uint8_t ddr_unconfirmed;                /* a failed shared vote may have reached the hardware */
     uint32_t sent;                          /* TCS transactions attempted */
     uint32_t failures;                      /* attempted host writes that did not complete/read back */
     Sm8750RpmhRequest request;              /* last request sent */
