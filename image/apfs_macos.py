@@ -282,6 +282,13 @@ def _verify_overlay(overlay_tar, mounted_root):
                     raise RuntimeError(f'verify: expected symlink at {rel}')
                 if os.readlink(target) != member.linkname:
                     raise RuntimeError(f'verify: symlink target mismatch at {rel}')
+            elif member.isdir():
+                if not stat.S_ISDIR(st.st_mode):
+                    raise RuntimeError(f'verify: expected directory at {rel}')
+                if stat.S_IMODE(st.st_mode) != (member.mode & 0o7777):
+                    raise RuntimeError(f'verify: mode mismatch at {rel}')
+                if st.st_uid != member.uid or st.st_gid != member.gid:
+                    raise RuntimeError(f'verify: owner mismatch at {rel}: {st.st_uid}:{st.st_gid} != {member.uid}:{member.gid}')
             elif member.isfile():
                 if not stat.S_ISREG(st.st_mode):
                     raise RuntimeError(f'verify: expected regular file at {rel}')

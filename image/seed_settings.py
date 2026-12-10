@@ -26,6 +26,8 @@ TEMPLATE = 'Library/User Template'
 # startup and login, so the forced false lives in the local directory, on the "guest" computer record,
 # which applies to a machine without a record of its own. The delay itself stays macOS's own.
 COMPUTERS = 'private/var/db/dslocal/nodes/Default/computers'
+FEATURE_FLAGS_DIRS = ('Library/Preferences/FeatureFlags', 'Library/Preferences/FeatureFlags/Domain')
+FEATURE_FLAGS_MEDIA = 'Library/Preferences/FeatureFlags/Domain/MediaExperience.plist'
 SKIP_PANES = (
     'Accessibility AdditionalPrivacySettings Appearance AppleID AppStore Biometric Diagnostics '
     'DisplayTone EnableLockdownMode FileVault iCloudDiagnostics iCloudStorage Intelligence Location '
@@ -63,6 +65,7 @@ INPUT_MODES = {'zh-Hans': ('com.apple.inputmethod.SCIM', 'com.apple.inputmethod.
 # default could not be changed there.
 TIME_ZONES = {'CN': 'Asia/Shanghai'}
 SYMLINK = 0o120755
+DIRECTORY = 0o040755
 ABC = {'InputSourceKind': 'Keyboard Layout', 'KeyboardLayout ID': 252, 'KeyboardLayout Name': 'ABC'}
 
 
@@ -119,8 +122,9 @@ def launchd_overrides(settings, previous):
     disabled = original.copy()
     if settings.get('auto_login'):
         disabled.update(dict.fromkeys(DESKTOP_DISABLED, True))
-    # Older desktop seeds disabled the service that supplies Safari's default media route,
-    # and disabled apsd before networking and /product/sub-product-type were in place.
+    # Older desktop seeds disabled audiomxd (kept enabled for AVAudioSession; CoreMedia routing stays on
+    # AirPlayXPCHelper via MediaExperience/MoveMXRoutingToAudiomxdOnMac = False) and disabled apsd before
+    # networking and /product/sub-product-type were in place.
     for job in ('com.apple.audiomxd', 'com.apple.apsd'):
         if disabled.get(job) is True:
             del disabled[job]
@@ -174,6 +178,15 @@ def files(settings, originals):
     yield updated('Library/Preferences/com.apple.SoftwareUpdate.plist', {
         'AutomaticCheckEnabled': False, 'AutomaticDownload': False, 'AutomaticallyInstallMacOSUpdates': False,
         'ConfigDataInstall': True, 'CriticalUpdateInstall': True})
+    # Stock macOS 27.3 (26C5035r) audiomxd spins in BTAudioRoutingRequest::_ensureXPCStarted ->
+    # _handleServerDied -> MXAudioAccessoryServices::handleServerDeath with zero delay while no console
+    # user is logged in (uid == 0). Disabling MediaExperience/MoveMXRoutingToAudiomxdOnMac keeps the four
+    # CoreMedia routing MachServices on AirPlayXPCHelper so mediaremoted does not spawn audiomxd before
+    # login, while preserving Safari's routing context and keeping audiomxd available for AVAudioSession.
+    # Explicit 0755 directory entries prevent a restrictive host umask from blocking non-root readers.
+    for directory in FEATURE_FLAGS_DIRS:
+        yield directory, b'', DIRECTORY, 0, 0
+    yield updated(FEATURE_FLAGS_MEDIA, {'MoveMXRoutingToAudiomxdOnMac': {'Enabled': False}})
     name = settings.get('user')
     if not name:
         if settings.get('auto_login') or settings.get('accessibility_keyboard'):

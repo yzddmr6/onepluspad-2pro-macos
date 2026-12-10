@@ -109,6 +109,10 @@ def overlay(path, volume, recipe, settings, originals):
                     entry.type, entry.linkname, entry.mode, entry.uid, entry.gid = tarfile.SYMTYPE, data.decode(), 0o755, uid, gid
                     tar.addfile(entry)
                     continue
+                if mode == seed.DIRECTORY:
+                    entry.type, entry.mode, entry.uid, entry.gid = tarfile.DIRTYPE, 0o755, uid, gid
+                    tar.addfile(entry)
+                    continue
                 entry.mode, entry.uid, entry.gid, entry.size = mode, uid, gid, len(data)
                 tar.addfile(entry, io.BytesIO(data))
 

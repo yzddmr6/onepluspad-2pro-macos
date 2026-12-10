@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Data seed: macOS defaults kept (wallpaper, screen saver, lock delay); the keybag-less lock fix; the language."""
+import ctypes
+import os
 from pathlib import Path
 import plistlib
+import stat
+import subprocess
 import sys
+import tarfile
+import tempfile
 import unittest
 
 REPO = Path(__file__).resolve().parents[2]
@@ -141,6 +147,180 @@ class Language(unittest.TestCase):
         entries = seeded(skip_setup=False)
         self.assertFalse({SYSTEM_GLOBAL, USER_GLOBAL, HITOOLBOX} & set(entries))
         self.assertEqual(seed.user_templates({'user': 'erhai', 'skip_setup': False}), [])
+
+
+class MediaRoutingFeatureFlag(unittest.TestCase):
+    PLIST = 'Library/Preferences/FeatureFlags/Domain/MediaExperience.plist'
+    DIRS = ('Library/Preferences/FeatureFlags', 'Library/Preferences/FeatureFlags/Domain')
+
+    def test_seeded_unconditionally_with_explicit_0755_directories(self):
+        for settings in ({}, {'user': 'erhai', 'password': 'secret', 'auto_login': False},
+                         {'user': 'erhai', 'password': 'secret', 'auto_login': True}):
+            with self.subTest(settings=settings):
+                entries = {path: (data, mode, uid, gid) for path, data, mode, uid, gid in seed.files(settings, {})}
+                for directory in self.DIRS:
+                    data, mode, uid, gid = entries[directory]
+                    self.assertEqual((data, mode, uid, gid), (b'', seed.DIRECTORY, 0, 0))
+                data, mode, uid, gid = entries[self.PLIST]
+                self.assertEqual((mode, uid, gid), (0o644, 0, 0))
+                self.assertEqual(plistlib.loads(data), {'MoveMXRoutingToAudiomxdOnMac': {'Enabled': False}})
+
+    def test_overlay_tar_preserves_0755_directories_under_strict_umask_and_verifies(self):
+        import apfs_macos
+        import build_volumes
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            archive = tmp / 'overlay.tar'
+            build_volumes.overlay(archive, 'Data', {}, {}, {})
+            with tarfile.open(archive) as tar:
+                members = {m.name: m for m in tar.getmembers()}
+                for directory in self.DIRS:
+                    self.assertIn(directory, members)
+                    self.assertTrue(members[directory].isdir())
+                    self.assertEqual((members[directory].mode, members[directory].uid, members[directory].gid),
+                                     (0o755, 0, 0))
+                self.assertIn(self.PLIST, members)
+                self.assertTrue(members[self.PLIST].isfile())
+                self.assertEqual((members[self.PLIST].mode, members[self.PLIST].uid, members[self.PLIST].gid),
+                                 (0o644, 0, 0))
+            dst = tmp / 'root'
+            dst.mkdir()
+            old_umask = os.umask(0o077)
+            try:
+                subprocess.run(['tar', '-C', str(dst), '-xpf', str(archive)], check=True)
+            finally:
+                os.umask(old_umask)
+            for directory in self.DIRS:
+                st = (dst / directory).lstat()
+                self.assertTrue(stat.S_ISDIR(st.st_mode))
+                self.assertEqual(stat.S_IMODE(st.st_mode), 0o755)
+            # Re-verify directory checking in apfs_macos._verify_overlay() with non-root local uid/gid.
+            uid, gid = os.getuid(), os.getgid()
+            local_archive = tmp / 'local.tar'
+            with tarfile.open(archive) as src, tarfile.open(local_archive, 'w') as out:
+                for member in src.getmembers():
+                    member.uid, member.gid = uid, gid
+                    out.addfile(member, src.extractfile(member) if member.isfile() else None)
+            apfs_macos._verify_overlay(local_archive, dst)
+            # Confirm _verify_overlay() rejects a wrong directory mode (would fail if isdir() check were missing).
+            os.chmod(dst / self.DIRS[1], 0o700)
+            with self.assertRaisesRegex(RuntimeError, 'mode mismatch'):
+                apfs_macos._verify_overlay(local_archive, dst)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'requires macOS FeatureFlagsSupport.framework and libxpc')
+    def test_macos_featureflags_parsers_disable_move_mx_routing(self):
+        entries = {path: data for path, data, _, _, _ in seed.files({}, {})}
+        raw = entries[self.PLIST]
+        # 1. Verify libsystem_featureflags's plist parser (xpc_create_from_plist) decodes the
+        # exact domain dictionary and boolean false value.
+        libsystem = ctypes.CDLL('/usr/lib/libSystem.B.dylib')
+        libsystem.xpc_create_from_plist.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        libsystem.xpc_create_from_plist.restype = ctypes.c_void_p
+        libsystem.xpc_dictionary_get_dictionary.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        libsystem.xpc_dictionary_get_dictionary.restype = ctypes.c_void_p
+        libsystem.xpc_dictionary_get_value.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        libsystem.xpc_dictionary_get_value.restype = ctypes.c_void_p
+        libsystem.xpc_get_type.argtypes = [ctypes.c_void_p]
+        libsystem.xpc_get_type.restype = ctypes.c_void_p
+        libsystem.xpc_bool_get_value.argtypes = [ctypes.c_void_p]
+        libsystem.xpc_bool_get_value.restype = ctypes.c_bool
+        libsystem.xpc_release.argtypes = [ctypes.c_void_p]
+        xobj = libsystem.xpc_create_from_plist(raw, len(raw))
+        self.assertTrue(xobj, 'xpc_create_from_plist rejected generated MediaExperience.plist')
+        try:
+            feature = libsystem.xpc_dictionary_get_dictionary(xobj, b'MoveMXRoutingToAudiomxdOnMac')
+            self.assertTrue(feature, 'missing MoveMXRoutingToAudiomxdOnMac dictionary in XPC plist')
+            enabled = libsystem.xpc_dictionary_get_value(feature, b'Enabled')
+            self.assertTrue(enabled, 'missing Enabled value in XPC plist')
+            xpc_type_bool = ctypes.addressof(ctypes.c_void_p.in_dll(libsystem, '_xpc_type_bool'))
+            self.assertEqual(libsystem.xpc_get_type(enabled), xpc_type_bool)
+            self.assertFalse(libsystem.xpc_bool_get_value(enabled))
+        finally:
+            libsystem.xpc_release(xobj)
+
+        # 2. Verify Apple's boot-time FeatureFlagsSupport.framework FFConfiguration resolves a
+        # synthetic FeatureComplete baseline (1 = enabled) to disabled (0) with our seeded plist.
+        # Constants from /usr/libexec/init_featureflags (macOS 27.3 26C5035r): level 4 at
+        # 0x10000111c (mov w4, #0x4 before stateForFeature:domain:level:); FFFeatureStateEnabled
+        # == 1, FFFeatureStateDisabled == 0 (cmp x0, #0x1 on [state value]).
+        try:
+            ctypes.CDLL('/System/Library/PrivateFrameworks/FeatureFlagsSupport.framework/Versions/A/FeatureFlagsSupport')
+        except OSError:
+            self.skipTest('FeatureFlagsSupport.framework unavailable on this macOS host')
+        objc = ctypes.CDLL('/usr/lib/libobjc.A.dylib')
+        objc.objc_getClass.argtypes = [ctypes.c_char_p]
+        objc.objc_getClass.restype = ctypes.c_void_p
+        objc.sel_registerName.argtypes = [ctypes.c_char_p]
+        objc.sel_registerName.restype = ctypes.c_void_p
+        objc.class_getInstanceVariable.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        objc.class_getInstanceVariable.restype = ctypes.c_void_p
+        objc.class_respondsToSelector.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        objc.class_respondsToSelector.restype = ctypes.c_bool
+        objc.ivar_getOffset.argtypes = [ctypes.c_void_p]
+        objc.ivar_getOffset.restype = ctypes.c_ssize_t
+        msg = ctypes.cast(objc.objc_msgSend, ctypes.c_void_p).value
+
+        def call(restype, *argtypes):
+            return ctypes.CFUNCTYPE(restype, *argtypes)(msg)
+
+        def sel(name):
+            return objc.sel_registerName(name.encode())
+
+        def nsstr(text):
+            return call(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p)(
+                objc.objc_getClass(b'NSString'), sel('stringWithUTF8String:'), text.encode())
+
+        def nsarray(items):
+            arr = call(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(
+                objc.objc_getClass(b'NSMutableArray'), sel('array'))
+            add = call(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+            for item in items:
+                add(arr, sel('addObject:'), item)
+            return arr
+
+        cls = objc.objc_getClass(b'FFConfiguration')
+        if not cls or not objc.class_respondsToSelector(cls, sel('initPrivateForBootTask')):
+            self.skipTest('FFConfiguration initPrivateForBootTask unavailable on this macOS host')
+        ivar = objc.class_getInstanceVariable(cls, b'searchPaths')
+        if not ivar:
+            self.skipTest('FFConfiguration searchPaths ivar unavailable on this macOS host')
+        offset = objc.ivar_getOffset(ivar)
+        self.assertGreater(offset, 0)
+
+        def eval_state(search_dirs):
+            cfg = call(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(
+                call(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(cls, sel('alloc')),
+                sel('initPrivateForBootTask'))
+            self.assertTrue(cfg, 'FFConfiguration initPrivateForBootTask returned nil')
+            old = ctypes.c_uint64.from_address(cfg + offset).value
+            paths = nsarray([nsstr(str(d)) for d in search_dirs])
+            call(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(paths, sel('retain'))
+            ctypes.c_uint64.from_address(cfg + offset).value = paths
+            if old:
+                call(None, ctypes.c_void_p, ctypes.c_void_p)(old, sel('release'))
+            try:
+                state = call(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long)(
+                    cfg, sel('stateForFeature:domain:level:'),
+                    nsstr('MoveMXRoutingToAudiomxdOnMac'), nsstr('MediaExperience'), 4)
+                self.assertTrue(state, 'stateForFeature:domain:level: returned nil')
+                return call(ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p)(state, sel('value'))
+            finally:
+                call(None, ctypes.c_void_p, ctypes.c_void_p)(cfg, sel('release'))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            unified = root / 'unified'
+            system = root / 'system'
+            empty_prefs = root / 'empty-prefs'
+            prefs = root / 'prefs'
+            for d in (unified, system, empty_prefs, prefs):
+                (d / 'Domain').mkdir(parents=True)
+            (system / 'Domain/MediaExperience.plist').write_bytes(
+                plistlib.dumps({'MoveMXRoutingToAudiomxdOnMac': {'DevelopmentPhase': 'FeatureComplete'}},
+                               fmt=plistlib.FMT_XML))
+            (prefs / 'Domain/MediaExperience.plist').write_bytes(raw)
+            self.assertEqual(eval_state([unified, system, empty_prefs]), 1)
+            self.assertEqual(eval_state([unified, system, prefs]), 0)
 
 
 if __name__ == '__main__':

@@ -88,6 +88,7 @@ Bootloader 要先解锁。安装器核对机型和 project ID，别的设备都�
 | 账户的 SecureToken | 不启用 | 平板没有 Apple 的安全芯片，启用后改不了密码 |
 | 锁屏延时 | 多了一项系统配置 | 没有安全芯片时系统会一熄屏就锁屏；有了这一项，锁屏按原生的延时 |
 | 后台服务 watchdogd、PerfPowerServices、AppSSODaemon、cryptexd、msrpc.* | 关闭 | 这台平板上没有它们要用的硬件或服务，开着只会反复报错 |
+| 媒体路由特性开关 `MediaExperience/MoveMXRoutingToAudiomxdOnMac` | 关闭 | macOS 27.3 原生 `audiomxd` 在无用户登录时会在蓝牙路由 XPC 上零延时死循环；关闭后由 `AirPlayXPCHelper` 提供 `routingcontext`，开机登录前不再拉起 `audiomxd` |
 
 壁纸、屏幕保护程序、唤醒时要不要密码和 Spotlight 都和原生一样。安全方面的不同见[安全说明](../SECURITY.md)。
 
