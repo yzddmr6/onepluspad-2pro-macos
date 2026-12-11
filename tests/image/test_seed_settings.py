@@ -55,26 +55,32 @@ class NativeDefaults(unittest.TestCase):
             self.assertFalse([p for p in entries if 'com.apple.wallpaper' in p or p.startswith('private/var/db/Wallpapers')])
             self.assertFalse([p for p in entries if p.endswith('com.apple.screensaver.plist')])
 
-    def test_apsd_stays_enabled_while_cryptexd_stays_disabled(self):
-        self.assertNotIn('com.apple.apsd', seed.OFFLINE_SERVICES)
-        self.assertNotIn('com.apple.apsd', seed.DESKTOP_DISABLED)
-        entries = seeded(auto_login=True)
-        disabled, *_ = entries[seed.DISABLED]
-        self.assertNotIn('com.apple.apsd', disabled)
-        self.assertTrue(disabled['com.apple.security.cryptexd'])
-        job, *_ = entries['Library/LaunchDaemons/org.erhai.offline-services.plist']
-        self.assertNotIn('com.apple.apsd', job['ProgramArguments'])
-        self.assertIn('com.apple.security.cryptexd', job['ProgramArguments'])
+    def test_apsd_and_cryptexd_stay_enabled(self):
         for auto in (False, True):
-            for old in (False, True):
-                with self.subTest(auto_login=auto, previous=old):
-                    settings = {'auto_login': auto}
-                    previous = plistlib.dumps({'com.apple.apsd': old, 'other.job': True})
-                    updated = seed.launchd_overrides(settings, previous)
-                    overrides = plistlib.loads(updated)
-                    self.assertIs(overrides.get('com.apple.apsd'), None if old else False)
-                    self.assertIs(overrides['other.job'], True)
-                    self.assertEqual(seed.launchd_overrides(settings, updated), updated)
+            entries = seeded(auto_login=auto)
+            self.assertNotIn('Library/LaunchDaemons/org.erhai.offline-services.plist', entries)
+            self.assertNotIn('Library/Scripts/erhai-offline-services.sh', entries)
+            if auto:
+                disabled, *_ = entries[seed.DISABLED]
+                self.assertNotIn('com.apple.apsd', disabled)
+                self.assertNotIn('com.apple.security.cryptexd', disabled)
+            else:
+                self.assertNotIn(seed.DISABLED, entries)
+        stale = {seed.DISABLED: plistlib.dumps({'com.apple.apsd': True, 'com.apple.security.cryptexd': True})}
+        reseeded, *_ = seeded(stale, auto_login=True)[seed.DISABLED]
+        self.assertNotIn('com.apple.apsd', reseeded)
+        self.assertNotIn('com.apple.security.cryptexd', reseeded)
+        for service in ('com.apple.apsd', 'com.apple.security.cryptexd'):
+            for auto in (False, True):
+                for old in (False, True):
+                    with self.subTest(service=service, auto_login=auto, previous=old):
+                        settings = {'auto_login': auto}
+                        previous = plistlib.dumps({service: old, 'other.job': True})
+                        updated = seed.launchd_overrides(settings, previous)
+                        overrides = plistlib.loads(updated)
+                        self.assertIs(overrides.get(service), None if old else False)
+                        self.assertIs(overrides['other.job'], True)
+                        self.assertEqual(seed.launchd_overrides(settings, updated), updated)
 
 
 class ScreenLock(unittest.TestCase):

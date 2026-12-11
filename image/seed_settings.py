@@ -33,14 +33,11 @@ SKIP_PANES = (
     'TouchIDPrompt UnlockWithWatch Wallpaper Welcome'
 ).split()
 
-# The static cryptex union does not use this service.
-OFFLINE_SERVICES = ('com.apple.security.cryptexd',)
-
 # System-domain jobs with no hardware or network behind them on this tablet. The same Data seed
 # becomes the installed system, so Spotlight indexing (mds.index, mds.scan) stays on.
 DESKTOP_DISABLED = (
     'com.apple.watchdogd', 'com.apple.PerfPowerServices', 'com.apple.PerfPowerServicesExtended',
-    'com.apple.AppSSODaemon', *OFFLINE_SERVICES,
+    'com.apple.AppSSODaemon',
     'com.apple.msrpc.wkssvc', 'com.apple.msrpc.netlogon', 'com.apple.msrpc.srvsvc',
     'com.apple.msrpc.echosvc', 'com.apple.msrpc.lsarpc', 'com.apple.msrpc.mdssvc',
 )
@@ -119,9 +116,10 @@ def launchd_overrides(settings, previous):
     disabled = original.copy()
     if settings.get('auto_login'):
         disabled.update(dict.fromkeys(DESKTOP_DISABLED, True))
-    # Older desktop seeds disabled the service that supplies Safari's default media route,
-    # and disabled apsd before networking and /product/sub-product-type were in place.
-    for job in ('com.apple.audiomxd', 'com.apple.apsd'):
+    # Older desktop seeds disabled audiomxd (Safari's default media route), apsd (before
+    # networking and /product/sub-product-type were in place), and cryptexd (under the old
+    # static cryptex union before Preboot Cryptexes/ replaced it).
+    for job in ('com.apple.audiomxd', 'com.apple.apsd', 'com.apple.security.cryptexd'):
         if disabled.get(job) is True:
             del disabled[job]
     if settings.get('disable_fskitd', False):
@@ -145,17 +143,6 @@ def files(settings, originals):
     disabled = launchd_overrides(settings, previous)
     if disabled != previous:
         yield DISABLED, disabled, 0o644, 0, 0
-    if settings.get('auto_login'):
-        # launchd may already have registered a system job before reading disabled.plist.
-        # Apply the same policy once from a regular system-domain job.
-        script = 'Library/Scripts/erhai-offline-services.sh'
-        label = 'org.erhai.offline-services'
-        yield script, (Path(__file__).parent / 'bringup/offline-services.sh').read_bytes(), 0o755, 0, 0
-        yield updated('Library/LaunchDaemons/' + label + '.plist', {
-            'Label': label, 'RunAtLoad': True,
-            'ProgramArguments': ['/bin/sh', '/' + script, *OFFLINE_SERVICES],
-            'StandardErrorPath': '/dev/console',
-        })
     if skips_setup(settings):
         yield 'private/var/db/.AppleSetupDone', b'', 0o644, 0, 0
         languages, locale, templates = localization(settings)
