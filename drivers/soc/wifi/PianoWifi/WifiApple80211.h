@@ -1348,5 +1348,44 @@ struct Seen {
   }
 };
 
+// BSD link-quality thresholds from XNU xnu-12377.121.6
+// (ac9718fb1af618d5ce8678d0dc6e8a58f252216f) bsd/net/if_private.h:479, 484
+// (IFNET_LQM_THRESH_OFF, IFNET_LQM_THRESH_GOOD), matching Apple
+// IONetworkingFamily-188 IONetworkInterface.cpp:2286-2288 and
+// IOEthernetInterface.cpp:1421-1426.
+constexpr int kLqmOff = -2;
+constexpr int kLqmGood = 100;
+
+struct BsdLinkSyncResult {
+  bool flagsChanged = false;
+  bool lqmAttempted = false;
+  int targetLqm = kLqmOff;
+  int lqmError = 0;
+};
+
+// Reconcile BSD IFF_RUNNING and LQM independently: IOEthernetInterface::inputEvent
+// (IONetworkingFamily-188 IOEthernetInterface.cpp:1415-1427) skips
+// ifnet_set_link_quality for kIOMediumIEEE80211, so a matching IFF_RUNNING must
+// not suppress an LQM update. LQM is written only when it differs from targetLqm
+// (XNU initializes unset LQM to IFNET_LQM_THRESH_UNKNOWN = -1, which never equals
+// kLqmGood or kLqmOff).
+template <class GetFlags, class SetRunning, class GetLqm, class SetLqm>
+inline BsdLinkSyncResult syncBsdLinkState(bool authorized, bool force, uint32_t runningBit,
+                                          GetFlags &&getFlags, SetRunning &&setRunning,
+                                          GetLqm &&getLqm, SetLqm &&setLqm)
+{
+  BsdLinkSyncResult res = {};
+  res.targetLqm = authorized ? kLqmGood : kLqmOff;
+  if (force || ((getFlags() & runningBit) != 0) != authorized) {
+    setRunning(authorized);
+    res.flagsChanged = true;
+  }
+  if (getLqm() != res.targetLqm) {
+    res.lqmAttempted = true;
+    res.lqmError = setLqm(res.targetLqm);
+  }
+  return res;
+}
+
 }  // namespace a80211
 }  // namespace pianowifi

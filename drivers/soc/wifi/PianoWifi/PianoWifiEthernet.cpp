@@ -81,7 +81,7 @@ class PianoWifiEthernet : public IOEthernetController {
   // after boot 10f-c (the port open, en0 "link up", and not one frame of en0's ever handed to PianoWifi): why each output was
   // dropped, whether the stack brought the interface up at all, and the first frames each way (length, type, group bit)
   UInt64 fTxDown = 0, fTxSize = 0, fTxRefused = 0, fEnables = 0, fDisables = 0;
-  int fLastRefusal = 0;
+  int fLastRefusal = 0, fLastLqmErr = 0;
   unsigned fRxLogged = 0;
   void counters(const char *why);
 
@@ -90,10 +90,12 @@ class PianoWifiEthernet : public IOEthernetController {
   static void netLink(void *ctx, int up, const uint8_t *mac);
 
  protected:
-  // Called after the link state and selected medium are updated. The plain
-  // Ethernet personality has no additional event work; PianoWifi80211 uses
-  // the hook for the sheng event pair.
-  virtual void linkChanged(bool) {}
+  // Called from netLink() after the link state changes (changed=true) or on a
+  // repeated link callback (changed=false). Plain Ethernet only reconciles BSD
+  // flags/LQM (serialized by PianoWifi's gNetCallLock); PianoWifi80211
+  // serializes reconciliation under fSyncLock and emits apple80211 events on
+  // link transitions.
+  virtual void linkChanged(bool up, bool changed) { syncRunning(up, changed); }
   void syncRunning(bool authorized, bool force = false);
 
   // The link's medium, for PianoWifi80211 (the subclass included at the end of this file): the Ethernet one is always there,
@@ -232,14 +234,13 @@ void PianoWifiEthernet::netLink(void *ctx, int up, const uint8_t *mac)
                     "keeps its own; docs §13.7)");
   }
   self->runQueueOp(QueueOp::link, now);
-  if (now == self->fLinkUp) { self->syncRunning(now); return; }
+  if (now == self->fLinkUp) { self->linkChanged(now, false); return; }
   self->fLinkUp = now;
   ++self->fLinkChanges;
   IONetworkMedium *medium = (self->fMedium11On && self->fMedium11) ? self->fMedium11 : self->fMedium;
   self->setLinkStatus(now ? (kIONetworkLinkValid | kIONetworkLinkActive) : kIONetworkLinkValid, medium,
                       now ? kLinkSpeed : 0);
-  self->syncRunning(now, true);
-  self->linkChanged(now);
+  self->linkChanged(now, true);
   note("the link is %s (PianoWifi's port %s)", now ? "up" : "down", now ? "is authorized" : "closed: the association ended");
   self->counters(now ? "at the link's up" : "at the link's down");
 }
@@ -247,15 +248,37 @@ void PianoWifiEthernet::netLink(void *ctx, int up, const uint8_t *mac)
 // Family enable can set RUNNING while the station is still waiting for its
 // first profile. A repeated down is also meaningful after late BSD attach or
 // re-enable; repair only this bit, without changing administrative IFF_UP.
+// IOEthernetInterface::inputEvent skips ifnet_set_link_quality for IEEE 802.11
+// media (IONetworkingFamily-188 IOEthernetInterface.cpp:1415-1427), so keep BSD
+// LQM synchronized here with the authorized link state via com.apple.kpi.private
+// (XNU xnu-12377.121.6 bsd/net/kpi_interface.h:1964, 1972).
+// Callers are serialized (gNetCallLock in PianoWifiEthernet; fSyncLock in
+// PianoWifi80211), so fLastLqmErr needs no separate lock.
 void PianoWifiEthernet::syncRunning(bool authorized, bool force)
 {
   ifnet_t ifp = fInterface ? fInterface->getIfnet() : nullptr;
-  if (ifp) {
-    if (!force && ((ifnet_flags(ifp) & IFF_RUNNING) != 0) == authorized) return;
-    ifnet_set_flags(ifp, authorized ? IFF_RUNNING : 0, IFF_RUNNING);
+  if (!ifp) return;
+  const auto res = pianowifi::a80211::syncBsdLinkState(
+      authorized, force, uint32_t(IFF_RUNNING),
+      [ifp]() { return uint32_t(ifnet_flags(ifp)); },
+      [ifp](bool up) { ifnet_set_flags(ifp, up ? IFF_RUNNING : 0, IFF_RUNNING); },
+      [ifp]() { return ifnet_link_quality(ifp); },
+      [ifp](int lqm) { return int(ifnet_set_link_quality(ifp, lqm)); });
+  if (res.flagsChanged) {
     const uint32_t flags = uint32_t(ifnet_flags(ifp));
     note("the authorized link set IFF_RUNNING=%u (PianoWifiBsdLinkV1 ifnet flags %#x; DHCP gate %s)", (flags & IFF_RUNNING) ? 1u : 0u, flags,
          (flags & IFF_RUNNING) ? "open" : "closed");
+  }
+  if (res.lqmAttempted) {
+    if (res.lqmError == 0) {
+      fLastLqmErr = 0;
+      note("link quality updated to %d (%s)", res.targetLqm, authorized ? "good" : "off");
+    } else if (fLastLqmErr != res.lqmError) {
+      fLastLqmErr = res.lqmError;
+      note("ifnet_set_link_quality(%d) returned errno %d", res.targetLqm, res.lqmError);
+    }
+  } else {
+    fLastLqmErr = 0;
   }
 }
 

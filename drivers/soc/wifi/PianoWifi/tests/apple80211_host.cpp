@@ -1043,6 +1043,65 @@ int main()
     CHECK(mLeg.bandwidthMhz == 20 && mLeg.nss == 1 && mLeg.mcs == 0 && mLeg.rateMbps == 54u);
   }
 
+  // ---- BSD IFF_RUNNING and LQM reconciliation (IEEE 802.11 medium skips IOEthernetInterface LQM)
+  {
+    constexpr uint32_t kRunning = 0x40u;
+    uint32_t flags = kRunning;
+    int lqm = kLqmOff;   // IONetworkInterface::attachToDataLinkLayer sets -2 on initial link-down
+    int setLqmErr = 0;
+    unsigned flagWrites = 0, lqmWrites = 0;
+    auto sync = [&](bool authorized, bool force) {
+      return syncBsdLinkState(
+          authorized, force, kRunning,
+          [&]() { return flags; },
+          [&](bool up) {
+            ++flagWrites;
+            if (up) flags |= kRunning;
+            else flags &= ~kRunning;
+          },
+          [&]() { return lqm; },
+          [&](int next) {
+            ++lqmWrites;
+            if (setLqmErr == 0) lqm = next;
+            return setLqmErr;
+          });
+    };
+
+    // Bug regression: IFF_RUNNING is already set and force=false, yet LQM is stuck at -2.
+    auto r = sync(true, false);
+    CHECK(!r.flagsChanged && flagWrites == 0 && r.lqmAttempted && r.lqmError == 0 && lqmWrites == 1 && lqm == kLqmGood);
+
+    // Steady-state tick: neither flags nor LQM are touched.
+    r = sync(true, false);
+    CHECK(!r.flagsChanged && !r.lqmAttempted && flagWrites == 0 && lqmWrites == 1);
+
+    // Forced netLink(true) when LQM is already GOOD (e.g., Ethernet medium): updates flags only, no redundant LQM write.
+    r = sync(true, true);
+    CHECK(r.flagsChanged && flagWrites == 1 && !r.lqmAttempted && lqmWrites == 1);
+
+    // Disassociation / link-down: clears IFF_RUNNING and transitions LQM from GOOD (100) to OFF (-2).
+    r = sync(false, true);
+    CHECK(r.flagsChanged && (flags & kRunning) == 0 && flagWrites == 2 && r.lqmAttempted && lqmWrites == 2 && lqm == kLqmOff);
+
+    // Repeated forced link-down when LQM is already OFF (-2): no redundant LQM write.
+    r = sync(false, true);
+    CHECK(r.flagsChanged && flagWrites == 3 && !r.lqmAttempted && lqmWrites == 2);
+
+    // Uninitialized LQM (IFNET_LQM_THRESH_UNKNOWN = -1) converges on link-down and link-up.
+    lqm = -1;
+    r = sync(false, false);
+    CHECK(!r.flagsChanged && r.lqmAttempted && lqmWrites == 3 && lqm == kLqmOff);
+
+    // Late BSD attach: ENXIO leaves LQM stale until attached, then next tick converges cleanly.
+    lqm = -1;
+    setLqmErr = 6;   // ENXIO
+    r = sync(true, false);
+    CHECK(r.flagsChanged && (flags & kRunning) != 0 && r.lqmAttempted && r.lqmError == 6 && lqm == -1 && lqmWrites == 4);
+    setLqmErr = 0;
+    r = sync(true, false);
+    CHECK(!r.flagsChanged && r.lqmAttempted && r.lqmError == 0 && lqm == kLqmGood && lqmWrites == 5);
+  }
+
   if (failures) {
     std::printf("apple80211_host: %d failure(s)\n", failures);
     return 1;

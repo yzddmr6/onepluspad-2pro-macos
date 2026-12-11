@@ -134,11 +134,11 @@ class PianoWifi80211 : public IO80211Controller {
   void scanStarted();
   void noteOtherIoctl(unsigned long cmd);
   void report(const char *why);
-  void syncAssociation(bool emit = true, bool powerSetAccepted = false);
+  void syncAssociation(bool emit = true, bool powerSetAccepted = false, bool forceRunning = false);
   void noteIdentity(const char *why);
   void setOverride(bool on, bool onInterface);
   void applyInterfaceBinding(bool on);
-  void linkChanged(bool up) override;
+  void linkChanged(bool up, bool changed) override;
   errno_t mediaIoctl(struct ifmediareq *m);
   void applyMedium();
   void applyGrant(bool on);
@@ -1113,14 +1113,24 @@ void PianoWifi80211::applyInterfaceBinding(bool on)
 // The sheng path posts the link event together with the SSID/BSSID state
 // events whenever the association changes.  The initial attach has its own
 // down event above; this hook covers later link callbacks from PianoWifi's
-// Ethernet personality.
-void PianoWifi80211::linkChanged(bool up)
+// Ethernet personality and keeps all syncRunning() calls under fSyncLock so
+// an in-flight associationTick snapshot cannot overwrite a newer link edge.
+void PianoWifi80211::linkChanged(bool up, bool changed)
 {
   // Association state is part of the normal menu contract; the sheng A/B bit
   // only controls the extra interface-binding probes, not whether GET 13/21
   // and completion events are kept coherent.
   (void)up;
-  syncAssociation(true);
+  if (changed) {
+    syncAssociation(true, false, true);
+    return;
+  }
+  if (!fSyncLock) return;
+  IOLockLock(fSyncLock);
+  struct piano_wifi_assoc_snapshot raw = {};
+  if (piano_wifi_assoc_snapshot(&raw) == 0 && raw.version == PIANO_WIFI_ASSOC_SNAPSHOT_VERSION)
+    syncRunning(raw.authorized != 0, false);
+  IOLockUnlock(fSyncLock);
 }
 
 // Pull the supplicant's stable snapshot and turn changes into the kev stream
@@ -1128,7 +1138,7 @@ void PianoWifi80211::linkChanged(bool up)
 // Ethernet personality live in a separate kext and have no callback ABI to
 // the apple80211 front end.  Polling also covers roam/rejoin and a firmware
 // initiated leave uniformly.
-void PianoWifi80211::syncAssociation(bool emit, bool powerSetAccepted)
+void PianoWifi80211::syncAssociation(bool emit, bool powerSetAccepted, bool forceRunning)
 {
   using namespace pianowifi::a80211;
   if (!fState || !fSyncLock) return;
@@ -1189,7 +1199,7 @@ void PianoWifi80211::syncAssociation(bool emit, bool powerSetAccepted)
   // The initial idle state has no authorization edge. Reconcile after BSD
   // publication and family enable as well as on subsequent link changes,
   // before airportd/configd receive the matching power/association events.
-  syncRunning(next.authorized);
+  syncRunning(next.authorized, forceRunning);
   if (powerChanged) postEvent(kEvPowerChanged);
   syncDriverAvailable(false, nullptr);
   if (!changed) { IOLockUnlock(fSyncLock); return; }
