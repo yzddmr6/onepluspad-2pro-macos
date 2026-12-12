@@ -137,6 +137,27 @@ tools/build graphics --inputs /path/to/inputs --output /path/to/build
 
 `turnip-source` 取锁定的上游 Mesa，按顺序打上 `userland/turnip/patches` 里的补丁（每个文件写明来源），再准备原生驱动 ABI 头文件，输出位于 `turnip/mesa` 和 `turnip/abi`。可提供 `git/mesa` 作为本地镜像。`turnip` 使用 Darling 内的 Apple ld-classic 编译链接 arm64e 动态库。`graphics` 另外链接原生 Metal bundle，用固定版本的 rcodesign 完成封装签名，并构建固件加载器和 Metal 探测工具，输出位于 `graphics/`。本段可选的本地下载缓存为 `debs_20260608.zip` 和 `apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz`。Darling 在独立本地 Docker 容器中使用 SYS_ADMIN 和 SYS_PTRACE 运行。Linux 交叉编译器通过本地链接请求套接字调用 ld-classic。
 
+### 导出 A830 内置着色器包
+
+在构建主机运行以下命令。平板需运行 macOS，并有可加载 arm64e 驱动的 Python 3。先构建 `turnip` 取得源标识，再从 `graphics` 取已签名的动态库。这两步和最后的重建使用同一份源码、输入和构建镜像。
+
+```sh
+unset TU_BUILTIN_PACK
+out=/path/to/build
+inputs=/path/to/inputs
+tools/build turnip --inputs "$inputs" --output "$out"
+tools/build graphics --inputs "$inputs" --output "$out"
+ssh user@tablet 'mkdir -p turnip-export'
+scp tools/erhai-turnip-export "$out/turnip/tu-builtin-source-id" \
+    "$out/graphics/NativeAdrenoMetal.bundle/Contents/MacOS/libvulkan_freedreno.dylib" \
+    user@tablet:turnip-export/
+ssh user@tablet 'cd turnip-export && python3 erhai-turnip-export ./libvulkan_freedreno.dylib builtins.pack'
+scp user@tablet:turnip-export/builtins.pack "$out/builtins.pack"
+TU_BUILTIN_PACK="$out/builtins.pack" tools/build graphics --inputs "$inputs" --output "$out"
+```
+
+导出工具用指定的驱动创建 Vulkan 设备，调用驱动导出并校验着色器包，再把包内源标识与动态库旁的 `tu-builtin-source-id` 对照。匹配后才写入目标文件。成功退出码为 0，参数错误为 2，其余失败为 1。
+
 ## 内核源码
 
 ```sh

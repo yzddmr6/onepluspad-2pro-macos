@@ -1397,21 +1397,13 @@ def _metal_cache_items(output):
     ]
 
 
-def _metal_ready(output):
-    return (graphics_current(output, 'metal')
-            and all(p.is_dir() if rel == 'frameworks' else p.is_file() for rel, p in _metal_cache_items(output)))
+def metal(output, inputs, *, image=None):
+    graphics_product(output, inputs, 'metal', _metal_cache_items(output), None, image,
+                     lambda image: compile_metal(output, inputs, image),
+                     hardlink_items=('libnative_metal_bridge.a',))
 
 
-def metal(output, inputs):
-    if _metal_ready(output):
-        return
-    key = graphics_versions()['metal']
-    pc = product_cache_tools()
-    cache_root = pc['resolve'](inputs)
-    items = _metal_cache_items(output)
-    if pc['restore_tree'](cache_root, 'metal', key, items, hardlink_items=('libnative_metal_bridge.a',)) is not None:
-        (output / 'metal.inputs.sha256').write_text(key)
-        return
+def compile_metal(output, inputs, image):
     directory = output / 'metal'
     directory.mkdir(parents=True, exist_ok=True)
     # Remove any read-only cached artifacts before rebuilding in place while preserving Cargo's target dir.
@@ -1434,7 +1426,6 @@ def metal(output, inputs):
     if offline:
         mounts += ['-v', f"{(inputs / 'rustup').resolve()}:/rustup:ro",
                    '-v', f"{(inputs / 'cargo').resolve()}:/cargo-ro:ro"]
-    image = container_image(inputs, directory)
     jobs = build_jobs()
     network = ['--network', 'none', '-e', 'CARGO_NET_OFFLINE=true'] if offline else []
     run('docker', 'run', '--rm', '--platform', 'linux/amd64', *network, '--user', f'{os.getuid()}:{os.getgid()}',
@@ -1442,8 +1433,6 @@ def metal(output, inputs):
         '-v', f'{REPO}:/project:ro', *mounts, *compile_cache_args(inputs), '-w', '/build/metal/builder',
         '-e', 'HOME=/build/metal', '-e', 'PYTHONDONTWRITEBYTECODE=1', '-e', 'ZERO_AR_DATE=1', '-e', f'JOBS={jobs}',
         image, 'python3', '/project/tools/build-support/metal.py')
-    (output / 'metal.inputs.sha256').write_text(key)
-    pc['store_tree'](cache_root, 'metal', key, items, hardlink_items=('libnative_metal_bridge.a',))
 
 
 def turnip_sources(output, inputs):
@@ -1481,7 +1470,21 @@ def turnip_sources(output, inputs):
     print(mesa)
 
 
-def graphics_compile(output, inputs, script):
+def graphics_image(tag, *, required=False):
+    try:
+        # An empty listing means Docker is reachable and the tag needs to be created.
+        image = subprocess.check_output(['docker', 'image', 'ls', '--all', '--no-trunc', '--format', '{{.ID}}', tag],
+                                        text=True, stderr=None if required else subprocess.DEVNULL).strip()
+    except (OSError, subprocess.CalledProcessError):
+        if required:
+            raise
+        return None
+    if required and not image:
+        sys.exit(f'Docker did not report an image ID for {tag}')
+    return image
+
+
+def graphics_compile(output, inputs, script, image, *, builtin_pack=None):
     # Every graphics compile runs in the Turnip work directory and links with the builder's Apple tools, whichever target asks first.
     (output / 'turnip').mkdir(parents=True, exist_ok=True)
     checkout('builder', PIN['builder'], inputs, output / 'turnip/builder')
@@ -1489,15 +1492,24 @@ def graphics_compile(output, inputs, script):
     shared_tmp = output / 'graphics-tmp'
     shared_tmp.mkdir(exist_ok=True)
     service = runpy.run_path(str(REPO / 'tools/build-support/darling.py'))
-    image = container_image(inputs, output)
     jobs = build_jobs()
     docker = ['docker', 'run', '--rm', '--network', 'none', '--platform', 'linux/amd64',
               '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs, '--user', f'{os.getuid()}:{os.getgid()}',
               '-v', f'{output}:/build', '-v', f'{REPO}:/project:ro',
               *compile_cache_args(inputs), '-w', '/build/turnip', '-e', 'HOME=/build', '-e', 'TMPDIR=/build/graphics-tmp',
               '-e', 'MACOS_SDK=/build/' + str(sdk.relative_to(output)), '-e', 'PYTHONDONTWRITEBYTECODE=1',
-              '-e', 'PYTHONHASHSEED=1', '-e', 'ZERO_AR_DATE=1', '-e', f'JOBS={jobs}']
+              '-e', 'PYTHONHASHSEED=1', '-e', 'ZERO_AR_DATE=1', '-e', f'JOBS={jobs}',
+              '-e', f'TU_BUILTIN_IMAGE_ID={image}']
     command = ['python3', str(Path('/project/tools/build-support') / script)]
+    if builtin_pack is not None:
+        # The macOS linker relay owns the container's stdin, so the bytes that keyed the product go in as a
+        # content-addressed file of the build directory.
+        name = f'builtin-pack.{hashlib.sha256(builtin_pack).hexdigest()}.bin'
+        staged = output / 'turnip' / name
+        partial = staged.with_name(name + '.tmp')
+        partial.write_bytes(builtin_pack)
+        partial.replace(staged)
+        command.append('--builtin-pack=/build/turnip/' + name)
     if sys.platform == 'darwin':
         native = runpy.run_path(str(REPO / 'tools/build-support/darling_macos.py'))
         pin = PIN['cltools']
@@ -1514,7 +1526,11 @@ def graphics_compile(output, inputs, script):
             run(*docker, '-v', f'{link_service}:/link-service', image, *command)
 
 
-def graphics_versions():
+def read_builtin_pack():
+    return runpy.run_path(str(REPO / 'tools/build-support/turnip.py'))['read_builtin_pack']()
+
+
+def graphics_versions(builtin_pack=None, *, image=''):
     """What the Metal bridge, Turnip and the signed graphics products are built from. A product
     whose stamp differs is rebuilt; an existing file alone does not make it current."""
     def update(state, paths):
@@ -1528,6 +1544,8 @@ def graphics_versions():
         linker = (b'darwin\0' + PIN['cltools']['sha256'].encode()
                   + (REPO / 'tools/build-support/darling_macos.py').read_bytes())
     metal = hashlib.sha256(common)
+    if image:
+        metal.update(image.encode())
     update(metal, [REPO / 'tools/build-support/metal.py', REPO / 'userland/metal/NativeMetal',
                    REPO / 'userland/metal/macOS-DroidVM', REPO / 'userland/metal/patches'])
     panel_active = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())['display']['panel']['active']
@@ -1535,7 +1553,11 @@ def graphics_versions():
     update(turnip, [REPO / 'userland/turnip/patches', REPO / 'pins/gpu.lock.toml',
                     REPO / 'tools/build-support/turnip.py', REPO / 'tools/build-support/darwin-ld',
                     REPO / 'tools/build-support/darling.py'])
-    turnip.update(PIN['mesa']['commit'].encode())
+    turnip.update((REPO / 'tools/build-support/Dockerfile').read_bytes())
+    turnip.update(PIN['mesa']['commit'].encode() + b'\0' + image.encode())
+    if builtin_pack is not None:
+        turnip.update(b'\0builtin-pack\0')
+        turnip.update(builtin_pack)
     signed = hashlib.sha256((metal.hexdigest() + turnip.hexdigest()).encode() + linker
                             + json.dumps(PIN['signer'], sort_keys=True).encode())
     update(signed, [REPO / 'tools/build-support/graphics.py', REPO / 'tools/build-support/darwin-ld',
@@ -1544,29 +1566,75 @@ def graphics_versions():
     return {'metal': metal.hexdigest(), 'turnip': turnip.hexdigest(), 'graphics': signed.hexdigest()}
 
 
-def graphics_current(output, name):
+def graphics_product(output, inputs, name, items, builtin_pack, image, build, *, hardlink_items=()):
     stamp = output / f'{name}.inputs.sha256'
-    return stamp.is_file() and stamp.read_text() == graphics_versions()[name]
-
-
-def turnip(output, inputs):
-    result = output / 'turnip/libvulkan_freedreno.dylib'
-    if graphics_current(output, 'turnip') and result.is_file():
-        print(result)
-        return
-    key = graphics_versions()['turnip']
+    saved = stamp.read_text() if stamp.is_file() else ''
+    if image is None:
+        image = graphics_image(PIN['container']['image'])
     pc = product_cache_tools()
     cache_root = pc['resolve'](inputs)
-    if pc['restore_tree'](cache_root, 'turnip', key, [('libvulkan_freedreno.dylib', result)]) is not None:
-        (output / 'turnip.inputs.sha256').write_text(key)
-        print(result)
+
+    def cached_images():
+        local_image = saved.partition('\n')[2]
+        if local_image:
+            yield local_image
+        base_key = graphics_versions(builtin_pack)[name]
+        candidates = []
+        for marker in (cache_root / name).glob('[0-9a-f]*/.complete'):
+            try:
+                metadata = json.loads(marker.read_text()).get('metadata', {})
+                cached_image = metadata.get('image_id')
+                if (metadata.get('base_key') == base_key and isinstance(cached_image, str)
+                        and cached_image and cached_image != local_image):
+                    # Restoring touches the marker, so order by the entry's publication instead.
+                    candidates.append((marker.parent.stat().st_mtime_ns, cached_image))
+            except (OSError, ValueError, AttributeError):
+                continue
+        for _, cached_image in sorted(candidates, reverse=True):
+            yield cached_image
+
+    def check(candidate):
+        key = graphics_versions(builtin_pack, image=candidate)[name]
+        version = f'{key}\n{candidate}'
+        if saved == version and all(p.is_dir() if rel == 'frameworks' or rel.endswith('.bundle') else p.is_file()
+                                    for rel, p in items):
+            return key, version, True
+        # A partial restore or build must not leave a stamp for the previous products.
+        stamp.unlink(missing_ok=True)
+        hit = pc['restore_tree'](cache_root, name, key, items, hardlink_items=hardlink_items) is not None
+        if hit:
+            stamp.write_text(version)
+        return key, version, hit
+
+    if image is None:
+        for cached_image in cached_images():
+            if check(cached_image)[2]:
+                return
+    if not image:
+        image = graphics_image(container_image(inputs, output), required=True)
+    key, version, hit = check(image)
+    if hit:
         return
-    # Reset Mesa in place when present; turnip.py reuses the Meson build directory via meson configure when flags match.
-    result.unlink(missing_ok=True)
-    turnip_sources(output, inputs)
-    graphics_compile(output, inputs, 'turnip.py')
-    (output / 'turnip.inputs.sha256').write_text(key)
-    pc['store_tree'](cache_root, 'turnip', key, [('libvulkan_freedreno.dylib', result)])
+
+    build(image)
+    pc['store_tree'](cache_root, name, key, items, hardlink_items=hardlink_items,
+                     metadata={'base_key': graphics_versions(builtin_pack)[name], 'image_id': image})
+    stamp.write_text(version)
+
+
+def turnip(output, inputs, builtin_pack, *, image=None):
+    result = output / 'turnip/libvulkan_freedreno.dylib'
+    source_id = result.with_name('tu-builtin-source-id')
+    items = [(result.name, result), (source_id.name, source_id)]
+
+    def build(image):
+        # Reset Mesa in place; turnip.py can reuse the Meson build directory.
+        result.unlink(missing_ok=True)
+        turnip_sources(output, inputs)
+        graphics_compile(output, inputs, 'turnip.py', image, builtin_pack=builtin_pack)
+
+    graphics_product(output, inputs, 'turnip', items, builtin_pack, image, build)
+    print(result)
 
 
 def _graphics_cache_items(output):
@@ -1579,23 +1647,16 @@ def _graphics_cache_items(output):
 
 
 def graphics(output, inputs):
-    items = _graphics_cache_items(output)
-    if graphics_current(output, 'graphics') and all(
-            p.is_dir() if rel.endswith('.bundle') else p.is_file() for rel, p in items):
-        return
-    key = graphics_versions()['graphics']
-    pc = product_cache_tools()
-    cache_root = pc['resolve'](inputs)
-    if pc['restore_tree'](cache_root, 'graphics', key, items) is not None:
-        (output / 'graphics.inputs.sha256').write_text(key)
-        return
-    metal(output, inputs)
-    turnip(output, inputs)
-    ensure_rcodesign(output, inputs)
-    shutil.rmtree(output / 'graphics', ignore_errors=True)
-    graphics_compile(output, inputs, 'graphics.py')
-    (output / 'graphics.inputs.sha256').write_text(key)
-    pc['store_tree'](cache_root, 'graphics', key, items)
+    builtin_pack = read_builtin_pack()
+
+    def build(image):
+        metal(output, inputs, image=image)
+        turnip(output, inputs, builtin_pack, image=image)
+        ensure_rcodesign(output, inputs)
+        shutil.rmtree(output / 'graphics', ignore_errors=True)
+        graphics_compile(output, inputs, 'graphics.py', image)
+
+    graphics_product(output, inputs, 'graphics', _graphics_cache_items(output), builtin_pack, None, build)
 
 
 def stage0(output, inputs):
@@ -1876,7 +1937,7 @@ def _dispatch(args, output, inputs, mode, data_size, memory_map):
         graphics(output, inputs)
         return
     if args.target == 'turnip':
-        turnip(output, inputs)
+        turnip(output, inputs, read_builtin_pack())
         return
     if args.target == 'turnip-source':
         turnip_sources(output, inputs)

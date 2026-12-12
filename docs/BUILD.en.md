@@ -137,6 +137,27 @@ tools/build graphics --inputs /path/to/inputs --output /path/to/build
 
 `turnip-source` takes the pinned upstream Mesa, applies the series in `userland/turnip/patches` in order (each file names its origin) and prepares the native driver ABI headers under `turnip/mesa` and `turnip/abi`. Supply an optional mirror as `git/mesa`. The `turnip` target builds the arm64e dylib using Apple ld-classic inside Darling. `graphics` also links the native Metal bundle, seals it with the pinned rcodesign, and builds the firmware loader and Metal probe. The resulting files are under `graphics/`. Optional local downloads for this stage are `debs_20260608.zip` and `apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz`. Darling uses a separate local Docker container with SYS_ADMIN and SYS_PTRACE for its runtime. The Linux cross-compiler communicates with ld-classic over a local link-request socket.
 
+### Export an A830 builtin shader pack
+
+Run these commands on the build host. The tablet must be running macOS with a Python 3 interpreter that can load the arm64e driver. Build `turnip` first to obtain its source ID, then take the signed dylib from `graphics`. Use the same checkout, inputs and build image for both stages and the final rebuild.
+
+```sh
+unset TU_BUILTIN_PACK
+out=/path/to/build
+inputs=/path/to/inputs
+tools/build turnip --inputs "$inputs" --output "$out"
+tools/build graphics --inputs "$inputs" --output "$out"
+ssh user@tablet 'mkdir -p turnip-export'
+scp tools/erhai-turnip-export "$out/turnip/tu-builtin-source-id" \
+    "$out/graphics/NativeAdrenoMetal.bundle/Contents/MacOS/libvulkan_freedreno.dylib" \
+    user@tablet:turnip-export/
+ssh user@tablet 'cd turnip-export && python3 erhai-turnip-export ./libvulkan_freedreno.dylib builtins.pack'
+scp user@tablet:turnip-export/builtins.pack "$out/builtins.pack"
+TU_BUILTIN_PACK="$out/builtins.pack" tools/build graphics --inputs "$inputs" --output "$out"
+```
+
+The exporter opens the specified driver, creates a Vulkan device and asks the driver to export and validate the pack. It compares the exported source ID with the adjacent `tu-builtin-source-id` before publishing the file. Exit status is 0 on success, 2 for incorrect arguments and 1 on failure.
+
 ## Kernel source
 
 ```sh

@@ -4,6 +4,7 @@
 # $OUT is a fresh empty directory. A test with "needs" runs only when those environment variables are set:
 #   BUILD  a tools/build output directory: driver-inputs/native and the *-upstream and gpu-source checkouts the
 #          drivers build from, at the commits pinned in pins/ (the tests read the commit from the pin).
+#   MESA_SOURCE  a Mesa git object store containing the commit pinned in pins/kernel-build.lock.toml.
 # C and C++ tests build with -Wall -Wextra -Werror and AddressSanitizer/UndefinedBehaviorSanitizer unless noted.
 
 [[test]]
@@ -1213,6 +1214,30 @@ grep -q "pub trait Kind: Sized + Send + Sync" "$PURGE"
 rustc --edition 2021 --test tests/metal/test_purgeable_placement_arc.rs -o "$OUT/t"
 "$OUT/t"
 '''
+
+[[test]]
+name = "turnip-builtin-shader-pack"
+paths = [
+  "tools/build-support/turnip.py",
+  "tools/build",
+  "userland/turnip/patches/0007-turnip-builtin-shader-pack.patch",
+  "tests/turnip/test_builtin_shader_pack.py",
+  "tools/erhai-turnip-export",
+  "tests/turnip/test_export_tool.py",
+  "tests/turnip/mock_export_icd.c",
+]
+run = "python3 -m unittest tests/turnip/test_builtin_shader_pack.py tests/turnip/test_export_tool.py"
+
+[[test]]
+name = "turnip-builtin-variant-round-trip"
+paths = [
+  "userland/turnip/patches/",
+  "tools/build-support/turnip.py",
+  "tests/turnip/",
+  "pins/kernel-build.lock.toml",
+]
+needs = ["MESA_SOURCE"]
+run = "python3 tests/turnip/run_builtin_variant_test.py"
 
 [[test]]
 name = "turnip-error-contract"

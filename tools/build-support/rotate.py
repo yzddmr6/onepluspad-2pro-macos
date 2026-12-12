@@ -103,7 +103,7 @@ def artifacts(output, inputs, build):
         tar.extractall(work, filter='data')
     subprocess.run(['patch', '--batch', '--fuzz=0', '-p1', '-i',
                     PROJECT / 'drivers/soc/sensors/erhai-rotated.patch'], cwd=work, check=True)
-    build['graphics_compile'](output, inputs, 'rotate.py')
+    build['graphics_compile'](output, inputs, 'rotate.py', build['container_image'](inputs, output))
     temp = work / 'install.tar.tmp'
     with tarfile.open(temp, 'w') as tar:
         for (path, mode), src in zip(install_entries(root), (work / NAME, work / 'package/PianoAuto/daemon' / JOB)):

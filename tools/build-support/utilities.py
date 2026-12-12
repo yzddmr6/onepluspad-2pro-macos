@@ -159,7 +159,7 @@ def artifacts(output, inputs, build):
     shutil.rmtree(root, ignore_errors=True)
     build['ensure_native_checkout'](output, inputs)
     build['ensure_rcodesign'](output, inputs)
-    build['graphics_compile'](output, inputs, 'utilities.py')
+    build['graphics_compile'](output, inputs, 'utilities.py', build['container_image'](inputs, output))
     tar_tmp = work / 'install.tar.tmp'
     with tarfile.open(tar_tmp, 'w') as tar:
         for path, mode in install_entries(root):

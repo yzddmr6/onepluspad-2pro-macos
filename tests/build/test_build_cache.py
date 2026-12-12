@@ -321,24 +321,28 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         artifact = out / 'linked'
         artifact.write_bytes(b'linked')
         items = [('linked', artifact)]
-        cache = self.root / 'cache'
+        image = 'sha256:' + '1' * 64
         with patch.object(sys, 'platform', 'linux'):
-            linux = build['graphics_versions']()
+            linux = build['graphics_versions'](image=image)
         with patch.object(sys, 'platform', 'darwin'):
-            initial = build['graphics_versions']()
+            initial = build['graphics_versions'](image=image)
             with patch.dict(build['PIN']['cltools'], sha256='a' * 64):
-                upgraded = build['graphics_versions']()
+                upgraded = build['graphics_versions'](image=image)
             bridge = repo / 'tools/build-support/darling_macos.py'
             bridge.write_text(bridge.read_text() + '\n')
-            changed = build['graphics_versions']()
+            changed = build['graphics_versions'](image=image)
             for name in ('turnip', 'graphics'):
                 self.assertEqual(len({keys[name] for keys in (linux, initial, upgraded, changed)}), 4)
                 stamp = out / f'{name}.inputs.sha256'
-                for stale in (linux[name], initial[name], upgraded[name]):
-                    stamp.write_text(stale)
-                    product_cache.store_tree(cache, name, stale, items)
-                    self.assertFalse(build['graphics_current'](out, name))
-                    self.assertIsNone(product_cache.restore_tree(cache, name, changed[name], items))
+                for i, stale in enumerate((linux[name], initial[name], upgraded[name])):
+                    # Neither the local stamp nor the shared cache of a stale key makes the product current.
+                    inputs = self.root / f'inputs-{name}-{i}'
+                    stamp.write_text(f'{stale}\n{image}')
+                    product_cache.store_tree(product_cache.resolve(inputs), name, stale, items)
+                    rebuilt = []
+                    build['graphics_product'](out, inputs, name, items, None, image, rebuilt.append)
+                    self.assertEqual(rebuilt, [image])
+                    self.assertEqual(stamp.read_text(), f'{changed[name]}\n{image}')
 
     def test_desktop_linker_changes_invalidate_only_darwin(self):
         repo = cloned_repo(self.root, ['tools'])

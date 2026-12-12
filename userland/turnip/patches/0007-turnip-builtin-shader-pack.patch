@@ -1,7 +1,7 @@
 SPDX-License-Identifier: MIT
 Origin: https://github.com/Droid-VM/UniXNU 527b8b7a31192df14b96d10a70c339845ed2cd12 patches/mesa/turnip-builtin-shader-pack.patch
 Authors: rpone, HuJK, 2026-10-20 to 2026-10-23
-Rebased onto Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811: applies unchanged.
+Rebased onto Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811: use its IR3 blob format.
 
 diff --git a/meson.options b/meson.options
 index 73adba7..2f332ac 100644
@@ -33,10 +33,10 @@ index 9f25807..a5f3d2b 100644
    # The wsi layer's device entrypoint table references weak symbols that nothing defines; ld64 needs them allowed.
 diff --git a/src/freedreno/vulkan/tu_builtin_cache.cc b/src/freedreno/vulkan/tu_builtin_cache.cc
 new file mode 100644
-index 0000000..1251f35
+index 0000000..e43c298
 --- /dev/null
 +++ b/src/freedreno/vulkan/tu_builtin_cache.cc
-@@ -0,0 +1,259 @@
+@@ -0,0 +1,429 @@
 +/* SPDX-License-Identifier: MIT */
 +/* Driver-owned, build-time embedded builtin variants. This is not a general
 + * untrusted shader import API. Pack generation must use this exact compiler
@@ -56,6 +56,9 @@ index 0000000..1251f35
 +#endif
 +
 +static constexpr unsigned variant_count = GLOBAL_SH_COUNT + 2;
++#ifdef TU_BUILTIN_PACK_HEADER
++static_assert(variant_count == 23, "TUBUILT1 count must match the build-time pack validator");
++#endif
 +static constexpr size_t max_pack_size = 4 * 1024 * 1024;
 +static constexpr size_t max_variant_size = 256 * 1024;
 +
@@ -90,142 +93,310 @@ index 0000000..1251f35
 +   return !in->overrun && bytes <= (size_t)(in->end - in->current);
 +}
 +
-+/* Read only after bounding the record and every allocation. Unlike the
-+ * general IR3 disk-cache reader, failure is checked before dereferencing an
-+ * allocation, and no allocation size is taken from an unchecked short blob. */
-+static struct ir3_shader_variant *
-+read_variant(struct blob_reader *in, struct ir3_compiler *compiler, void *owner)
++/* Mesa blob uint32 fields align relative to the blob, including variant sub-blobs. */
++static bool
++read_uint32(struct blob_reader *in, uint32_t *value)
 +{
-+   if (!available(in, sizeof(struct ir3_shader_key) + 8))
-+      return NULL;
-+   struct ir3_shader_key key;
-+   blob_copy_bytes(in, &key, sizeof(key));
-+   const struct ir3_shader_key zero_key = {};
-+   if (memcmp(&key, &zero_key, sizeof(key)))
-+      return NULL;
-+   const uint32_t stage = blob_read_uint32(in);
-+   const uint32_t mergedregs = blob_read_uint32(in);
-+   if ((stage != MESA_SHADER_VERTEX && stage != MESA_SHADER_FRAGMENT) || mergedregs > 1)
-+      return NULL;
++   const size_t offset = in->current - in->data;
++   const size_t padding = align(offset, sizeof(*value)) - offset;
++   if (!available(in, padding + sizeof(*value)))
++      return false;
++   for (size_t i = 0; i < padding; ++i) {
++      if (in->current[i])
++         return false;
++   }
++   *value = blob_read_uint32(in);
++   return true;
++}
++
++static uint8_t
++bool_byte(const bool *field)
++{
++   static_assert(sizeof(bool) == sizeof(uint8_t));
++   uint8_t byte;
++   memcpy(&byte, field, sizeof(byte));
++   return byte;
++}
++
++static bool
++valid_builtin_flags(const struct ir3_shader_variant *v)
++{
++   /* Global blits pass a zero tu_pvtmem_config and both noop FS variants
++    * have no scratch. IR3 only selects per-wave layout for compute stages. */
++   if (v->pvtmem_size || bool_byte(&v->pvtmem_per_wave) != 0)
++      return false;
++
++   /* IR3 copies the cache tail as bytes. Check standalone bools before any
++    * typed read. VS/FS stage-specific flags and input flags are bitfields. */
++   const bool *const flags[] = {
++      &v->info.double_threadsize, &v->info.multi_dword_ldp_stp,
++      &v->info.early_preamble, &v->info.uses_ray_intersection,
++      &v->multi_pos_output, &v->dual_src_blend, &v->early_preamble,
++      &v->frag_face, &v->color0_mrt, &v->writes_pos, &v->writes_smask,
++      &v->writes_psize, &v->writes_viewport, &v->writes_stencilref,
++      &v->writes_shading_rate, &v->reads_primid, &v->reads_shading_rate,
++      &v->reads_smask, &v->fb_read, &v->has_ssbo, &v->bindless_tex,
++      &v->bindless_samp, &v->bindless_ibo, &v->bindless_ubo, &v->need_pixlod,
++      &v->need_full_quad, &v->need_driver_params, &v->no_earlyz, &v->has_kill,
++      &v->sample_shading, &v->post_depth_coverage, &v->empty,
++      &v->has_no_side_effects, &v->has_no_ds_effects, &v->prefetch_end_of_quad,
++      &v->local_size_variable, &v->has_barrier,
++   };
++   for (const bool *flag : flags)
++      if (bool_byte(flag) > 1)
++         return false;
++   for (const auto &output : v->outputs)
++      if (bool_byte(&output.half) > 1)
++         return false;
++   for (const auto &prefetch : v->sampler_prefetch)
++      if (bool_byte(&prefetch.bindless) > 1)
++         return false;
++   for (const auto &range : v->const_state->ubo_state.range)
++      if (bool_byte(&range.ubo.bindless) > 1 || bool_byte(&range.ubo.global) > 1 ||
++          bool_byte(&range.can_speculate) > 1)
++         return false;
++   return true;
++}
++
++static bool
++valid_metadata(const struct ir3_shader_variant *v)
++{
++   if (v->outputs_count > ARRAY_SIZE(v->outputs) ||
++       v->inputs_count > ARRAY_SIZE(v->inputs) ||
++       v->num_sampler_prefetch > ARRAY_SIZE(v->sampler_prefetch) ||
++       v->astc_srgb.count > ARRAY_SIZE(v->astc_srgb.orig_idx) ||
++       v->tg4.count > ARRAY_SIZE(v->tg4.orig_idx) ||
++       v->stream_output.num_outputs || v->input_size)
++      return false;
++
++   const auto *cs = v->const_state;
++   const unsigned max_const = v->type == MESA_SHADER_VERTEX ?
++      v->compiler->max_const_geom : v->compiler->max_const_frag;
++   /* Fixed blit and empty shaders use no push constants. Inspect the bytes
++    * before tu_pipeline reads this serialized enum as a typed value. */
++   const auto none = IR3_PUSH_CONSTS_NONE;
++   if (memcmp(&cs->push_consts_type, &none, sizeof(none)) ||
++       cs->ubo_state.num_enabled > ARRAY_SIZE(cs->ubo_state.range) ||
++       cs->allocs.max_const_offset_vec4 > max_const || v->constlen > max_const ||
++       cs->allocs.consts[IR3_CONST_ALLOC_DRIVER_PARAMS].offset_vec4 > max_const ||
++       cs->num_driver_params > max_const * 4)
++      return false;
++
++   /* tu_clear_blit builds vertex-ID-only VS with position and one other
++    * output, and FS with at most one vec4 varying. This bounds VPC linkage
++    * (including the appended position and layer) and the interpolation arrays. */
++   if (v->type == MESA_SHADER_VERTEX) {
++      if (v->attr_in || v->outputs_count > 2)
++         return false;
++      for (unsigned i = 0; i < v->outputs_count; ++i)
++         if (v->outputs[i].view)
++            return false;
++      for (unsigned i = 0; i < v->inputs_count; ++i) {
++         const auto &input = v->inputs[i];
++         if (!input.sysval && input.regid != regid(63, 0))
++            return false;
++      }
++   } else {
++      unsigned varyings = 0;
++      if (v->total_in > 4)
++         return false;
++      for (unsigned i = 0; i < v->inputs_count; ++i) {
++         const auto &input = v->inputs[i];
++         if (input.bary && input.compmask &&
++             (++varyings > 1 || input.inloc + util_last_bit(input.compmask) > 4))
++            return false;
++      }
++      if (v->num_sampler_prefetch) {
++         uint32_t bary;
++         static_assert(sizeof(bary) == sizeof(v->prefetch_bary_type));
++         memcpy(&bary, &v->prefetch_bary_type, sizeof(bary));
++         if (bary >= IJ_COUNT)
++            return false;
++         const opc_t sam = OPC_SAM;
++         for (unsigned i = 0; i < v->num_sampler_prefetch; ++i)
++            if (memcmp(&v->sampler_prefetch[i].tex_opc, &sam, sizeof(sam)))
++               return false;
++      }
++   }
++   return true;
++}
++
++static VkResult
++read_variant(struct blob_reader *in, struct ir3_compiler *compiler, void *owner,
++             mesa_shader_stage stage, struct ir3_shader_variant **variant)
++{
++   /* Match ir3_shader_assemble and ir3_nir_lower_load_constant in bytes. */
++   const uint64_t instr_align = uint64_t(compiler->instr_align) * sizeof(uint64_t);
++   const uint64_t const_align = uint64_t(compiler->const_upload_unit) * 4 * sizeof(uint32_t);
++   if (!instr_align || !const_align)
++      return VK_ERROR_INITIALIZATION_FAILED;
++   const struct ir3_shader_key key = {};
++   const void *serialized_key = blob_read_bytes(in, sizeof(key));
++   uint32_t serialized_stage;
++   if (!serialized_key || memcmp(serialized_key, &key, sizeof(key)) ||
++       !read_uint32(in, &serialized_stage) || serialized_stage != (uint32_t)stage ||
++       !available(in, 1))
++      return VK_ERROR_INITIALIZATION_FAILED;
++   const uint8_t mergedregs = blob_read_uint8(in);
++   if (mergedregs > 1)
++      return VK_ERROR_INITIALIZATION_FAILED;
++   const bool merged = mergedregs;
++
 +   struct ir3_shader_variant *v = rzalloc(owner, struct ir3_shader_variant);
 +   if (!v)
-+      return NULL;
-+   v->compiler = compiler;
-+   v->key = key;
-+   v->type = (mesa_shader_stage) stage;
-+   v->mergedregs = mergedregs;
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
 +   v->const_state = rzalloc(v, struct ir3_const_state);
 +   if (!v->const_state)
-+      return NULL;
-+   unsigned count = stage == MESA_SHADER_VERTEX && ir3_has_binning_vs(&key) ? 2 : 1;
-+   for (unsigned i = 0; i < count; ++i) {
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   const bool has_binning = stage == MESA_SHADER_VERTEX && ir3_has_binning_vs(&key);
++   for (unsigned i = 0; i <= has_binning; ++i) {
 +      struct ir3_shader_variant *part = v;
 +      if (i) {
 +         part = rzalloc(v, struct ir3_shader_variant);
 +         if (!part)
-+            return NULL;
++            return VK_ERROR_OUT_OF_HOST_MEMORY;
 +         v->binning = part;
-+         part->compiler = compiler;
-+         part->key = key;
-+         part->type = MESA_SHADER_VERTEX;
-+         part->mergedregs = mergedregs;
 +         part->binning_pass = true;
 +         part->nonbinning = v;
 +         part->const_state = v->const_state;
 +      }
++      part->compiler = compiler;
++      part->key = key;
++      part->type = stage;
 +      if (!available(in, VARIANT_CACHE_SIZE))
-+         return NULL;
++         return VK_ERROR_INITIALIZATION_FAILED;
 +      blob_copy_bytes(in, VARIANT_CACHE_PTR(part), VARIANT_CACHE_SIZE);
 +      const size_t size = part->info.size;
-+      if (!size || size > max_variant_size || size % 4 ||
-+          part->info.sizedwords * sizeof(uint32_t) > size ||
-+          part->info.constant_data_offset > size || !available(in, size))
-+         return NULL;
-+      part->bin = (uint32_t *) ralloc_size(part, size);
-+      if (!part->bin)
-+         return NULL;
-+      blob_copy_bytes(in, part->bin, size);
++      const size_t words = part->info.sizedwords;
++      const size_t offset = part->info.constant_data_offset;
++      /* ir3_collect_info pads to the group boundary or to the last
++       * instruction plus four NOPs, whichever is larger. */
++      const uint64_t group_slots = uint64_t(part->instrlen) * compiler->instr_align;
++      if (!words || words % 2 || size % instr_align || words > size / sizeof(uint32_t) ||
++          !part->instrlen || words / 2 < group_slots || words / 2 > group_slots + 4 ||
++          offset > size || offset % const_align ||
++          part->constant_data_size > size - offset || part->constant_data_size % const_align ||
++          (part->constant_data_size && offset < words * sizeof(uint32_t)) ||
++          memcmp(&part->mergedregs, &merged, sizeof(merged)) || !available(in, size))
++         return VK_ERROR_INITIALIZATION_FAILED;
++      const void *bin = blob_read_bytes(in, size);
 +      if (!i) {
 +         if (!available(in, sizeof(*part->const_state)))
-+            return NULL;
++            return VK_ERROR_INITIALIZATION_FAILED;
 +         blob_copy_bytes(in, part->const_state, sizeof(*part->const_state));
 +      }
++      if (!valid_builtin_flags(part) || !valid_metadata(part))
++         return VK_ERROR_INITIALIZATION_FAILED;
++      part->bin = (uint32_t *)ralloc_memdup(part, bin, size);
++      if (!part->bin)
++         return VK_ERROR_OUT_OF_HOST_MEMORY;
 +      if (!compiler->info->props.load_shader_consts_via_preamble) {
-+         if (!available(in, 4))
-+            return NULL;
-+         unsigned n = blob_read_uint32(in);
-+         if (n > max_variant_size / 4 || !available(in, (size_t)n * 4))
-+            return NULL;
-+         part->imm_state.size = part->imm_state.count = n;
++         uint32_t n;
++         if (!read_uint32(in, &n) || n % 4 || n > max_variant_size / sizeof(uint32_t) ||
++             (i && n != v->imm_state.size) || !available(in, n * sizeof(uint32_t)))
++            return VK_ERROR_INITIALIZATION_FAILED;
 +         if (n) {
-+            part->imm_state.values = (uint32_t *) ralloc_size(part, (size_t)n * 4);
++            const size_t bytes = n * sizeof(uint32_t);
++            part->imm_state.values = (uint32_t *)ralloc_memdup(part, blob_read_bytes(in, bytes), bytes);
 +            if (!part->imm_state.values)
-+               return NULL;
-+            blob_copy_bytes(in, part->imm_state.values, (size_t)n * 4);
++               return VK_ERROR_OUT_OF_HOST_MEMORY;
 +         }
++         part->imm_state.size = part->imm_state.count = n;
 +      }
 +   }
-+   return v;
++   if (in->current != in->end)
++      return VK_ERROR_INITIALIZATION_FAILED;
++   *variant = v;
++   return VK_SUCCESS;
 +}
 +
-+static bool
++static VkResult
 +decode(struct tu_device *dev, const void *data, size_t size, void *owner,
 +       struct ir3_shader_variant **variants)
 +{
-+   if (strlen(TU_BUILTIN_SOURCE_ID) != 64 || !data || size > max_pack_size || size < 32)
-+      return false;
 +   uint8_t digest[BLAKE3_OUT_LEN];
-+   _mesa_blake3_compute(data, size - sizeof(digest), digest);
-+   if (memcmp(digest, (const uint8_t *)data + size - sizeof(digest), sizeof(digest)))
-+      return false;
++   if (strlen(TU_BUILTIN_SOURCE_ID) != 64 || !data || size > max_pack_size || size < sizeof(digest))
++      return VK_ERROR_INITIALIZATION_FAILED;
++   size -= sizeof(digest);
++   _mesa_blake3_compute(data, size, digest);
++   if (memcmp(digest, (const uint8_t *)data + size, sizeof(digest)))
++      return VK_ERROR_INITIALIZATION_FAILED;
++
 +   struct blob header;
 +   blob_init(&header);
 +   identity(dev, &header);
-+   const bool matches = !header.out_of_memory && header.size <= size - sizeof(digest) &&
-+                        !memcmp(header.data, data, header.size);
 +   const size_t prefix = header.size;
++   VkResult result = header.out_of_memory ? VK_ERROR_OUT_OF_HOST_MEMORY :
++      prefix > size || memcmp(header.data, data, prefix) ? VK_ERROR_INITIALIZATION_FAILED : VK_SUCCESS;
 +   blob_finish(&header);
-+   if (!matches)
-+      return false;
++   if (result != VK_SUCCESS)
++      return result;
++
 +   struct blob_reader in;
-+   blob_reader_init(&in, (const uint8_t *)data + prefix, size - prefix - sizeof(digest));
++   blob_reader_init(&in, (const uint8_t *)data + prefix, size - prefix);
++   size_t words = 0;
 +   for (unsigned i = 0; i < variant_count; ++i) {
-+      if (!available(&in, 8) || blob_read_uint32(&in) != i)
-+         return false;
-+      const size_t length = blob_read_uint32(&in);
-+      if (!length || length > max_variant_size || !available(&in, length))
-+         return false;
++      uint32_t index, length;
++      if (!read_uint32(&in, &index) || index != i || !read_uint32(&in, &length) ||
++          !length || length > max_variant_size || !available(&in, length))
++         return VK_ERROR_INITIALIZATION_FAILED;
 +      struct blob_reader entry;
-+      blob_reader_init(&entry, in.current, length);
-+      variants[i] = read_variant(&entry, dev->compiler, owner);
-+      if (!variants[i] || entry.overrun || entry.current != entry.end ||
-+          variants[i]->type != (i < 3 ? MESA_SHADER_VERTEX : MESA_SHADER_FRAGMENT))
-+         return false;
-+      in.current += length;
++      blob_reader_init(&entry, blob_read_bytes(&in, length), length);
++      const auto stage = i <= GLOBAL_SH_VS_CLEAR ? MESA_SHADER_VERTEX : MESA_SHADER_FRAGMENT;
++      result = read_variant(&entry, dev->compiler, owner, stage, &variants[i]);
++      if (result != VK_SUCCESS)
++         return result;
++      if (i < GLOBAL_SH_COUNT) {
++         /* The global BO upload in compile_shader copies only instructions. */
++         if (variants[i]->constant_data_size)
++            return VK_ERROR_INITIALIZATION_FAILED;
++         words += align(variants[i]->info.sizedwords, 32);
++      }
 +   }
-+   uint64_t words = 0;
-+   for (unsigned i = 0; i < GLOBAL_SH_COUNT; ++i)
-+      words += align(variants[i]->info.sizedwords, 32);
-+   return words <= ARRAY_SIZE(((struct tu6_global *)0)->shaders) &&
-+          !in.overrun && in.current == in.end;
++   return words <= ARRAY_SIZE(((struct tu6_global *)0)->shaders) && in.current == in.end ?
++      VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
 +}
++
++static bool
++builtin_pack_eligible(const struct tu_device *dev)
++{
++   /* Custom hardware features and IR3 debugging must take the compiler path. */
++   return !dev->compiler->info->has_feature_overrides && !ir3_shader_debug &&
++          !ir3_shader_override_path && !ir3_shader_bisect_need_shader_key() &&
++          ir3_shader_gcm != 1 && ir3_shader_gcm != 2;
++}
++
++#ifdef TU_BUILTIN_PACK_HEADER
++static VkResult
++load_pack(struct tu_device *dev, const void *data, size_t size)
++{
++   if (!builtin_pack_eligible(dev))
++      return VK_SUCCESS;
++   void *owner = ralloc_context(NULL);
++   if (!owner)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   struct ir3_shader_variant *variants[variant_count] = {};
++   VkResult result = decode(dev, data, size, owner, variants);
++   if (result != VK_SUCCESS) {
++      ralloc_free(owner);
++      /* Incompatible packs leave every builtin on the normal compiler path. */
++      return result == VK_ERROR_INITIALIZATION_FAILED ? VK_SUCCESS : result;
++   }
++   memcpy(dev->builtin_variants, variants, sizeof(variants));
++   dev->builtin_cache_owner = owner;
++   return VK_SUCCESS;
++}
++#endif
 +
 +VkResult
 +tu_builtin_pack_load(struct tu_device *dev)
 +{
 +#ifdef TU_BUILTIN_PACK_HEADER
-+   void *owner = ralloc_context(NULL);
-+   if (!owner)
-+      return VK_ERROR_OUT_OF_HOST_MEMORY;
-+   if (!decode(dev, tu_builtin_pack_bytes, sizeof(tu_builtin_pack_bytes), owner, dev->builtin_variants)) {
-+      ralloc_free(owner);
-+      memset(dev->builtin_variants, 0, sizeof(dev->builtin_variants));
-+      /* A requested pack is mandatory: no silent runtime compiler fallback. */
-+      return VK_ERROR_INITIALIZATION_FAILED;
-+   }
-+   dev->builtin_cache_owner = owner;
-+#endif
++   return load_pack(dev, tu_builtin_pack_bytes, sizeof(tu_builtin_pack_bytes));
++#else
 +   return VK_SUCCESS;
++#endif
 +}
 +
 +/* Explicit offline tool interfaces. They never load a pack into a running
@@ -234,50 +405,49 @@ index 0000000..1251f35
 +tu_export_builtin_shader_pack(VkDevice handle, size_t *size, void *data)
 +{
 +   VK_FROM_HANDLE(tu_device, dev, handle);
-+   if (!dev || !size || strlen(TU_BUILTIN_SOURCE_ID) != 64)
++   if (!dev || !size || strlen(TU_BUILTIN_SOURCE_ID) != 64 || !builtin_pack_eligible(dev))
 +      return VK_ERROR_INITIALIZATION_FAILED;
 +   struct blob out;
 +   blob_init(&out);
 +   identity(dev, &out);
-+   for (unsigned i = 0; i < variant_count; ++i) {
++   VkResult result = VK_SUCCESS;
++   for (unsigned i = 0; i < variant_count && !out.out_of_memory; ++i) {
 +      const struct ir3_shader_variant *v = i < GLOBAL_SH_COUNT ? dev->global_shader_variants[i] :
 +         (i == GLOBAL_SH_COUNT ? dev->empty_fs->variant : dev->empty_fs_fdm->variant);
 +      if (!v) {
-+         blob_finish(&out);
-+         return VK_ERROR_INITIALIZATION_FAILED;
++         result = VK_ERROR_INITIALIZATION_FAILED;
++         break;
 +      }
 +      struct blob entry;
 +      blob_init(&entry);
-+      ir3_store_variant(&entry, v);
-+      blob_write_uint32(&out, i);
-+      blob_write_uint32(&out, entry.size);
-+      blob_write_bytes(&out, entry.data, entry.size);
-+      bool failed = entry.out_of_memory;
++      ir3_blob_write{&entry}.variant(v);
++      if (entry.out_of_memory) {
++         result = VK_ERROR_OUT_OF_HOST_MEMORY;
++      } else if (entry.size > max_variant_size ||
++                 align(out.size, 4) + 8 + entry.size > max_pack_size - BLAKE3_OUT_LEN) {
++         result = VK_ERROR_INITIALIZATION_FAILED;
++      } else {
++         blob_write_uint32(&out, i);
++         blob_write_uint32(&out, entry.size);
++         blob_write_bytes(&out, entry.data, entry.size);
++      }
 +      blob_finish(&entry);
-+      if (failed) {
-+         blob_finish(&out);
-+         return VK_ERROR_OUT_OF_HOST_MEMORY;
++      if (result != VK_SUCCESS)
++         break;
++   }
++   if (result == VK_SUCCESS && !out.out_of_memory) {
++      uint8_t digest[BLAKE3_OUT_LEN];
++      _mesa_blake3_compute(out.data, out.size, digest);
++      if (blob_write_bytes(&out, digest, sizeof(digest))) {
++         if (data && *size < out.size)
++            result = VK_INCOMPLETE;
++         else if (data)
++            memcpy(data, out.data, out.size);
++         *size = out.size;
 +      }
 +   }
-+   if (out.out_of_memory || out.size > max_pack_size - BLAKE3_OUT_LEN) {
-+      blob_finish(&out);
-+      return VK_ERROR_OUT_OF_HOST_MEMORY;
-+   }
-+   uint8_t digest[BLAKE3_OUT_LEN];
-+   _mesa_blake3_compute(out.data, out.size, digest);
-+   blob_write_bytes(&out, digest, sizeof(digest));
-+   if (out.out_of_memory || out.size > max_pack_size) {
-+      blob_finish(&out);
-+      return VK_ERROR_OUT_OF_HOST_MEMORY;
-+   }
-+   VkResult result = VK_SUCCESS;
-+   if (data) {
-+      if (*size < out.size)
-+         result = VK_INCOMPLETE;
-+      else
-+         memcpy(data, out.data, out.size);
-+   }
-+   *size = out.size;
++   if (out.out_of_memory)
++      result = VK_ERROR_OUT_OF_HOST_MEMORY;
 +   blob_finish(&out);
 +   return result;
 +}
@@ -286,15 +456,15 @@ index 0000000..1251f35
 +tu_validate_builtin_shader_pack(VkDevice handle, size_t size, const void *data)
 +{
 +   VK_FROM_HANDLE(tu_device, dev, handle);
-+   if (!dev)
++   if (!dev || !builtin_pack_eligible(dev))
 +      return VK_ERROR_INITIALIZATION_FAILED;
 +   void *owner = ralloc_context(NULL);
 +   if (!owner)
 +      return VK_ERROR_OUT_OF_HOST_MEMORY;
 +   struct ir3_shader_variant *variants[variant_count] = {};
-+   bool valid = decode(dev, data, size, owner, variants);
++   VkResult result = decode(dev, data, size, owner, variants);
 +   ralloc_free(owner);
-+   return valid ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
++   return result;
 +}
 diff --git a/src/freedreno/vulkan/tu_builtin_cache.h b/src/freedreno/vulkan/tu_builtin_cache.h
 new file mode 100644
@@ -459,3 +629,75 @@ index 4b7cd3a..2551b9f 100644
  
     return tu_upload_shader(dev, *shader);
  }
+diff --git a/src/freedreno/common/freedreno_dev_info.h b/src/freedreno/common/freedreno_dev_info.h
+--- a/src/freedreno/common/freedreno_dev_info.h
++++ b/src/freedreno/common/freedreno_dev_info.h
+@@ -600,6 +600,9 @@
+        */
+       bool QCTDD13523866_dummy_alu : 1;
+    } quirks;
++
++   /* The effective device description contains FD_DEV_FEATURES overrides. */
++   bool has_feature_overrides;
+ };
+ 
+ struct fd_dev_id {
+diff --git a/src/freedreno/common/freedreno_dev_info.py b/src/freedreno/common/freedreno_dev_info.py
+--- a/src/freedreno/common/freedreno_dev_info.py
++++ b/src/freedreno/common/freedreno_dev_info.py
+@@ -346,6 +346,7 @@
+     if (!env || !*env)
+         return;
+ 
++    info->has_feature_overrides = true;
+     char *features = strdup(env);
+     char *feature, *feature_end;
+     feature = strtok_r(features, ":", &feature_end);
+diff --git a/src/freedreno/ir3/ir3_compiler.h b/src/freedreno/ir3/ir3_compiler.h
+--- a/src/freedreno/ir3/ir3_compiler.h
++++ b/src/freedreno/ir3/ir3_compiler.h
+@@ -328,6 +328,7 @@
+ 
+ extern enum ir3_shader_debug ir3_shader_debug;
+ extern const char *ir3_shader_override_path;
++extern int ir3_shader_gcm;
+ 
+ static inline bool
+ shader_debug_enabled(mesa_shader_stage type, bool internal)
+diff --git a/src/freedreno/ir3/ir3_compiler.c b/src/freedreno/ir3/ir3_compiler.c
+--- a/src/freedreno/ir3/ir3_compiler.c
++++ b/src/freedreno/ir3/ir3_compiler.c
+@@ -56,6 +56,7 @@
+ 
+ enum ir3_shader_debug ir3_shader_debug = 0;
+ const char *ir3_shader_override_path = NULL;
++int ir3_shader_gcm;
+ 
+ void
+ ir3_compiler_destroy(struct ir3_compiler *compiler)
+@@ -201,6 +202,7 @@
+ static void
+ __debug_init(void)
+ {
++   ir3_shader_gcm = debug_get_num_option("GCM", 0);
+    ir3_shader_debug = debug_get_option_ir3_shader_debug();
+    ir3_shader_override_path =
+       __normal_user() ? debug_get_option_ir3_shader_override_path() : NULL;
+diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -328,12 +328,9 @@
+       progress |= OPT(s, nir_opt_shrink_stores, true);
+       progress |= OPT(s, nir_shrink_vec_array_vars, nir_var_function_temp | nir_var_mem_shared);
+ 
+-      static int gcm = -1;
+-      if (gcm == -1)
+-         gcm = debug_get_num_option("GCM", 0);
+-      if (gcm == 1)
++      if (ir3_shader_gcm == 1)
+          progress |= OPT(s, nir_opt_gcm, true);
+-      else if (gcm == 2)
++      else if (ir3_shader_gcm == 2)
+          progress |= OPT(s, nir_opt_gcm, false);
+       nir_opt_peephole_select_options peephole_select_options = {
+          .limit = 16,

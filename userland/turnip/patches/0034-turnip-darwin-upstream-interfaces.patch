@@ -7,23 +7,8 @@ bo_init, bo_init_dmabuf and sparse_vma_init take a GPU address alignment (923625
 has_iova_align stays false, so VALVE_buffer_device_address_allocation_alignment is not offered.
 tu_device has no copy of the GPU address window any more; the device makes its VMA heap from the physical
 device's window after device_init, which the darwin backend has already set. tu_memory_heap has no used
-count (the budget is a vk_memory_budget shared by instances, a5b7ecdf7). The builtin pack export writes a
-variant with ir3_blob_write (9ac80d5c4).
+count (the budget is a vk_memory_budget shared by instances, a5b7ecdf7).
 
-diff --git a/src/freedreno/vulkan/tu_builtin_cache.cc b/src/freedreno/vulkan/tu_builtin_cache.cc
-index 1251f35..a94ea24 100644
---- a/src/freedreno/vulkan/tu_builtin_cache.cc
-+++ b/src/freedreno/vulkan/tu_builtin_cache.cc
-@@ -209,7 +209,8 @@ tu_export_builtin_shader_pack(VkDevice handle, size_t *size, void *data)
-       }
-       struct blob entry;
-       blob_init(&entry);
--      ir3_store_variant(&entry, v);
-+      ir3_blob_write writer{&entry};
-+      writer.variant(v);
-       blob_write_uint32(&out, i);
-       blob_write_uint32(&out, entry.size);
-       blob_write_bytes(&out, entry.data, entry.size);
 diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
 index e7402b9..2d63b76 100644
 --- a/src/freedreno/vulkan/tu_knl_darwin.cc

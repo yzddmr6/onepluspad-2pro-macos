@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Export a builtin shader pack using the unpacked Turnip driver on the A830 tablet."""
+import argparse
+import ctypes as c
+from contextlib import ExitStack
+from pathlib import Path
+import re
+import sys
+import tempfile
+
+U32, Ptr, Size = c.c_uint32, c.c_void_p, c.c_size_t
+
+
+# Vulkan 1.0 create-info layouts from Mesa include/vulkan/vulkan_core.h.
+class InstanceInfo(c.Structure):
+    _fields_ = [('sType', U32), ('pNext', Ptr), ('flags', U32), ('app', Ptr),
+                ('layers', U32), ('layerNames', Ptr), ('extensions', U32), ('extNames', Ptr)]
+
+
+class QueueInfo(c.Structure):
+    _fields_ = [('sType', U32), ('pNext', Ptr), ('flags', U32), ('family', U32),
+                ('count', U32), ('priorities', c.POINTER(c.c_float))]
+
+
+class DeviceInfo(c.Structure):
+    _fields_ = [('sType', U32), ('pNext', Ptr), ('flags', U32), ('count', U32),
+                ('queues', c.POINTER(QueueInfo)), ('layers', U32), ('layerNames', Ptr),
+                ('extensions', U32), ('extNames', Ptr), ('features', Ptr)]
+
+
+def check(name, result):
+    if result:
+        raise ValueError(f'{name}: VkResult {result}')
+
+
+def export_pack(library):
+    lib = c.CDLL(str(library.resolve()))
+    get = lib.vk_icdGetInstanceProcAddr
+    get.argtypes, get.restype = [Ptr, c.c_char_p], Ptr
+    export = lib.tu_export_builtin_shader_pack
+    export.argtypes, export.restype = [Ptr, c.POINTER(Size), Ptr], c.c_int32
+    validate = lib.tu_validate_builtin_shader_pack
+    validate.argtypes, validate.restype = [Ptr, Size, Ptr], c.c_int32
+
+    instance = Ptr()
+
+    def vk(name, result_type, *argtypes):
+        address = get(instance, name.encode('ascii'))
+        if not address:
+            raise ValueError(f'missing Vulkan entry point: {name}')
+        return c.CFUNCTYPE(result_type, *argtypes)(address)
+
+    with ExitStack() as cleanup:
+        create = vk('vkCreateInstance', c.c_int32, Ptr, Ptr, c.POINTER(Ptr))
+        check('vkCreateInstance', create(c.byref(InstanceInfo(sType=1)), None, c.byref(instance)))
+        cleanup.callback(vk('vkDestroyInstance', None, Ptr, Ptr), instance, None)
+
+        # This ICD exposes the board GPU and puts TU_QUEUE_GFX in family zero.
+        enumerate_gpu = vk('vkEnumeratePhysicalDevices', c.c_int32, Ptr, c.POINTER(U32), c.POINTER(Ptr))
+        count, gpu = U32(1), Ptr()
+        check('vkEnumeratePhysicalDevices', enumerate_gpu(instance, c.byref(count), c.byref(gpu)))
+        if not count.value:
+            raise ValueError('no Turnip physical device')
+        queue = QueueInfo(sType=2, count=1, priorities=c.pointer(c.c_float(1)))
+        info = DeviceInfo(sType=3, count=1, queues=c.pointer(queue))
+        device = Ptr()
+        destroy = vk('vkDestroyDevice', None, Ptr, Ptr)
+        create = vk('vkCreateDevice', c.c_int32, Ptr, Ptr, Ptr, c.POINTER(Ptr))
+        check('vkCreateDevice', create(gpu, c.byref(info), None, c.byref(device)))
+        cleanup.callback(destroy, device, None)
+
+        size = Size()
+        check('tu_export_builtin_shader_pack (size)', export(device, c.byref(size), None))
+        if not 0 < size.value <= 4 << 20:  # max_pack_size in tu_builtin_cache.cc
+            raise ValueError(f'invalid pack size: {size.value}')
+        buffer = c.create_string_buffer(size.value)
+        check('tu_export_builtin_shader_pack (data)', export(device, c.byref(size), buffer))
+        if size.value != len(buffer):
+            raise ValueError('exported pack size changed')
+        check('tu_validate_builtin_shader_pack', validate(device, size, buffer))
+        return buffer.raw
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('library', type=Path, help='libvulkan_freedreno.dylib beside tu-builtin-source-id')
+    parser.add_argument('output', type=Path, help='destination TUBUILT1 file')
+    args = parser.parse_args()
+    try:
+        sidecar = args.library.with_name('tu-builtin-source-id')
+        if args.output.resolve() in (args.library.resolve(), sidecar.resolve()):
+            raise ValueError('output would replace an input')
+        source_id = sidecar.read_bytes().strip()
+        if not re.fullmatch(b'[0-9a-f]{64}', source_id):
+            raise ValueError(f'{sidecar}: expected a 64-digit lowercase hex source ID')
+        pack = export_pack(args.library)
+        if pack[:8] != b'TUBUILT1' or pack[16:80] != source_id:
+            raise ValueError(f'export does not match TUBUILT1 source ID {source_id.decode()}')
+        with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
+            staged = Path(tmp) / 'pack'
+            staged.write_bytes(pack)
+            staged.replace(args.output)
+    except (OSError, ValueError, AttributeError, RuntimeError) as error:
+        parser.exit(1, f'{parser.prog}: {error}\n')
+    print(f'{args.output}: {len(pack)} bytes, source_id={source_id.decode()}')
+
+
+if __name__ == '__main__':
+    main()
