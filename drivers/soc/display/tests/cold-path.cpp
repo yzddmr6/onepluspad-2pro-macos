@@ -44,6 +44,7 @@ struct Model {
   uint64_t now = 0;
   bool mmcx = true, vddioOn = true;
   bool failDsiPll = false, failVbif = false, failDcs = false;
+  uint32_t slavePerfBeforeStart = 0;
   std::vector<std::string> violations;
   std::vector<Bytes> dcs[2];
   std::vector<uint32_t> fifo[2];
@@ -140,6 +141,7 @@ struct Model {
       const uint64_t p = kDsiPhy[l];
       if (pa == p + kPhyRefgen) reg[p + kPhyStatus] = v & 1u;
       if (pa == p + kPhyPllCntrl && !l) {
+        if (v & 1u) slavePerfBeforeStart = get(kDsiPll[1] + 0x260);
         const bool lock = (v & 1u) && !failDsiPll && get(kDsiPll[0] + kPllSystemMuxes) == kPllBiasOn && (get(p + kPhyCtrl0) & 0x20u);
         reg[kDsiPll[0] + kPllStatusOne] = (get(kDsiPll[0] + kPllStatusOne) & ~1u) | (lock ? 1u : 0u);
       }
@@ -242,6 +244,7 @@ struct Model {
   }
   void powerOnHosts()
   {
+    reg[kDsiPll[1] + 0x260] = 0x23;
     for (unsigned l = 0; l < 2; ++l) {
       reg[kDsi[l] + slices::kDsiTpgCtrl] = kTpgPowerOn;
       for (const BootWord &w : kBootWords)
@@ -338,6 +341,12 @@ static Boot boot(Model &m, uint32_t ahbCfg = kAhbOnXo)
   b.words[kVbif + kVbifClkOn] = 0;
   for (unsigned k = 0; k < kVbifWords; ++k) b.set(m, kVbif + vbifWord(k), pattern(kVbif + vbifWord(k)));
   for (unsigned k = 0; k < kDpu.n; ++k) b.set(m, kMdss + kDpu.off[k], pattern(kMdss + kDpu.off[k]));
+  for (unsigned core = 0; core < kDscCount; ++core)
+    for (uint32_t encoderCtl : kDscCtl)
+      for (uint32_t extraWord : {0x08u, 0x0cu}) {
+        const uint64_t pa = kMdp + kDscBase + kDscStride * core + encoderCtl + extraWord;
+        b.set(m, pa, pattern(pa));
+      }
   const uint64_t ctl0 = kMdp + kCtlBase;
   for (unsigned c = 0; c < kCtlCount; ++c) b.set(m, kMdp + kCtlBase + kCtlStride * c + kCtlIntfActive, 0);
   b.set(m, ctl0 + kCtlIntfActive, slices::kIntfFlushDsi);
@@ -375,6 +384,7 @@ static Boot boot(Model &m, uint32_t ahbCfg = kAhbOnXo)
       for (unsigned k = 0; k < 7; ++k) b.set(m, kDsiPhy[l] + kDsiPhyLanes + kDsiPhyLaneStride * n + 4 * k, kLane[n][k]);
     for (const auto &[o, v] : kPll0)   // the slave's PLL was never started: other rate words, its bias the same
       m.reg[kDsiPll[l] + o] = !l || o == kPllSystemMuxes ? v : o == kPllStatusOne ? 0x22 : v ^ 0x5;
+    b.set(m, kDsiPll[l] + 0x260, 0x22);
   }
   for (uint32_t o : kPllOrder) b.words[kDsiPll[0] + o] = kPll0.at(o);
   b.words[kDsiPll[0] + kPllSystemMuxes] = kPllBiasOn;
@@ -438,33 +448,48 @@ static void guard()
   CHECK(storeAllowed(kDsiPll[1] + kPllSystemMuxes) && storeAllowed(kDsiPhy[1] + kDsiPhyLanes + 4 * kDsiPhyLaneStride + 0x18));
 }
 
-static void cycle(unsigned depth, uint32_t ahbCfg = kAhbOnXo)
+static void cycle(unsigned depth, uint32_t ahbCfg = kAhbOnXo, bool collapseAtLink = false, bool poweredAfterCollapse = false,
+                  bool collapseMmcxBeforeWake = true)
 {
   Model m;
   const Boot b = boot(m, ahbCfg);
   const bool pll1 = ahbCfg != kAhbOnXo;
+  const bool lostMdss = depth >= kMdssDepth || collapseAtLink;
   Snapshot s;
   const char *why = "";
   CHECK(capture(m, depth, s, &why) && s.valid);
-  if (depth >= kMdssDepth) CHECK(s.ccUse == (pll1 ? 3u : 1u) && s.ccRefused < 0);
+  if (lostMdss) CHECK(s.ccUse == (pll1 ? 3u : 1u) && s.ccRefused < 0);
   const Report off = powerOff(m, s);
   CHECK(off.ok && off.reached == depth && !off.refused);
   CHECK(!m.vddioOn);
   for (unsigned g : kPins) CHECK(!(m.get(pinIo(g)) & kPinOut));
   if (depth >= kLink) CHECK(!(m.get(kDsiPll[0] + kPllStatusOne) & 1u) && m.get(kDsiPhy[0] + kPhyCtrl0) == 0 && !m.branchOn(kCcByte[0]));
   if (depth >= kMdssDepth) {
-    CHECK(!m.gdscOn() && m.get(kDispCc + kCcPll[0] + kPllOpmode) == 0 && !(m.get(kDispCc + kCcPll[1] + kPllMode) & kPllOutctrl));
+    CHECK(!m.gdscOn() && !m.pllRuns(0) && !m.pllRuns(1));
+    CHECK(m.storesIn(kDispCc + kCcMdssGdsc, kDispCc + kCcMdssGdsc + 4) > 0);
+    for (unsigned pllIndex = 0; pllIndex < 2; ++pllIndex)
+      CHECK(m.storesIn(kDispCc + kCcPll[pllIndex], kDispCc + kCcPll[pllIndex] + 0x34) ==
+            ((s.ccUse & (1u << pllIndex)) ? 3u : 0u));
     CHECK(!(m.get(kGcc + kGccDispHfAxi) & kCbcrEnable));
+  }
+  if (lostMdss && collapseMmcxBeforeWake) {
     m.mmcx = false;
     m.collapseMmcx();
     m.mmcx = true;   // the caller's completed ACTIVE vote
+    if (poweredAfterCollapse) {
+      m.reg[kDispCc + kCcMdssGdsc] = s.gdscr;
+      m.reg[kDispCc + kCcGdscCfg] = kGdscCfgUp;
+    }
   }
   for (unsigned l = 0; l < 2; ++l) CHECK(m.dcs[l] == std::vector<Bytes>({{panel::kDcsDisplayOff}, {panel::kDcsSleepIn}}));
   for (auto &d : m.dcs) d.clear();
   const size_t first = m.events.size();
   const Report on = powerOn(m, s, depth);
   CHECK(on.ok && !on.refused && on.dcsSent == kPanelOnCount + 2 && !on.dcsFailed);
-  interruptsOn(m, s);
+  CHECK(on.mdssRebuilt == (depth >= kLink));
+  if (depth >= kLink)
+    CHECK(m.slavePerfBeforeStart == pllWord(s.phy[1], 0x260) && m.get(kDsiPll[1] + 0x260) == pllWord(s.phy[1], 0x260));
+  if (on.mdssRebuilt) interruptsOn(m, s);
   for (unsigned l = 0; l < 2; ++l) CHECK(m.dcs[l] == expectedOn());
   CHECK(m.vddioOn && m.get(kDsi[0] + kDsiCtrl) == kCtrlVideo && m.get(kDsi[1] + kDsiCtrl) == kCtrlVideo);
   CHECK(differences(m, b, true) == 0);
@@ -480,8 +505,8 @@ static void cycle(unsigned depth, uint32_t ahbCfg = kAhbOnXo)
   // The rebuilt hosts: the power-on's TEST_PATTERN_GEN_CTRL and the boot chain's words it changed reported, every configuration
   // word back as the boot chain left it (the command engine's as the tablet's boot chain sets them), DMA_CMD_OFFSET left alone.
   if (depth >= kLink) {
-    CHECK(on.dsiChecked && on.tpgFound[0] == (depth >= kMdssDepth ? kTpgPowerOn : 0u) && on.tpgFound[1] == on.tpgFound[0]);
-    const unsigned reset = depth >= kMdssDepth ? 3u : 0u;
+    CHECK(on.dsiChecked && on.tpgFound[0] == (lostMdss ? kTpgPowerOn : 0u) && on.tpgFound[1] == on.tpgFound[0]);
+    const unsigned reset = lostMdss ? 3u : 0u;
     CHECK(on.resetDiffer[0] == reset && on.resetDiffer[1] == reset && on.resets == 2 * reset);
     if (reset) CHECK(on.reset[0].off == 0x040 && on.reset[0].was == 0x06100006u && on.reset[0].now == 0x06100008u);
     CHECK(on.dsiDiffer[0] == 0 && on.dsiDiffer[1] == 0 && on.diffs == 0);
@@ -494,7 +519,7 @@ static void cycle(unsigned depth, uint32_t ahbCfg = kAhbOnXo)
   } else {
     CHECK(!on.dsiChecked);
   }
-  if (depth >= kMdssDepth) {
+  if (depth >= kLink) {
     CHECK(m.pllRuns(0) && m.pllRuns(1) == pll1);
     // An unused PLL is neither stopped nor rebuilt.
     if (!pll1) CHECK(m.storesIn(kDispCc + kCcPll[1], kDispCc + kCcPll[1] + 0x40) == 0);
@@ -594,7 +619,8 @@ static void refusals()
     m.reg[kDispCc + kCcPll[0] + kPllOpmode] = 0;
     CHECK(!capture(m, kMdssDepth, s, &why) && std::string(why) == "a DISPCC PLL in use is not running and locked");
     CHECK(s.ccRefused == 0 && s.ccRead && s.ccOpmode[0] == 0 && s.ccMode[0] == (kPllLockDet | kPllResetN | 2u | kPllOutctrl));
-    CHECK(capture(m, kLink, s, &why));   // the link alone does not need it
+    CHECK(!capture(m, kLink, s, &why));   // depth 2 must be ready for an independent CX collapse
+    CHECK(capture(m, kPanel, s, &why));
   }
   {
     Model m;
@@ -617,12 +643,34 @@ static void refusals()
   }
 }
 
+
+static void restoresCapturedSlavePerf()
+{
+  Model model;
+  boot(model);
+  model.reg[kDsiPll[1] + 0x260] = 0x24;
+  Snapshot snapshot;
+  const char *why = "";
+  CHECK(capture(model, kMdssDepth, snapshot, &why));
+  CHECK(powerOff(model, snapshot).ok);
+  const Report report = powerOn(model, snapshot, kMdssDepth);
+  CHECK(report.ok && model.slavePerfBeforeStart == 0x24 && model.get(kDsiPll[1] + 0x260) == 0x24);
+  noViolations(model);
+}
+
 int main()
 {
   packets();
   guard();
+  restoresCapturedSlavePerf();
   for (unsigned depth : {kPanel, kLink, kMdssDepth}) cycle(depth);
+  cycle(kLink, kAhbOnXo, true);   // depth 2 leaves MDSS on, but CX independently drops its power domain
+  cycle(kLink, kAhbOnXo, true, true);
+  cycle(kLink, kAhbOnPll1);
+  cycle(kLink, kAhbOnPll1, true, true);
   cycle(kMdssDepth, kAhbOnPll1);
+  cycle(kMdssDepth, kAhbOnXo, false, false, false);
+  cycle(kMdssDepth, kAhbOnPll1, false, false, false);
   pllFails();
   offFailsUndo();
   dcsFailsUndo();

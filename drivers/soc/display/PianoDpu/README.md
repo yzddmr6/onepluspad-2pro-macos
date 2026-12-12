@@ -33,6 +33,40 @@ flips, a ladder of four steps (`piano-dpu-flip=1..4`), the last of which serves 
   `sysctl machdep.piano_dpu_cold=N` sets the depth of the next sleeps, from 0 up to the boot's value, so one boot can compare
   depths. Lines: `cold #N: off to depth ...`, `cold #N: on from depth ...`.
 
+## Issue #181 sleep/wake repair
+
+Two missing context restorations caused distinct wake failures on the contributor's OPD2413 / CSOT XN242:
+
+- Display depth 2 left MDSS powered at entry, but system-state-3 CX collapse could still lose its configuration. A completed
+  MMCX vote and a currently powered GDSC do not establish retention. Depth 2 now captures and restores the existing MDSS
+  clocks, VBIF and DPU configuration, then restores interrupt enables after scanout starts.
+- Explicit depth-3 GDSC shutdown exposed an omitted slave PHY PLL PERF_OPTIMIZE word (+0x260). The failed same-build comparison
+  read 0x23 after saving 0x22; DPU, PHY common and lane words matched. Restore the slave's captured value after both biases are
+  enabled and before starting the master PLL. The slave data path still needs this configuration although its own PLL is not started.
+
+Linux reference: linux-sm8750 tag erhai-v1.0.2,
+drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c:320-323,520-542,569-576 programs PERF_OPTIMIZE on both bonded PHYs before PLL startup;
+drivers/gpu/drm/msm/registers/display/dsi_phy_7nm.xml:258 defines the configuration register.
+The driver restores the actual sleep-entry value rather than hardcoding 0x22. Full GDSC and PLL software shutdown remain enabled.
+The DSC control snapshot includes DATA_IN_SWAP and CLK_CTRL as well as the existing control and merge configuration.
+
+Contributor validation:
+
+| Path | Device observation |
+| --- | --- |
+| State 3 / display depth 2 (f63408b) | Three normal wakes, including 722.682 seconds asleep and 712.148 seconds of additional CX collapse; physical touch produced 618 reports and 54 down/up pairs without checksum or dispatch errors. |
+| State 3 / display depth 3 (82d63fa) | Two normal physical-panel wakes after 4472.107 and 98.416 seconds asleep, with 4407.243 and 96.989 seconds of additional CX collapse. Sleep-entry GDSC was off; both interfaces resumed near 120 Hz; saved/read slave PERF_OPTIMIZE was 0x22/0x22. The contributor subsequently confirmed touch works. |
+
+These observations cover this device, not every panel or unit. The host regression models the observed slave reset value,
+checks restoration before the master PLL starts, and captures a different value to reject a hardcoded fix. It also covers
+depth-2 independent power loss, GDSC already powered after collapse, and failure/undo power-access guards.
+Temporary full-context readbacks and experiment-only log lines have been removed; the restored configuration and ordering are retained.
+
+For verification, use the normal build/install workflow (recompile PianoDpu, relink the collection, repack the boot image).
+The default display depth remains 3. Confirm system state 3 and machdep.piano_dpu_cold: 3, increasing cxsd counters,
+sleep-entry GDSC off, active display-scan frame deltas, normal physical output and touch reports after physical input.
+gop-shot captures framebuffer contents and cannot by itself establish that the physical panel works.
+
 Design, hardware facts, the staged plan, the boot arguments and the test plan with the expected lines: `docs/drivers/dpu.md` in
 UniXNU-xiaomipad8pro, where this driver comes from (revision 2438556, see `NOTICE`):
 <https://github.com/lenzhang/UniXNU-xiaomipad8pro/blob/2438556c77c90c22c7b76e57eb8b40c44b35f1af/docs/drivers/dpu.md>. It was

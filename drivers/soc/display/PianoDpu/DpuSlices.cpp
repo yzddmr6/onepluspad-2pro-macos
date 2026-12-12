@@ -1336,14 +1336,14 @@ void coldInit()
       }
       map->release();
       if (piano_mm_cmd_db(db, kCmdDbBytes, kPanelVddio, kCmdDbVrm, &gColdLdo, nullptr, nullptr)) why = "cmd-db has no panel vddio";
-      else if (gColdConfigured >= cold::kMdssDepth && piano_mm_cmd_db_arc(db, kCmdDbBytes, "mmcx.lvl", &gColdMmcx))
+      else if (gColdConfigured >= cold::kLink && piano_mm_cmd_db_arc(db, kCmdDbBytes, "mmcx.lvl", &gColdMmcx))
         why = "cmd-db has no mmcx.lvl";
     } else {
       why = "cmd-db could not be read";
     }
     if (db) IOFreeData(db, kCmdDbBytes);
   }
-  if (!why && gColdConfigured >= cold::kMdssDepth) {
+  if (!why && gColdConfigured >= cold::kLink) {
     gColdVotes.words = piano_mm_votes;
     gColdVotes.lock = &piano_mm_votes_owner;
     gColdVotes.tag = kMmTagDisplay;
@@ -1366,8 +1366,8 @@ void coldInit()
   registerColdDepthSysctl();
   note("cold: piano-dpu-cold=%u: vddio %s at %#x, mmcx.lvl at %#x (%u levels); a sleep with the internal display off powers it "
        "down to depth %u", gColdDepth, kPanelVddio, gColdLdo, gColdMmcx.addr, gColdMmcx.count, gColdDepth);
-  // The PLLs depth 3 stops and rebuilds, as the boot left them (loads only: DISPCC is in MMCX, up while the display runs).
-  if (gColdDepth >= cold::kMdssDepth) {
+  // The PLLs depth 3 stops and depth 2 may need after CX collapse (loads only: DISPCC is in MMCX while awake).
+  if (gColdDepth >= cold::kLink) {
     cold::readCcPlls(gColdIo, *gColdSnap);
     coldCcNote("cold");
   }
@@ -1406,7 +1406,7 @@ void coldSleep(unsigned seq)
   }
   gColdOff = true;
   const char *vote = "not asked";
-  if (gColdSnap->depth >= cold::kMdssDepth) {
+  if (gColdSnap->depth >= cold::kLink) {
     uint32_t held = 0;
     const int rc = coldMmcx(true, &held);
     gColdSleepVote = rc == PianoMmOk;
@@ -1443,7 +1443,7 @@ bool coldWake(unsigned seq, bool *rebuilt)
 {
   *rebuilt = false;
   if (!gColdConfigured) return true;   // as without the cold path
-  if (gColdConfigured >= cold::kMdssDepth && gColdMmcx.addr) {
+  if (gColdConfigured >= cold::kLink && gColdMmcx.addr) {
     uint32_t held = 0;
     const int rc = coldMmcx(false, &held);
     if (rc && (rc != PianoMmNoLevel || gColdSleepVote)) {
@@ -1460,9 +1460,9 @@ bool coldWake(unsigned seq, bool *rebuilt)
     const cold::Report on = cold::powerOn(gColdIo, *gColdSnap, gColdSnap->depth);
     if (on.dsiChecked) coldDsiNote(seq, on);
     if (on.ok) {
-      *rebuilt = true;
-      note("cold #%u: on from depth %u in %llu ms (%u stores, DCS %u)", seq, gColdSnap->depth, (unsigned long long)(on.us / 1000),
-           on.stores, on.dcsSent);
+      *rebuilt = on.mdssRebuilt;
+      note("cold #%u: on from depth %u in %llu ms (%u stores, DCS %u, MDSS rebuilt=%u)", seq, gColdSnap->depth,
+           (unsigned long long)(on.us / 1000), on.stores, on.dcsSent, unsigned(on.mdssRebuilt));
     } else {
       note("cold #%u: on FAILED at %s (%s; DCS %02x: %s, %u sent) after %llu ms; cold off for this boot", seq, on.step, on.failed,
            on.lastDcs, on.dcsWhy, on.dcsSent, (unsigned long long)(on.us / 1000));

@@ -152,7 +152,7 @@ constexpr uint32_t kPhyClkCfg0 = 0x010, kPhyClkCfg1 = 0x014, kPhyRbuf = 0x01c, k
                    kPhyLaneCtrl0 = 0x0a0, kPhyDigReset = 0x128, kPhyStatus = 0x140, kPhyRefgen = 0x1ac;
 constexpr uint32_t kPhyClkEn = 1u << 5, kPhyPllBias = 1u << 5, kPhyLanesOn = 0x1fu;
 constexpr uint32_t kLaneLprx = 0x14;
-constexpr uint32_t kPllSystemMuxes = 0x028, kPllStatusOne = 0x1b0, kPllBiasOn = 0xc0;
+constexpr uint32_t kPllSystemMuxes = 0x028, kPllStatusOne = 0x1b0, kPllBiasOn = 0xc0, kPllPerfOptimize = 0x260;
 // dsi_7nm_phy_enable's words between CTRL_0 = 0x60 and CTRL_0 = 0x7f: CTRL_4, LANE_CFG0/1, GLBL_CTRL, VREG_CTRL_0/1, CTRL_3, then the
 // strength words (STR_SWI_CAL_SEL, HSTX_STR_0/1, PEMPH_0/1, RESCODE TOP/BOT/MID, LPTX_STR); after it LANE_CTRL0..4, CTRL_1, CTRL_2,
 // CTRL_5 (set_usecase), DPHY_SOT and TIMING_CTRL_0..13. CLK_CFG0/1, RBUF and PLL_CNTRL follow the PLL.
@@ -161,10 +161,11 @@ constexpr uint32_t kPhyEarlyWords[] = {0x114, 0x034, 0x038, 0x018, 0x020, 0x110,
 constexpr uint32_t kPhyLateWords[] = {0x0a0, 0x0a4, 0x0a8, 0x0ac, 0x0b0, 0x028, 0x02c, 0x1b0, 0x040, 0x0b4, 0x0b8, 0x0bc, 0x0c0,
                                       0x0c4, 0x0c8, 0x0cc, 0x0d0, 0x0d4, 0x0d8, 0x0dc, 0x0e0, 0x0e4, 0x0e8};
 // The master PLL's words in dsi_pll_commit, dsi_pll_config_hzindep_reg, dsi_pll_ssc_commit order (SYSTEM_MUXES goes with the bias;
-// COMMON_STATUS_ONE is status). The slave PLL is never started (its PHY takes the master's bit clock): Linux programs only its bias.
+// COMMON_STATUS_ONE is status). The slave PLL is never started (its PHY takes the master's bit clock); its bias and performance
+// optimization still need configuration.
 constexpr uint32_t kPllOrder[] = {0x0bc, 0x0e0, 0x0e4, 0x0e8, 0x0ec, 0x158, 0x194, 0x250, 0x248, 0x258, 0x240, 0x018, 0x004, 0x010,
                                   0x020, 0x024, 0x044, 0x068, 0x078, 0x0a8, 0x0b8, 0x0c8, 0x160, 0x168, 0x170, 0x178, 0x190, 0x090,
-                                  0x094, 0x260, 0x150, 0x154};
+                                  0x094, kPllPerfOptimize, 0x150, 0x154};
 
 // The DPU words written back after the GDSC comes up, in msm's order (MDP_TOP, SSPP, LM, DSPP, PINGPONG, DSC, MERGE_3D, INTF, CTL):
 // configuration only, never a flush, start, reset, status or interrupt clear. Offsets from kMdss; MDSS's UBWC words first.
@@ -185,7 +186,7 @@ constexpr uint32_t kIntfWords[] = {kIntfConfig, kIntfHsyncCtl, kIntfVsyncPeriod,
                                    kIntfHsyncSkew, kIntfPolarity, kIntfConfig2, kIntfDataHctl, 0x068, kIntfPanelFormat, kIntfCountEn,
                                    kIntfProgFetch, kIntfMux, kIntfIntrEn};
 constexpr uint32_t kLmWords[] = {kLmOpMode, kLmOutSize, kLmBgSrcSel}, kLmStageWords[] = {kLmBlendOp, kLmFgSrcSel, kLmConstAlpha};
-constexpr uint32_t kDscCtlWords[] = {0x00, 0x04, 0x10, 0x14};   // DSC_CTL, DSC_CFG, DSC_4HS_MERGE_EN / _CFG
+constexpr uint32_t kDscCtlWords[] = {0x00, 0x04, 0x08, 0x0c, 0x10, 0x14};
 constexpr uint32_t kCtlWords[] = {kCtlTop, kCtlMerge3dActive, kCtlDscActive, kCtlWbActive, kCtlCwbActive, kCtlIntfActive,
                                   kCtlCdmActive, kCtlFetchActive, kCtlPipeActive, kCtlLayerActive, kCtlIntfMaster};
 
@@ -357,7 +358,7 @@ bool capture(Io &io, unsigned depth, Snapshot &s, const char **why)
     }
     for (unsigned l = 0; l < 2; ++l) s.byteDiv[l] = io.rd(kDispCc + kCcByteDiv[l]);
   }
-  if (depth >= kMdssDepth) {
+  if (depth >= kLink) {
     if (!readCcPlls(io, s)) return *why = "the MDP or AHB source selects no parent dispcc-sm8750 gives it", false;
     for (unsigned p = 0; p < 2; ++p) {
       if (!(s.ccUse & (1u << p))) continue;
@@ -400,6 +401,7 @@ struct Report {
     uint16_t off;
     uint32_t was, now;
   };
+  bool mdssRebuilt = false;
   bool dsiChecked = false;
   uint32_t tpgFound[2] = {};
   unsigned resetDiffer[2] = {}, resets = 0;
@@ -678,6 +680,7 @@ struct Run {
     for (unsigned l = 0; l < 2; ++l) wr(kDsiPll[l] + kPllSystemMuxes, kPllBiasOn);
     io.delayUs(1);
     for (uint32_t w : kPllOrder) wr(kDsiPll[0] + w, pllWord(s.phy[0], w));
+    wr(kDsiPll[1] + kPllPerfOptimize, pllWord(s.phy[1], kPllPerfOptimize));
     for (unsigned l = 0; l < 2; ++l) wr(kDsiPhy[l] + kPhyClkCfg0, phyWord(s.phy[l], kPhyClkCfg0));
     wr(kDsiPhy[0] + kPhyPllCntrl, 1);
     if (!poll(kDsiPll[0] + kPllStatusOne, 1, 1, 100, 5000, "the DSI PLL did not lock")) {
@@ -803,8 +806,7 @@ struct Run {
     at("MDSS off");
     r.reached = kMdssDepth;
     // VBIF's AXI port halted, then dpu_runtime_suspend's clocks (vsync, LUT; MDP is aon, its source parked), msm_mdss's (GCC's
-    // display AXI, the MDSS AHB, its source parked), the escape sources, the GDSC, the DISPCC PLLs in use to standby (both sources
-    // are on XO by then).
+    // display AXI, the MDSS AHB, its source parked) and the escape sources.
     set(kVbif + kVbifClkOn, 1);
     wr(kVbif + kVbifAxiHalt0, 1);
     if (!poll(kVbif + kVbifAxiHalt1, 1, 1, 100, 4000, "VBIF's AXI port did not halt")) return false;
@@ -813,15 +815,15 @@ struct Run {
       return false;
     wr(kGcc + kGccDispHfAxi, s.gccAxi & ~kCbcrEnable);
     if (!branch(kCcAhb, false) || !rcgPark(kRcgAhb, true)) return false;
-    const uint64_t g = kDispCc + kCcMdssGdsc;
-    if (io.rd(g) & kGdscHwCtrl) {
-      clear(g, kGdscHwCtrl);
+    const uint64_t gdsc = kDispCc + kCcMdssGdsc;
+    if (io.rd(gdsc) & kGdscHwCtrl) {
+      clear(gdsc, kGdscHwCtrl);
       io.delayUs(1);
     }
-    set(g, kGdscCollapse);
+    set(gdsc, kGdscCollapse);
     if (!poll(kDispCc + kCcGdscCfg, kGdscCfgDown, kGdscCfgDown, 1, 2000, "the MDSS GDSC did not power down")) return false;
-    for (unsigned p = 0; p < 2; ++p)
-      if (s.ccUse & (1u << p)) pllOff(p);
+    for (unsigned pllIndex = 0; pllIndex < 2; ++pllIndex)
+      if (s.ccUse & (1u << pllIndex)) pllOff(pllIndex);
     return r.ok;
   }
 
@@ -917,9 +919,15 @@ Report powerOn(Io &io, const Snapshot &s, unsigned depth)
     Run<Io> run(io, s, r);
     if (!s.valid || depth > s.depth) run.fail("no capture of that depth");
     else if (depth == kHosts) run.hostsBack();
-    else if ((depth < kMdssDepth || run.mdssOn()) && (depth < kLink || run.linkOn())) {
-      if (depth == kPanel) run.resetHosts();
-      if (run.panelOn() && depth >= kMdssDepth) run.dpuOn();
+    else {
+      const bool rebuildMdss = depth >= kLink;
+      if (!rebuildMdss || run.mdssOn()) {
+        r.mdssRebuilt = rebuildMdss;
+        if (depth < kLink || run.linkOn()) {
+          if (depth == kPanel) run.resetHosts();
+          if (run.panelOn() && rebuildMdss) run.dpuOn();
+        }
+      }
     }
   }
   return r;
@@ -929,7 +937,7 @@ Report powerOn(Io &io, const Snapshot &s, unsigned depth)
 template <class Io>
 void interruptsOn(Io &io, const Snapshot &s)
 {
-  if (!s.valid || s.depth < kMdssDepth) return;
+  if (!s.valid || s.depth < kLink) return;
   io.wr(kMdp + kTopIntr2En, s.intr2En);
   io.wr(kMdp + kTopIntrEn, s.intrEn);
 }
