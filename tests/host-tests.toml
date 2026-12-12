@@ -219,6 +219,14 @@ make -s -C drivers/soc/camera test OUT="$OUT" PACKAGE="$OUT/package" CXX="c++ -f
 '''
 
 [[test]]
+name = "audio-data-source"
+paths = ["drivers/soc/audio/PianoAudio/AudioDataSource.h", "drivers/soc/audio/PianoAudio/AudioControl.h", "drivers/soc/audio/PianoAudio/PianoAudioDevice.cpp", "drivers/soc/audio/tests/data_source.cpp"]
+run = '''
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/audio drivers/soc/audio/tests/data_source.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "audio-output-volume"
 paths = ["drivers/soc/audio/OutputVolume.h", "drivers/soc/audio/ErhaiAudio.cpp", "drivers/soc/audio/tests/", "drivers/soc/audio/PianoAudio/PianoAudioDevice.cpp", "drivers/soc/audio-output/compile.py"]
 run = '''
