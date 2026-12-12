@@ -1,10 +1,11 @@
 SPDX-License-Identifier: MIT
 Origin: https://github.com/Droid-VM/UniXNU 527b8b7a31192df14b96d10a70c339845ed2cd12 patches/mesa/turnip-cs-failed-stream-entries.patch
 Authors: HuJK, 2026-11-03
-Rebased onto Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811: applies unchanged.
+Rebased onto Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811.
+Local change: restore the initial cursor and BO selection when resetting failed streams.
 
 diff --git a/src/freedreno/vulkan/tu_cs.cc b/src/freedreno/vulkan/tu_cs.cc
-index 57508f8..e0d4546 100644
+index 57508f8..1651e14 100644
 --- a/src/freedreno/vulkan/tu_cs.cc
 +++ b/src/freedreno/vulkan/tu_cs.cc
 @@ -275,6 +275,17 @@ tu_cs_add_entries(struct tu_cs *cs, struct tu_cs *target)
@@ -25,3 +26,31 @@ index 57508f8..e0d4546 100644
     if (!tu_cs_is_empty(cs))
        tu_cs_add_entry(cs);
  
+@@ -548,6 +559,7 @@ tu_cs_reserve_space(struct tu_cs *cs, uint32_t reserved_size)
+ void
+ tu_cs_reset(struct tu_cs *cs)
+ {
++   bool failed = cs->status != VK_SUCCESS;
+    cs->status = VK_SUCCESS;
+ 
+    if (cs->mode == TU_CS_MODE_EXTERNAL) {
+@@ -567,6 +579,9 @@ tu_cs_reset(struct tu_cs *cs)
+       tu_bo_finish(cs->device, cs->read_write.bos[i]);
+    }
+ 
++   /* tu_cs_set_writeable() ignores the switch back after an error. */
++   if (failed)
++      cs->writeable = false;
+    assert(!cs->writeable);
+ 
+    if (cs->read_only.bo_count) {
+@@ -576,6 +591,9 @@ tu_cs_reset(struct tu_cs *cs)
+       cs->start = cs->cur = cs->reserved_end = static_cast<uint32_t *>(cs->read_only.bos[0]->map);
+       cs->end = cs->start + tu_sanitize_ib_size(cs->read_only.bos[0]->size /
+                                                 sizeof(uint32_t));
++   } else if (failed) {
++      /* Drop the tu_cs_fail_sink cursor when no read-only BO exists. */
++      cs->start = cs->cur = cs->reserved_end = cs->end = NULL;
+    }
+ 
+    if (cs->read_write.bo_count) {

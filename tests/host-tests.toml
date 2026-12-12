@@ -1629,6 +1629,27 @@ cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
 '''
 
 [[test]]
+name = "turnip-cs-reset"
+paths = ["userland/turnip/patches/", "tests/turnip/test_cs_reset.cpp"]
+needs = ["MESA_SOURCE"]
+run = '''
+cs=src/freedreno/vulkan/tu_cs
+git init -q "$OUT"
+mkdir -p "$OUT/$(dirname "$cs")"
+for file in "$cs.cc" "$cs.h"; do
+  git -C "$MESA_SOURCE" show "6faf5977d56fb4d7b859a6047590e30b2573f811:$file" > "$OUT/$file"
+done
+for patch in userland/turnip/patches/00*.patch; do
+  git -C "$OUT" apply --include="$cs.cc" --include="$cs.h" "$PWD/$patch"
+done
+sed -n '/^#define TU_BREADCRUMBS_ENABLED/,/^tu_cs_emit_wfi(/{ /^tu_cs_emit_wfi(/!p; }' "$OUT/$cs.h" | sed '$d' > "$OUT/cs.inc"
+sed -n '/^uint32_t tu_cs_fail_sink/,/^tu_cs_emit_data_nop(/{ /^tu_cs_emit_data_nop(/!p; }' "$OUT/$cs.cc" | sed '$d' >> "$OUT/cs.inc"
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -isystem "$OUT" tests/turnip/test_cs_reset.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "turnip-autotune-mode"
 paths = ["userland/turnip/patches/", "tests/turnip/test_autotune_mode.py"]
 needs = ["MESA_SOURCE"]
