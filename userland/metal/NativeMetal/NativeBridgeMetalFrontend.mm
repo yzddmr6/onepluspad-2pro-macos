@@ -2691,6 +2691,11 @@ static NBFunction *ciKernelFunction(NBLibrary *library,NSString *name) {
 - (MTLResourceID)gpuResourceID {MTLResourceID id_;id_._impl=nmb_compute_pipeline_resource_id(_handle);return id_;}
 - (NSUInteger)maxTotalThreadsPerThreadgroup {return nmb_compute_pipeline_max_threads(_handle);}
 - (NSUInteger)threadExecutionWidth {return nmb_compute_pipeline_execution_width(_handle);}
+- (NSUInteger)staticThreadgroupMemoryLength {return nmb_compute_pipeline_static_memory_length(_handle);}
+- (MTLSize)requiredThreadsPerThreadgroup {
+ uint64_t axes[3]={};nmb_compute_pipeline_required_threads(_handle,axes);
+ return MTLSizeMake(axes[0],axes[1],axes[2]);
+}
 @end
 @interface NBRenderPipeline : NBObject
 @property(nonatomic) NmbRenderPipeline *handle;
@@ -2700,6 +2705,11 @@ static NBFunction *ciKernelFunction(NBLibrary *library,NSString *name) {
 @implementation NBRenderPipeline
 - (void)dealloc {DetailSpan timing(11,(uintptr_t)_handle);nmb_render_pipeline_release(_handle);}
 - (MTLResourceID)gpuResourceID {MTLResourceID id_;id_._impl=nmb_render_pipeline_resource_id(_handle);return id_;}
+- (NSUInteger)imageblockSampleLength {return nmb_render_pipeline_imageblock_sample_length(_handle);}
+- (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)dimensions {
+ const uint64_t axes[3]={dimensions.width,dimensions.height,dimensions.depth};
+ return nmb_render_pipeline_imageblock_memory_length(_handle,axes);
+}
 // The threadgroup size a tile dispatch of this pipeline could use: the device's limit (no tile shaders are offered).
 - (NSUInteger)maxTotalThreadsPerThreadgroup {
  uint64_t s[3]={};if(!nmb_device_max_threads_per_threadgroup(gDevice,s))return 0;
@@ -6175,6 +6185,15 @@ static NBFunction *zeroRestFunction(NBFunction *f,NSString *why=lastError()) {
 static bool computeDescriptor(MTLComputePipelineDescriptor *d,NmbComputePipelineDescriptor *p,std::vector<NmbFunction *> &linkedStore,
                               std::vector<NmbFunction *> &privateStore,NSError **error,std::vector<NmbDynamicLibrary *> *preloadedStore=nullptr) {
  if(!d || ![(id)d.computeFunction isKindOfClass:[NBFunction class]] || ![(NBFunction *)d.computeFunction handle]){if(error)*error=nbError(@"foreign compute function");return false;}
+ if(@available(macOS 26.0,iOS 26.0,*)) {
+  const MTLSize required=d.requiredThreadsPerThreadgroup;
+  if(required.width>UINT32_MAX || required.height>UINT32_MAX || required.depth>UINT32_MAX) {
+   if(error)*error=nbError(@"required compute threadgroup dimensions exceed the bridge's range");return false;
+  }
+  p->required_threads[0]=(uint32_t)required.width;
+  p->required_threads[1]=(uint32_t)required.height;
+  p->required_threads[2]=(uint32_t)required.depth;
+ }
  // Metal may materialize empty stage/linked descriptors on access. Preserve the
  // default meaning while refusing state this frontend cannot yet represent.
  MTLStageInputOutputDescriptor *stage=d.stageInputDescriptor;

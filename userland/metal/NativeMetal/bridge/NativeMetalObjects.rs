@@ -2584,6 +2584,7 @@ pub struct NmbComputePipelineDescriptor {
     pub private_linked_count: u64,
     pub preloaded: *const *mut NmbDynamicLibrary,
     pub preloaded_count: u64,
+    pub required_threads: [u32; 3],
 }
 
 /// A Metal dynamic library (`MTLDynamicLibrary`).
@@ -2677,6 +2678,14 @@ fn compute_descriptor(descriptor: *const NmbComputePipelineDescriptor) -> Result
     let kernel = get(d.function)?.0.function_descriptor().with_linked(linked).with_libraries(preloaded_list(d.preloaded, d.preloaded_count)?);
     let mut out = ComputePipelineDescriptor::new(StageSource::Function(kernel));
     out.max_total_threads_per_threadgroup = if d.max_threads == 0 { None } else { Some(u32::try_from(d.max_threads).map_err(e("compute max threads"))?) };
+    if d.required_threads != [0; 3] {
+        // The runtime validates the shape against its limits using a u64 volume.
+        let [width, height, depth] = d.required_threads.map(u64::from);
+        if (width * height).checked_mul(depth).is_none() {
+            return Err("required compute threadgroup volume exceeds the runtime's range".into());
+        }
+        out.required_threads_per_threadgroup = Some(d.required_threads);
+    }
     out.threadgroup_size_is_multiple_of_execution_width = d.multiple_of_execution_width != 0;
     out.support_indirect_command_buffers = d.indirect != 0;
     out.max_call_stack_depth = u32::try_from(d.max_call_stack_depth).map_err(e("compute stack depth"))?;
@@ -2714,6 +2723,24 @@ pub extern "C" fn nmb_compute_pipeline_max_threads(pipeline: *const NmbComputePi
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_compute_pipeline_execution_width(pipeline: *const NmbComputePipeline) -> u64 {
     guard(0, || Ok(get(pipeline)?.0.thread_execution_width() as u64))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_compute_pipeline_static_memory_length(pipeline: *const NmbComputePipeline) -> u64 {
+    guard(0, || Ok(u64::from(get(pipeline)?.0.static_threadgroup_memory_length())))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_compute_pipeline_required_threads(pipeline: *const NmbComputePipeline, out: *mut u64) -> bool {
+    guard(false, || {
+        if out.is_null() {
+            return Err("null threadgroup size".into());
+        }
+        let shape = get(pipeline)?.0.required_threads_per_threadgroup();
+        // SAFETY: the header's three writable words.
+        unsafe { std::slice::from_raw_parts_mut(out, 3) }.copy_from_slice(&[shape.width, shape.height, shape.depth]);
+        Ok(true)
+    })
 }
 
 #[repr(C)]
@@ -3012,6 +3039,16 @@ pub extern "C" fn nmb_render_set_threadgroup_memory_length(encoder: *mut NmbEnco
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_render_pipeline_release(pipeline: *mut NmbRenderPipeline) {
     release(pipeline)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_pipeline_imageblock_sample_length(pipeline: *const NmbRenderPipeline) -> u64 {
+    guard(0, || get(pipeline)?.0.imageblock_sample_length().map_err(e("imageblock sample length")))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_pipeline_imageblock_memory_length(pipeline: *const NmbRenderPipeline, dimensions: *const u64) -> u64 {
+    guard(0, || get(pipeline)?.0.imageblock_memory_length_for_dimensions(size(dimensions)?).map_err(e("imageblock memory length")))
 }
 
 // ---- pipeline reflection ----

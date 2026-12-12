@@ -1758,6 +1758,14 @@ PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_device_query_abi.py "$OUT" "$
 '''
 
 [[test]]
+name = "metal-pipeline-facts"
+paths = ["userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm", "userland/metal/NativeMetal/bridge/NativeMetalObjects.h", "userland/metal/NativeMetal/bridge/NativeMetalObjects.rs", "tests/metal/test_pipeline_facts"]
+needs = ["METAL_SDK"]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_pipeline_facts.py "$OUT" "$METAL_SDK"
+'''
+
+[[test]]
 name = "metal-function-attribute-classes"
 paths = ["userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm", "tests/metal/test_function_attribute_classes.py"]
 needs = ["METAL_SDK"]

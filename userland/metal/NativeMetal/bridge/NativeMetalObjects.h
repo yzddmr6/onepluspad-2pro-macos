@@ -295,6 +295,8 @@ NmbComputePipeline *nmb_compute_pipeline_new(NmbDevice *, NmbFunction *);
 void nmb_compute_pipeline_release(NmbComputePipeline *);
 uint64_t nmb_compute_pipeline_max_threads(const NmbComputePipeline *);
 uint64_t nmb_compute_pipeline_execution_width(const NmbComputePipeline *);
+uint64_t nmb_compute_pipeline_static_memory_length(const NmbComputePipeline *);
+bool nmb_compute_pipeline_required_threads(const NmbComputePipeline *, uint64_t out[3]);
 
 struct NmbColorAttachment {
     uint64_t format, write_mask, blending, source_rgb, destination_rgb, rgb_operation, source_alpha, destination_alpha, alpha_operation;
@@ -337,6 +339,7 @@ struct NmbComputePipelineDescriptor {
     NmbFunction *const *private_linked; uint64_t private_linked_count;
     /* preloadedLibraries: the kernel's dynamic libraries, searched first, in order. */
     NmbDynamicLibrary *const *preloaded; uint64_t preloaded_count;
+    uint32_t required_threads[3]; /* all zero leaves the threadgroup shape unset */
 };
 NmbComputePipeline *nmb_compute_pipeline_new_with_options(NmbDevice *, NmbFunction *, const struct NmbPipelineOptions *);
 NmbComputePipeline *nmb_compute_pipeline_new_with_descriptor(NmbDevice *, const struct NmbComputePipelineDescriptor *, const struct NmbPipelineOptions *);
@@ -346,6 +349,8 @@ bool nmb_binary_archive_add_render(NmbBinaryArchive *, const struct NmbRenderPip
 bool nmb_binary_archive_add_compute(NmbBinaryArchive *, NmbFunction *);
 bool nmb_binary_archive_add_compute_descriptor(NmbBinaryArchive *, const struct NmbComputePipelineDescriptor *);
 void nmb_render_pipeline_release(NmbRenderPipeline *);
+uint64_t nmb_render_pipeline_imageblock_sample_length(const NmbRenderPipeline *);
+uint64_t nmb_render_pipeline_imageblock_memory_length(const NmbRenderPipeline *, const uint64_t dimensions[3]);
 // A pipeline's reflection, as its creation's `reflection:` answers it, in JSON: {"vertex":[...],"fragment":[...]} for a render pipeline,
 // {"bindings":[...]} for a compute pipeline; each binding has Metal's raw values and a buffer's nested struct/array/pointer types. Null: refused.
 typedef struct NmbReflection NmbReflection;
