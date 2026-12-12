@@ -1938,7 +1938,7 @@ pub extern "C" fn nmb_heap_used_size(heap: *const NmbHeap) -> u64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_heap_allocated_size(heap: *const NmbHeap) -> u64 {
-    guard(0, || Ok(get(heap)?.0.bytes()))
+    guard(0, || Ok(get(heap)?.0.peek().map_or(0, |heap| heap.current_allocated_size())))
 }
 
 #[unsafe(no_mangle)]
