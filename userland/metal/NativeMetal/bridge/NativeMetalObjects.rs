@@ -2032,6 +2032,8 @@ pub struct NmbTextureDescriptor {
     pub is_drawable: u64,
     pub swizzle: u64,
     pub allow_gpu_optimized_contents: u64,
+    pub parent_relative_level: u64,
+    pub parent_relative_slice: u64,
 }
 
 // Bit 32 distinguishes an explicit all-zero swizzle from an omitted descriptor field.
@@ -2080,6 +2082,7 @@ mod texture_descriptor_tests {
             options: ResourceOptions::private().raw(),
             rotation: 0, framebuffer_only: 0, is_drawable: 0, swizzle: 0,
             allow_gpu_optimized_contents: 0,
+            parent_relative_level: 0, parent_relative_slice: 0,
         };
         assert!(!texture_descriptor(&descriptor).unwrap().allow_gpu_optimized_contents);
         descriptor.allow_gpu_optimized_contents = 1;
@@ -2259,6 +2262,8 @@ pub extern "C" fn nmb_texture_describe(texture: *const NmbTexture, out: *mut Nmb
             is_drawable: u64::from(t.is_drawable()),
             swizzle: swizzle_packed(t.swizzle()),
             allow_gpu_optimized_contents: u64::from(t.allow_gpu_optimized_contents()),
+            parent_relative_level: t.parent_relative_level(),
+            parent_relative_slice: t.parent_relative_slice(),
         };
         Ok(())
     })
