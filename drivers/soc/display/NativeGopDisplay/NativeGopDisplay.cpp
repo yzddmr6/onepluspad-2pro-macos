@@ -604,7 +604,7 @@ private:
     //                           PCC (Sm8750DpuColorMatrix / Sm8750DpuGammaTable); 2 also lets Sm8750Dpu read a whole 0xc0c-byte table
     //   sm8750-dpu-panel=1       each display power change handed to Sm8750Dpu (Sm8750DpuPanel: the panel's light sleep)
     // The service is found by class like the backlight's (no link dependency), retained once found, in fields of their own.
-    static constexpr unsigned kColorFunctions = 16, kGammaWords = 771;
+    static constexpr unsigned kColorFunctions = gopcolor::kSwapColorFunctions, kGammaWords = 771;
     uint32_t fDpuPcc;
     bool fDpuPanel;
     IOService *fDpuSlices;            // retained once found (the flip's fDpu is the copy thread's)
@@ -4018,32 +4018,22 @@ IOReturn NativeGopDisplay::get_color_remap_mode(DisplayColorRemapMode *mode) con
     return kIOReturnSuccess;
 }
 // Each new matrix of a function handed to Sm8750Dpu's PCC (a 3x3 matrix, no constant term); the same matrix again is only counted.
-// Success only when the PCC took it: a matrix with offsets, or with no PCC owner, is kIOReturnUnsupported, as the family answers.
+// Without a PCC owner, an identity transform (zero offsets and S31.32 identity 3x3, or null) is already a no-op in hardware and
+// succeeds so WindowServer does not retry the default accessibility matrix every frame; any non-identity matrix or non-zero offset
+// returns kIOReturnUnsupported, as the family answers.
 IOReturn NativeGopDisplay::swap_set_color_matrix(IOMFBColorFixedMatrix *matrix, IOMFBColorMatrixFunction function, unsigned int arg)
 {
-    if (!fDpuPcc)
+    uint64_t raw[9];
+    const uint32_t f = static_cast<uint32_t>(function);
+    switch (gopcolor::planSwapColorMatrix(matrix, NATIVE_GOP_IOMFB_ABI == 2, fDpuPcc != 0, f, arg, raw)) {
+    case gopcolor::SwapColorMatrixAction::unsupported:
         return kIOReturnUnsupported;
-    uint64_t raw[9] = {
-        1ULL << 32, 0, 0,
-        0, 1ULL << 32, 0,
-        0, 0, 1ULL << 32,
-    };
-    if (matrix) {
-#if NATIVE_GOP_IOMFB_ABI == 2
-        // macOS 27.3 s_swap_set_color_matrix passes a 120-byte IOMFBColorFixedMatrix:
-        // pre_offset[3], 3x3 S31.32 matrix at +24 bytes, post_offset[3].
-        uint64_t offsets[6];
-        memcpy(offsets, matrix, 24);
-        memcpy(offsets + 3, reinterpret_cast<const uint8_t *>(matrix) + 96, 24);
-        for (uint64_t o : offsets)
-            if (o)
-                return kIOReturnUnsupported;
-        memcpy(raw, reinterpret_cast<const uint8_t *>(matrix) + 24, sizeof(raw));
-#else
-        memcpy(raw, matrix, sizeof(raw));
-#endif
+    case gopcolor::SwapColorMatrixAction::noopIdentity:
+        return kIOReturnSuccess;
+    case gopcolor::SwapColorMatrixAction::forwardToPcc:
+        break;
     }
-    const uint32_t f = static_cast<uint32_t>(function), slot = f % kColorFunctions;
+    const uint32_t slot = f % kColorFunctions;
     fColorCalls++;
     if ((fColorSeen >> slot & 1) && fColorFunction[slot] == f && !memcmp(fColorLast[slot], raw, sizeof(raw)))
         return fColorResult[slot];

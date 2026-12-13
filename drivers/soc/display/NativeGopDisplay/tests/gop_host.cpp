@@ -2043,6 +2043,67 @@ static void testColorLog()
     CHECK(shape(blank) == Shape::zero && shape(I) == Shape::identity && shape(warm) == Shape::diagonal && shape(gen) == Shape::general);
     CHECK(matrixHash(9, I) == matrixHash(9, I) && matrixHash(9, I) != matrixHash(8, I) && matrixHash(9, I) != matrixHash(9, warm));
     CHECK(logged(1) && logged(16) && !logged(17) && logged(100) && !logged(101));
+
+    // swap_set_color_matrix planning: ABI-2 (120-byte struct with pre/post offsets) and ABI-1 (72-byte struct),
+    // both without a PCC owner (default and Night Shift configurations) and with PCC enabled.
+    uint64_t raw[9];
+    auto plan = [&](const void *m, bool hasOffsets, bool hasPcc, uint32_t fn = 2u, unsigned int arg = 0u) {
+        std::memset(raw, 0xaa, sizeof(raw));
+        return planSwapColorMatrix(m, hasOffsets, hasPcc, fn, arg, raw);
+    };
+    CHECK(plan(nullptr, true, false) == SwapColorMatrixAction::noopIdentity && shape(raw) == Shape::identity);
+    CHECK(plan(nullptr, false, false) == SwapColorMatrixAction::noopIdentity && shape(raw) == Shape::identity);
+    CHECK(plan(nullptr, true, true) == SwapColorMatrixAction::forwardToPcc && shape(raw) == Shape::identity);
+
+    uint64_t abi2[15] = {};
+    std::memcpy(abi2 + 3, I, sizeof(I));
+    CHECK(plan(abi2, true, false) == SwapColorMatrixAction::noopIdentity && shape(raw) == Shape::identity);
+    CHECK(plan(abi2, true, true) == SwapColorMatrixAction::forwardToPcc && shape(raw) == Shape::identity);
+
+    // Out-of-range function or non-zero arg is rejected on the no-PCC no-op path.
+    CHECK(plan(abi2, true, false, kSwapColorFunctions - 1, 0u) == SwapColorMatrixAction::noopIdentity);
+    CHECK(plan(abi2, true, false, kSwapColorFunctions, 0u) == SwapColorMatrixAction::unsupported);
+    CHECK(plan(abi2, true, false, UINT32_MAX, 0u) == SwapColorMatrixAction::unsupported);
+    CHECK(plan(abi2, true, false, 2u, 1u) == SwapColorMatrixAction::unsupported);
+
+    // Non-zero pre-offset or post-offset (both LSB and high-word S31.32 -1.0) is rejected even for identity 3x3.
+    for (uint64_t offVal : {1ull, 0xffffffff00000000ull}) {
+        for (unsigned idx : {0u, 1u, 2u, 12u, 13u, 14u}) {
+            abi2[idx] = offVal;
+            CHECK(plan(abi2, true, false) == SwapColorMatrixAction::unsupported);
+            CHECK(plan(abi2, true, true) == SwapColorMatrixAction::unsupported);
+            abi2[idx] = 0;
+        }
+    }
+
+    // Non-identity 3x3 matrices (zero, diagonal, general, inverted diagonal, 1-ULP perturbations) are rejected without PCC.
+    std::memcpy(abi2 + 3, blank, sizeof(blank));
+    CHECK(plan(abi2, true, false) == SwapColorMatrixAction::unsupported && shape(raw) == Shape::zero);
+    CHECK(plan(abi2, true, true) == SwapColorMatrixAction::forwardToPcc && shape(raw) == Shape::zero);
+    std::memcpy(abi2 + 3, warm, sizeof(warm));
+    CHECK(plan(abi2, true, false) == SwapColorMatrixAction::unsupported && shape(raw) == Shape::diagonal);
+    CHECK(plan(abi2, true, true) == SwapColorMatrixAction::forwardToPcc && shape(raw) == Shape::diagonal);
+    std::memcpy(abi2 + 3, gen, sizeof(gen));
+    CHECK(plan(abi2, true, false) == SwapColorMatrixAction::unsupported && shape(raw) == Shape::general);
+    CHECK(plan(abi2, true, true) == SwapColorMatrixAction::forwardToPcc && shape(raw) == Shape::general);
+    uint64_t nearId[9];
+    std::memcpy(nearId, I, sizeof(I));
+    nearId[0] = 0xffffffff00000000ull;   // -1.0 in S31.32
+    std::memcpy(abi2 + 3, nearId, sizeof(nearId));
+    CHECK(plan(abi2, true, false) == SwapColorMatrixAction::unsupported && shape(raw) == Shape::diagonal);
+    std::memcpy(nearId, I, sizeof(I));
+    nearId[4] = (1ull << 32) + 1ull;     // 1-ULP diagonal perturbation
+    std::memcpy(abi2 + 3, nearId, sizeof(nearId));
+    CHECK(plan(abi2, true, false) == SwapColorMatrixAction::unsupported && shape(raw) == Shape::diagonal);
+    std::memcpy(nearId, I, sizeof(I));
+    nearId[1] = 1ull;                    // 1-ULP off-diagonal perturbation
+    std::memcpy(abi2 + 3, nearId, sizeof(nearId));
+    CHECK(plan(abi2, true, false) == SwapColorMatrixAction::unsupported && shape(raw) == Shape::general);
+
+    // ABI-1 72-byte payload unpacks directly without offset words.
+    CHECK(plan(I, false, false) == SwapColorMatrixAction::noopIdentity && shape(raw) == Shape::identity);
+    CHECK(plan(warm, false, false) == SwapColorMatrixAction::unsupported && shape(raw) == Shape::diagonal);
+    CHECK(plan(warm, false, true) == SwapColorMatrixAction::forwardToPcc && shape(raw) == Shape::diagonal);
 }
 
 static void testShotBusyDiagnostics()

@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// NativeGopDisplay's Night Shift entry points on 27.3 and their logging helpers (tests/gop_host.cpp).
+// NativeGopDisplay's colour matrix entry points on 27.3 and their helpers (tests/gop_host.cpp).
 //   - set_matrix(location, const uint64_t (*)[3][3]) (slot 309): QuartzCore's update_color_matrix calls
 //     IOMobileFramebufferSetMatrix(handle, 9, matrix) (user client selector 0x37) with nine words of two's-complement S31.32, row-major
 //     out = M x in (1.0 = 0x0000000100000000, -1.0 = 0xffffffff00000000);
-//   - setBrightnessCorrection(value) (slot 314): IOMobileFramebufferSetBrightnessCorrection, an unsigned 16.16 scale (selector 0x32).
+//   - setBrightnessCorrection(value) (slot 314): IOMobileFramebufferSetBrightnessCorrection, an unsigned 16.16 scale (selector 0x32);
+//   - swap_set_color_matrix(matrix, function, arg): IOMobileFramebufferSwapSetColorMatrix (user client selector 0x45), whose 27.3 ABI-2
+//     payload is 120 bytes: pre_offset[3], 3x3 S31.32 at +24, post_offset[3] at +96.
 #pragma once
 #include <stdint.h>
+#include <string.h>
 
 namespace gopcolor {
 
@@ -64,5 +67,45 @@ inline const char *shapeName(Shape s)
 
 // Whether a call is logged: the first 16 changes, then every 100th (the console stays readable on a Night Shift ramp).
 inline bool logged(uint32_t changes) { return changes <= 16 || changes % 100 == 0; }
+
+// Decision for NativeGopDisplay::swap_set_color_matrix before DPU PCC dispatch.
+enum class SwapColorMatrixAction : uint8_t { unsupported, noopIdentity, forwardToPcc };
+constexpr uint32_t kSwapColorFunctions = 16;   // matches sm8750dpu::pcc::State::kFunctions (DpuPcc.h:334, DpuSlices.cpp:1444)
+
+// Unpacks an IOMFBColorFixedMatrix into 9 row-major S31.32 words (null defaults to identity) and decides whether to
+// reject it, accept it as a hardware no-op, or forward it to Sm8750Dpu's PCC.
+// When hasOffsets is true (NATIVE_GOP_IOMFB_ABI == 2: 120-byte struct with pre_offset[3] at +0, 3x3 S31.32 at +24,
+// post_offset[3] at +96), any non-zero offset is rejected because Sm8750Dpu's 3x3 PCC interface does not program
+// constant offsets.
+inline SwapColorMatrixAction planSwapColorMatrix(const void *matrix, bool hasOffsets, bool hasPcc,
+                                                 uint32_t function, unsigned int arg, uint64_t raw[9])
+{
+  const uint64_t identity[9] = {
+    1ull << 32, 0, 0,
+    0, 1ull << 32, 0,
+    0, 0, 1ull << 32,
+  };
+  if (!matrix) {
+    memcpy(raw, identity, sizeof(identity));
+  } else {
+    const uint8_t *bytes = static_cast<const uint8_t *>(matrix);
+    if (hasOffsets) {
+      uint64_t offsets[6];
+      memcpy(offsets, bytes, 24);
+      memcpy(offsets + 3, bytes + 96, 24);
+      for (uint64_t o : offsets)
+        if (o)
+          return SwapColorMatrixAction::unsupported;
+      memcpy(raw, bytes + 24, sizeof(identity));
+    } else {
+      memcpy(raw, bytes, sizeof(identity));
+    }
+  }
+  if (!hasPcc)
+    return (function < kSwapColorFunctions && arg == 0 && shape(raw) == Shape::identity)
+               ? SwapColorMatrixAction::noopIdentity
+               : SwapColorMatrixAction::unsupported;
+  return SwapColorMatrixAction::forwardToPcc;
+}
 
 }  // namespace gopcolor
