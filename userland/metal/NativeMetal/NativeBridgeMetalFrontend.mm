@@ -6403,7 +6403,7 @@ static void fillBaseLimits(id device);
  return (NSUInteger)std::min<uint64_t>(bytes/4,2ull<<30);
 }
 - (id<MTLCommandQueue>)newCommandQueue {
- NmbQueue *handle=nmb_queue_new(gDevice);if(!handle)return nil;
+ NmbQueue *handle=nmb_queue_new(gDevice);if(!handle){NBLOG(@"native-metal: command queue refused: %@",lastError());return nil;}
  if(iconMetalTrace()) {static std::atomic<bool> seen{false};if(!seen.exchange(true))iconMetalText("metal-queue allocated from client MTLDevice");}
  NBQueue *queue=[NBQueue new];queue.handle=handle;return (id<MTLCommandQueue>)queue;
 }
@@ -6469,6 +6469,15 @@ static void fillBaseLimits(id device);
  if(!handle){NBLOG(@"native-metal: command queue refused: %@",lastError());return nil;}
  if(iconMetalTrace()) {static std::atomic<bool> seen{false};if(!seen.exchange(true))iconMetalText("metal-queue allocated from client MTLDevice");}
  NBQueue *queue=[NBQueue new];queue.handle=handle;return (id<MTLCommandQueue>)queue;
+}
+// Metal 3.2 (macOS 15+, MTLDevice.h): _MTLDevice's default returns nil; logState is not implemented here.
+- (id<MTLCommandQueue>)newCommandQueueWithDescriptor:(id)descriptor {
+ if(!descriptor)return nil;
+ static SEL maxCountSel=sel_registerName("maxCommandBufferCount");
+ const NSUInteger count=[descriptor respondsToSelector:maxCountSel]
+  ?((NSUInteger (*)(id,SEL))objc_msgSend)(descriptor,maxCountSel):0;
+ return count?[(id<MTLDevice>)self newCommandQueueWithMaxCommandBufferCount:count]
+             :[(id<MTLDevice>)self newCommandQueue];
 }
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
  NmbBuffer *handle=nmb_buffer_new(gDevice,length,options,nullptr);
