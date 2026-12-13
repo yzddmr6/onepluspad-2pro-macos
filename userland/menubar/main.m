@@ -508,12 +508,21 @@ static void limitedPowerCallback(void *context);
     }
 }
 
-- (void)onThermalChange:(NSNotification *)n {
-    (void)n;
+- (void)applyThermalStateChange {
     _thermalState = [NSProcessInfo processInfo].thermalState;
     if (_popoverOpen) {
         [self refreshPopoverTelemetry];
     }
+}
+
+- (void)onThermalChange:(NSNotification *)n {
+    (void)n;
+    // NSProcessInfoThermalStateDidChangeNotification may arrive on a background queue;
+    // serialize ivar updates and AppKit view mutations onto the main queue.
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [weakSelf applyThermalStateChange];
+    });
 }
 
 - (void)handleLimitedPowerEvent {
