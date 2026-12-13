@@ -4,7 +4,8 @@
 //! checked conversions; a value it does not know fails the call (never a substitute). Failures leave their reason in a per-thread
 //! string, and no call unwinds into C.
 
-use metal2vulkan::bind::{ArgumentDescriptor, SamplerDescriptor};
+use metal2vulkan::bind::{ArgumentBufferLayout, ArgumentDescriptor, ArgumentType, SamplerDescriptor};
+use metal2vulkan::reflection::{ArrayType, PointerType, StructMember, StructType, TypeDetail};
 use metal2vulkan::metal::state::{DepthStencilDescriptor, StencilDescriptor};
 use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues};
 use metal2vulkan::metal::{
@@ -3752,6 +3753,96 @@ pub extern "C" fn nmb_encoder_wait_fence(encoder: *mut NmbEncoder, fence: *mut N
 /// `MTLArgumentEncoder`: the runtime's encoder, which writes each argument's 8 bytes (a buffer's address plus its offset, any other
 /// object's resource ID) through the argument buffer's mapping at once.
 pub struct NmbArgumentEncoder(ArgumentEncoder);
+
+/// `_MTLIndirectArgumentBufferLayout`: backed directly by `metal2vulkan::bind::ArgumentBufferLayout`.
+pub struct NmbArgumentLayout(std::sync::Arc<ArgumentBufferLayout>);
+const NMB_STRUCT_MEMBER_IS_ARG_BUFFER: u32 = 1 << 0;
+const NMB_STRUCT_MEMBER_ARRAY_OF_ARRAYS: u32 = 1 << 1;
+const NMB_STRUCT_MEMBER_HAS_NESTED_STRUCT: u32 = 1 << 2;
+
+#[repr(C)]
+pub struct NmbStructMember {
+    pub offset: u64, pub stride: u64, pub pointer_alignment: u64,
+    pub nested_members: *const NmbStructMember, pub nested_count: usize,
+    pub data_type: u32, pub argument_index: u32, pub element_type: u32,
+    pub array_length: u32, pub argument_index_stride: u32, pub flags: u32,
+}
+
+unsafe fn build_struct_type(members: *const NmbStructMember, count: usize, depth: u64) -> Result<StructType, String> {
+    if depth >= ArgumentBufferLayout::MAX_NESTING { return Err("struct nesting exceeds layout limit".to_string()); }
+    let slice = if count == 0 { &[][..] } else if members.is_null() { return Err("null struct members with nonzero count".to_string()); }
+        else { unsafe { std::slice::from_raw_parts(members, count) } }; // SAFETY: caller guarantees `count` initialized nodes.
+    let mut out = Vec::with_capacity(slice.len());
+    for m in slice {
+        let dt = raw::<DataType>(m.data_type as u64, "struct member data type")?;
+        let (has_nested, is_arg_buf) = ((m.flags & NMB_STRUCT_MEMBER_HAS_NESTED_STRUCT) != 0, (m.flags & NMB_STRUCT_MEMBER_IS_ARG_BUFFER) != 0);
+        let nested_struct = || -> Result<StructType, String> {
+            if !has_nested { return Err("missing nested struct".to_string()); }
+            unsafe { build_struct_type(m.nested_members, m.nested_count, depth + 1) } // SAFETY: valid when HAS_NESTED_STRUCT is set.
+        };
+        let make_pointer = || -> Result<TypeDetail, String> {
+            let detail = if is_arg_buf && has_nested { TypeDetail::Struct(nested_struct()?) } else { TypeDetail::Plain };
+            Ok(TypeDetail::Pointer(Box::new(PointerType::new(if is_arg_buf { DataType::Struct } else { DataType::None }, BindingAccess::ReadOnly, m.pointer_alignment, 0, is_arg_buf, detail))))
+        };
+        let detail = match dt {
+            DataType::Struct => TypeDetail::Struct(nested_struct()?),
+            DataType::Array => {
+                if (m.flags & NMB_STRUCT_MEMBER_ARRAY_OF_ARRAYS) != 0 { return Err("array of arrays in layout".to_string()); }
+                let elem_dt = raw::<DataType>(m.element_type as u64, "array element data type")?;
+                let elem_detail = match elem_dt { DataType::Struct => TypeDetail::Struct(nested_struct()?), DataType::Pointer => make_pointer()?, _ => TypeDetail::Plain };
+                TypeDetail::Array(Box::new(ArrayType::new(elem_dt, m.array_length, m.stride, m.argument_index_stride, elem_detail)))
+            }
+            DataType::Pointer => make_pointer()?,
+            _ => TypeDetail::Plain,
+        };
+        out.push(StructMember::new(String::new(), m.offset, dt, m.argument_index, detail));
+    }
+    Ok(StructType::new(out))
+}
+
+#[unsafe(no_mangle)] pub extern "C" fn nmb_argument_layout_max_nesting() -> u64 { ArgumentBufferLayout::MAX_NESTING }
+/// # Safety
+/// `members` holds `count` valid `NmbStructMember` nodes (and any referenced nested arrays).
+#[unsafe(no_mangle)] pub unsafe extern "C" fn nmb_argument_layout_new(members: *const NmbStructMember, count: usize) -> *mut NmbArgumentLayout {
+    guard(std::ptr::null_mut(), || {
+        let st = unsafe { build_struct_type(members, count, 0)? }; // SAFETY: caller contract.
+        Ok(boxed(NmbArgumentLayout(std::sync::Arc::new(ArgumentBufferLayout::from_struct_type(&st).map_err(e("indirect argument buffer layout"))?))))
+    })
+}
+#[unsafe(no_mangle)] pub extern "C" fn nmb_argument_layout_release(layout: *mut NmbArgumentLayout) { release(layout) }
+#[unsafe(no_mangle)] pub extern "C" fn nmb_argument_layout_encoded_length(layout: *const NmbArgumentLayout) -> u64 { guard(0, || Ok(get(layout)?.0.encoded_length)) }
+#[unsafe(no_mangle)] pub extern "C" fn nmb_argument_layout_alignment(layout: *const NmbArgumentLayout) -> u64 { guard(1, || Ok(get(layout)?.0.alignment)) }
+#[unsafe(no_mangle)] pub extern "C" fn nmb_argument_layout_constant_offset(layout: *const NmbArgumentLayout, index: u32) -> u64 {
+    guard(u64::MAX, || Ok(get(layout)?.0.argument(index).filter(|p| p.ty == ArgumentType::Constant).map_or(u64::MAX, |p| p.offset)))
+}
+#[unsafe(no_mangle)] pub extern "C" fn nmb_argument_layout_nested(layout: *const NmbArgumentLayout, index: u32) -> *mut NmbArgumentLayout {
+    guard(std::ptr::null_mut(), || Ok(get(layout)?.0.argument(index).filter(|p| p.ty == ArgumentType::Buffer).and_then(|p| p.nested).map_or(std::ptr::null_mut(), |l| boxed(NmbArgumentLayout(l)))))
+}
+fn expected_argument_type(dt: DataType) -> Result<ArgumentType, String> {
+    match dt {
+        DataType::Pointer => Ok(ArgumentType::Buffer), DataType::Texture => Ok(ArgumentType::Texture), DataType::Sampler => Ok(ArgumentType::Sampler),
+        DataType::RenderPipeline => Ok(ArgumentType::RenderPipelineState), DataType::ComputePipeline => Ok(ArgumentType::ComputePipelineState),
+        DataType::IndirectCommandBuffer => Ok(ArgumentType::IndirectCommandBuffer), DataType::DepthStencilState => Ok(ArgumentType::DepthStencilState),
+        DataType::VisibleFunctionTable => Ok(ArgumentType::VisibleFunctionTable), DataType::IntersectionFunctionTable => Ok(ArgumentType::IntersectionFunctionTable),
+        DataType::PrimitiveAccelerationStructure | DataType::InstanceAccelerationStructure => Ok(ArgumentType::AccelerationStructure),
+        _ => Err(format!("not a handle data type: {dt:?}")),
+    }
+}
+/// Read an 8-byte handle word at `index` from `buffer` at `offset` via `.live()` + `read_mapped` without pinning `buffer`.
+#[unsafe(no_mangle)] pub extern "C" fn nmb_argument_layout_read_word(
+    layout: *const NmbArgumentLayout, index: u32, expected_data_type: u32, buffer: *const NmbBuffer, offset: u64,
+) -> u64 {
+    guard(0, || {
+        let expected = expected_argument_type(raw::<DataType>(expected_data_type as u64, "layout read data type")?)?;
+        let place = get(layout)?.0.argument(index).filter(|p| p.ty == expected).ok_or_else(|| "no matching handle argument".to_string())?;
+        let at = offset.checked_add(place.offset).ok_or_else(|| "offset overflow".to_string())?;
+        let bytes = get(buffer)?.0.live()?.read_mapped::<8>(at).ok_or_else(|| "buffer not mapped or range out of bounds".to_string())?;
+        Ok(u64::from_le_bytes(bytes))
+    })
+}
+#[unsafe(no_mangle)] pub extern "C" fn nmb_layout_argument_encoder(device: *const NmbDevice, layout: *const NmbArgumentLayout) -> *mut NmbArgumentEncoder {
+    guard(std::ptr::null_mut(), || Ok(boxed(NmbArgumentEncoder(get(device)?.0.new_argument_encoder_with_layout(get(layout)?.0.clone()).map_err(e("layout argument encoder"))?))))
+}
 
 /// `newArgumentEncoderWithBufferBinding:` uses the reflected layout, not descriptor repacking.
 #[unsafe(no_mangle)]

@@ -1,0 +1,356 @@
+SPDX-License-Identifier: MIT
+
+Expose public struct-type construction, layout-backed argument encoder creation,
+and mapped buffer reads so NativeMetal's _MTLIndirectArgumentBufferLayout SPI
+builds layouts, encoders, and safe handle reads directly on metal2vulkan without
+duplicating layout or encoder implementations.
+
+diff --git a/crates/metal2vulkan-runtime/src/argument_encoder.rs b/crates/metal2vulkan-runtime/src/argument_encoder.rs
+index e7a033e..088d8ec 100644
+--- a/crates/metal2vulkan-runtime/src/argument_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/argument_encoder.rs
+@@ -231,6 +231,15 @@ impl Device {
+             .map_err(|error| layout_error(CALL, error))?;
+         Ok(ArgumentEncoder::new(self, Arc::new(layout)))
+     }
++
++    /// `newArgumentEncoderWithLayout:`: an encoder over an [`ArgumentBufferLayout`] already
++    /// validated for this device.
++    pub fn new_argument_encoder_with_layout(
++        &self,
++        layout: Arc<ArgumentBufferLayout>,
++    ) -> Result<ArgumentEncoder, Error> {
++        self.at_serving(|device| Ok(ArgumentEncoder::new(device, layout.clone())))
++    }
+ }
+ 
+ impl Function {
+diff --git a/crates/metal2vulkan-runtime/src/buffer.rs b/crates/metal2vulkan-runtime/src/buffer.rs
+index a94d0cc..94a8e43 100644
+--- a/crates/metal2vulkan-runtime/src/buffer.rs
++++ b/crates/metal2vulkan-runtime/src/buffer.rs
+@@ -5717,7 +5717,7 @@ impl Buffer {
+     /// buffer's, or for a heap's buffer its heap's), read with those pages held, so a detach and
+     /// a rebind meanwhile let none of them go under the read. `None` where nothing maps them now
+     /// (a `Private` buffer, a detached one), or `offset + N` passes the buffer's length.
+-    pub(super) fn read_mapped<const N: usize>(&self, offset: u64) -> Option<[u8; N]> {
++    pub fn read_mapped<const N: usize>(&self, offset: u64) -> Option<[u8; N]> {
+         if offset.checked_add(N as u64)? > self.length() {
+             return None;
+         }
+diff --git a/crates/metal2vulkan/src/bind/argument_buffer.rs b/crates/metal2vulkan/src/bind/argument_buffer.rs
+index c001f1e..70118a1 100644
+--- a/crates/metal2vulkan/src/bind/argument_buffer.rs
++++ b/crates/metal2vulkan/src/bind/argument_buffer.rs
+@@ -440,11 +440,20 @@ impl ArgumentBufferLayout {
+             .buffer_pointer_type()
+             .is_some_and(PointerType::element_is_argument_buffer)
+         {
+-            reflected_layout(st, Some(binding.buffer_alignment()), Rule::ArgumentBuffer)
++            reflected_layout(st, Some(binding.buffer_alignment()), Rule::ArgumentBuffer, 1)
+         } else {
+-            reflected_layout(st, None, Rule::PlainBuffer)
++            reflected_layout(st, None, Rule::PlainBuffer, 1)
+         }
+     }
++
++    /// Maximum struct/pointer nesting depth enforced on layouts (`budget::LAYOUT_NESTING`).
++    pub const MAX_NESTING: u64 = crate::budget::LAYOUT_NESTING;
++
++    /// The layout `newIndirectArgumentBufferLayoutWithStructType:` makes of `st` under the
++    /// argument-buffer rule.
++    pub fn from_struct_type(st: &StructType) -> Result<ArgumentBufferLayout, ArgumentLayoutError> {
++        reflected_layout(st, None, Rule::ArgumentBuffer, 1)
++    }
+ }
+ 
+ /// Which of Metal's two rules lays out a reflected struct (the module docs).
+@@ -482,9 +491,10 @@ fn reflected_layout(
+     st: &StructType,
+     alignment: Option<u64>,
+     rule: Rule,
++    depth: u64,
+ ) -> Result<ArgumentBufferLayout, ArgumentLayoutError> {
+-    let (members, end, natural) = reflected_members(st, rule)?;
+-    let alignment = alignment.unwrap_or(natural);
++    let (members, end, natural) = reflected_members(st, rule, depth)?;
++    let alignment = alignment.filter(|&a| a > 0).unwrap_or(natural);
+     let encoded_length = metal_align(end, alignment).ok_or(ArgumentLayoutError::TooLarge)?;
+     Ok(ArgumentBufferLayout {
+         encoded_length,
+@@ -499,7 +509,13 @@ fn reflected_layout(
+ fn reflected_members(
+     st: &StructType,
+     rule: Rule,
++    depth: u64,
+ ) -> Result<(Vec<ArgumentMember>, u64, u64), ArgumentLayoutError> {
++    if depth > crate::budget::LAYOUT_NESTING {
++        return Err(ArgumentLayoutError::Compile(
++            crate::error::Error::LimitExceeded(Limit::LayoutNesting),
++        ));
++    }
+     let mut members = Vec::with_capacity(st.members().len());
+     let (mut end, mut alignment) = (0u64, 1u64);
+     for m in st.members() {
+@@ -515,6 +531,7 @@ fn reflected_members(
+                     a.element_struct_type(),
+                     a.element_pointer_type(),
+                     rule,
++                    depth,
+                 )?;
+                 let ids = match (a.argument_index_stride(), rule) {
+                     (0, Rule::ArgumentBuffer) if element.ty == ArgumentType::Struct => {
+@@ -532,6 +549,7 @@ fn reflected_members(
+                     m.struct_type(),
+                     m.pointer_type(),
+                     rule,
++                    depth,
+                 )?;
+                 let ids = element_ids(&element);
+                 let size = element.size;
+@@ -575,9 +593,10 @@ fn reflected_element(
+     st: Option<&StructType>,
+     pointer: Option<&PointerType>,
+     rule: Rule,
++    depth: u64,
+ ) -> Result<ReflectedElement, ArgumentLayoutError> {
+     if let Some(st) = st {
+-        let (members, end, alignment) = reflected_members(st, rule)?;
++        let (members, end, alignment) = reflected_members(st, rule, depth + 1)?;
+         let size = metal_align(end, alignment).ok_or(ArgumentLayoutError::TooLarge)?;
+         return Ok(ReflectedElement {
+             ty: ArgumentType::Struct,
+@@ -597,7 +616,7 @@ fn reflected_element(
+                 Some(p) if ty == ArgumentType::Buffer && p.element_is_argument_buffer() => p
+                     .element_struct_type()
+                     .map(|st| {
+-                        reflected_layout(st, Some(p.alignment()), Rule::ArgumentBuffer)
++                        reflected_layout(st, Some(p.alignment()), Rule::ArgumentBuffer, depth + 1)
+                             .map(Arc::new)
+                     })
+                     .transpose()?,
+diff --git a/crates/metal2vulkan/src/reflection/mod.rs b/crates/metal2vulkan/src/reflection/mod.rs
+index b1e9432..08555dc 100644
+--- a/crates/metal2vulkan/src/reflection/mod.rs
++++ b/crates/metal2vulkan/src/reflection/mod.rs
+@@ -873,7 +873,8 @@ pub struct StructType {
+ }
+ 
+ impl StructType {
+-    pub(crate) fn new(members: Vec<StructMember>) -> StructType {
++    /// Construct a reflected struct type from its members.
++    pub fn new(members: Vec<StructMember>) -> StructType {
+         StructType { members }
+     }
+ 
+@@ -901,9 +902,10 @@ pub struct StructMember {
+ }
+ 
+ /// What an `MTLStructMember` or an `MTLArrayType`'s element is beyond its data type.
++#[non_exhaustive]
+ #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+ #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+-pub(crate) enum TypeDetail {
++pub enum TypeDetail {
+     Plain,
+     Struct(StructType),
+     Array(Box<ArrayType>),
+@@ -912,7 +914,8 @@ pub(crate) enum TypeDetail {
+ }
+ 
+ impl StructMember {
+-    pub(crate) fn new(
++    /// Construct a reflected struct member.
++    pub fn new(
+         name: String,
+         offset: u64,
+         data_type: DataType,
+@@ -1013,7 +1016,8 @@ pub struct ArrayType {
+ }
+ 
+ impl ArrayType {
+-    pub(crate) fn new(
++    /// Construct a reflected array type.
++    pub fn new(
+         element_type: DataType,
+         array_length: u32,
+         stride: u64,
+@@ -1085,7 +1089,8 @@ pub struct PointerType {
+ }
+ 
+ impl PointerType {
+-    pub(crate) fn new(
++    /// Construct a reflected pointer type.
++    pub fn new(
+         element_type: DataType,
+         access: BindingAccess,
+         alignment: u64,
+diff --git a/crates/metal2vulkan/src/reflection/tests/encoder.rs b/crates/metal2vulkan/src/reflection/tests/encoder.rs
+index 57fd723..0c8c68b 100644
+--- a/crates/metal2vulkan/src/reflection/tests/encoder.rs
++++ b/crates/metal2vulkan/src/reflection/tests/encoder.rs
+@@ -516,3 +516,57 @@ fn a_pipeline_array_of_structs_of_structs_is_refused() {
+         other => panic!("{other:?}"),
+     }
+ }
++
++#[test]
++fn from_struct_type_zero_pointer_alignment_and_nesting_limit() {
++    use crate::bind::{ArgumentBufferLayout, ArgumentLayoutError, ArgumentType};
++    use crate::error::{Error, Limit};
++    use crate::metal::{BindingAccess, DataType};
++    use crate::reflection::{ArrayType, PointerType, StructMember, StructType, TypeDetail};
++
++    let inner = StructType::new(vec![
++        StructMember::new("t".into(), 0, DataType::Texture, 0, TypeDetail::Plain),
++        StructMember::new("c".into(), 16, DataType::Float4, 1, TypeDetail::Plain),
++    ]);
++    let ptr_zero = PointerType::new(
++        DataType::Struct,
++        BindingAccess::ReadOnly,
++        0,
++        0,
++        true,
++        TypeDetail::Struct(inner.clone()),
++    );
++    let ptr_32 = PointerType::new(
++        DataType::Struct,
++        BindingAccess::ReadOnly,
++        32,
++        0,
++        true,
++        TypeDetail::Struct(inner),
++    );
++    let arr_zero_stride = ArrayType::new(DataType::Texture, 3, 0, 2, TypeDetail::Plain);
++    let root = StructType::new(vec![
++        StructMember::new("p0".into(), 0, DataType::Pointer, 0, TypeDetail::Pointer(Box::new(ptr_zero))),
++        StructMember::new("p1".into(), 8, DataType::Pointer, 1, TypeDetail::Pointer(Box::new(ptr_32))),
++        StructMember::new("a".into(), 16, DataType::Array, 4, TypeDetail::Array(Box::new(arr_zero_stride))),
++    ]);
++    let layout = ArgumentBufferLayout::from_struct_type(&root).expect("layout");
++    let nested0 = layout.argument(0).and_then(|p| p.nested).expect("nested 0");
++    assert_eq!((nested0.alignment, nested0.encoded_length), (16, 32));
++    let nested1 = layout.argument(1).and_then(|p| p.nested).expect("nested 1");
++    assert_eq!((nested1.alignment, nested1.encoded_length), (32, 32));
++    assert_eq!(layout.argument(4).map(|p| (p.ty, p.offset)), Some((ArgumentType::Texture, 16)));
++    assert_eq!(layout.argument(6).map(|p| (p.ty, p.offset)), Some((ArgumentType::Texture, 16)));
++
++    // 64 levels (depths 1..=64) succeed; 65 levels hit Limit::LayoutNesting.
++    let mut chain = StructType::new(vec![StructMember::new("x".into(), 0, DataType::Float, 0, TypeDetail::Plain)]);
++    for _ in 1..ArgumentBufferLayout::MAX_NESTING {
++        chain = StructType::new(vec![StructMember::new("s".into(), 0, DataType::Struct, 0, TypeDetail::Struct(chain))]);
++    }
++    assert!(ArgumentBufferLayout::from_struct_type(&chain).is_ok());
++    let too_deep = StructType::new(vec![StructMember::new("s".into(), 0, DataType::Struct, 0, TypeDetail::Struct(chain))]);
++    assert!(matches!(
++        ArgumentBufferLayout::from_struct_type(&too_deep),
++        Err(ArgumentLayoutError::Compile(Error::LimitExceeded(Limit::LayoutNesting)))
++    ));
++}
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index ddbfa5d..fe31e86 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -63,6 +63,7 @@ assoc-const	metal2vulkan-runtime::ResourceOptions::PRIVATE_BIT	pub const PRIVATE
+ assoc-const	metal2vulkan-runtime::StoreActionOptions::CUSTOM_SAMPLE_POSITIONS	pub const CUSTOM_SAMPLE_POSITIONS: StoreActionOptions
+ assoc-const	metal2vulkan-runtime::StoreActionOptions::NONE	pub const NONE: StoreActionOptions
+ assoc-const	metal2vulkan-runtime::TextureSwizzleChannels::DEFAULT	pub const DEFAULT: TextureSwizzleChannels
++assoc-const	metal2vulkan::bind::ArgumentBufferLayout::MAX_NESTING	pub const MAX_NESTING: u64
+ assoc-const	metal2vulkan::bind::ArgumentSamplersShape::MIN_ENTRIES	pub const MIN_ENTRIES: u64
+ assoc-const	metal2vulkan::bind::AstcDecode::BLOCK_BYTES	pub const BLOCK_BYTES: u32
+ assoc-const	metal2vulkan::bind::BlockDecodeModule::BLOCKS_BINDING	pub const BLOCKS_BINDING: u32
+@@ -583,6 +584,7 @@ assoc-const-value	metal2vulkan-runtime::ResourceOptions::PRIVATE_BIT	1 <<24
+ assoc-const-value	metal2vulkan-runtime::StoreActionOptions::CUSTOM_SAMPLE_POSITIONS	StoreActionOptions(1)
+ assoc-const-value	metal2vulkan-runtime::StoreActionOptions::NONE	StoreActionOptions(0)
+ assoc-const-value	metal2vulkan-runtime::TextureSwizzleChannels::DEFAULT	TextureSwizzleChannels
++assoc-const-value	metal2vulkan::bind::ArgumentBufferLayout::MAX_NESTING	crate::budget::LAYOUT_NESTING
+ assoc-const-value	metal2vulkan::bind::ArgumentSamplersShape::MIN_ENTRIES	16
+ assoc-const-value	metal2vulkan::bind::AstcDecode::BLOCK_BYTES	16
+ assoc-const-value	metal2vulkan::bind::BlockDecodeModule::BLOCKS_BINDING	1
+@@ -1699,6 +1701,7 @@ enum	metal2vulkan::pipeline::Window	#[cfg_attr(feature = "serde", derive(serde::
+ enum	metal2vulkan::reflection::LinkedUseGap	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] #[non_exhaustive] pub enum LinkedUseGap
+ enum	metal2vulkan::reflection::SlotWritability	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] #[non_exhaustive] pub enum SlotWritability
+ enum	metal2vulkan::reflection::SlotWriteGap	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] #[non_exhaustive] pub enum SlotWriteGap
++enum	metal2vulkan::reflection::TypeDetail	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Debug, PartialEq, Eq, Hash)] #[non_exhaustive] pub enum TypeDetail
+ enum	metal2vulkan::vk::DrawCommand	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum DrawCommand
+ enum	metal2vulkan::vk::NumericFormat	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] #[non_exhaustive] pub enum NumericFormat
+ enum	metal2vulkan::vk::NumericType	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] #[non_exhaustive] pub enum NumericType
+@@ -8718,6 +8721,7 @@ method	metal2vulkan-runtime::Buffer::new_texture	pub fn new_texture(&self, descr
+ method	metal2vulkan-runtime::Buffer::new_texture_with_iosurface_plane	pub fn new_texture_with_iosurface_plane(&self, descriptor: &TextureDescriptor, plane: IoSurfacePlane) -> Result<Texture, Error>
+ method	metal2vulkan-runtime::Buffer::new_tiled_texture	pub fn new_tiled_texture(&self, descriptor: &TextureDescriptor, offset: u64, bytes_per_row: u64) -> Result<Texture, Error>
+ method	metal2vulkan-runtime::Buffer::object_id	pub fn object_id(&self) -> ObjectId
++method	metal2vulkan-runtime::Buffer::read_mapped	pub fn read_mapped<const N: usize>(&self, offset: u64) -> Option<[u8; N]>
+ method	metal2vulkan-runtime::Buffer::rebind_bytes_no_copy	pub unsafe fn rebind_bytes_no_copy(&self, memory: HostMemory, deallocator: Option<Deallocator>, keep_alive: Option<KeepAlive>) -> Result<(), Error>
+ method	metal2vulkan-runtime::Buffer::resource_options	pub fn resource_options(&self) -> ResourceOptions
+ method	metal2vulkan-runtime::Buffer::set_label	pub fn set_label(&self, label: &str)
+@@ -8903,6 +8907,7 @@ method	metal2vulkan-runtime::Device::minimum_linear_texture_alignment_for_pixel_
+ method	metal2vulkan-runtime::Device::name	pub fn name(&self) -> &str
+ method	metal2vulkan-runtime::Device::new_argument_encoder_with_arguments	pub fn new_argument_encoder_with_arguments(&self, arguments: &[ArgumentDescriptor]) -> Result<ArgumentEncoder, Error>
+ method	metal2vulkan-runtime::Device::new_argument_encoder_with_buffer_binding	pub fn new_argument_encoder_with_buffer_binding(&self, binding: &BufferBinding) -> Result<ArgumentEncoder, Error>
++method	metal2vulkan-runtime::Device::new_argument_encoder_with_layout	pub fn new_argument_encoder_with_layout(&self, layout: Arc<ArgumentBufferLayout>) -> Result<ArgumentEncoder, Error>
+ method	metal2vulkan-runtime::Device::new_binary_archive	pub fn new_binary_archive(&self, descriptor: &BinaryArchiveDescriptor) -> Result<BinaryArchive, Error>
+ method	metal2vulkan-runtime::Device::new_buffer	pub fn new_buffer(&self, length: u64, options: ResourceOptions) -> Result<Buffer, Error>
+ method	metal2vulkan-runtime::Device::new_buffer_with_bytes	pub fn new_buffer_with_bytes(&self, bytes: &[u8], options: ResourceOptions) -> Result<Buffer, Error>
+@@ -9570,6 +9575,7 @@ method	metal2vulkan::CancelToken::new	pub fn new() -> CancelToken
+ method	metal2vulkan::bind::ArgumentBufferLayout::argument	pub fn argument(&self, index: u32) -> Option<ArgumentPlace>
+ method	metal2vulkan::bind::ArgumentBufferLayout::from_buffer_binding	pub fn from_buffer_binding(binding: &BufferBinding) -> Result<ArgumentBufferLayout, ArgumentLayoutError>
+ method	metal2vulkan::bind::ArgumentBufferLayout::from_descriptors	pub fn from_descriptors(descriptors: &[ArgumentDescriptor]) -> Result<ArgumentBufferLayout, ArgumentLayoutError>
++method	metal2vulkan::bind::ArgumentBufferLayout::from_struct_type	pub fn from_struct_type(st: &StructType) -> Result<ArgumentBufferLayout, ArgumentLayoutError>
+ method	metal2vulkan::bind::ArgumentBufferLayout::id_span	pub fn id_span(&self) -> u32
+ method	metal2vulkan::bind::ArgumentDescriptor::new	pub fn new(data_type: DataType, index: u32) -> ArgumentDescriptor
+ method	metal2vulkan::bind::ArgumentFunctionTable::at_address	pub fn at_address(self, address: u64) -> ArgumentFunctionTable
+@@ -10412,6 +10418,7 @@ method	metal2vulkan::reflection::ArrayType::element_pointer_type	pub fn element_
+ method	metal2vulkan::reflection::ArrayType::element_struct_type	pub fn element_struct_type(&self) -> Option<&StructType>
+ method	metal2vulkan::reflection::ArrayType::element_texture_reference_type	pub fn element_texture_reference_type(&self) -> Option<&TextureReferenceType>
+ method	metal2vulkan::reflection::ArrayType::element_type	pub fn element_type(&self) -> DataType
++method	metal2vulkan::reflection::ArrayType::new	pub fn new(element_type: DataType, array_length: u32, stride: u64, argument_index_stride: u32, element: TypeDetail) -> ArrayType
+ method	metal2vulkan::reflection::ArrayType::stride	pub fn stride(&self) -> u64
+ method	metal2vulkan::reflection::Attribute::attribute_index	pub fn attribute_index(&self) -> u32
+ method	metal2vulkan::reflection::Attribute::attribute_type	pub fn attribute_type(&self) -> DataType
+@@ -10446,6 +10453,7 @@ method	metal2vulkan::reflection::PointerType::element_array_type	pub fn element_
+ method	metal2vulkan::reflection::PointerType::element_is_argument_buffer	pub fn element_is_argument_buffer(&self) -> bool
+ method	metal2vulkan::reflection::PointerType::element_struct_type	pub fn element_struct_type(&self) -> Option<&StructType>
+ method	metal2vulkan::reflection::PointerType::element_type	pub fn element_type(&self) -> DataType
++method	metal2vulkan::reflection::PointerType::new	pub fn new(element_type: DataType, access: BindingAccess, alignment: u64, data_size: u64, element_is_argument_buffer: bool, element: TypeDetail) -> PointerType
+ method	metal2vulkan::reflection::RenderPipelineReflection::fragment_bindings	pub fn fragment_bindings(&self) -> &[Binding]
+ method	metal2vulkan::reflection::RenderPipelineReflection::mesh_bindings	pub fn mesh_bindings(&self) -> &[Binding]
+ method	metal2vulkan::reflection::RenderPipelineReflection::object_bindings	pub fn object_bindings(&self) -> &[Binding]
+@@ -10465,12 +10473,14 @@ method	metal2vulkan::reflection::StructMember::argument_index	pub fn argument_in
+ method	metal2vulkan::reflection::StructMember::array_type	pub fn array_type(&self) -> Option<&ArrayType>
+ method	metal2vulkan::reflection::StructMember::data_type	pub fn data_type(&self) -> DataType
+ method	metal2vulkan::reflection::StructMember::name	pub fn name(&self) -> &str
++method	metal2vulkan::reflection::StructMember::new	pub fn new(name: String, offset: u64, data_type: DataType, argument_index: u32, detail: TypeDetail) -> StructMember
+ method	metal2vulkan::reflection::StructMember::offset	pub fn offset(&self) -> u64
+ method	metal2vulkan::reflection::StructMember::pointer_type	pub fn pointer_type(&self) -> Option<&PointerType>
+ method	metal2vulkan::reflection::StructMember::struct_type	pub fn struct_type(&self) -> Option<&StructType>
+ method	metal2vulkan::reflection::StructMember::texture_reference_type	pub fn texture_reference_type(&self) -> Option<&TextureReferenceType>
+ method	metal2vulkan::reflection::StructType::member_by_name	pub fn member_by_name(&self, name: &str) -> Option<&StructMember>
+ method	metal2vulkan::reflection::StructType::members	pub fn members(&self) -> &[StructMember]
++method	metal2vulkan::reflection::StructType::new	pub fn new(members: Vec<StructMember>) -> StructType
+ method	metal2vulkan::reflection::TextureBinding::array_length	pub fn array_length(&self) -> u32
+ method	metal2vulkan::reflection::TextureBinding::is_depth_texture	pub fn is_depth_texture(&self) -> bool
+ method	metal2vulkan::reflection::TextureBinding::texture_data_type	pub fn texture_data_type(&self) -> DataType
+@@ -15613,6 +15623,11 @@ variant	metal2vulkan::reflection::SlotWritability::Unknown	Unknown(SlotWriteGap)
+ variant	metal2vulkan::reflection::SlotWriteGap::MemberRole	MemberRole
+ variant	metal2vulkan::reflection::SlotWriteGap::UnmeasuredPayloadStage	UnmeasuredPayloadStage
+ variant	metal2vulkan::reflection::SlotWriteGap::UnresolvedIndex	UnresolvedIndex
++variant	metal2vulkan::reflection::TypeDetail::Array	Array(Box<ArrayType>)
++variant	metal2vulkan::reflection::TypeDetail::Plain	Plain
++variant	metal2vulkan::reflection::TypeDetail::Pointer	Pointer(Box<PointerType>)
++variant	metal2vulkan::reflection::TypeDetail::Struct	Struct(StructType)
++variant	metal2vulkan::reflection::TypeDetail::TextureReference	TextureReference(TextureReferenceType)
+ variant	metal2vulkan::vk::DrawCommand::Draw	Draw { vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32 }
+ variant	metal2vulkan::vk::DrawCommand::DrawIndexed	DrawIndexed { index_type: IndexType, index_buffer_offset: u64, index_count: u32, instance_count: u32, first_index: u32, vertex_offset: i32, first_instance: u32 }
+ variant	metal2vulkan::vk::DrawCommand::DrawIndexedIndirect	DrawIndexedIndirect { index_type: IndexType, index_buffer_offset: u64, offset: u64, draw_count: u32, stride: u32 }
+diff --git a/crates/metal2vulkan/tests/api_surface.rs b/crates/metal2vulkan/tests/api_surface.rs
+index 67a4a9b..79c3d9f 100644
+--- a/crates/metal2vulkan/tests/api_surface.rs
++++ b/crates/metal2vulkan/tests/api_surface.rs
+@@ -328,6 +328,7 @@ surface! {
+         struct TextureBinding N;
+         struct TextureReferenceType N;
+         struct ThreadgroupBinding N;
++        enum TypeDetail N;
+         struct UnwrittenFragmentInputs N;
+     }
+     "pipeline" => metal2vulkan::pipeline {

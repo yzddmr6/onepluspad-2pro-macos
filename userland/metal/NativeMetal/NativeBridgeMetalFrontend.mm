@@ -2869,9 +2869,11 @@ NB_RESOURCE_SPI
 // address plus the offset, any other object's gpuResourceID), written through the argument buffer's mapping at once, as Metal's encoder
 // writes them. Nothing is made resident by it: the command encoders' useResource:usage: does that. WebKit's WebGPU builds every bind
 // group with one; without them each of its BindGroupLayouts was invalid ("GPUDevice.createBindGroup: invalid BindGroupLayout").
+static id iabBufferLayoutAt(id s,SEL,NSUInteger i);
 @interface NBArgumentEncoder : NBObject
 @property(nonatomic) NmbArgumentEncoder *handle;
 @property(nonatomic,strong) id<MTLBuffer> argumentBuffer;   // the buffer the encoder writes, kept while it is set
+@property(nonatomic,strong) id layout;                      // layout that created this encoder, if any
 @end
 @implementation NBArgumentEncoder
 - (void)dealloc {nmb_argument_encoder_release(_handle);}
@@ -2942,6 +2944,7 @@ NB_RESOURCE_SPI
  NmbArgumentEncoder *nested=nmb_argument_encoder_nested(_handle,(uint32_t)i);
  if(!nested){[self refused:"newArgumentEncoderForBufferAtIndex"];return nil;}
  NBArgumentEncoder *encoder=[NBArgumentEncoder new];encoder.handle=nested;
+ if(_layout)encoder.layout=iabBufferLayoutAt(_layout,nullptr,i);
  return (id<MTLArgumentEncoder>)encoder;
 }
 @end
@@ -2953,6 +2956,123 @@ static id<MTLArgumentEncoder> argumentEncoder(NmbArgumentEncoder *handle,const c
  }
  NBArgumentEncoder *encoder=[NBArgumentEncoder new];encoder.handle=handle;
  return (id<MTLArgumentEncoder>)encoder;
+}
+
+// Indirect argument buffer layout (_MTLIndirectArgumentBufferLayout SPI): backed directly by metal2vulkan's
+// ArgumentBufferLayout via NmbArgumentLayout. Method encodings are copied from _MTLIndirectArgumentBufferLayout.
+@interface NBIndirectArgumentLayoutHolder : NSObject
+@property(nonatomic) NmbArgumentLayout *handle;
+@property(nonatomic,weak) id device;
+@property(nonatomic,strong) MTLStructType *structType;
+@end
+@implementation NBIndirectArgumentLayoutHolder
+- (void)dealloc {nmb_argument_layout_release(_handle);}
+@end
+static char kIabLayoutHolderKey;
+static NBIndirectArgumentLayoutHolder *iabHolderOf(id o) {return o?(NBIndirectArgumentLayoutHolder *)objc_getAssociatedObject(o,&kIabLayoutHolderKey):nil;}
+static bool collectIndirectStructMembers(MTLStructType *st,uint64_t depth,uint64_t maxDepth,std::deque<std::vector<NmbStructMember>> &arena,
+                                         const NmbStructMember **outPtr,size_t *outCount) {
+ if(!st || depth>=maxDepth)return false;
+ arena.emplace_back();std::vector<NmbStructMember> &vec=arena.back();vec.reserve(st.members.count);
+ for(MTLStructMember *m in st.members) {
+  if(m.argumentIndex>UINT32_MAX || m.dataType>UINT32_MAX)return false;
+  NmbStructMember row{};row.offset=m.offset;row.data_type=(uint32_t)m.dataType;row.argument_index=(uint32_t)m.argumentIndex;
+  auto attachPointer=[&](MTLPointerType *ptr)->bool {
+   if(!ptr)return true;
+   row.pointer_alignment=ptr.alignment;
+   if(ptr.elementIsArgumentBuffer) {
+    row.flags|=NMB_STRUCT_MEMBER_IS_ARG_BUFFER;
+    if(ptr.elementStructType){row.flags|=NMB_STRUCT_MEMBER_HAS_NESTED_STRUCT;return collectIndirectStructMembers(ptr.elementStructType,depth+1,maxDepth,arena,&row.nested_members,&row.nested_count);}
+   }
+   return true;
+  };
+  if(m.dataType==MTLDataTypeStruct) {
+   row.flags|=NMB_STRUCT_MEMBER_HAS_NESTED_STRUCT;
+   if(!collectIndirectStructMembers(m.structType,depth+1,maxDepth,arena,&row.nested_members,&row.nested_count))return false;
+  } else if(m.dataType==MTLDataTypeArray) {
+   MTLArrayType *arr=m.arrayType;if(!arr||arr.elementType>UINT32_MAX||arr.arrayLength>UINT32_MAX||arr.argumentIndexStride>UINT32_MAX)return false;
+   row.element_type=(uint32_t)arr.elementType;row.array_length=(uint32_t)arr.arrayLength;row.stride=arr.stride;row.argument_index_stride=(uint32_t)arr.argumentIndexStride;
+   if(arr.elementArrayType)row.flags|=NMB_STRUCT_MEMBER_ARRAY_OF_ARRAYS;
+   else if(arr.elementType==MTLDataTypeStruct){row.flags|=NMB_STRUCT_MEMBER_HAS_NESTED_STRUCT;if(!collectIndirectStructMembers(arr.elementStructType,depth+1,maxDepth,arena,&row.nested_members,&row.nested_count))return false;}
+   else if(arr.elementType==MTLDataTypePointer && !attachPointer(arr.elementPointerType))return false;
+  } else if(m.dataType==MTLDataTypePointer && !attachPointer(m.pointerType))return false;
+  vec.push_back(row);
+ }
+ *outPtr=vec.empty()?nullptr:vec.data();*outCount=vec.size();return true;
+}
+static MTLStructType *findNestedPointerStruct(MTLStructType *st,uint32_t index,uint64_t depth,uint64_t maxDepth) {
+ if(!st || depth>=maxDepth)return nil;
+ NSArray<MTLStructMember *> *ms=st.members;
+ for(NSInteger k=(NSInteger)ms.count-1;k>=0;k--) {
+  MTLStructMember *m=ms[k];if(m.argumentIndex>index)continue;
+  const uint32_t rel=index-(uint32_t)m.argumentIndex;
+  if(m.dataType==MTLDataTypePointer && rel==0 && m.pointerType.elementIsArgumentBuffer)return m.pointerType.elementStructType;
+  if(m.dataType==MTLDataTypeStruct){if(MTLStructType *found=findNestedPointerStruct(m.structType,rel,depth+1,maxDepth))return found;}
+  else if(m.dataType==MTLDataTypeArray && m.arrayType) {
+   MTLArrayType *arr=m.arrayType;const uint32_t step=(uint32_t)(arr.argumentIndexStride?:1);
+   if(arr.elementType==MTLDataTypePointer && arr.elementPointerType.elementIsArgumentBuffer && rel/step<arr.arrayLength)return arr.elementPointerType.elementStructType;
+   if(arr.elementType==MTLDataTypeStruct && arr.argumentIndexStride && rel/step<arr.arrayLength)
+    if(MTLStructType *found=findNestedPointerStruct(arr.elementStructType,rel%step,depth+1,maxDepth))return found;
+  }
+ }
+ return nil;
+}
+static id makeIndirectArgumentBufferLayout(id device,NmbArgumentLayout *handle,MTLStructType *structType);
+static id iabDevice(id s,SEL) {auto h=iabHolderOf(s);return h?h.device:nil;}
+static BOOL iabMatchesFrontEnd(id,SEL) {return YES;}
+static NSUInteger iabEncodedLength(id s,SEL) {auto h=iabHolderOf(s);return h&&h.handle?(NSUInteger)nmb_argument_layout_encoded_length(h.handle):0;}
+static NSUInteger iabAlignment(id s,SEL) {auto h=iabHolderOf(s);return h&&h.handle?(NSUInteger)nmb_argument_layout_alignment(h.handle):1;}
+static NSUInteger iabConstantOffset(id s,SEL,NSUInteger i) {auto h=iabHolderOf(s);return (h&&h.handle&&i<=UINT32_MAX)?(NSUInteger)nmb_argument_layout_constant_offset(h.handle,(uint32_t)i):NSUIntegerMax;}
+static id iabBufferLayoutAt(id s,SEL,NSUInteger i) {
+ auto h=iabHolderOf(s);if(!h||!h.handle||i>UINT32_MAX)return nil;
+ NmbArgumentLayout *nested=nmb_argument_layout_nested(h.handle,(uint32_t)i);
+ return nested?makeIndirectArgumentBufferLayout(h.device,nested,findNestedPointerStruct(h.structType,(uint32_t)i,0,nmb_argument_layout_max_nesting())):nil;
+}
+static uint64_t iabRead(id s,NSUInteger i,uint32_t dt,id<MTLBuffer> b,NSUInteger o) {
+ auto h=iabHolderOf(s);
+ return (h&&h.handle&&i<=UINT32_MAX&&b&&[(id)b isKindOfClass:[NBBuffer class]])?nmb_argument_layout_read_word(h.handle,(uint32_t)i,dt,[(NBBuffer *)b handle],o):0;
+}
+static void *iabVirtualAddress(id s,SEL,NSUInteger i,id<MTLBuffer> b,NSUInteger o) {return (void *)(uintptr_t)iabRead(s,i,(uint32_t)MTLDataTypePointer,b,o);}
+template<uint32_t DT> static uint64_t iabHandleId(id s,SEL,NSUInteger i,id<MTLBuffer> b,NSUInteger o) {return iabRead(s,i,DT,b,o);}
+static constexpr uint32_t kMTLDataTypeDepthStencilState=139; // MTLDataType.h:229 (macOS 26.0; avoids @available / compiler-rt)
+static Class indirectArgumentBufferLayoutClass() {
+ static Class cls=Nil;static dispatch_once_t once;
+ dispatch_once(&once,^{
+  Class base=objc_getClass("_MTLIndirectArgumentBufferLayout");if(!base)return;
+  cls=objc_allocateClassPair(base,"NBIndirectArgumentBufferLayout",0);if(!cls)return;
+  #define IAB_UID(N, T, R) {"uniqueIdentifierFor" N "AtIndex:inIndirectArgumentBuffer:atOffset:",(IMP)iabHandleId<T>,R}
+  const struct {const char *sel;IMP imp;bool req;} methods[]={
+   {"device",(IMP)iabDevice,true},{"bufferLayoutMatchesFrontEndLayout",(IMP)iabMatchesFrontEnd,true},
+   {"encodedLength",(IMP)iabEncodedLength,true},{"alignment",(IMP)iabAlignment,true},
+   {"constantOffsetAtIndex:",(IMP)iabConstantOffset,true},{"bufferLayoutForResourceAtIndex:",(IMP)iabBufferLayoutAt,true},
+   {"virtualAddressForBufferAtIndex:inIndirectArgumentBuffer:atOffset:",(IMP)iabVirtualAddress,true},
+   IAB_UID("Texture",MTLDataTypeTexture,true), IAB_UID("Sampler",MTLDataTypeSampler,true),
+   IAB_UID("RenderPipeline",MTLDataTypeRenderPipeline,true), IAB_UID("ComputePipeline",MTLDataTypeComputePipeline,true),
+   IAB_UID("IndirectCommandBuffer",MTLDataTypeIndirectCommandBuffer,true), IAB_UID("DepthStencilState",kMTLDataTypeDepthStencilState,false),
+   IAB_UID("VisibleFunctionTable",MTLDataTypeVisibleFunctionTable,false), IAB_UID("IntersectionFunctionTable",MTLDataTypeIntersectionFunctionTable,false),
+   IAB_UID("PrimitiveAccelerationStructure",MTLDataTypePrimitiveAccelerationStructure,false), IAB_UID("InstanceAccelerationStructure",MTLDataTypeInstanceAccelerationStructure,false),
+  };
+  #undef IAB_UID
+  for(const auto &m:methods) {
+   SEL s=sel_registerName(m.sel);Method bm=class_getInstanceMethod(base,s);
+   if(bm && class_addMethod(cls,s,m.imp,method_getTypeEncoding(bm)))continue;
+   if(m.req){NBLOG(@"native-metal: NBIndirectArgumentBufferLayout missing required selector %s",m.sel);objc_disposeClassPair(cls);cls=Nil;return;}
+  }
+  objc_registerClassPair(cls);
+ });
+ return cls;
+}
+static id makeIndirectArgumentBufferLayout(id device,NmbArgumentLayout *handle,MTLStructType *structType) {
+ Class cls=indirectArgumentBufferLayoutClass();if(!cls||!handle){nmb_argument_layout_release(handle);return nil;}
+ id inst=[cls new];if(!inst){nmb_argument_layout_release(handle);return nil;}
+ NBIndirectArgumentLayoutHolder *holder=[NBIndirectArgumentLayoutHolder new];
+ holder.handle=handle;holder.device=device;holder.structType=structType;
+ objc_setAssociatedObject(inst,&kIabLayoutHolderKey,holder,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+ // _MTLIndirectArgumentBufferLayout -setStructType:withDevice: reads MTLStructTypeInternal ivars; skip custom NBStructType subclasses.
+ Class internalCls=objc_getClass("MTLStructTypeInternal");const SEL setSel=sel_registerName("setStructType:withDevice:");
+ if(structType && internalCls && [structType isKindOfClass:internalCls] && [inst respondsToSelector:setSel])
+  ((void (*)(id,SEL,id,id))objc_msgSend)(inst,setSel,structType,device);
+ return inst;
 }
 
 // ---- events and fences ----
@@ -7023,6 +7143,25 @@ static uint64_t icbFlag(id d,const char *name,bool fallback) {
  }
  return argumentEncoder(nmb_buffer_binding_argument_encoder(gDevice,[(NBBufferArgument *)binding binding]),"newArgumentEncoderWithBufferBinding");
 }
+- (id)newIndirectArgumentBufferLayoutWithStructType:(MTLStructType *)structType {
+ std::deque<std::vector<NmbStructMember>> arena;const NmbStructMember *members=nullptr;size_t count=0;
+ if(!collectIndirectStructMembers(structType,0,nmb_argument_layout_max_nesting(),arena,&members,&count)) {
+  if(structType)NBLOG(@"native-metal: newIndirectArgumentBufferLayoutWithStructType: refused: invalid or over-nested struct");
+  return nil;
+ }
+ NmbArgumentLayout *handle=nmb_argument_layout_new(members,count);
+ if(!handle){NBLOG(@"native-metal: newIndirectArgumentBufferLayoutWithStructType: refused: %@",lastError());return nil;}
+ return makeIndirectArgumentBufferLayout(self,handle,structType);
+}
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithLayout:(id)layout {
+ NBIndirectArgumentLayoutHolder *holder=iabHolderOf(layout);
+ if(!holder || !holder.handle){NBLOG(@"native-metal: newArgumentEncoderWithLayout: a foreign layout");return nil;}
+ id<MTLArgumentEncoder> enc=argumentEncoder(nmb_layout_argument_encoder(gDevice,holder.handle),"newArgumentEncoderWithLayout");
+ if(enc)[(NBArgumentEncoder *)enc setLayout:layout];
+ return enc;
+}
+- (id<MTLArgumentEncoder>)newIndirectArgumentEncoderWithLayout:(id)layout {return [self newArgumentEncoderWithLayout:layout];}
+- (id<MTLArgumentEncoder>)newIndirectArgumentEncoderWithArguments:(NSArray<MTLArgumentDescriptor *> *)arguments {return [self newArgumentEncoderWithArguments:arguments];}
 - (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)d {
  NmbSamplerDescriptor s={(uint64_t)d.minFilter,(uint64_t)d.magFilter,(uint64_t)d.mipFilter,(uint64_t)d.sAddressMode,(uint64_t)d.tAddressMode,(uint64_t)d.rAddressMode,
      (uint64_t)d.borderColor,(uint64_t)d.normalizedCoordinates,d.maxAnisotropy,(uint64_t)d.compareFunction,(uint64_t)d.lodAverage,d.lodMinClamp,d.lodMaxClamp};

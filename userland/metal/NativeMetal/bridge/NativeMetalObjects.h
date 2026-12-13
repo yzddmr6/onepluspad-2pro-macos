@@ -157,6 +157,21 @@ void nmb_buffer_binding_release(NmbBufferBinding *);
 typedef struct {
     uint32_t data_type, index, array_length, access, texture_type, constant_block_alignment;   /* raw Metal values */
 } NmbArgumentDescriptor;
+typedef struct NmbArgumentLayout NmbArgumentLayout;
+enum { NMB_STRUCT_MEMBER_IS_ARG_BUFFER = 1u << 0, NMB_STRUCT_MEMBER_ARRAY_OF_ARRAYS = 1u << 1, NMB_STRUCT_MEMBER_HAS_NESTED_STRUCT = 1u << 2 };
+typedef struct NmbStructMember {
+    uint64_t offset, stride, pointer_alignment; const struct NmbStructMember *nested_members; size_t nested_count;
+    uint32_t data_type, argument_index, element_type, array_length, argument_index_stride, flags;
+} NmbStructMember;
+uint64_t nmb_argument_layout_max_nesting(void);
+NmbArgumentLayout *nmb_argument_layout_new(const NmbStructMember *members, size_t count);
+void nmb_argument_layout_release(NmbArgumentLayout *);
+uint64_t nmb_argument_layout_encoded_length(const NmbArgumentLayout *);
+uint64_t nmb_argument_layout_alignment(const NmbArgumentLayout *);
+uint64_t nmb_argument_layout_constant_offset(const NmbArgumentLayout *, uint32_t index); /* UINT64_MAX if absent */
+NmbArgumentLayout *nmb_argument_layout_nested(const NmbArgumentLayout *, uint32_t index);
+uint64_t nmb_argument_layout_read_word(const NmbArgumentLayout *, uint32_t index, uint32_t expected_data_type, const NmbBuffer *buffer, uint64_t offset);
+NmbArgumentEncoder *nmb_layout_argument_encoder(const NmbDevice *, const NmbArgumentLayout *);
 NmbArgumentEncoder *nmb_argument_encoder_new(const NmbDevice *, const NmbArgumentDescriptor *arguments, size_t count);
 NmbArgumentEncoder *nmb_function_argument_encoder(const NmbFunction *, uint32_t index);
 NmbArgumentEncoder *nmb_argument_encoder_nested(const NmbArgumentEncoder *, uint32_t index);
