@@ -1,0 +1,191 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+Lower uniform subgroup simdgroup_matrix multiply-add via constant-mask ShuffleXor butterflies.
+
+Adreno A7xx/A8xx hardware shuffles take only uniform/relative offsets; Mesa Turnip lowers
+divergent OpGroupNonUniformShuffle (ir3_lower_subgroups.c:lower_shuffle) to per-lane waterfall
+loops, causing severe register spilling and 500 ms GPU watchdog hangs on simdgroup_matrix
+kernels (such as WeType's FlashAttention and GEMM kernels). Exchanging matrix operands with
+constant power-of-2 OpGroupNonUniformShuffleXor masks ({1, 2, 4, 8, 16}) compiles directly to
+hardware shfl.xor instructions while preserving exact cell ownership, FMA accumulation order,
+and 32-lane cluster isolation on Direct and Cluster32 tiers. Bumps cache::SEMANTICS_VERSION
+so persisted MTLBinaryArchive artifacts from earlier builds miss instead of serving stale
+divergent-shuffle SPIR-V.
+
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index a8cb6b5..70789e3 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -61,7 +61,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 0x8000_0000 | 2142;
++pub const SEMANTICS_VERSION: u32 = 0x8001_0000 | 2142;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/lower/simd/matrix.rs b/crates/metal2vulkan/src/lower/simd/matrix.rs
+index d78bf99..fa8f1c3 100644
+--- a/crates/metal2vulkan/src/lower/simd/matrix.rs
++++ b/crates/metal2vulkan/src/lower/simd/matrix.rs
+@@ -77,10 +77,10 @@ use crate::pipeline::sym::Stage;
+ use crate::spirv::builder::FunctionBuilder;
+ use crate::spirv::error::BResult;
+ use crate::spirv::ids::Value as SValue;
+-use crate::spirv::ir::{BinOp, GlslOp};
++use crate::spirv::ir::{BinOp, GlslOp, ShuffleOp};
+ 
+ use super::check_operands;
+-use super::group::{bin_k, lane, Lane};
++use super::group::{bin_k, k, lane, Lane};
+ 
+ /// The lanes of an 8x8 matrix value.
+ const LANES: u32 = 64;
+@@ -595,13 +595,45 @@ pub(super) struct TileMad {
+     pub divergent: bool,
+ }
+ 
++/// Exchanges `v` across the calling lane's 32-lane simdgroup using constant power-of-2
++/// `OpGroupNonUniformShuffleXor` masks, returning `1 << bits.len()` values where entry `idx`
++/// holds the value from the lane whose bit `bits[i].1` equals `(idx >> i) & 1` and whose other
++/// lane bits match the calling lane.
++///
++/// Using constant-mask `ShuffleXor` instead of divergent `OpGroupNonUniformShuffle` avoids
++/// per-lane waterfall loops on GPUs whose hardware shuffle takes only uniform offsets (such as
++/// Adreno A7xx/A8xx `ir3_lower_subgroups.c:lower_shuffle`), and every mask `< 32` stays inside
++/// the calling lane's 32-lane cluster on `Cluster32`.
++fn gather_bits(
++    fb: &mut FunctionBuilder<'_>,
++    v: SValue,
++    bits: &[(SValue, u32)],
++) -> BResult<Vec<SValue>> {
++    let mut vals = vec![v];
++    for &(pred, mask) in bits {
++        let m = k(fb, mask)?;
++        let mut next = Vec::with_capacity(vals.len() * 2);
++        let mut hi = Vec::with_capacity(vals.len());
++        for &x in &vals {
++            let x_xor = fb.group_shuffle(ShuffleOp::Xor, x, m)?;
++            next.push(fb.select(pred, x_xor, x)?);
++            hi.push(fb.select(pred, x, x_xor)?);
++        }
++        next.extend(hi);
++        vals = next;
++    }
++    Ok(vals)
++}
++
+ /// `c + a·b` over the distributed tile (dimension 8) or its four quadrants (dimension 4): the
+ /// calling lane's two cells, each accumulating `a[row][k] · b[k][col_j]` read from their owner
+ /// lanes with `Fma` in increasing `k`. The cells are `f32` values; `step` rounds each step's
+-/// result (a narrow cell form, or an `f32` one, which is exact). A lane that does not take part
+-/// contributes zero cells ([`Lane::read_cell`]): in the emulated tier's exchange, and on a
+-/// subgroup, where the multiply-add is [`TileMad::divergent`], through the ballot of the lanes
+-/// executing it.
++/// result (a narrow cell form, or an `f32` one, which is exact). On a uniform subgroup
++/// (`ln.emu.is_none() && !divergent`), operands are gathered through constant-mask
++/// `OpGroupNonUniformShuffleXor` butterflies ([`gather_bits`]) so backends without divergent
++/// hardware shuffles avoid per-lane waterfall loops. A lane that does not take part contributes
++/// zero cells ([`Lane::read_cell`]): in the emulated tier's exchange, and on a subgroup, where
++/// the multiply-add is [`TileMad::divergent`], through the ballot of the lanes executing it.
+ pub(super) fn tile_mad(
+     fb: &mut FunctionBuilder<'_>,
+     ln: &Lane,
+@@ -616,6 +648,37 @@ pub(super) fn tile_mad(
+         divergent,
+     } = *how;
+     let own = ln.metal(fb)?;
++    if ln.emu.is_none() && !divergent {
++        let zero = k(fb, 0)?;
++        let bit = |fb: &mut FunctionBuilder<'_>, mask: u32| -> BResult<SValue> {
++            let masked = bin_k(fb, BinOp::BitwiseAnd, own, mask)?;
++            fb.binary(BinOp::INotEqual, masked, zero)
++        };
++        let b0 = bit(fb, 1)?;
++        let b1 = bit(fb, 2)?;
++        let b2 = bit(fb, 4)?;
++        let (a_bits, b_bits): (Vec<(SValue, u32)>, Vec<(SValue, u32)>) = if dim == 4 {
++            (vec![(b0, 1)], vec![(b1, 2), (b2, 4)])
++        } else {
++            let b3 = bit(fb, 8)?;
++            let b4 = bit(fb, 16)?;
++            (vec![(b0, 1), (b3, 8)], vec![(b1, 2), (b2, 4), (b4, 16)])
++        };
++        let a_vals = [
++            gather_bits(fb, a[0], &a_bits)?,
++            gather_bits(fb, a[1], &a_bits)?,
++        ];
++        for (j, slot) in acc.iter_mut().enumerate() {
++            let b_vals = gather_bits(fb, b[j], &b_bits)?;
++            for k in 0..dim as usize {
++                let av = a_vals[k & 1][k >> 1];
++                let bv = b_vals[k];
++                let r = fb.glsl(GlslOp::Fma, &[av, bv, *slot])?;
++                *slot = narrow::round(fb, step, r)?;
++            }
++        }
++        return Ok(acc);
++    }
+     let (ka, kb) = kept_bits(dim);
+     let a_key = bin_k(fb, BinOp::BitwiseAnd, own, ka)?;
+     let b_key = bin_k(fb, BinOp::BitwiseAnd, own, kb)?;
+diff --git a/crates/metal2vulkan/src/tests/engine_agx.rs b/crates/metal2vulkan/src/tests/engine_agx.rs
+index 3d2c90d..d99f15c 100644
+--- a/crates/metal2vulkan/src/tests/engine_agx.rs
++++ b/crates/metal2vulkan/src/tests/engine_agx.rs
+@@ -646,6 +646,19 @@ fn decode(b: &[u8], half: bool) -> Vec<f32> {
+     }
+ }
+ 
++/// How many instructions of `op` the SPIR-V `words` hold.
++fn count_op(words: &[u32], op: crate::spv::Op) -> usize {
++    let mut at = 5;
++    let mut n = 0;
++    while let Some(w) = words.get(at) {
++        if w & 0xffff == op as u32 {
++            n += 1;
++        }
++        at += ((w >> 16) as usize).max(1);
++    }
++    n
++}
++
+ fn run_matmads(p: &DeviceProfile, tier: Tier, lanes: SubgroupSize, locals: &[u32]) {
+     for (op, half, dim) in MATMADS {
+         let Some(bc) = assemble_text(op, &matmad_kernel(op, half)) else {
+@@ -653,6 +666,14 @@ fn run_matmads(p: &DeviceProfile, tier: Tier, lanes: SubgroupSize, locals: &[u32
+         };
+         let (plan, m) = typed_module(&bc, op, p).unwrap_or_else(|e| panic!("{op}: {e}"));
+         assert_eq!(plan.simd.1, tier, "{op}");
++        // The kernel has no branch, so every multiply-add is uniform: a subgroup tier gathers its
++        // operands with constant-mask xor shuffles (`dim` 8: 20, `dim` 4: 8) and no indexed
++        // shuffle; the emulated tier exchanges through workgroup memory and shuffles nothing.
++        let artifact = compile(&bc, op, p).unwrap_or_else(|e| panic!("{op}: {e}"));
++        let spirv = &artifact.module.words;
++        let xors = count_op(spirv, crate::spv::Op::GroupNonUniformShuffleXor);
++        assert_eq!(count_op(spirv, crate::spv::Op::GroupNonUniformShuffle), 0, "{op}");
++        assert_eq!(xors, if tier == Tier::Emulated { 0 } else if dim == 8 { 20 } else { 8 }, "{op}");
+         assert_eq!(
+             plan.simd.0,
+             SimdClass::CrossLane(OpBits::SHUFFLE),
+diff --git a/crates/metal2vulkan/src/tests/engine_simd_partly_live.rs b/crates/metal2vulkan/src/tests/engine_simd_partly_live.rs
+index 9554ecf..7103af5 100644
+--- a/crates/metal2vulkan/src/tests/engine_simd_partly_live.rs
++++ b/crates/metal2vulkan/src/tests/engine_simd_partly_live.rs
+@@ -779,6 +779,15 @@ fn only_divergent_multiply_adds_ballot_their_lanes() {
+             0,
+             "{stem}"
+         );
++        assert_eq!(
++            opcodes(&words, crate::spv::Op::GroupNonUniformShuffle),
++            0,
++            "{stem}: uniform tile_mad must not emit divergent Shuffle"
++        );
++        assert!(
++            opcodes(&words, crate::spv::Op::GroupNonUniformShuffleXor) > 0,
++            "{stem}: uniform tile_mad must emit constant-mask ShuffleXor"
++        );
+     }
+ }
+ 
