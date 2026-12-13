@@ -33,7 +33,9 @@ def stage(output, tree):
     work.mkdir(exist_ok=True)
     destination = work / 'user-source'
     patches = [SERVICES / 'erhai-interface.patch']
-    version = LOCK['source']['commit'] + ''.join(hashlib.sha256(p.read_bytes()).hexdigest() for p in patches)
+    shared_header = KEXT / 'PianoWifi/PianoWifiNet.h'
+    version = LOCK['source']['commit'] + ''.join(hashlib.sha256(p.read_bytes()).hexdigest()
+                                                for p in (*patches, shared_header))
     stamp = destination / '.source-version'
     if stamp.is_file() and stamp.read_text() == version:
         return destination
@@ -49,6 +51,7 @@ def stage(output, tree):
                 raise RuntimeError('Exporting the pinned Wi-Fi source failed')
         for patch in patches:
             subprocess.run(['patch', '--batch', '--fuzz=0', '-p1', '-i', patch], cwd=root, check=True)
+        shutil.copyfile(shared_header, root / 'package/PianoWifi/PianoWifiNet.h')
         (root / '.source-version').write_text(version)
         if destination.exists():
             shutil.rmtree(destination)
@@ -63,6 +66,7 @@ def board():
 def kext_version():
     digest = hashlib.sha256()
     digest.update(runpy.run_path(str(PROJECT / 'tools/build-support/audio.py'))['compiler_inputs']('wifi'))
+    digest.update(artifacts_version().encode())
     shared = PROJECT / 'drivers/soc/power/include'
     for path in [PROJECT / 'tools/build-support/wifi-kexts.py',
                  *sorted(p for p in KEXT.rglob('*') if p.is_file() and 'tests' not in p.relative_to(KEXT).parts),
@@ -81,6 +85,7 @@ def artifacts_version():
     paths = [
         PROJECT / 'pins/wifi.lock.toml',
         PROJECT / 'tools/build-support/wifi.py',
+        KEXT / 'PianoWifi/PianoWifiNet.h',
         *sorted(p for p in SERVICES.rglob('*') if p.is_file() and p.suffix != '.license'),
         *(PROJECT / 'firmware/vendor/erhai/WCN7860' / f['name'] for f in fw_spec),
     ]

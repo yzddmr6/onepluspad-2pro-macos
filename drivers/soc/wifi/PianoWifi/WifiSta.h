@@ -29,6 +29,7 @@
 #include "WifiAssoc.h"
 #include "WifiDot11.h"
 #include "WifiHtt.h"
+#include "WifiProfile.h"
 #include "WifiWmi.h"
 
 namespace pianowifi {
@@ -440,26 +441,26 @@ inline StaChoice choose(const Sta &s)
   return n ? list[0] : none;
 }
 
-// The security the profile wants against the network's: an open profile needs an open network; WPA2-PSK needs an RSN element
-// with PSK key management and CCMP, and no required management frame protection (not in the first version). Returns false
-// when the join must not be tried.
+// Open profiles require an open network. WPA2 profiles require a compatible RSN AKM and CCMP, with no mandatory PMF.
 inline bool securityFits(Sta &s)
 {
   const ScanEntry &n = s.choice.net;
   const ScanSecurity &sec = n.security;
-  if (s.security == 0) {   // open
+  if (s.security == PianoWifiSecOpen) {
     s.rsn = false;
     return !(n.capability & kDot11CapPrivacy) && !sec.rsn && !sec.wpa1;
   }
   if (!sec.rsn || sec.truncated) return false;
-  if (!(sec.akm & (1u << kRsnAkmPsk))) return false;
+  const bool enterprise = s.security == PianoWifiSecWpa2Enterprise;
+  const uint8_t akm = enterprise ? kRsnAkm8021x : kRsnAkmPsk;
+  if (!(sec.akm & (1u << akm))) return false;
   if (!(sec.pairwise & (1u << kRsnCipherCcmp))) return false;
   if (sec.rsnCaps & kRsnCapMfpRequired) return false;
-  if (sec.groupCipher != kRsnCipherCcmp && sec.groupCipher != kRsnCipherTkip) return false;
+  if (sec.groupCipher != kRsnCipherCcmp && (enterprise || sec.groupCipher != kRsnCipherTkip)) return false;
   s.rsn = true;
   s.groupCipher = sec.groupCipher;
   s.pairwise = kRsnCipherCcmp;
-  s.akm = kRsnAkmPsk;
+  s.akm = akm;
   return true;
 }
 
@@ -855,11 +856,11 @@ inline void staBegin(Sta &s, const StaOptions &options, const StaEnv &env, uint6
   stadetail::enter(s, kStaProfileWait, nowMs, options.profileWaitMs);
 }
 
-// The profile: the network's name (1-32 bytes), its security (0 open, 1 WPA2-PSK) and, when given, the access point to
+// The profile: the network's name (1-32 bytes), its security and, when given, the access point to
 // prefer. The passphrase is not the kernel's business at this level (the four-way handshake is user space's, piece 3).
 inline bool staSetProfile(Sta &s, const uint8_t *ssid, uint32_t ssidLength, uint8_t security, const uint8_t *bssid)
 {
-  if (!ssid || !ssidLength || ssidLength > kSsidMax || security > 1) return false;
+  if (!ssid || !ssidLength || ssidLength > kSsidMax || security > PianoWifiSecWpa2Enterprise) return false;
   s.ssidLength = uint8_t(ssidLength);
   for (uint32_t i = 0; i < kSsidMax; ++i) s.ssid[i] = i < ssidLength ? ssid[i] : 0;
   s.security = security;

@@ -87,7 +87,7 @@ class PianoWifiEthernet : public IOEthernetController {
   void counters(const char *why);
 
   static void netInput(void *ctx, const uint8_t *frame, uint32_t length);
-  static void netLink(void *ctx, int up, const uint8_t *mac);
+  static void netLink(void *ctx, int state, const uint8_t *mac);
 
  protected:
   // Called after the link state and selected medium are updated. The plain
@@ -194,21 +194,22 @@ void PianoWifiEthernet::netInput(void *ctx, const uint8_t *frame, uint32_t lengt
 }
 
 // The link's state, on PianoWifi's thread (and once from the attach).
-void PianoWifiEthernet::netLink(void *ctx, int up, const uint8_t *mac)
+void PianoWifiEthernet::netLink(void *ctx, int state, const uint8_t *mac)
 {
   auto *self = static_cast<PianoWifiEthernet *>(ctx);
   if (!self) return;
-  const bool now = up != 0;
+  const bool now = state == PIANO_WIFI_LINK_DATA;
+  const bool ready = now || state == PIANO_WIFI_LINK_EAP;
   // The station takes en0's address unless a join profile names one of its own (WifiProfile.h, mac=); en0 then takes the
   // station's, as a Mac's Wi-Fi interface takes a private address, so that its frames carry the source the station joined with.
-  if (mac && now && memcmp(mac, self->fAddress.bytes, sizeof self->fAddress.bytes) != 0) {
+  if (mac && ready && memcmp(mac, self->fAddress.bytes, sizeof self->fAddress.bytes) != 0) {
     ifnet_t ifp = self->fInterface ? self->fInterface->getIfnet() : nullptr;
     const errno_t rc = ifp ? ifnet_set_lladdr(ifp, mac, sizeof self->fAddress.bytes) : ENXIO;
     if (!rc) memcpy(self->fAddress.bytes, mac, sizeof self->fAddress.bytes);
     note("the station joined with an address of its own (a join profile names one): the interface %s (%d)",
          rc ? "cannot take it, its frames carry the wrong source" : "takes it", rc);
   }
-  self->runQueueOp(QueueOp::link, now);
+  self->runQueueOp(QueueOp::link, ready);
   if (now == self->fLinkUp) { self->syncRunning(now); return; }
   self->fLinkUp = now;
   ++self->fLinkChanges;

@@ -589,11 +589,12 @@ struct Association {
   int32_t rssi = -95;
   int32_t noise = -95;
   uint32_t rate = 0;
-  uint8_t authType = 1;
+  uint8_t authType = PIANO_WIFI_AUTH_OPEN;
   uint8_t cipher = 0;
   uint8_t opMode = kOpModeStation;
   uint32_t result = 0;
   uint32_t generation = 0;
+  uint32_t linkGeneration = 0;
   uint32_t state = kStateInit;
   uint8_t phyKind = 0;         // 0=legacy, 1=HT, 2=VHT, 3=HE
   uint8_t bandwidthMhz = 20;
@@ -743,6 +744,7 @@ struct Answer {
   uint32_t wrote = 0;      // bytes copied out (the log line's "wrote")
   bool accepted = false;   // answered by an accept mode, not by a handler of ours
   bool associationProfile = false;  // SET 20 parsed into associationProfileData below
+  bool nativeMsk = false, nativeMskClear = false;
   bool powerOn = false;            // requested SET19 state, published only by the owner
   uint32_t associationProblem = kAssociateProblemNone;
   uint32_t associationLayout = 0;
@@ -763,6 +765,26 @@ struct UserIo {
   int (*copyIn)(void *ctx, uint64_t from, void *to, uint32_t length);
   int (*copyOut)(void *ctx, const void *from, uint64_t to, uint32_t length);
 };
+
+// macOS 27.3 eapolclient passes the active EAP session's MSK through SET
+// CIPHER_KEY. Its primary key record has a 16-byte header followed by the
+// key. A zero length invalidates the key; preauthentication uses type 7.
+struct NativeMskHeader {
+  uint32_t version;
+  uint32_t keyLength;
+  uint32_t cipher;
+  uint32_t index;
+};
+static_assert(sizeof(NativeMskHeader) == 16);
+constexpr uint32_t kNativeMskRecordBytes = 148;
+constexpr uint32_t kNativeMskPrimary = 9;
+constexpr uint32_t kNativeMskBytes = 64;
+
+inline bool validNativeMskHeader(const NativeMskHeader &header)
+{
+  return header.version == 1 && header.cipher == kNativeMskPrimary &&
+         (header.keyLength == 0 || header.keyLength == kNativeMskBytes);
+}
 
 // The scratch buffer the kext gives the handler (never on the stack). It holds
 // the complete 27.3 scan record and the larger out-of-line CHANNELS_INFO reply.
@@ -894,11 +916,15 @@ inline bool parseAssociate(const Req &rq, const UserIo &io, Answer &a)
   // authentication bit field of a keyed request: WPA_PSK 0x02, WPA2_PSK 0x08
   // (the value a real 27.3 menu join sends: wifi-join8, "h0c 00000008"),
   // and the 0x10 / 0x40 encodings of the host fixtures.  Reject a keyed
-  // request without one of them and an open request with any.
+  // request without one of them. The macOS 27.3 enterprise Associate2 trace
+  // carries 0x04 with no credential; eapolclient owns the enterprise credential.
   const uint32_t selector = layout == sizeof(AssociateRequest27) ? a.associationHeader8 : uint32_t(wire.legacy.auth_lower);
   const uint32_t flags = layout == sizeof(AssociateRequest27) ? a.associationHeaderC : uint32_t(wire.legacy.auth_upper);
   const bool wpa2Flags = flags == 0x02 || flags == 0x08 || flags == 0x10 || flags == 0x40;
-  if (selector != 1 || (network->key_length ? !wpa2Flags : flags != 0)) {
+  constexpr uint32_t enterpriseFlag = 0x04;
+  const bool enterprise = layout == sizeof(AssociateRequest27) && flags == enterpriseFlag &&
+                          network->key_length == 0 && network->key_cipher == 0;
+  if (selector != 1 || (network->key_length ? !wpa2Flags : (flags != 0 && !enterprise))) {
     associateProblem(a, kAssociateProblemAuth, layout);
     zero(reinterpret_cast<uint8_t *>(&wire), sizeof wire);
     return false;
@@ -922,7 +948,9 @@ inline bool parseAssociate(const Req &rq, const UserIo &io, Answer &a)
   piano_wifi_profile &p = a.associationProfileData;
   p.magic = PIANO_WIFI_PROFILE_MAGIC;
   p.version = PIANO_WIFI_PROFILE_VERSION;
-  p.security = network->key_length ? PianoWifiSecWpa2Psk : PianoWifiSecOpen;
+  p.security = PianoWifiSecOpen;
+  if (enterprise) p.security = PianoWifiSecWpa2Enterprise;
+  else if (network->key_length) p.security = PianoWifiSecWpa2Psk;
   p.ssid_len = uint8_t(network->ssid_length);
   for (uint32_t i = 0; i < network->ssid_length; ++i) p.ssid[i] = network->ssid[i];
   bool bssid = false;
@@ -1081,6 +1109,18 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
       a.effects |= kDoDisassociate;
       return a;
     case kCipherKey:
+      if (s.association.authType == PIANO_WIFI_AUTH_WPA2_ENTERPRISE) {
+        if (rq.length != kNativeMskRecordBytes) { a.error = kErrInval; return a; }
+        NativeMskHeader header = {};
+        if ((a.error = copyIn(rq, io, &header, sizeof header))) return a;
+        // No consumer is wired yet. Inspect only the header and never report
+        // key installation success while the native handshake is unavailable.
+        a.nativeMsk = validNativeMskHeader(header);
+        a.nativeMskClear = a.nativeMsk && header.keyLength == 0;
+        a.error = a.nativeMsk ? kErrUnsupported : kErrInval;
+        return a;
+      }
+      return a;
     case kAuthType:
     case kRsnIe:
       // The native supplicant owns the join.  airportd may still issue these
@@ -1201,7 +1241,7 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
       for (unsigned i = 0; i < 6; ++i) b.bssid[i] = s.association.bssid[i];
       b.ssidLength = s.association.ssidLength; for (unsigned i = 0; i < b.ssidLength; ++i) b.ssid[i] = s.association.ssid[i];
       b.channel = s.association.channel; b.freq = s.association.frequency; b.rssi = s.association.rssi;
-      if (s.association.authType == 2) b.capability |= 0x11; // ESS + privacy even after cache clear
+      if (s.association.authType != PIANO_WIFI_AUTH_OPEN) b.capability |= 0x11; // ESS + privacy even after cache clear
       if (!b.rateCount) {
         b.rateCount = 1;
         b.rates[0] = uint8_t(s.association.rate > 63 ? 126 : s.association.rate * 2);
@@ -1211,7 +1251,11 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
       a.error = copyOut(rq, io, r, resultBytes(*r), a); }
     return a;
   case kAuthType:
-    w[0] = 1; w[1] = 1; w[2] = s.association.authType == 2 ? 0x10 : 0; w[3] = 0;
+    w[0] = 1; w[1] = 1;
+    // The target eapolclient accepts 0x04 in GET AUTH_TYPE as enterprise.
+    w[2] = s.association.authType == PIANO_WIFI_AUTH_WPA2_ENTERPRISE ? 0x04 :
+           s.association.authType == PIANO_WIFI_AUTH_WPA2_PSK ? 0x10 : 0;
+    w[3] = 0;
     a.error = copyOut(rq, io, w, 16, a);
     return a;
   case kRsnIe:

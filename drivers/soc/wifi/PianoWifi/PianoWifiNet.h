@@ -29,13 +29,15 @@ extern "C" {
  * FCS. The station's frames must carry the station's own address as their source (the firmware drops others): en0 takes the
  * address PianoWifi publishes as the registry property piano-wifi-mac, and the link callback passes it again.
  *
- * Received frames: every frame of the associated access point except EAPOL (type 0x888e, which goes to the 802.1X port) is
- * given to `input`, on PianoWifi's own thread, only while the link is up. The frame lives only during the call (copy it).
- * Sent frames: piano_wifi_net_send copies the frame into PianoWifi's queue and returns at once; the queue is drained by
- * PianoWifi's thread. Only while the link is up (after the authorization): ENETDOWN otherwise.
- * The link: `link(ctx, 1, mac)` when the port is authorized (open networks: right after the association; WPA2: when the
- * 802.1X client sends PIANO_WIFI_8021X_AUTHORIZE), `link(ctx, 0, mac)` when the association ends. */
-#define PIANO_WIFI_NET_VERSION 1u
+ * Received data frames reach `input` only after authorization. Enterprise
+ * authentication frames also reach `input` during the EAP state. EAPOL-Key
+ * remains on the private port. The frame lives only during the call (copy it).
+ * Sent frames are copied into the driver's transmit queue. Before authorization
+ * only EAPOL authentication frames from the interface are eligible to queue.
+ * The link: DATA when authorized, EAP during enterprise authentication,
+ * DOWN when the association ends. */
+#define PIANO_WIFI_NET_VERSION 2u
+enum { PIANO_WIFI_LINK_DOWN = 0, PIANO_WIFI_LINK_DATA = 1, PIANO_WIFI_LINK_EAP = 2 };
 #define PIANO_WIFI_NET_FRAME_MAX 1600u
 #define PIANO_WIFI_NET_QUEUE_SLOTS 128u
 
@@ -43,7 +45,7 @@ struct piano_wifi_net_client {
   uint32_t version;                                                   /* PIANO_WIFI_NET_VERSION */
   void *ctx;                                                          /* given back to both callbacks */
   void (*input)(void *ctx, const uint8_t *frame, uint32_t length);   /* a received frame */
-  void (*link)(void *ctx, int up, const uint8_t *mac);               /* the link's state and the station's address (6 bytes) */
+  void (*link)(void *ctx, int state, const uint8_t *mac);            /* PIANO_WIFI_LINK_* and the station's address (6 bytes) */
 };
 
 /* 0, or EBUSY (a client is attached already), EINVAL (a field missing, another version). The client is called as soon as
@@ -90,6 +92,14 @@ int piano_wifi_net_send(const uint8_t *frame, uint32_t length);
  * AUTHORIZED; KEY and AUTHORIZE only while ASSOCIATED or AUTHORIZED. */
 #define PIANO_WIFI_8021X_CONTROL "com.unixnu.driver.PianoWifi.8021x"
 #define PIANO_WIFI_8021X_VERSION 1u
+#define PIANO_WIFI_PMK_SYSCTL "machdep.piano_wifi_enterprise_pmk"
+#define PIANO_WIFI_PMK_BYTES 32u
+#define PIANO_WIFI_8021X_SECURITY_ENTERPRISE 2u
+
+struct piano_wifi_enterprise_pmk {
+  uint32_t generation;
+  uint8_t bytes[PIANO_WIFI_PMK_BYTES];
+};
 #define PIANO_WIFI_8021X_MSG_MAX 2048u
 #define PIANO_WIFI_8021X_EAPOL_MAX 1500u   /* an EAPOL PDU, from its version byte on */
 #define PIANO_WIFI_POST_JOIN_DISCONNECT_GRACE_MS 500u
@@ -160,7 +170,7 @@ struct piano_wifi_8021x_link {
   uint8_t bssid[6];        /* the access point's (the authenticator's AA) */
   uint16_t aid;
   uint16_t freq;           /* MHz */
-  uint8_t security;        /* 0 open, 1 WPA2-PSK (the join profile's) */
+  uint8_t security;        /* 0 open, 1 WPA2-PSK, 2 WPA2-Enterprise */
   uint8_t pairwise;        /* the pairwise cipher's suite type */
   uint8_t group;           /* the group cipher's suite type */
   uint8_t akm;             /* the key management suite type */

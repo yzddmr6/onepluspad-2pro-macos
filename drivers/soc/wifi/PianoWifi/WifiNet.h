@@ -209,6 +209,27 @@ struct EapolKind {
   uint32_t type = 0, descriptor = 0, keyInfo = 0, keyDataLength = 0;
 };
 constexpr uint32_t kEapolTypeKey = 3;
+constexpr uint32_t kNativeEapolHeaderBytes = 14 + 4 + 4;  // Ethernet, EAPOL, fixed EAP header
+
+inline bool netIsEapol(const uint8_t *header)
+{
+  return header[12] == uint8_t(kEtherTypeEapol >> 8) && header[13] == uint8_t(kEtherTypeEapol);
+}
+
+// Apple's wireless EAPOLSocketSourceTransmit addresses the associated AP.
+// A fixed header is enough to check both length fields without reading EAP data.
+inline bool netNativeEapol(const uint8_t *frame, uint32_t length, const uint8_t *source, const uint8_t *destination, bool tx)
+{
+  if (!frame || length < 18 || length > 14 + PIANO_WIFI_8021X_EAPOL_MAX) return false;
+  if (!netIsEapol(frame)) return false;
+  for (unsigned i = 0; i < 6; ++i)
+    if (frame[i] != destination[i] || frame[6 + i] != source[i]) return false;
+  const uint32_t type = frame[15], body = uint32_t(frame[16]) << 8 | frame[17];
+  if (body > length - 18 || (tx && body != length - 18)) return false;
+  // Apple EAPOL.h: EAP Packet = 0, Start = 1, Logoff = 2. Keys stay on the private port.
+  if (type == 0) return body >= 4 && (uint32_t(frame[20]) << 8 | frame[21]) == body;
+  return tx && body == 0 && (type == 1 || type == 2);
+}
 constexpr uint32_t kEapolKeyInfoPairwise = 1u << 3, kEapolKeyInfoInstall = 1u << 6, kEapolKeyInfoAck = 1u << 7,
                    kEapolKeyInfoMic = 1u << 8, kEapolKeyInfoSecure = 1u << 9, kEapolKeyInfoEncrypted = 1u << 12;
 constexpr uint32_t kEapolKeyFixedBytes = 4 + 95;   // the 802.1X header and the key frame's fields up to its data length
@@ -255,9 +276,24 @@ inline const char *netEapolMessageName(uint32_t message)
 // of copies. EAPOL frames may go out before the port is open; the others only after. (Boot 10s: 128 slots, 32 up to 10r; boot
 // 10r's uploads filled 32 at once: 3627 frames refused.)
 constexpr uint32_t kNetQueueSlots = PIANO_WIFI_NET_QUEUE_SLOTS;
+enum class NetTraffic : uint8_t { data, nativeEap, handshake };
+struct NetInterfaceTx {
+  bool open = false;
+  NetTraffic traffic = NetTraffic::data;
+};
+
+inline NetInterfaceTx netInterfaceTx(bool enterprise, bool txData, bool txEapol, const uint8_t *header, uint32_t length,
+                                     const uint8_t *own, const uint8_t *bssid)
+{
+  if (!enterprise) return {txData, NetTraffic::data};
+  if (!header || length < 14) return {};
+  if (!netIsEapol(header)) return {txData, NetTraffic::data};
+  return {txEapol && netNativeEapol(header, length, own, bssid, true), NetTraffic::nativeEap};
+}
+
 struct NetFrame {
   uint16_t length = 0;
-  bool eapol = false;
+  NetTraffic traffic = NetTraffic::data;
   uint8_t bytes[PIANO_WIFI_NET_FRAME_MAX];
 };
 struct NetQueue {
@@ -282,10 +318,11 @@ inline uint32_t netDataCapacity(const NetQueue &q)
 enum class NetOffer { queued, down, full, retry, badFrame };
 
 template <class Copy>
-inline NetOffer netOffer(NetQueue &q, bool open, bool control, bool canRetry, uint32_t length, Copy copy)
+inline NetOffer netOffer(NetQueue &q, bool open, NetTraffic traffic, bool canRetry, uint32_t length, Copy copy)
 {
   if (!open) return NetOffer::down;
   if (length < 14 || length > PIANO_WIFI_NET_FRAME_MAX) return NetOffer::badFrame;
+  const bool control = traffic == NetTraffic::handshake;
   if (q.slots < 2 || netQueueCount(q) == q.slots - 1 || (!control && q.dataCount >= netDataCapacity(q))) {
     ++q.full;
     if (!canRetry || q.slots < 2) return NetOffer::full;
@@ -295,7 +332,7 @@ inline NetOffer netOffer(NetQueue &q, bool open, bool control, bool canRetry, ui
   NetFrame &f = q.slot[q.head];
   if (!copy(f)) return NetOffer::badFrame;
   if (!control) ++q.dataCount;
-  f.eapol = control;
+  f.traffic = traffic;
   f.length = uint16_t(length);
   q.head = (q.head + 1) % q.slots;
   const uint32_t used = netQueueCount(q);
@@ -306,7 +343,7 @@ inline NetOffer netOffer(NetQueue &q, bool open, bool control, bool canRetry, ui
 
 inline bool netQueuePut(NetQueue &q, const uint8_t *frame, uint32_t length, bool eapol)
 {
-  return frame && netOffer(q, true, eapol, false, length, [&](NetFrame &f) {
+  return frame && netOffer(q, true, eapol ? NetTraffic::handshake : NetTraffic::data, false, length, [&](NetFrame &f) {
     netdetail::copy(f.bytes, frame, length);
     return true;
   }) == NetOffer::queued;
@@ -327,7 +364,7 @@ inline const NetFrame *netQueuePeek(const NetQueue &q) { return q.head == q.tail
 inline void netQueuePop(NetQueue &q, bool sent)
 {
   if (q.head == q.tail) return;
-  if (!q.slot[q.tail].eapol) --q.dataCount;
+  if (q.slot[q.tail].traffic != NetTraffic::handshake) --q.dataCount;
   q.slot[q.tail].length = 0;
   q.tail = (q.tail + 1) % q.slots;
   if (sent) ++q.sent;
@@ -356,6 +393,95 @@ template <class Step> inline TxSlice netDrain(unsigned budget, Step step)
 
 inline bool netShouldWait(const NetQueue &q, bool blocked) { return blocked || q.head == q.tail; }
 
+// Native EAP's PMK is valid for one on-air association. The caller holds the
+// association lock and checks the signing identity before using this state.
+class EnterprisePmk {
+public:
+  static constexpr unsigned bytes = PIANO_WIFI_PMK_BYTES; // RFC 5247, IEEE 802.11 PMK
+  enum class Result { accepted, stale, changed, revoked };
+
+  void reset(uint32_t generation = 0)
+  {
+    netdetail::wipe(key, bytes);
+    generation_ = generation;
+    owner_ = 0;
+    phase = Phase::waiting;
+    delivered_ = false;
+  }
+
+  bool bind(uint32_t generation, uint64_t owner)
+  {
+    if (!generation || generation != generation_ || !owner || phase == Phase::revoked) return false;
+    if (owner_) return owner_ == owner;
+    if (owner <= mostRecentOwner) return false;
+    owner_ = mostRecentOwner = owner;
+    return true;
+  }
+
+  bool owns(uint32_t generation, uint64_t owner) const
+  {
+    return generation && generation == generation_ && owner && owner == owner_;
+  }
+
+  Result submit(uint32_t generation, uint64_t owner, const uint8_t *pmk)
+  {
+    if (!owns(generation, owner)) return Result::stale;
+    if (phase == Phase::revoked) return Result::revoked;
+    if (!pmk) {
+      if (phase == Phase::waiting) return Result::accepted; // the client's initial clear
+      netdetail::wipe(key, bytes);
+      phase = Phase::revoked;
+      delivered_ = false;
+      return Result::revoked;
+    }
+    if (phase == Phase::installed) return Result::changed;
+    if (phase == Phase::ready) {
+      uint8_t difference = 0;
+      for (unsigned i = 0; i < bytes; ++i) difference |= key[i] ^ pmk[i];
+      return difference ? Result::changed : Result::accepted;
+    }
+    netdetail::copy(key, pmk, bytes);
+    phase = Phase::ready;
+    return Result::accepted;
+  }
+
+  bool copy(uint32_t generation, uint8_t *out) const
+  {
+    if (!generation || generation != generation_ || phase != Phase::ready) return false;
+    netdetail::copy(out, key, bytes);
+    return true;
+  }
+
+  bool markDelivered(uint32_t generation)
+  {
+    if (!generation || generation != generation_ || phase != Phase::ready) return false;
+    delivered_ = true;
+    return true;
+  }
+
+  bool delivered(uint32_t generation) const
+  {
+    return generation && generation == generation_ && delivered_;
+  }
+
+  void finish(uint32_t generation)
+  {
+    if (generation != generation_ || !delivered_ || phase != Phase::ready) return;
+    netdetail::wipe(key, bytes);
+    phase = Phase::installed;
+  }
+
+private:
+  // Never reset this watermark at radio stop or reassociation. Process unique
+  // IDs only restart at kernel boot. A surviving client cannot claim a new link.
+  uint64_t mostRecentOwner = 0, owner_ = 0;
+  uint32_t generation_ = 0;
+  enum class Phase { waiting, ready, installed, revoked };
+  Phase phase = Phase::waiting;
+  bool delivered_ = false;
+  uint8_t key[bytes] = {};
+};
+
 // ----------------------------------------------------------------------------------------------------- the keys
 // The firmware of this chip family installs a group key only after the pairwise one: a group key that comes first waits here
 // until the pairwise key's completion. One key is in flight at a time (its completion event names it).
@@ -366,7 +492,7 @@ struct NetKeys {
   bool inFlight = false, inFlightGroup = false;
   uint32_t inFlightSeq = 0;
   uint64_t inFlightAt = 0;
-  bool pairwiseDone = false;
+  bool pairwiseDone = false, groupDone = false, completionUncertain = false;
   uint32_t installed = 0, refused = 0;
 };
 
@@ -375,9 +501,11 @@ inline void netKeysReset(NetKeys &k)
   netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&k.pairwise), sizeof k.pairwise);
   netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&k.group), sizeof k.group);
   const uint32_t installed = k.installed, refused = k.refused;
+  const bool completionUncertain = k.completionUncertain || k.inFlight;
   renew(k);
   k.installed = installed;
   k.refused = refused;
+  k.completionUncertain = completionUncertain;
 }
 
 // A key of the client's. False (EBUSY) when one of the same kind is already waiting.
@@ -437,7 +565,8 @@ inline uint32_t netKeysDone(NetKeys &k, bool ok)
   k.inFlight = false;
   if (ok) {
     ++k.installed;
-    if (!k.inFlightGroup) k.pairwiseDone = true;
+    if (k.inFlightGroup) k.groupDone = true;
+    else k.pairwiseDone = true;
   } else {
     ++k.refused;
   }

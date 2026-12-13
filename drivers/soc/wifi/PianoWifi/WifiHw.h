@@ -935,6 +935,8 @@ constexpr uint16_t kDot11ReasonLeaving = 3;
 // RSN suites: the 00-0F-AC organisation; ciphers 2 TKIP, 4 CCMP; key management 2 PSK, 6 PSK with SHA-256, 8 SAE. RSN
 // capability bits 6 (management frame protection required) and 7 (capable).
 constexpr uint32_t kRsnOui = 0x000fac;
+// WLAN_AKM_SUITE_8021X in Linux include/linux/ieee80211.h.
+constexpr uint8_t kRsnAkm8021x = 1;
 constexpr uint8_t kRsnCipherTkip = 2, kRsnCipherCcmp = 4, kRsnAkmPsk = 2, kRsnAkmPskSha256 = 6, kRsnAkmSae = 8;
 constexpr uint16_t kRsnCapMfpRequired = 1u << 6, kRsnCapMfpCapable = 1u << 7;
 // How long level 7 waits, by default (piano-wifi-assoc's bits change none of them).

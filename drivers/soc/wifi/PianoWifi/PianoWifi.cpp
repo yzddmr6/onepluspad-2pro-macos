@@ -86,6 +86,12 @@
 #include <sys/errno.h>
 #include <sys/kern_control.h>
 #include <sys/kpi_mbuf.h>
+#include <sys/codesign.h>
+#include <sys/proc.h>
+#include <sys/ubc.h>
+#include "PianoWifiSupplicantHash.h"
+
+extern "C" uint64_t proc_uniqueid(proc_t);
 #include "PianoWifiNet.h"
 #include "SmmuStream.h"
 #include "WifiBa.h"
@@ -3408,6 +3414,10 @@ int sysctlJoin(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     piano_wifi_profile_wipe(&incoming);
     return err;
   }
+  if (incoming.security == PianoWifiSecWpa2Enterprise) {
+    piano_wifi_profile_wipe(&incoming);
+    return EOPNOTSUPP;
+  }
   const char *problem = piano_wifi_profile_problem(&incoming, sizeof incoming);
   if (problem) {
     piano_wifi_profile_wipe(&incoming);
@@ -3445,6 +3455,7 @@ int sysctlJoin(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 // (the same pattern as PianoPolicy's).
 struct sysctl_oid gOidJoin;
 struct sysctl_oid gOidCurrentJoin, gOidDatapath;
+bool enterpriseHelperReady();
 int sysctlDatapath(struct sysctl_oid *, void *, int, struct sysctl_req *);
 int sysctlCurrentJoin(struct sysctl_oid *, void *, int, struct sysctl_req *);
 
@@ -3577,9 +3588,10 @@ struct sysctl_oid gOidNativeBoot;
 // The Apple80211 front end lives in PianoWifiEthernet.cpp.  SET 20 is parsed there
 // under its own lock and calls this narrow C boundary after releasing that lock; the
 // profile is copied into the level-7 store and the caller wipes its temporary bytes.
-extern "C" int piano_wifi_net_menu_join_profile(const struct piano_wifi_profile *incoming)
+extern "C" int piano_wifi_net_menu_join_profile(const struct piano_wifi_profile *incoming, uint32_t *acceptedGeneration)
 {
-  if (!incoming || !gProfileLock) return ENODEV;
+  if (!incoming || !acceptedGeneration || !gProfileLock) return ENODEV;
+  if (incoming->security == PianoWifiSecWpa2Enterprise && !enterpriseHelperReady()) return EOPNOTSUPP;
   const char *problem = piano_wifi_profile_problem(incoming, sizeof *incoming);
   if (problem) {
     note("menu join profile refused: %s (nothing of it kept)", problem);
@@ -3596,6 +3608,7 @@ extern "C" int piano_wifi_net_menu_join_profile(const struct piano_wifi_profile 
   gProfileFromMenu = true;
   const uint32_t generation = ++gProfileGeneration;
   gJoinRequest.accept(generation, nowMs(), __atomic_load_n(&gRestarts, __ATOMIC_ACQUIRE));
+  *acceptedGeneration = generation;
   IOLockUnlock(gProfileLock);
   note("PianoWifiBootJoinReceiptV1: SET20 accepted; PianoWifiSET20Generation=%u", generation);
   note("PianoWifiMenuJoinProfile: menu join profile set (generation %u): a network name of %u byte(s), %s%s, the access point %s (none of it is logged)",
@@ -4201,7 +4214,8 @@ piano_wifi_net_client gNetClient;
 piano_wifi_queue_handler gQueueHandler;
 bool gTxWaiting;              // under gTxLock
 uint32_t gTxBudget, gNoBuffer, gRingFull, gTxStalls, gTxResumes;
-bool gNetAttached, gNetToldUp, gNetToldAny;
+bool gNetAttached;
+int gNetToldState = PIANO_WIFI_LINK_DOWN;
 NetQueue gTxQueue;       // frames of en0 and EAPOL frames of the port, for the ladder's thread to send
 uint32_t gNetSendDown, gNetSendFull, gNetSendSize, gNetSendOk;   // piano_wifi_net_send's answers (atomics)
 
@@ -4263,14 +4277,21 @@ void allocateLists()
 }
 // The association as the other threads may read it (under gNetLock): what EAPOL_TX's frame needs and what a request must name.
 struct NetLink {
-  uint32_t state = PIANO_WIFI_8021X_STATE_IDLE, generation = 0;
+  uint32_t state = PIANO_WIFI_8021X_STATE_IDLE, generation = 0, joinGeneration = 0;
   uint8_t own[6] = {}, bssid[6] = {};
-  bool txEapol = false, txData = false;   // EAPOL frames may go out (associated); every frame may (authorized)
+  bool enterprise = false, txEapol = false, txData = false;
+  int interfaceState() const {
+    if (txData) return PIANO_WIFI_LINK_DATA;
+    return enterprise && txEapol ? PIANO_WIFI_LINK_EAP : PIANO_WIFI_LINK_DOWN;
+  }
 };
 NetLink gNetLink;
 // The port (under gPortLock).
 kern_ctl_ref gCtlRef;
 bool gCtlRegistered;
+uint64_t gEnterpriseHelper;
+EnterprisePmk gEnterprisePmk;
+struct sysctl_oid gOidEnterprisePmk;
 uint32_t gCtlUnit;                // the connected client's unit, 0 none
 uint32_t gCtlConnects, gCtlRefused, gCtlBadMessages;
 bool gPortLinkWanted;             // a LINK message is due (a connect, LINK_QUERY)
@@ -4298,6 +4319,7 @@ struct Level8 {
   uint32_t lastState = PIANO_WIFI_8021X_STATE_IDLE;
   uint16_t lastReason = 0;
   KeyComplete key;
+  uint32_t keyIndex = 0;
   bool keyAnswered = false;
 };
 Level8 gL8;
@@ -4370,8 +4392,11 @@ extern "C" int piano_wifi_assoc_snapshot(struct piano_wifi_assoc_snapshot *out)
   // its WPA2 port is still running, 1 only after authorization, 9 for a
   // timeout/no-answer, and 2 for every other completed failure.
   const bool live = gUserControl.allowed(gUserControl.read()) && stationLinkLive();
-  out->associated = live && gSta.vdevUp;
-  out->authorized = out->associated && gSta.authorized && (!request.nativeOwner || nativeResult == 1);
+  // The AP can send EAP Identity as soon as its Association Response arrives.
+  // Publish its BSSID then so the native client can address the reply. Level 8
+  // holds the reply until VDEV_UP. The data port still requires VDEV_UP.
+  out->associated = live && (gSta.vdevUp || gSta.security == PianoWifiSecWpa2Enterprise);
+  out->authorized = out->associated && gSta.vdevUp && gSta.authorized && (!request.nativeOwner || nativeResult == 1);
   if (out->associate_result == 1 && !out->authorized) out->associate_result = 2;
   out->state = out->associated ? (out->authorized ? 4 : 3) : 0;
   if (!out->associated) return 0;
@@ -4389,10 +4414,123 @@ extern "C" int piano_wifi_assoc_snapshot(struct piano_wifi_assoc_snapshot *out)
   out->nss = metrics.nss;
   out->mcs = metrics.mcs;
   out->guard_interval_ns = metrics.guardIntervalNs;
-  out->auth_type = gSta.rsn ? 2 : 1;
+  out->auth_type = gSta.security == PianoWifiSecWpa2Enterprise ? PIANO_WIFI_AUTH_WPA2_ENTERPRISE :
+                   gSta.rsn ? PIANO_WIFI_AUTH_WPA2_PSK : PIANO_WIFI_AUTH_OPEN;
   out->cipher = gSta.rsn ? (gSta.pairwise ? uint8_t(gSta.pairwise) : 4) : 0;
+  if (out->auth_type == PIANO_WIFI_AUTH_WPA2_ENTERPRISE && gNetLock) {
+    IOLockLock(gNetLock);
+    if (gNetLink.enterprise && gNetLink.joinGeneration == request.generation &&
+        !memcmp(gNetLink.bssid, out->bssid, sizeof out->bssid))
+      out->link_generation = gNetLink.generation;
+    IOLockUnlock(gNetLock);
+  }
   return 0;
 }
+uint64_t appleEapClient()
+{
+  proc_t process = current_proc();
+  if (!process || !(proc_selfcsflags() & CS_VALID) || !csproc_get_platform_binary(process)) return 0;
+  const char *identity = cs_identity_get(process);
+  if (!identity || strcmp(identity, "com.apple.eapolclient")) return 0;
+  OSObject *entitlement = IOUserClient::copyClientEntitlement(current_task(), "com.apple.wlan.authentication");
+  const bool allowed = entitlement == kOSBooleanTrue;
+  OSSafeReleaseNULL(entitlement);
+  return allowed ? proc_uniqueid(process) : 0;
+}
+
+uint64_t enterpriseHelper()
+{
+  proc_t process = current_proc();
+  if (!process || !(proc_selfcsflags() & CS_VALID)) return 0;
+  auto *blob = csproc_get_blob(process);
+  const uint8_t *hash = blob ? csblob_get_cdhash(blob) : nullptr;
+  return hash && !memcmp(hash, kPianoWifiSupplicantHash, sizeof kPianoWifiSupplicantHash) ? proc_uniqueid(process) : 0;
+}
+
+bool enterpriseHelperReady()
+{
+  if (!gPortLock) return false;
+  IOLockLock(gPortLock);
+  const bool ready = gEnterpriseHelper != 0 && !gKeys.completionUncertain;
+  IOLockUnlock(gPortLock);
+  return ready;
+}
+
+// With gPortLock held, resolve the same physical association used by the
+// handshake. Reject a join already replaced or cancelled at the profile owner.
+bool enterpriseAssociationCurrent(uint32_t generation)
+{
+  if (!generation || !gNetLock || !gEnterpriseHelper || !gUserControl.allowed(gUserControl.read())) return false;
+  IOLockLock(gNetLock);
+  const bool current = gNetLink.enterprise && gNetLink.generation == generation;
+  const uint32_t joinGeneration = gNetLink.joinGeneration;
+  IOLockUnlock(gNetLock);
+  if (!current) return false;
+  const auto join = joinRequest();
+  return join.nativeOwner && join.consumed && join.generation == joinGeneration && join.result(nowMs()) <= 1;
+}
+
+int sysctlEnterprisePmk(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  const uint64_t helper = req->p == current_proc() ? enterpriseHelper() : 0;
+  if (!gPortLock || !helper) return EPERM;
+  if (!req->newptr || req->newlen != sizeof(uint32_t) ||
+      !req->oldptr || req->oldlen != sizeof(piano_wifi_enterprise_pmk)) return EINVAL;
+  piano_wifi_enterprise_pmk out = {};
+  const int inputError = SYSCTL_IN(req, &out.generation, sizeof out.generation);
+  if (inputError) return inputError;
+  IOLockLock(gPortLock);
+  const bool ready = helper == gEnterpriseHelper && enterpriseAssociationCurrent(out.generation) &&
+                     gEnterprisePmk.copy(out.generation, out.bytes);
+  IOLockUnlock(gPortLock);
+  // userland_sysctl retries EAGAIN inside XNU. The daemon must be able to
+  // return to receive while the native EAP client is still authenticating.
+  const int error = ready ? SYSCTL_OUT(req, &out, sizeof out) : ENOENT;
+  netdetail::wipe(out.bytes, sizeof out.bytes);
+  if (error) return error;
+  IOLockLock(gPortLock);
+  const bool delivered = helper == gEnterpriseHelper && enterpriseAssociationCurrent(out.generation) &&
+                         gEnterprisePmk.markDelivered(out.generation);
+  IOLockUnlock(gPortLock);
+  return delivered ? 0 : ESTALE;
+}
+
+extern "C" int piano_wifi_native_eap_bind(uint32_t generation)
+{
+  const uint64_t owner = appleEapClient();
+  if (!owner || !gPortLock) return EPERM;
+  IOLockLock(gPortLock);
+  const bool bound = enterpriseAssociationCurrent(generation) && gEnterprisePmk.bind(generation, owner);
+  IOLockUnlock(gPortLock);
+  return bound ? 0 : ESTALE;
+}
+
+extern "C" int piano_wifi_native_eap_key(uint32_t generation, const uint8_t *pmk)
+{
+  const uint64_t owner = appleEapClient();
+  if (!owner || !gPortLock) return EPERM;
+  IOLockLock(gPortLock);
+  const auto result = enterpriseAssociationCurrent(generation) ? gEnterprisePmk.submit(generation, owner, pmk)
+                                                               : EnterprisePmk::Result::stale;
+  if (result == EnterprisePmk::Result::revoked && !pmk) {
+    IOLockLock(gNetLock);
+    const uint32_t join = gNetLink.joinGeneration;
+    IOLockUnlock(gNetLock);
+    IOLockLock(gProfileLock);
+    if (gJoinRequest.generation == join && gJoinRequest.result(nowMs()) <= 1) {
+      gUserControl.disconnect();
+      gJoinRequest.cancel();
+    }
+    IOLockUnlock(gProfileLock);
+  }
+  IOLockUnlock(gPortLock);
+  if (result == EnterprisePmk::Result::accepted || (result == EnterprisePmk::Result::revoked && !pmk)) {
+    if (pmk) note("level 8: the native EAP client supplied a PMK for generation %u", generation);
+    return 0;
+  }
+  return result == EnterprisePmk::Result::changed ? EALREADY : ESTALE;
+}
+
 // The country of the domain the firmware set, and the generation of that country (it moves with every change of it).
 extern "C" int piano_wifi_country(char *alpha2, uint32_t *generation)
 {
@@ -4503,6 +4641,7 @@ void portResult(uint32_t seq, uint32_t request, int status, uint32_t detail, uin
 // ---- the port's callbacks (the client's threads) ----
 errno_t portConnect(kern_ctl_ref, struct sockaddr_ctl *sac, void **unitinfo)
 {
+  const uint64_t helper = enterpriseHelper();
   IOLockLock(gPortLock);
   if (gCtlUnit) {
     ++gCtlRefused;
@@ -4510,10 +4649,12 @@ errno_t portConnect(kern_ctl_ref, struct sockaddr_ctl *sac, void **unitinfo)
     return EBUSY;
   }
   gCtlUnit = sac ? sac->sc_unit : 0;
+  gEnterpriseHelper = helper;
   ++gCtlConnects;
   gPortLinkWanted = true;
   IOLockUnlock(gPortLock);
   if (unitinfo) *unitinfo = nullptr;
+  if (helper) note("level 8: verified the code signature of the Enterprise handshake helper");
   return 0;
 }
 
@@ -4522,6 +4663,8 @@ errno_t portDisconnect(kern_ctl_ref, u_int32_t unit, void *)
   IOLockLock(gPortLock);
   if (gCtlUnit == unit) {
     gCtlUnit = 0;
+    gEnterpriseHelper = 0;
+    gEnterprisePmk.reset();
     // nothing of the client outlives it: its keys not sent yet are wiped
     netKeysReset(gKeys);
     gPortAuthorizeWanted = gPortLeaveWanted = false;
@@ -4533,6 +4676,7 @@ errno_t portDisconnect(kern_ctl_ref, u_int32_t unit, void *)
 
 errno_t portSend(kern_ctl_ref, u_int32_t unit, void *, mbuf_t m, int)
 {
+  const uint64_t helper = enterpriseHelper();
   static uint8_t buffer[PIANO_WIFI_8021X_MSG_MAX];   // one client at a time, and its sends come one at a time (gPortLock)
   size_t total = 0;
   for (mbuf_t at = m; at; at = mbuf_next(at)) total += mbuf_len(at);
@@ -4550,12 +4694,16 @@ errno_t portSend(kern_ctl_ref, u_int32_t unit, void *, mbuf_t m, int)
   IOLockUnlock(gNetLock);
   const bool live = gUserControl.allowed(gUserControl.read()) && link.state != PIANO_WIFI_8021X_STATE_IDLE;
   const bool stale = r.kind != kNetReqLinkQuery && r.generation != link.generation;
+  const bool enterpriseKeys = !link.enterprise || (helper && helper == gEnterpriseHelper &&
+    enterpriseAssociationCurrent(r.generation) && gEnterprisePmk.delivered(r.generation));
   int status = 0;
   bool answerNow = true;
   switch (r.kind) {
   case kNetReqEapol: {
     if (!live) status = ENOTCONN;
     else if (stale) status = ESTALE;
+    else if (!enterpriseKeys) status = EPERM;
+    else if (link.enterprise && r.pdu[1] != kEapolTypeKey) status = EINVAL;
     else {
       static uint8_t frame[14 + PIANO_WIFI_8021X_EAPOL_MAX];   // under gPortLock, as the message buffer
       const uint32_t length = netEapolFrame(frame, sizeof frame, link.own, link.bssid, r.pdu, r.pduLength);
@@ -4570,12 +4718,14 @@ errno_t portSend(kern_ctl_ref, u_int32_t unit, void *, mbuf_t m, int)
   case kNetReqKey:
     if (!live) status = ENOTCONN;
     else if (stale) status = ESTALE;
+    else if (!enterpriseKeys) status = EPERM;
     else if (!netKeysOffer(gKeys, r.key, r.seq)) status = EBUSY;
     else answerNow = false;   // the firmware's completion answers it
     break;
   case kNetReqAuthorize:
     if (!live) status = ENOTCONN;
     else if (stale) status = ESTALE;
+    else if (!enterpriseKeys) status = EPERM;
     else if (gPortAuthorizeWanted) status = EBUSY;
     else {
       gPortAuthorizeWanted = true;
@@ -4625,6 +4775,14 @@ void portRegister()
   reg.ctl_send = portSend;
   const errno_t rc = ctl_register(&reg, &gCtlRef);
   gCtlRegistered = rc == 0;
+  gOidEnterprisePmk.oid_parent = &sysctl__machdep_children;
+  gOidEnterprisePmk.oid_number = OID_AUTO;
+  gOidEnterprisePmk.oid_kind = CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_MASKED | CTLFLAG_LOCKED | CTLFLAG_OID2;
+  gOidEnterprisePmk.oid_name = "piano_wifi_enterprise_pmk";
+  gOidEnterprisePmk.oid_handler = sysctlEnterprisePmk;
+  gOidEnterprisePmk.oid_fmt = "S,piano_wifi_enterprise_pmk";
+  gOidEnterprisePmk.oid_version = SYSCTL_OID_VERSION;
+  if (gCtlRegistered) sysctl_register_oid(&gOidEnterprisePmk);
   note("level 8: the 802.1X port (the kernel control %s, root only, one client): %s", PIANO_WIFI_8021X_CONTROL,
        gCtlRegistered ? "registered" : "NOT registered");
   if (!gCtlRegistered) note("level 8: ctl_register refused it (%d): the WPA2 handshake has no way in", rc);
@@ -4635,13 +4793,14 @@ void netLinkSnapshot(uint32_t state, bool txEapol, bool txData)
 {
   IOLockLock(gNetLock);
   gNetLink.state = state;
+  gNetLink.enterprise = state != PIANO_WIFI_8021X_STATE_IDLE && gSta.security == PianoWifiSecWpa2Enterprise;
   gNetLink.txEapol = txEapol;
   gNetLink.txData = txData;
   IOLockUnlock(gNetLock);
 }
 
 // en0's link, told on the ladder's thread (and once by the attach itself).
-void netTellLink(bool up)
+void netTellLink(int state)
 {
   if (!gNetCallLock) return;
   IOLockLock(gNetCallLock);
@@ -4651,9 +4810,8 @@ void netTellLink(bool up)
   uint8_t mac[6];
   for (unsigned i = 0; i < 6; ++i) mac[i] = gNetLink.own[i];
   IOLockUnlock(gNetLock);
-  if (attached && client.link) client.link(client.ctx, up ? 1 : 0, mac);
-  gNetToldUp = up;
-  gNetToldAny = true;
+  if (attached && client.link) client.link(client.ctx, state, mac);
+  gNetToldState = state;
   IOLockUnlock(gNetCallLock);
 }
 
@@ -4678,11 +4836,11 @@ extern "C" int piano_wifi_net_attach_queue(const struct piano_wifi_net_client *c
   gQueueHandler = handler;
   gNetClient = *client;
   gNetAttached = true;
-  const bool up = gNetLink.txData;
+  const int state = gNetLink.interfaceState();
   uint8_t mac[6];
   for (unsigned i = 0; i < 6; ++i) mac[i] = gNetLink.own[i];
   IOLockUnlock(gNetLock);
-  client->link(client->ctx, up ? 1 : 0, mac);
+  client->link(client->ctx, state, mac);
   IOLockUnlock(gNetCallLock);
   return 0;
 }
@@ -4701,8 +4859,7 @@ extern "C" void piano_wifi_net_detach(void *ctx)
   IOLockUnlock(gNetCallLock);
 }
 
-template <class Copy>
-static int offerFrame(void *ctx, uint32_t length, bool retry, Copy copy)
+static int offerFrame(void *ctx, mbuf_t packet, const uint8_t *frame, uint32_t length, bool retry)
 {
   if (length < 14 || length > PIANO_WIFI_NET_FRAME_MAX) {
     __atomic_add_fetch(&gNetSendSize, 1u, __ATOMIC_RELAXED);
@@ -4711,10 +4868,22 @@ static int offerFrame(void *ctx, uint32_t length, bool retry, Copy copy)
   if (!gNetLock || !gTxLock) return ENETDOWN;
   IOLockLock(gTxLock);
   IOLockLock(gNetLock);
-  const bool open = gNetLink.txData && gUserControl.allowed(gUserControl.read()) &&
-                    (!ctx || (gNetAttached && gNetClient.ctx == ctx));
+  const NetLink link = gNetLink;
+  const bool permitted = gUserControl.allowed(gUserControl.read()) && (!ctx || (gNetAttached && gNetClient.ctx == ctx));
   IOLockUnlock(gNetLock);
-  const NetOffer result = netOffer(gTxQueue, open, false, retry, length, copy);
+  uint8_t header[kNativeEapolHeaderBytes];
+  const uint8_t *inspected = frame;
+  if (link.enterprise && permitted) {
+    const uint32_t headerLength = length < sizeof header ? length : sizeof header;
+    if (packet && mbuf_copydata(packet, 0, headerLength, header) == 0) inspected = header;
+  }
+  const auto route = netInterfaceTx(link.enterprise, link.txData, packet && link.txEapol, inspected,
+                                    length, link.own, link.bssid);
+  const NetOffer result = netOffer(gTxQueue, permitted && route.open, route.traffic, retry, length, [&](NetFrame &queued) {
+    if (packet) return mbuf_copydata(packet, 0, length, queued.bytes) == 0;
+    netdetail::copy(queued.bytes, frame, length);
+    return true;
+  });
   if (result == NetOffer::queued) wakeTx();
   if (result == NetOffer::retry) ++gTxStalls;
   IOLockUnlock(gTxLock);
@@ -4731,18 +4900,13 @@ static int offerFrame(void *ctx, uint32_t length, bool retry, Copy copy)
 extern "C" int piano_wifi_net_send(const uint8_t *frame, uint32_t length)
 {
   if (!frame) return EMSGSIZE;
-  return offerFrame(nullptr, length, false, [&](NetFrame &f) {
-    netdetail::copy(f.bytes, frame, length);
-    return true;
-  });
+  return offerFrame(nullptr, nullptr, frame, length, false);
 }
 
 extern "C" int piano_wifi_net_send_mbuf(void *ctx, mbuf_t packet, uint32_t length, int can_retry)
 {
   if (!ctx || !packet) return EINVAL;
-  return offerFrame(ctx, length, can_retry != 0, [&](NetFrame &f) {
-    return mbuf_copydata(packet, 0, length, f.bytes) == 0;
-  });
+  return offerFrame(ctx, packet, nullptr, length, can_retry != 0);
 }
 
 namespace {
@@ -4798,7 +4962,7 @@ void portSendLink(uint32_t state)
   IOLockUnlock(gNetLock);
   l.aid = gSta.aid;
   l.freq = uint16_t(gSta.choice.freq);
-  l.security = gSta.rsn ? 1 : 0;
+  l.security = gSta.security;
   l.pairwise = gSta.rsn ? gSta.pairwise : 0;
   l.group = gSta.rsn ? gSta.groupCipher : 0;
   l.akm = gSta.rsn ? gSta.akm : 0;
@@ -4809,7 +4973,7 @@ void portSendLink(uint32_t state)
     for (uint32_t i = 0; i < l.ap_rsn_len; ++i) l.ap_rsn[i] = net.rsnElement[i];
     l.own_rsn_len = uint8_t(netRsnElement(l.own_rsn, sizeof l.own_rsn, gSta.groupCipher, gSta.pairwise, gSta.akm));
   }
-  if (state == PIANO_WIFI_8021X_STATE_ASSOCIATED) portSendProfile(l.generation);
+  if (state == PIANO_WIFI_8021X_STATE_ASSOCIATED && l.security != PianoWifiSecWpa2Enterprise) portSendProfile(l.generation);
   uint8_t m[kNetHdrBytes + sizeof l];
   const uint32_t n = netBuildLink(m, sizeof m, ++gL8.portSeq, l);
   if (n) portEnqueue(m, n);
@@ -5104,11 +5268,16 @@ void level8Deliver(uint32_t kind, const uint8_t *frame, uint32_t length, uint64_
     const uint8_t *pdu = frame + 14;
     const uint32_t pduLength = length - 14;
     const EapolKind k = netEapolKind(pdu, pduLength);
+    const bool enterprise = gSta.security == PianoWifiSecWpa2Enterprise;
+    const bool nativeEap = enterprise && gL8.live && gUserControl.allowed(gUserControl.read()) &&
+                           netNativeEapol(frame, length, gSta.bssid, gLink.vdevMac, false);
+    const bool privateHandshake = !enterprise || (gL8.live && fromAp && pduLength >= 4 && k.type == kEapolTypeKey);
     if (k.message < 7) ++gL8.eapolMsg[k.message];
     if (!gL8.firstEapolAt) gL8.firstEapolAt = now;
     IOLockLock(gPortLock);
     const bool client = gCtlUnit != 0;
     IOLockUnlock(gPortLock);
+    const bool toPort = client && privateHandshake && pduLength <= PIANO_WIFI_8021X_EAPOL_MAX;
     if (gL8.eapolLogged < 24) {
       ++gL8.eapolLogged;
       note("level 8: EAPOL frame %u %s: %u bytes (PDU %u), %s (descriptor %u, key information %#x, key data %u bytes), "
@@ -5116,10 +5285,10 @@ void level8Deliver(uint32_t kind, const uint8_t *frame, uint32_t length, uint64_
            gDp.st.rxEapol, fromAp ? "from the access point" : "NOT from the access point", length, pduLength,
            netEapolMessageName(k.message), k.descriptor, k.keyInfo, k.keyDataLength,
            (unsigned long long)(gL8.associatedAt ? now - gL8.associatedAt : 0),
-           client ? "handed to the 802.1X port" : "no 802.1X client is connected: counted only");
+           toPort ? "handed to the private 802.1X port" : nativeEap ? "handed to the system EAP client" : "no authentication route");
       deferPhase();
     }
-    if (client && pduLength <= PIANO_WIFI_8021X_EAPOL_MAX) {
+    if (toPort) {
       static uint8_t m[kNetHdrBytes + sizeof(piano_wifi_8021x_eapol) + PIANO_WIFI_8021X_EAPOL_MAX];
       IOLockLock(gNetLock);
       const uint32_t generation = gNetLink.generation;
@@ -5129,12 +5298,14 @@ void level8Deliver(uint32_t kind, const uint8_t *frame, uint32_t length, uint64_
         portEnqueue(m, n);
         ++gL8.eapolToPort;
       }
-    } else {
+    } else if (!nativeEap) {
       ++gL8.eapolDropped;
     }
-    if (!(gArgs.l8 & kL8EapolToEn0)) return;
+    if (enterprise) {
+      if (!nativeEap) return;
+    } else if (!(gArgs.l8 & kL8EapolToEn0)) return;
   }
-  if (!gNetToldUp && kind != kDpRxEapol) {
+  if (gNetToldState != PIANO_WIFI_LINK_DATA && kind != kDpRxEapol) {
     ++gL8.en0Dropped;
     return;
   }
@@ -5157,6 +5328,9 @@ void level8Follow(uint64_t now)
 {
   const auto request = joinRequest();
   const uint32_t result = request.result(now);
+  const bool enterprise = gSta.security == PianoWifiSecWpa2Enterprise;
+  if (enterprise && stationLinkLive() && !enterpriseHelperReady())
+    staStop(gSta, now);
   const bool matchesRequest = !request.nativeOwner ||
                               (request.generation == gStaProfileGeneration && request.consumed && result <= 1);
   // Live from the association's answer on: the access point sends message 1 of the handshake right after it, before the
@@ -5167,19 +5341,22 @@ void level8Follow(uint64_t now)
   if (live && !gL8.live) {
     gL8.live = true;
     gL8.associatedAt = now;
+    IOLockLock(gPortLock);
     IOLockLock(gNetLock);
     ++gNetLink.generation;
+    gNetLink.joinGeneration = request.generation;
     for (unsigned i = 0; i < 6; ++i) {
       gNetLink.own[i] = gLink.vdevMac[i];
       gNetLink.bssid[i] = gSta.bssid[i];
     }
     const uint32_t generation = gNetLink.generation;
     IOLockUnlock(gNetLock);
-    IOLockLock(gPortLock);
+    gEnterprisePmk.reset(enterprise ? generation : 0);
     netKeysReset(gKeys);
     gPortAuthorizeWanted = gPortLeaveWanted = false;
     IOLockUnlock(gPortLock);
     netLinkSnapshot(PIANO_WIFI_8021X_STATE_ASSOCIATED, true, false);
+    if (enterprise) netTellLink(PIANO_WIFI_LINK_EAP);
     note("level 8: the association is live for the data path (generation %u, AID %u): %s", generation, gSta.aid,
          gSta.rsn ? "the port is closed until the 802.1X client authorizes it (the four-way handshake)"
                   : "an open network: the port opens once the station is up");
@@ -5204,18 +5381,21 @@ void level8Follow(uint64_t now)
     gL8.disconnectGraceUntil = 0;
     gL8.disconnectGraceLogged = false;
     netLinkSnapshot(PIANO_WIFI_8021X_STATE_AUTHORIZED, true, gDp.txReady);
-    netTellLink(true);
+    netTellLink(PIANO_WIFI_LINK_DATA);
     gL8.lastState = PIANO_WIFI_8021X_STATE_AUTHORIZED;
     portSendLink(PIANO_WIFI_8021X_STATE_AUTHORIZED);
     note("level 8: the port is open: en0's link is up%s", gNetAttached ? "" : " (en0 is not attached yet: it is told when it is)");
     deferPhase();
   }
   if (gL8.live && !live) {
+    IOLockLock(gPortLock);
+    gEnterprisePmk.reset();
+    IOLockUnlock(gPortLock);
     // A just-authorized port can receive the AP's teardown indication in the
     // same scheduler turn as the final key completion.  Keep the public link
     // stable for a short, bounded grace window so airportd/configd do not
     // cancel DHCP on that transient edge; data TX is stopped immediately.
-    if (gUserControl.allowed(gUserControl.read()) && gL8.linkUpTold && !gL8.disconnectGraceUntil &&
+    if (!enterprise && gUserControl.allowed(gUserControl.read()) && gL8.linkUpTold && !gL8.disconnectGraceUntil &&
         piano_wifi_post_join_disconnect_grace(now, gL8.authorizedAt)) {
       gL8.disconnectGraceUntil = now + PIANO_WIFI_POST_JOIN_DISCONNECT_GRACE_MS;
       if (!gL8.disconnectGraceLogged) {
@@ -5240,7 +5420,7 @@ void level8Follow(uint64_t now)
     gL8.lastReason = uint16_t(gSta.disconnectReason);
     dpTxStop(gDp);
     netLinkSnapshot(PIANO_WIFI_8021X_STATE_IDLE, false, false);
-    if (gNetToldUp) netTellLink(false);
+    if (gNetToldState != PIANO_WIFI_LINK_DOWN) netTellLink(PIANO_WIFI_LINK_DOWN);
     IOLockLock(gTxLock);
     netQueueClear(gTxQueue);
     IOLockUnlock(gTxLock);
@@ -5280,12 +5460,14 @@ void level8Requests(uint64_t now)
   IOLockLock(gNetLock);
   const uint32_t generation = gNetLink.generation;
   IOLockUnlock(gNetLock);
+  const bool enterprise = gSta.security == PianoWifiSecWpa2Enterprise;
+  IOLockLock(gPortLock);
   // a key's completion, or its time running out
   if (gKeys.inFlight && (gL8.keyAnswered || now > gKeys.inFlightAt + 2000)) {
     const bool answered = gL8.keyAnswered;
     const bool ok = answered && gL8.key.status == 0;
     gL8.keyAnswered = false;
-    IOLockLock(gPortLock);
+    if (!answered) gKeys.completionUncertain = true;
     const bool group = gKeys.inFlightGroup;
     const uint32_t seq = netKeysDone(gKeys, ok);
     IOLockUnlock(gPortLock);
@@ -5293,12 +5475,18 @@ void level8Requests(uint64_t now)
     note("level 8: the %s key: %s", group ? "group" : "pairwise",
          ok ? "installed" : answered ? "refused by the firmware" : "not answered within 2 s");
     portResult(seq, PIANO_WIFI_8021X_KEY, ok ? 0 : answered ? EIO : ETIMEDOUT, answered ? gL8.key.status : 0, generation);
+    if (!ok && enterprise) {
+      staStop(gSta, now);
+      return;
+    }
+    IOLockLock(gPortLock);
   }
+  const bool enterpriseReady = !enterprise || (!gKeys.completionUncertain && enterpriseAssociationCurrent(generation) &&
+    gEnterprisePmk.delivered(generation));
   // the next key
-  IOLockLock(gPortLock);
   uint32_t seq = 0;
   const piano_wifi_8021x_key *next = netKeysNext(gKeys, &seq);
-  if (next) {
+  if (next && enterpriseReady) {
     KeyInstall k;
     k.vdevId = gLink.options.vdevId;
     k.index = next->index;
@@ -5326,6 +5514,7 @@ void level8Requests(uint64_t now)
     for (unsigned i = 0; i < sizeof keyBytes; ++i) keyBytes[i] = 0;
     if (rc == 1) {
       const bool group = k.group;
+      gL8.keyIndex = k.index;
       netKeysSent(gKeys, group, now);
       IOLockUnlock(gPortLock);
       ++gL8.keyCommands;
@@ -5335,37 +5524,41 @@ void level8Requests(uint64_t now)
       return;
     }
     IOLockUnlock(gPortLock);
-    if (rc < 0) note("level 8: the key's command could not be built or sent");
-    return;
-  }
-  const bool authorize = gPortAuthorizeWanted && !gKeys.inFlight;
-  const uint32_t authorizeSeq = gPortAuthorizeSeq;
-  const bool leave = gPortLeaveWanted;
-  const uint32_t leaveSeq = gPortLeaveSeq;
-  const uint16_t leaveReason = gPortLeaveReason;
-  IOLockUnlock(gPortLock);
-  if (authorize) {
-    if (gSta.authorized) {
-      IOLockLock(gPortLock);
-      gPortAuthorizeWanted = false;
-      IOLockUnlock(gPortLock);
-      portResult(authorizeSeq, PIANO_WIFI_8021X_AUTHORIZE, 0, 0, generation);
-    } else {
-      WmiWriter w;
-      const uint8_t *peer = gSta.bssid;
-      const uint32_t n = assocBuildPeerSetParam(w, gL8Out, sizeof gL8Out, gLink.options.vdevId, peer, kWmiPeerParamAuthorize, 1);
-      const int rc = n ? linkSendWmi(gLink, gL8Out, n) : -1;
-      if (rc != 0) {
-        IOLockLock(gPortLock);
-        gPortAuthorizeWanted = false;
-        IOLockUnlock(gPortLock);
-        if (rc == 1) gSta.authorized = true;
-        note("level 8: the 802.1X client authorized the port: %s", rc == 1 ? "the peer is authorized" : "the command failed");
-        portResult(authorizeSeq, PIANO_WIFI_8021X_AUTHORIZE, rc == 1 ? 0 : EIO, 0, generation);
-      }
+    if (rc < 0) {
+      if (enterprise) staStop(gSta, now);
+      note("level 8: the key's command could not be built or sent");
     }
     return;
   }
+  const bool authorize = gPortAuthorizeWanted && !gKeys.inFlight;
+  const bool leave = gPortLeaveWanted;
+  const uint32_t leaveSeq = gPortLeaveSeq;
+  const uint16_t leaveReason = gPortLeaveReason;
+  if (authorize) {
+    const uint32_t authorizeSeq = gPortAuthorizeSeq;
+    const bool keysInstalled = !enterprise || (enterpriseReady &&
+      gKeys.pairwiseDone && gKeys.groupDone && !gKeys.pairwiseWaiting && !gKeys.groupWaiting);
+    int rc = keysInstalled ? 1 : -1;
+    if (keysInstalled && !gSta.authorized) {
+      WmiWriter w;
+      const uint32_t n = assocBuildPeerSetParam(w, gL8Out, sizeof gL8Out, gLink.options.vdevId,
+                                               gSta.bssid, kWmiPeerParamAuthorize, 1);
+      rc = n ? linkSendWmi(gLink, gL8Out, n) : -1;
+      if (rc == 1) {
+        if (enterprise) gEnterprisePmk.finish(generation);
+        gSta.authorized = true;
+      }
+    }
+    if (rc != 0) gPortAuthorizeWanted = false;
+    IOLockUnlock(gPortLock);
+    if (rc != 0) {
+      note("level 8: the 802.1X client authorized the port: %s", rc == 1 ? "the peer is authorized" : "the command failed");
+      portResult(authorizeSeq, PIANO_WIFI_8021X_AUTHORIZE, rc == 1 ? 0 : EIO, 0, generation);
+      if (rc < 0 && enterprise) staStop(gSta, now);
+    }
+    return;
+  }
+  IOLockUnlock(gPortLock);
   if (leave) {
     IOLockLock(gPortLock);
     gPortLeaveWanted = false;
@@ -5387,8 +5580,9 @@ bool level8Transmit()
     TxStep step = TxStep::empty;
     if (f) {
       step = TxStep::advanced;
-      if (f->eapol && !gDp.txReady && gL8.live && (gArgs.l8 & kL8Tx)) step = TxStep::blocked;
-      else if (!gDp.txReady || (!f->eapol && !gSta.authorized)) netQueuePop(gTxQueue, false);
+      const bool eapol = f->traffic != NetTraffic::data;
+      if (eapol && !gDp.txReady && gL8.live && (gArgs.l8 & kL8Tx)) step = TxStep::blocked;
+      else if (!gDp.txReady || (!eapol && !gSta.authorized)) netQueuePop(gTxQueue, false);
       else {
         const uint32_t noBuffer = gDp.st.txNoBuffer, ringFull = gDp.st.txRingFull;
         if (dpSend(gDp, gChipIo, f->bytes, f->length)) netQueuePop(gTxQueue, true);
@@ -5458,12 +5652,15 @@ void level8End(IOService *owner, uint64_t now)
 {
   if (!gL8.on) return;
   reportStack("level 8 ends");
+  IOLockLock(gPortLock);
+  gEnterprisePmk.reset();
+  IOLockUnlock(gPortLock);
   if (gL8.live) {
     gL8.live = false;
     gL8.txUp = false;
     dpTxStop(gDp);
     netLinkSnapshot(PIANO_WIFI_8021X_STATE_IDLE, false, false);
-    if (gNetToldUp) netTellLink(false);
+    if (gNetToldState != PIANO_WIFI_LINK_DOWN) netTellLink(PIANO_WIFI_LINK_DOWN);
     gL8.lastState = PIANO_WIFI_8021X_STATE_IDLE;
     portSendLink(PIANO_WIFI_8021X_STATE_IDLE);
   }
@@ -5496,9 +5693,18 @@ bool level8Event(uint32_t id, const uint8_t *payload, uint32_t length)
   if (!gL8.on || id != uint32_t(kWmiEvtVdevInstallKeyComplete)) return false;
   KeyComplete k;
   if (!assocParseKeyComplete(k, payload, length)) return false;
+  IOLockLock(gPortLock);
+  if (gSta.security == PianoWifiSecWpa2Enterprise &&
+      (!gKeys.inFlight || !k.hasStatus || k.vdevId != gLink.options.vdevId ||
+       k.index != gL8.keyIndex || k.flags != (gKeys.inFlightGroup ? kWmiKeyGroup : kWmiKeyPairwise) ||
+       memcmp(k.peer, gSta.bssid, sizeof k.peer))) {
+    IOLockUnlock(gPortLock);
+    return true;
+  }
   gL8.key = k;
   gL8.keyAnswered = true;
   ++gL8.keyComplete;
+  IOLockUnlock(gPortLock);
   return true;
 }
 

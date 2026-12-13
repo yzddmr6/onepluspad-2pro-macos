@@ -9,8 +9,10 @@
 extern "C" {
 #endif
 
-#define PIANO_WIFI_ASSOC_SNAPSHOT_VERSION 3u
+#define PIANO_WIFI_ASSOC_SNAPSHOT_VERSION 4u
 #define PIANO_WIFI_ASSOC_SSID_MAX 32u
+
+enum { PIANO_WIFI_AUTH_OPEN = 1, PIANO_WIFI_AUTH_WPA2_PSK = 2, PIANO_WIFI_AUTH_WPA2_ENTERPRISE = 3 };
 
 struct piano_wifi_assoc_snapshot {
   uint32_t version;
@@ -26,12 +28,13 @@ struct piano_wifi_assoc_snapshot {
   int32_t rssi_dbm;
   int32_t noise_dbm;
   uint32_t rate_mbps;
-  uint8_t auth_type;  // 1=open, 2=WPA2-PSK
+  uint8_t auth_type;  // PIANO_WIFI_AUTH_*
   uint8_t cipher;     // 0=open, 4=CCMP-128
   uint8_t op_mode;    // 1=station
   uint8_t reserved;
   uint32_t associate_result;
   uint32_t user_stop;  // public link hidden during user stop/replacement; local leave is voluntary
+  uint32_t link_generation;  // published radio association, or zero until the worker publishes it
   uint32_t join_generation;  // accepted SET20 serial, zero for kernel-only diagnostic joins
   uint8_t phy_kind;          // WifiHtVht.h PhyKind: 0=legacy, 1=HT, 2=VHT, 3=HE
   uint8_t bandwidth_mhz;     // 20, 40, 80, 160
@@ -45,6 +48,10 @@ struct piano_wifi_assoc_snapshot {
 // Returns 0 and fills a current-version snapshot. The function is safe before the
 // station starts and reports power off/idle in that case.
 int piano_wifi_assoc_snapshot(struct piano_wifi_assoc_snapshot *out);
+
+// Current Apple client only. generation is the worker's live association.
+int piano_wifi_native_eap_bind(uint32_t generation);
+int piano_wifi_native_eap_key(uint32_t generation, const uint8_t *pmk);
 
 // 1 while the radio can scan and join (a pass reached level 7, the chip is up and the user power is ON), else 0: the front end
 // posts it to airportd as DRIVER_AVAILABLE (BSD event 55).

@@ -217,6 +217,61 @@ int main()
     CHECK(ks.message == 0 && ks.type == 1);
     CHECK(netEapolKind(m1.data(), 50).message == 0);   // cut short
   }
+  // Apple's native wireless EAP client addresses the AP directly. Its packets
+  // may use the station queue before authorization, within the normal quota.
+  {
+    constexpr uint8_t kOwn[6] = {2, 1, 2, 3, 4, 5}, kAp[6] = {2, 6, 7, 8, 9, 10};
+    const uint8_t eap[] = {2, 0, 0, 5, 2, 1, 0, 5, 1};
+    uint8_t tx[64] = {}, rx[64] = {};
+    const uint32_t size = netEapolFrame(tx, sizeof tx, kOwn, kAp, eap, sizeof eap);
+    CHECK(netNativeEapol(tx, size, kOwn, kAp, true));
+    CHECK(!netNativeEapol(tx, size, kAp, kOwn, false));
+    CHECK(!netNativeEapol(tx, size - 1, kOwn, kAp, true));
+    CHECK(!netNativeEapol(tx, size + 1, kOwn, kAp, true));
+    const uint32_t received = netEapolFrame(rx, sizeof rx, kAp, kOwn, eap, sizeof eap);
+    CHECK(netNativeEapol(rx, sizeof rx, kAp, kOwn, false)); // Ethernet padding
+    rx[21] = 4;
+    CHECK(!netNativeEapol(rx, received, kAp, kOwn, false)); // inconsistent EAP body length
+    rx[21] = 5;
+    rx[15] = kEapolTypeKey;
+    CHECK(!netNativeEapol(rx, received, kAp, kOwn, false));
+    rx[15] = 0;
+    rx[12] = 8; rx[13] = 0;
+    CHECK(!netNativeEapol(rx, received, kAp, kOwn, false)); // IPv4
+    tx[0] ^= 1;
+    CHECK(!netNativeEapol(tx, size, kOwn, kAp, true));
+    tx[0] ^= 1;
+    tx[6] ^= 1;
+    CHECK(!netNativeEapol(tx, size, kOwn, kAp, true));
+    tx[6] ^= 1;
+    CHECK(netInterfaceTx(true, false, true, tx, size, kOwn, kAp).open);
+    CHECK(!netInterfaceTx(true, false, false, tx, size, kOwn, kAp).open);
+    CHECK(!netInterfaceTx(false, false, true, tx, size, kOwn, kAp).open);
+    tx[15] = kEapolTypeKey;
+    CHECK(!netInterfaceTx(true, true, true, tx, size, kOwn, kAp).open);
+    CHECK(!netInterfaceTx(true, false, true, rx, received, kOwn, kAp).open);
+    CHECK(netInterfaceTx(true, true, true, rx, received, kOwn, kAp).open);
+    for (const uint8_t type : {1, 2}) {
+      const uint8_t control[] = {2, type, 0, 0};
+      const uint32_t size = netEapolFrame(tx, sizeof tx, kOwn, kAp, control, sizeof control);
+      CHECK(netNativeEapol(tx, size, kOwn, kAp, true));
+      CHECK(!netNativeEapol(tx, size, kOwn, kAp, false));
+    }
+
+    NetFrame slots[3] = {};
+    NetQueue q;
+    q.slots = 3;
+    q.slot = slots;
+    const auto copy = [&](NetFrame &f) { std::memcpy(f.bytes, tx, 18); return true; };
+    CHECK(netOffer(q, true, NetTraffic::nativeEap, false, 18, copy) == NetOffer::queued);
+    CHECK(netOffer(q, true, NetTraffic::nativeEap, false, 18, copy) == NetOffer::full);
+    CHECK(netOffer(q, true, NetTraffic::handshake, false, 18, copy) == NetOffer::queued);
+    CHECK(netQueuePeek(q)->traffic == NetTraffic::nativeEap && q.dataCount == 1);
+    netQueuePop(q, true);
+    CHECK(netQueuePeek(q)->traffic == NetTraffic::handshake && q.dataCount == 0);
+    netQueueClear(q);
+    CHECK(!netQueuePeek(q) && q.dataCount == 0);
+  }
   // ---- the frame queue
   {
     static NetQueue q;
@@ -232,11 +287,49 @@ int main()
     while (netQueuePut(q, frame, sizeof frame, put == 0)) ++put;
     CHECK(put == kNetQueueSlots - 1 && q.full == 1 && netQueueCount(q) == kNetQueueSlots - 1);
     const NetFrame *f = netQueuePeek(q);
-    CHECK(f && f->eapol && f->length == 100);
+    CHECK(f && f->traffic == NetTraffic::handshake && f->length == 100);
     netQueuePop(q, true);
-    CHECK(!netQueuePeek(q)->eapol && q.sent == 1);
+    CHECK(netQueuePeek(q)->traffic == NetTraffic::data && q.sent == 1);
     netQueueClear(q);
     CHECK(!netQueuePeek(q) && q.dropped == kNetQueueSlots - 2 && netQueueCount(q) == 0);
+  }
+  // ---- Enterprise PMKs are scoped to the on-air generation and native client.
+  {
+    using Result = EnterprisePmk::Result;
+    EnterprisePmk session;
+    uint8_t pmk[EnterprisePmk::bytes] = {}, received[EnterprisePmk::bytes] = {};
+    pmk[0] = 0x31;
+    pmk[sizeof pmk - 1] = 0x84;
+    CHECK(!session.bind(4, 101));
+    session.reset(4);
+    CHECK(!session.bind(3, 101) && !session.bind(4, 0));
+    CHECK(session.submit(4, 101, pmk) == Result::stale);
+    CHECK(session.bind(4, 101) && session.bind(4, 101) && !session.bind(4, 102));
+    CHECK(session.submit(4, 101, nullptr) == Result::accepted);
+    CHECK(!session.copy(4, received) && !session.markDelivered(4));
+    CHECK(session.submit(4, 101, pmk) == Result::accepted);
+    CHECK(session.submit(4, 101, pmk) == Result::accepted);
+    pmk[1] = 0x42;
+    CHECK(session.submit(4, 101, pmk) == Result::changed);
+    pmk[1] = 0;
+    CHECK(!session.copy(3, received) && session.copy(4, received));
+    CHECK(!std::memcmp(received, pmk, sizeof pmk) && !session.delivered(4));
+    CHECK(session.markDelivered(4) && session.delivered(4));
+    CHECK(session.submit(4, 102, nullptr) == Result::stale);
+    CHECK(session.submit(4, 101, nullptr) == Result::revoked && !session.delivered(4));
+    CHECK(!session.copy(4, received) && session.submit(4, 101, pmk) == Result::revoked);
+    session.reset(5);
+    CHECK(!session.bind(5, 101) && session.bind(5, 103));
+    CHECK(session.submit(4, 103, pmk) == Result::stale && !session.markDelivered(4));
+    CHECK(session.submit(5, 103, pmk) == Result::accepted && session.markDelivered(5));
+    session.finish(4);
+    CHECK(session.copy(5, received));
+    session.finish(5);
+    CHECK(!session.copy(5, received) && session.delivered(5));
+    session.reset();
+    session.reset(6);
+    CHECK(!session.bind(6, 101) && !session.bind(6, 103) && session.bind(6, 104));
+    CHECK(!session.copy(5, received) && !session.delivered(5));
   }
   // ---- the keys' order
   {
@@ -263,11 +356,15 @@ int main()
     CHECK(next && next->group && next->key[0] == 0x22 && seq == 31);
     netKeysSent(k, true, 1100);
     CHECK(k.group.key[0] == 0);
-    CHECK(netKeysDone(k, false) == 31 && k.refused == 1 && k.installed == 1);
+    CHECK(netKeysDone(k, false) == 31 && !k.groupDone && k.refused == 1 && k.installed == 1);
+    CHECK(netKeysOffer(k, gk, 32));
+    CHECK(netKeysNext(k, &seq) && seq == 32);
+    netKeysSent(k, true, 1200);
+    CHECK(netKeysDone(k, true) == 32 && k.groupDone && k.installed == 2);
     // a new association: nothing of the old one waits, the counters stay
     CHECK(netKeysOffer(k, gk, 40));
     netKeysReset(k);
-    CHECK(!k.groupWaiting && !k.pairwiseDone && k.group.key[0] == 0 && k.installed == 1);
+    CHECK(!k.groupWaiting && !k.pairwiseDone && !k.groupDone && k.group.key[0] == 0 && k.installed == 2);
   }
   if (failures) {
     std::printf("net_host: %d failure(s)\n", failures);

@@ -165,3 +165,81 @@
  airportd_pid() {
    /bin/launchctl print system/com.apple.airportd 2>/dev/null |
      /usr/bin/awk '$1 == "pid" && $2 == "=" && $3 ~ /^[1-9][0-9]*$/ { print $3; exit }'
+
+--- a/tooling/native/piano-wifi-supplicant/piano-wifi-supplicant.c
++++ b/tooling/native/piano-wifi-supplicant/piano-wifi-supplicant.c
+@@ -33,6 +33,7 @@
+ #include <sys/stat.h>
+ #include <sys/sys_domain.h>
+ #include <sys/time.h>
++#include <sys/sysctl.h>
+ #include <syslog.h>
+ #include <unistd.h>
+ 
+@@ -484,6 +485,7 @@
+   struct timeval tv = { .tv_sec = 1 };
+   setsockopt(gSock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+   time_t associated_at = 0;
++  bool enterprise = false;
+   uint32_t nopmk_generation = 0;   // the association whose EAPOL frames found no profile (said once)
+   for (;;) {
+     uint8_t msg[PIANO_WIFI_8021X_MSG_MAX];
+@@ -503,7 +505,7 @@
+     memcpy(&hd, msg, sizeof hd);
+     const uint8_t *body = msg + sizeof hd;
+     size_t body_len = (size_t)n - sizeof hd;
+-    if (hd.type == PIANO_WIFI_8021X_PROFILE && body_len == sizeof(struct piano_wifi_8021x_profile)) {
++    if (!enterprise && hd.type == PIANO_WIFI_8021X_PROFILE && body_len == sizeof(struct piano_wifi_8021x_profile)) {
+       struct piano_wifi_8021x_profile wire;
+       memcpy(&wire, body, sizeof wire);
+       if (profile_from_wire(&wire, &menu_profile)) {
+@@ -530,10 +532,15 @@
+         memcpy(h.ap_rsn, l.ap_rsn, h.ap_rsn_len);
+         memcpy(h.own_rsn, l.own_rsn, h.own_rsn_len);
+         h.pairwise = l.pairwise; h.group = l.group;
+-        associated_at = time(NULL);
++        enterprise = l.security == PIANO_WIFI_8021X_SECURITY_ENTERPRISE;
++        associated_at = enterprise ? 0 : time(NULL);
+         say("associated (generation %u, AID %u, %u MHz, pairwise %u, group %u, AKM %u): the four-way handshake's turn",
+             l.generation, l.aid, l.freq, l.pairwise, l.group, l.akm);
+-        if (menu_profile_valid && menu_profile_generation == l.generation && menu_profile.wpa2) {
++        if (enterprise) {
++          wipe(&ps, sizeof ps);
++          wipe(&menu_profile, sizeof menu_profile);
++          menu_profile_valid = false;
++        } else if (menu_profile_valid && menu_profile_generation == l.generation && menu_profile.wpa2) {
+           if (!set_pmk_profile(&menu_profile, &ps)) {
+             menu_profile_valid = false;
+             say("the menu join profile's key could not be derived (generation %u)", l.generation);
+@@ -546,6 +553,8 @@
+       } else if (l.state == PIANO_WIFI_8021X_STATE_IDLE) {
+         say("not associated (generation %u, reason %u)", l.generation, l.reason);
+         wipe(h.ptk, sizeof h.ptk);
++        if (enterprise) wipe(&ps, sizeof ps);
++        enterprise = false;
+         h.state = 0; associated_at = 0;
+         if (once && h.generation) break;
+       }
+@@ -553,8 +562,20 @@
+       struct piano_wifi_8021x_eapol e;
+       memcpy(&e, body, sizeof e);
+       if (e.generation != h.generation || sizeof e + e.pdu_len > body_len) continue;
+-      if (!ps.have && menu_profile_valid && menu_profile_generation == h.generation) set_pmk_profile(&menu_profile, &ps);
+-      if (!ps.have && !load_pmk(profile_path, &ps)) {   // the profile may have come after the association
++      if (enterprise && !ps.have) {
++        struct piano_wifi_enterprise_pmk record = {0};
++        size_t size = sizeof record;
++        if (sysctlbyname(PIANO_WIFI_PMK_SYSCTL, &record, &size, &h.generation, sizeof h.generation) == 0 &&
++            size == sizeof record && record.generation == h.generation) {
++          memcpy(ps.pmk, record.bytes, sizeof ps.pmk);
++          ps.have = true;
++          associated_at = time(NULL);
++        }
++        wipe(&record, sizeof record);
++      }
++      if (!enterprise && !ps.have && menu_profile_valid && menu_profile_generation == h.generation)
++        set_pmk_profile(&menu_profile, &ps);
++      if (!ps.have && (enterprise || !load_pmk(profile_path, &ps))) {   // the profile may have come after the association
+         if (nopmk_generation != h.generation) {
+           say("an EAPOL frame came, but there is no usable join profile: dropped (generation %u)", h.generation);
+           nopmk_generation = h.generation;

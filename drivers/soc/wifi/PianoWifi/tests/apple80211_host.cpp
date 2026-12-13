@@ -611,6 +611,37 @@ int main()
     CHECK(r.ask(true, kPowerSave, 8).error == 0);
   }
 
+  // ---- SET 3: validate the native primary MSK record without reading its key.
+  {
+    Rig r;
+    r.st.association.authType = PIANO_WIFI_AUTH_WPA2_ENTERPRISE;
+    r.st.association.associated = true;
+    std::memset(r.user.mem.data(), 0, kNativeMskRecordBytes);
+    r.put32(0, 1);
+    r.put32(4, kNativeMskBytes);
+    r.put32(8, kNativeMskPrimary);
+    std::memset(r.user.mem.data() + sizeof(NativeMskHeader), 0x5a, kNativeMskBytes);
+    const auto primary = r.ask(true, kCipherKey, kNativeMskRecordBytes);
+    CHECK(primary.error == kErrUnsupported && primary.nativeMsk && !primary.nativeMskClear);
+    r.user.mem.resize(sizeof(NativeMskHeader));
+    CHECK(r.ask(true, kCipherKey, kNativeMskRecordBytes).error == kErrUnsupported);
+    CHECK(r.ask(true, kCipherKey, kNativeMskRecordBytes - 1).error == kErrInval);
+    CHECK(r.ask(true, kCipherKey, kNativeMskRecordBytes + 1).error == kErrInval);
+    CHECK(r.ask(true, kCipherKey, kNativeMskRecordBytes, false).error != 0);
+    r.put32(4, 32);
+    CHECK(r.ask(true, kCipherKey, kNativeMskRecordBytes).error == kErrInval);
+    r.put32(4, 0);
+    const auto clear = r.ask(true, kCipherKey, kNativeMskRecordBytes);
+    CHECK(clear.error == kErrUnsupported && clear.nativeMsk && clear.nativeMskClear);
+    r.put32(8, 7);
+    CHECK(r.ask(true, kCipherKey, kNativeMskRecordBytes).error == kErrInval);
+    r.put32(8, kNativeMskPrimary);
+    r.put32(0, 2);
+    CHECK(r.ask(true, kCipherKey, kNativeMskRecordBytes).error == kErrInval);
+    r.st.association.authType = PIANO_WIFI_AUTH_WPA2_PSK;
+    CHECK(r.ask(true, kCipherKey, kNativeMskRecordBytes).error == 0);
+  }
+
   // ---- SET 20: both wire layouts become a level-7 profile; malformed requests are refused with a reason
   {
     Rig r;
@@ -622,6 +653,17 @@ int main()
           a.associationHeaderC == 0x08 && a.associationCredentialLength == 13 && a.associationCredentialCipher == 10);
     for (uint32_t f : {0x02u, 0x08u, 0x10u, 0x40u}) { r.wpaFlags = f; CHECK(r.associate().error == 0); }
     r.wpaFlags = 0x00; CHECK(r.associate().error != 0);   // a keyed request without an upper-auth bit is refused
+    r.wpaFlags = 0x04; // captured macOS 27.3 WPA2-Enterprise Associate2 request
+    a = r.associate(sizeof(AssociateRequest27), 0, 0);
+    CHECK(a.error == 0 && a.associationProfile && a.associationProfileData.psk_len == 0);
+    CHECK(a.associationProfileData.security == PianoWifiSecWpa2Enterprise);
+    a = r.associate(sizeof(AssociateRequest27), 0, 0);
+    r.put32(0x44, 10);
+    CHECK(r.ask(true, kAssociate, sizeof(AssociateRequest27)).associationProblem == kAssociateProblemAuth);
+    CHECK(r.associate().associationProblem == kAssociateProblemAuth);
+    a = r.associate(sizeof(AssociateRequestLegacy), 0, 0);
+    r.put16(8, 0x04);
+    CHECK(r.ask(true, kAssociate, sizeof(AssociateRequestLegacy)).associationProblem == kAssociateProblemAuth);
     r.wpaFlags = 0x08;
     a = r.associate(sizeof(AssociateRequestLegacy), 10, 8);
     CHECK(a.error == 0 && a.associationProfile && a.associationLayout == 592 && a.associationProfileData.psk_len == 8);
@@ -687,7 +729,7 @@ int main()
     r.st.association.rssi = -47;
     r.st.association.noise = -95;
     r.st.association.rate = 433;
-    r.st.association.authType = 2;
+    r.st.association.authType = PIANO_WIFI_AUTH_WPA2_PSK;
     r.st.association.cipher = 4;
     r.st.association.state = kStateRun;
     r.st.association.result = 1;
@@ -699,6 +741,8 @@ int main()
     CHECK(r.ask(false, kRate, 0, false).error == 0 && r.rq.value == 433);
     CHECK(r.ask(false, kRssi, 52).error == 0 && int32_t(r.u32(28)) == -47);
     CHECK(r.ask(false, kAuthType, 16).error == 0 && r.u32(4) == 1 && r.u32(8) == 0x10);
+    r.st.association.authType = PIANO_WIFI_AUTH_WPA2_ENTERPRISE;
+    CHECK(r.ask(false, kAuthType, 16).error == 0 && r.u32(4) == 1 && r.u32(8) == 0x04);
     CHECK(r.ask(false, kNoise, 52).error == 0 && int32_t(r.u32(28)) == -95);
     CHECK(r.ask(false, kAssociateResult, 0, false).error == 0 && r.rq.value == 1);
     CHECK(r.ask(false, kChannel, 16).error == 0 && r.u32(0) == 1 && r.u32(4) == 1 && r.u32(8) == 36 &&

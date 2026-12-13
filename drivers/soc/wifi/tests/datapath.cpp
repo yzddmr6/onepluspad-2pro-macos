@@ -19,7 +19,7 @@ struct Queue {
 
   NetOffer offer(uint8_t sequence, bool retry = true, bool open = true)
   {
-    return netOffer(q, open, false, retry, 64, [&](NetFrame &f) {
+    return netOffer(q, open, NetTraffic::data, retry, 64, [&](NetFrame &f) {
       f.bytes[0] = sequence;
       return true;
     });
@@ -45,7 +45,7 @@ void pressure()
   unsigned processed = 0;
   auto send = [&] {
     if (!netQueuePeek(q)) return TxStep::empty;
-    assert(netQueuePeek(q)->eapol == (processed == 6));
+    assert((netQueuePeek(q)->traffic == NetTraffic::handshake) == (processed == 6));
     assert(netQueuePeek(q)->bytes[0] == processed++);
     netQueuePop(q, true);
     return TxStep::advanced;
@@ -59,10 +59,10 @@ void pressure()
   assert(test.offer(7) == NetOffer::queued);  // same family-owned head is now copied once
   assert(netDrain(32, send) == TxSlice::empty && processed == 8 && q.sent == 8);
   assert(netShouldWait(q, false));
-  assert(netOffer(q, true, false, true, 64, [](NetFrame &) { return false; }) == NetOffer::badFrame);
+  assert(netOffer(q, true, NetTraffic::data, true, 64, [](NetFrame &) { return false; }) == NetOffer::badFrame);
   assert(netQueueCount(q) == 0 && q.queued == 8);  // failed copy never publishes the slot
   NetQueue noStorage;
-  assert(netOffer(noStorage, true, false, true, 64, [](NetFrame &) { return true; }) == NetOffer::full);
+  assert(netOffer(noStorage, true, NetTraffic::data, true, 64, [](NetFrame &) { return true; }) == NetOffer::full);
   assert(!noStorage.stalled);
   Queue small;
   small.q.slots = 2;  // minimum usable allocation

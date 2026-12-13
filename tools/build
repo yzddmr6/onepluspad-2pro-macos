@@ -626,6 +626,7 @@ def ensure_driver_groups(output, inputs, groups, versions, persistent=False):
     if drivers_py_groups:
         in_container(output, inputs, image, 'drivers.py', '--groups', ','.join(drivers_py_groups))
     if 'wifi' in missing:
+        wifi_tools()['artifacts'](output, inputs, globals())
         in_container(output, inputs, image, 'wifi-kexts.py')
     if 'keyboard' in missing:
         in_container(output, inputs, image, '/project/drivers/board/erhai/keyboard/compile.py')

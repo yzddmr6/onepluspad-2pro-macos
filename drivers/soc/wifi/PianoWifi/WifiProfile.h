@@ -20,14 +20,14 @@
 #define PIANO_WIFI_CURRENT_JOIN_SYSCTL "machdep." PIANO_WIFI_CURRENT_JOIN_OID
 #define PIANO_WIFI_PROFILE_PATH "/private/var/db/piano-wifi/profile"
 
-enum { PianoWifiSecOpen = 0, PianoWifiSecWpa2Psk = 1 };
+enum { PianoWifiSecOpen = 0, PianoWifiSecWpa2Psk = 1, PianoWifiSecWpa2Enterprise = 2 };
 enum { PianoWifiProfileBssid = 1u << 0, PianoWifiProfileMac = 1u << 1 };
 
 struct piano_wifi_profile {
   uint32_t magic, version, flags;
   uint8_t security;       // PianoWifiSec*
   uint8_t ssid_len;       // 1..32
-  uint8_t psk_len;        // 0 for an open network; 8..63 for a passphrase, 64 for a key in hex
+  uint8_t psk_len;        // 0 for open or enterprise; 8..63 for a passphrase, 64 for a key in hex
   uint8_t reserved;
   uint8_t ssid[32];
   uint8_t bssid[6];       // with PianoWifiProfileBssid: the access point to prefer
@@ -41,7 +41,7 @@ struct piano_wifi_profile {
 #ifdef __cplusplus
 extern "C" {
 #endif
-int piano_wifi_net_menu_join_profile(const struct piano_wifi_profile *profile);
+int piano_wifi_net_menu_join_profile(const struct piano_wifi_profile *profile, uint32_t *accepted_generation);
 #ifdef __cplusplus
 }
 #endif
@@ -70,6 +70,8 @@ static inline const char *piano_wifi_profile_problem(const struct piano_wifi_pro
   if (p->ssid_len < 1 || p->ssid_len > 32) return "a network name that is not 1 to 32 bytes";
   if (p->security == PianoWifiSecOpen) {
     if (p->psk_len) return "a passphrase for an open network";
+  } else if (p->security == PianoWifiSecWpa2Enterprise) {
+    if (p->psk_len) return "a PSK for an enterprise network";
   } else if (p->security == PianoWifiSecWpa2Psk) {
     if (p->psk_len == 64) {
       for (i = 0; i < 64; ++i) {
@@ -96,7 +98,12 @@ static inline const char *piano_wifi_profile_problem(const struct piano_wifi_pro
 
 static inline const char *piano_wifi_security_name(uint8_t security)
 {
-  return security == PianoWifiSecOpen ? "open" : security == PianoWifiSecWpa2Psk ? "WPA2-PSK" : "unknown";
+  switch (security) {
+  case PianoWifiSecOpen: return "open";
+  case PianoWifiSecWpa2Psk: return "WPA2-PSK";
+  case PianoWifiSecWpa2Enterprise: return "WPA2-Enterprise";
+  default: return "unknown";
+  }
 }
 
 // The profile file's text (the owner's file, root:wheel 600 in a root 700 directory) into the structure: lines `key=value`,

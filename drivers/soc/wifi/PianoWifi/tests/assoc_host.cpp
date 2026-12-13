@@ -473,11 +473,17 @@ static void testKeys()
   // Its completion.
   uint8_t event[64] = {};
   put32(event, (6 * 4) | uint32_t(kWmiTagVdevInstallKeyCompleteEvent) << kWmiTlvTagShift);
+  put32(event + 4, 3);
+  event[8] = 0x52;
+  event[13] = 0xaf;
   put32(event + 4 + 4 * 3, 1);
   put32(event + 4 + 4 * 5, 0);
   KeyComplete done;
   CHECK(assocParseKeyComplete(done, event, 4 + 6 * 4));
-  CHECK(done.seen && done.index == 1 && done.status == 0);
+  CHECK(done.seen && done.hasStatus && done.index == 1 && done.status == 0);
+  CHECK(done.vdevId == 3 && done.peer[0] == 0x52 && done.peer[5] == 0xaf);
+  put32(event, (4 * 4) | uint32_t(kWmiTagVdevInstallKeyCompleteEvent) << kWmiTlvTagShift);
+  CHECK(assocParseKeyComplete(done, event, 4 + 4 * 4) && !done.hasStatus);
 }
 
 static void testMgmtTx()

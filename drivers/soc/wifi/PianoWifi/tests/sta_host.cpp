@@ -435,6 +435,42 @@ static void testChoice()
   sec.choice.net.security.rsnCaps = 0;
   sec.choice.net.security.akm = 1u << kRsnAkmSae;
   CHECK(!stadetail::securityFits(sec));                      // WPA3 only
+  CHECK(staSetProfile(sec, kName, sizeof kName, PianoWifiSecWpa2Enterprise, nullptr));
+  auto &rsn = sec.choice.net.security;
+  rsn.akm = 1u << kRsnAkmPsk;
+  CHECK(!stadetail::securityFits(sec));
+  rsn.akm = 1u << kRsnAkm8021x;
+  rsn.groupCipher = kRsnCipherTkip;
+  CHECK(!stadetail::securityFits(sec));
+  rsn.groupCipher = kRsnCipherCcmp;
+  rsn.pairwise = 1u << kRsnCipherTkip;
+  CHECK(!stadetail::securityFits(sec));
+  rsn.pairwise = 1u << kRsnCipherCcmp;
+  rsn.rsnCaps = kRsnCapMfpRequired;
+  CHECK(!stadetail::securityFits(sec));
+  rsn.rsnCaps = 0;
+  CHECK(stadetail::securityFits(sec) && sec.rsn && sec.akm == kRsnAkm8021x);
+
+  uint8_t frame[512];
+  AssocRequest request;
+  request.own = kOwn;
+  request.bssid = kAp5;
+  request.ssid = kName;
+  request.ssidLength = sizeof kName;
+  request.net = &sec.choice.net;
+  request.rsn = sec.rsn;
+  request.akm = sec.akm;
+  const uint32_t bytes = dot11BuildAssocRequest(frame, sizeof frame, request);
+  CHECK(bytes != 0);
+  ScanSecurity transmitted;
+  for (uint32_t at = kDot11HeaderBytes + 4; at + 2 <= bytes; ) {
+    const uint32_t size = frame[at + 1];
+    CHECK(at + 2 + size <= bytes);
+    if (at + 2 + size > bytes) break;
+    if (frame[at] == kDot11ElementRsn) wmiParseRsn(transmitted, frame + at + 2, size);
+    at += 2 + size;
+  }
+  CHECK(transmitted.rsn && transmitted.akm == 1u << kRsnAkm8021x);
 }
 
 // ================================================================================================ the machine, end to end
