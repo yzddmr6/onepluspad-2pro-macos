@@ -2472,6 +2472,27 @@ static NSError *functionLookupError(NBLibrary *library, NSString *name, NSString
  }
  return nbError(detail);
 }
+// Shared ABI-checked unpacker for MTLFunctionConstantValues (used by specialization and stitching).
+static bool unpackConstantValues(MTLFunctionConstantValues *values,NSArray **indexedOut,NSArray **namedOut,
+                                 const std::function<void(bool,NSUInteger,NSString *,NSUInteger,const void *,uint64_t)> &visit,
+                                 NSString **errorOut) {
+ if(!values || !methodABI(values,@selector(newIndexedConstantArray),"@16@0:8") || !methodABI(values,@selector(newNamedConstantArray),"@16@0:8")) {
+  if(errorOut)*errorOut=@"unqualified function constant values";return false;
+ }
+ NSArray *indexed=[values newIndexedConstantArray],*named=[values newNamedConstantArray];
+ if(indexedOut)*indexedOut=indexed;if(namedOut)*namedOut=named;
+ for(unsigned group=0;group<2;group++)for(id value in (group?named:indexed)) {
+  if(!methodABI(value,@selector(dataType),"Q16@0:8") || !methodABI(value,@selector(data),"^v16@0:8") ||
+     !methodABI(value,group?@selector(name):@selector(index),group?"@16@0:8":"Q16@0:8")) {
+   if(errorOut)*errorOut=@"unqualified constant value ABI";return false;
+  }
+  id<NBOriginalConstantValue> v=value;
+  const uint64_t bytes=constantBytes(v.dataType);
+  if(!bytes || !v.data){if(errorOut)*errorOut=[NSString stringWithFormat:@"constant type %lu is not qualified",(unsigned long)v.dataType];return false;}
+  visit(group!=0,group?0:v.index,group?v.name:nil,v.dataType,v.data,bytes);
+ }
+ return true;
+}
 @implementation NBLibrary
 - (void)dealloc {DetailSpan timing(9,(uintptr_t)_handle);nmb_library_release(_handle);}
 - (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values error:(NSError **)error {
@@ -2483,22 +2504,14 @@ static NSError *functionLookupError(NBLibrary *library, NSString *name, NSString
                                     error:(NSError **)error {
  if(NBFunction *kernel=ciKernelFunction(self,name)){if(error)*error=nil;return (id<MTLFunction>)kernel;}
  if(!values)values=[MTLFunctionConstantValues new];
- if(!name || !values || !methodABI(values,@selector(newIndexedConstantArray),"@16@0:8") || !methodABI(values,@selector(newNamedConstantArray),"@16@0:8")) {
-  if(error)*error=nbError(@"unqualified function constant values");return nil;
- }
+ if(!name){if(error)*error=nbError(@"unqualified function constant values");return nil;}
  MTLFunctionConstantValues *snapshot=[values copy];
- NSArray *indexed=[snapshot newIndexedConstantArray],*named=[snapshot newNamedConstantArray];
+ NSArray *indexed __attribute__((objc_precise_lifetime))=nil,*named __attribute__((objc_precise_lifetime))=nil;
  std::vector<NmbConstant> constants;
- for(unsigned group=0;group<2;group++)for(id value in (group?named:indexed)) {
-  if(!methodABI(value,@selector(dataType),"Q16@0:8") || !methodABI(value,@selector(data),"^v16@0:8") ||
-     !methodABI(value,group?@selector(name):@selector(index),group?"@16@0:8":"Q16@0:8")) {
-   if(error)*error=nbError(@"unqualified constant value ABI");return nil;
-  }
-  id<NBOriginalConstantValue> v=value;
-  const uint64_t bytes=constantBytes(v.dataType);
-  if(!bytes || !v.data){if(error)*error=nbError([NSString stringWithFormat:@"constant type %lu is not qualified",(unsigned long)v.dataType]);return nil;}
-  constants.push_back({v.dataType,group?0:v.index,group?v.name.UTF8String:nullptr,v.data,bytes});
- }
+ NSString *unpackErr=nil;
+ if(!unpackConstantValues(snapshot,&indexed,&named,[&](bool isNamed,NSUInteger idx,NSString *cname,NSUInteger dt,const void *data,uint64_t bytes) {
+  constants.push_back({dt,isNamed?0:idx,isNamed?cname.UTF8String:nullptr,data,bytes});
+ },&unpackErr)) {if(error)*error=nbError(unpackErr);return nil;}
  // QuartzCore's generic vertex functions take the actual texcoord counts from buffer 0.
  // Without both optional FCs, the AIR static initializer loses its generic texture/chroma
  // matrix predicates. Give the bridge defined operands without changing the runtime counts.
@@ -2622,34 +2635,66 @@ static NSError *functionLookupError(NBLibrary *library, NSString *name, NSString
 // offset into the bitcode section (header: function list at 24, bitcode section offset and size at 72 and 80; tags a fourcc, a u16
 // length and the bytes, up to ENDT).
 static NSData *functionBitcode(NBFunction *function) {
- NBLibrary *library=function.library;const uint8_t *file=library.bytes;const size_t length=library.length;
+ NBLibrary *library=function.library;
  const char *wanted=(function.sourceName?:function.name).UTF8String;
- if(!file || !wanted || length<88 || memcmp(file,"MTLB",4))return nil;
- uint64_t listAt,bitcodeAt,bitcodeSize;memcpy(&listAt,file+24,8);memcpy(&bitcodeAt,file+72,8);memcpy(&bitcodeSize,file+80,8);
- if(listAt>length-4 || bitcodeAt>length || bitcodeSize>length-bitcodeAt)return nil;
- uint32_t count;memcpy(&count,file+listAt,4);
- size_t at=listAt+4;
- for(uint32_t i=0;i<count;i++) {
-  uint32_t size;if(at>length-4)return nil;memcpy(&size,file+at,4);
-  if(size<8 || size>length-at)return nil;
-  const size_t end=at+size;
-  std::string name;uint64_t bytes=0,offset=0;bool sized=false,placed=false;
-  for(size_t t=at+4;t+4<=end && memcmp(file+t,"ENDT",4);) {
-   if(t+6>end)return nil;
-   uint16_t n;memcpy(&n,file+t+4,2);const uint8_t *v=file+t+6;
-   if(n>end-(t+6))return nil;
-   if(!memcmp(file+t,"NAME",4))name.assign((const char *)v,strnlen((const char *)v,n));
-   else if(!memcmp(file+t,"MDSZ",4) && n>=8){memcpy(&bytes,v,8);sized=true;}
-   else if(!memcmp(file+t,"OFFT",4) && n>=24){memcpy(&offset,v+16,8);placed=true;}
-   t+=6+n;
-  }
-  if(name==wanted) {
-   if(!sized || !placed || offset>bitcodeSize || bytes>bitcodeSize-offset)return nil;
-   return [NSData dataWithBytes:file+bitcodeAt+offset length:(NSUInteger)bytes];
-  }
-  at=end;
+ const uint8_t *bytes=nullptr;size_t size=0;
+ return nbExtractMetallibBitcode(library.bytes,library.length,wanted,&bytes,&size)?[NSData dataWithBytes:bytes length:size]:nil;
+}
+// Source function constant declarations cached on its library (for request 15 named lookup and required-constant validation).
+static NSDictionary<NSString *,MTLFunctionConstant *> *sourceFunctionConstants(NBFunction *function) {
+ if(!function.constantValues)return [function functionConstantsDictionary];
+ NBLibrary *library=function.library;
+ NSString *sourceName=function.sourceName?:function.name;
+ if(!library || !sourceName.length)return nil;
+ @synchronized(library) {if(NSDictionary *cached=library.functionConstants[sourceName])return cached;}
+ NBFunction *source=(NBFunction *)[library newFunctionWithName:sourceName];
+ return source?[source functionConstantsDictionary]:nil;
+}
+// Materialize specialized or renamed AIR via MTLCompilerService request 15 so request 14 receives resolved constants and export names.
+// Ordinary functions and Core Image handleless kernels bypass request 15 and pass their source bitcode unchanged.
+static NSData *stitchedFunctionBitcode(NBFunction *function,NSString **failureOut) {
+ auto fail=[&](NSString *msg) -> NSData * {if(failureOut)*failureOut=msg;return nil;};
+ NSData *sourceBitcode=functionBitcode(function);
+ if(!sourceBitcode)return fail([NSString stringWithFormat:@"stitched function %@ has no bitcode here",function.name?:@"?"]);
+ NSString *sourceName=function.sourceName?:function.name,*exportName=function.name?:sourceName;
+ const bool renamed=exportName.length && sourceName.length && ![exportName isEqualToString:sourceName];
+ MTLFunctionConstantValues *values=function.constantValues;
+ if(!values && !renamed)return sourceBitcode;
+
+ NSDictionary<NSString *,MTLFunctionConstant *> *decls=sourceFunctionConstants(function);
+ if(function.handle && !decls)return fail([NSString stringWithFormat:@"stitched function %@ could not reflect function constants",exportName]);
+ std::vector<NBFunctionConstantDecl> declList;
+ for(NSString *cname in decls) {
+  MTLFunctionConstant *fc=decls[cname];
+  declList.push_back({cname.UTF8String?:"",fc.index,fc.required!=NO});
  }
- return nil;
+ std::vector<NBFunctionConstantInput> inputs;
+ if(values) {
+  NSString *unpackErr=nil;
+  if(!unpackConstantValues(values,nullptr,nullptr,[&](bool isNamed,NSUInteger idx,NSString *cname,NSUInteger dt,const void *data,uint64_t bytes) {
+   NBFunctionConstantInput in={isNamed,idx,isNamed && cname.UTF8String?cname.UTF8String:"",dt,bytes,{}};
+   if(bytes<=kNBMaxFunctionConstantBytes)memcpy(in.bytes,data,(size_t)bytes);
+   inputs.push_back(std::move(in));
+  },&unpackErr))return fail(unpackErr);
+ }
+ std::vector<NBCompilerFunctionConstant> entries;
+ std::string resolveErr;
+ if(!nbResolveStitchedConstants(declList,values!=nil,inputs,&entries,&resolveErr))
+  return fail([NSString stringWithFormat:@"stitched function %@ %s",exportName,resolveErr.c_str()]);
+
+ std::vector<uint8_t> constantData,specRequest;
+ if(!nbSerializeFunctionConstants(entries.data(),entries.size(),&constantData))
+  return fail(@"failed to serialize function constants for stitching");
+ if(!nbBuildSpecializedFunctionRequest(sourceName.UTF8String,(const uint8_t *)sourceBitcode.bytes,sourceBitcode.length,
+                                       constantData.data(),constantData.size(),renamed?exportName.UTF8String:nullptr,&specRequest))
+  return fail(@"failed to build specialized function request");
+ NSString *warnings=nil,*failure=nil;
+ NSData *specializedLib=codeGenRequest(15,specRequest,&warnings,&failure);
+ if(!specializedLib)return fail(failure?:@"specialized function compilation failed");
+ const uint8_t *outBytes=nullptr;size_t outLength=0;
+ if(!nbExtractMetallibBitcode((const uint8_t *)specializedLib.bytes,specializedLib.length,exportName.UTF8String,&outBytes,&outLength))
+  return fail([NSString stringWithFormat:@"specialized function %@ missing from compiler archive",exportName]);
+ return [NSData dataWithBytes:outBytes length:outLength];
 }
 // Each entry of a metallib's function list, in file order, as its name and TYPE (-1: none); false for a list that is not well formed.
 static bool forEachLibraryEntry(NBLibrary *library,const std::function<bool(const std::string &,int)> &visit) {
@@ -6690,23 +6735,31 @@ static void reportUnreadableLibrary(NSString *path) {
   if(handler)handler(library,error);
  });
 }
-// Function stitching (Core Image makes its kernels so: a DAG of ci_stdlib_stitchable's functions with builtin and buffer nodes) is the
-// front end's request 14, as Metal's own MTLLibraryBuilder writes it: u32 fourcc tags, 'dag ' and the graphs' DAG text NUL-terminated,
-// 'numf' and the u32 count of functions, then for each function 'bitc', the u32 size and its wrapped bitcode. The reply is a metallib
-// with the stitched functions. Metal's own path wants its own function objects (their library data) and refuses these.
-- (id<MTLLibrary>)newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)d error:(NSError **)error {
- NSArray<MTLFunctionStitchingGraph *> *graphs=d.functionGraphs;NSArray<id<MTLFunction>> *functions=d.functions;
- if(!graphs.count || !functions.count){if(error)*error=nbError(@"a stitched library needs graphs and functions");return nil;}
- NSString *dag=[(id<NBOriginalStitching>)self newDagStringWithGraphs:graphs];
- if(!dag.length){if(error)*error=nbError(@"the stitching graphs have no DAG text");return nil;}
+// Function stitching (Core Image via newLibraryWithStitchedDescriptor:, MPSGraph directly via _MTLDevice's
+// newLibraryWithDAG:functions:error:) is the front end's request 14, as Metal's own MTLLibraryBuilder writes it: u32 fourcc tags,
+// 'dag ' and the DAG text NUL-terminated, 'numf' and the u32 count of functions, then for each function 'bitc', the u32 size and its
+// wrapped bitcode (materialized through request 15 first when the function has constant values or a specialized export name). The reply
+// is a metallib with the stitched functions. Metal's own path wants its own function objects (their libraryData C++ pointer) and crashes
+// on NBFunction.
+- (id<MTLLibrary>)newLibraryWithDAG:(NSString *)dag functions:(NSArray<id<MTLFunction>> *)functions error:(NSError **)error {
+ if(!dag.length || !functions.count){if(error)*error=nbError(@"a stitched library needs a DAG and functions");return nil;}
+ const char *text=dag.UTF8String;
+ if(!text || functions.count>UINT32_MAX){if(error)*error=nbError(@"invalid stitching DAG request");return nil;}
  std::vector<uint8_t> request;
  auto word=[&](uint32_t v){const uint8_t *b=(const uint8_t *)&v;request.insert(request.end(),b,b+4);};
- const char *text=dag.UTF8String;
  word(0x64616720 /* 'dag ' */);request.insert(request.end(),text,text+strlen(text)+1);
  word(0x6e756d66 /* 'numf' */);word((uint32_t)functions.count);
  for(id function in functions) {
-  NSData *bitcode=[function isKindOfClass:[NBFunction class]]?functionBitcode((NBFunction *)function):nil;
-  if(!bitcode){if(error)*error=nbError([NSString stringWithFormat:@"stitched function %@ has no bitcode here",[function name]]);return nil;}
+  NSString *why=nil;
+  NSData *bitcode=[function isKindOfClass:[NBFunction class]]?stitchedFunctionBitcode((NBFunction *)function,&why):nil;
+  if(!bitcode.length || bitcode.length>UINT32_MAX) {
+   gStitchFailed++;
+   NSString *message=why?:[NSString stringWithFormat:@"stitched function %@ has no bitcode here",[function name]];
+   NBLOG(@"native-metal: stitched library: %@",[message substringToIndex:MIN(message.length,(NSUInteger)300)]);
+   noteProblem([@"stitched library: " stringByAppendingString:[message substringToIndex:MIN(message.length,(NSUInteger)120)]]);
+   if(error)*error=[NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorCompileFailure userInfo:@{NSLocalizedDescriptionKey:message}];
+   return nil;
+  }
   word(0x62697463 /* 'bitc' */);word((uint32_t)bitcode.length);
   const uint8_t *b=(const uint8_t *)bitcode.bytes;request.insert(request.end(),b,b+bitcode.length);
  }
@@ -6726,6 +6779,13 @@ static void reportUnreadableLibrary(NSString *path) {
  gStitchMade++;
  dispatch_data_t data=dispatch_data_create(metallib.bytes,metallib.length,nullptr,^{(void)metallib;});
  return [(id<MTLDevice>)self newLibraryWithData:data error:error];
+}
+- (id<MTLLibrary>)newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)d error:(NSError **)error {
+ NSArray<MTLFunctionStitchingGraph *> *graphs=d.functionGraphs;NSArray<id<MTLFunction>> *functions=d.functions;
+ if(!graphs.count || !functions.count){if(error)*error=nbError(@"a stitched library needs graphs and functions");return nil;}
+ NSString *dag=[(id<NBOriginalStitching>)self newDagStringWithGraphs:graphs];
+ if(!dag.length){if(error)*error=nbError(@"the stitching graphs have no DAG text");return nil;}
+ return [self newLibraryWithDAG:dag functions:functions error:error];
 }
 - (id<MTLLibrary>)newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)d destinationBinaryArchive:(id<MTLBinaryArchive>)archive error:(NSError **)error {
  (void)archive;return [(id<MTLDevice>)self newLibraryWithStitchedDescriptor:d error:error];
