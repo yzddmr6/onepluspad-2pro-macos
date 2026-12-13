@@ -1344,8 +1344,9 @@ static NBAsked *askedToken(unsigned kind,uint64_t bytes,const NmbTextureDescript
 @property(nonatomic) void *wrapped;
 @property(nonatomic,strong) id<MTLHeap> parentHeap;   // the heap that made the buffer, nil otherwise
 @property(nonatomic) NSUInteger heapOffset;
-// A surface import's own surface object, which the runtime buffer retains until it is freed (surfaceBuffer); nullptr otherwise.
+// A surface import's own surface object, which the runtime buffer retains until it is freed; nullptr otherwise.
 @property(nonatomic) IOSurfaceRef importedSurface;
+@property(nonatomic) NSUInteger surfaceLength;   // IOSurfaceGetAllocSize for newBufferWithIOSurface: (0: use runtime length)
 @end
 @interface NBTexture : NBObject
 @property(nonatomic) NmbTexture *handle;
@@ -1387,7 +1388,7 @@ static void releaseSurface(void *context,void *,uint64_t) {DetailSpan timing(7,(
  if(_parentHeap)armPurgeAge();
 }
 - (BOOL)purgeHold:(BOOL)hold {if(hold)return nmb_buffer_hold(_handle);nmb_buffer_unhold(_handle);return NO;}
-- (NSUInteger)length {return nmb_buffer_length(_handle);}
+- (NSUInteger)length {return _surfaceLength?_surfaceLength:nmb_buffer_length(_handle);}
 - (void *)contents {return nmb_buffer_contents(_handle);}
 - (uint64_t)gpuAddress {return nmb_buffer_gpu_address(_handle);}
 - (MTLResourceOptions)resourceOptions {return _options;}
@@ -1399,7 +1400,7 @@ static void releaseSurface(void *context,void *,uint64_t) {DetailSpan timing(7,(
  return notePurgeable(0,nmb_buffer_set_purgeable_state(_handle,state),state,[self allocatedSize],_purgeCounted,"buffer");
 }
 - (NSUInteger)allocatedSize {return nmb_buffer_length(_handle);}
-- (IOSurfaceRef)iosurface {return nullptr;}   // a buffer is never the backing of a surface here (surfaces back textures)
+- (IOSurfaceRef)iosurface {return _importedSurface;}
 NB_RESOURCE_SPI
 @end
 // Reuse only an import still held by a texture/view or pending command. Weak
@@ -1537,6 +1538,15 @@ static void watchIdleMemory() {
 static void holdImport(uint64_t identity,uint64_t address,uint64_t bytes,NBBuffer *buffer,std::vector<NBBuffer *> &gone) {
  if(!isRenderServer())pruneHeldImports(false,0,gone);
  gHeldImports.touch({identity,address,bytes},buffer,buffer.importedSurface,gone);
+}
+static bool validateIOSurfaceBacking(IOSurfaceRef surface,void **outBase,size_t *outAlloc,size_t *outBytes) {
+ if(!surface)return false;
+ void *base=IOSurfaceGetBaseAddress(surface);const size_t page=(size_t)getpagesize(),allocation=IOSurfaceGetAllocSize(surface);
+ if(!page || (page&(page-1)) || !base || ((uintptr_t)base&(page-1)) || !allocation || allocation>SIZE_MAX-(page-1))return false;
+ if(outBase)*outBase=base;
+ if(outAlloc)*outAlloc=allocation;
+ if(outBytes)*outBytes=(allocation+page-1)&~(page-1);
+ return true;
 }
 static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
  struct Key {uint64_t identity,address,bytes;};
@@ -6505,6 +6515,19 @@ static void fillBaseLimits(id device);
  NBBuffer *buffer=[NBBuffer new];buffer.handle=handle;buffer.options=options;buffer.wrapped=pointer;
  return (id<MTLBuffer>)buffer;
 }
+- (BOOL)supportsBufferWithIOSurface {return YES;}
+- (id<MTLBuffer>)newBufferWithIOSurface:(IOSurfaceRef)surface {
+ void *base=nullptr;size_t allocation=0,bytes=0;
+ if(!validateIOSurfaceBacking(surface,&base,&allocation,&bytes)) {
+  if(surface)NBLOG(@"native-metal: surface buffer refused: invalid IOSurface base=%p alloc=%zu",IOSurfaceGetBaseAddress(surface),IOSurfaceGetAllocSize(surface));
+  return nil;
+ }
+ NmbBuffer *handle=nmb_buffer_new_no_copy_releasing(gDevice,base,bytes,MTLResourceStorageModeShared,releaseSurface,(void *)CFRetain(surface));
+ if(!handle){CFRelease(surface);NBLOG(@"native-metal: surface buffer refused: %@",lastError());return nil;}
+ gSurfaceImportsMade++;
+ NBBuffer *buffer=[NBBuffer new];buffer.handle=handle;buffer.options=MTLResourceStorageModeShared;buffer.importedSurface=surface;buffer.surfaceLength=allocation;
+ return (id<MTLBuffer>)buffer;
+}
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
  NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;
  NmbTexture *handle=nmb_texture_new(gDevice,&descriptor);noteFormat((uint32_t)descriptor.format,handle!=nullptr);
@@ -6534,14 +6557,13 @@ static void fillBaseLimits(id device);
  if(id<MTLTexture> converted=inPlace?nil:convertedYCbCrTexture(self,d,surface,plane))return converted;
  const uint64_t rotation=textureRotation(d);if(rotation<5)gSurfaceRotations[rotation]++;
  if(planes)gSurfacePlanar++;
- void *base=IOSurfaceGetBaseAddress(surface);const size_t page=(size_t)getpagesize(),allocation=IOSurfaceGetAllocSize(surface);
- if(!page || (page&(page-1)) || !base || ((uintptr_t)base&(page-1)) || !allocation || allocation>SIZE_MAX-(page-1)){refuseSurface(2,surface,d,plane,(uintptr_t)base,0);return nil;}
+ void *base=nullptr;size_t allocation=0,bytes=0;
+ if(!validateIOSurfaceBacking(surface,&base,&allocation,&bytes)){refuseSurface(2,surface,d,plane,(uintptr_t)IOSurfaceGetBaseAddress(surface),0);return nil;}
  uintptr_t start=planes?(uintptr_t)IOSurfaceGetBaseAddressOfPlane(surface,plane):(uintptr_t)base;
  size_t row=planes?IOSurfaceGetBytesPerRowOfPlane(surface,plane):IOSurfaceGetBytesPerRow(surface);
  size_t computed[4];   // myron: a 'b3a8' surface without plane rows
  if(!row && plane<2 && b3a8Planes(surface,allocation,computed)){start=(uintptr_t)base+computed[plane*2];row=computed[plane*2+1];}
  if(start<(uintptr_t)base || start-(uintptr_t)base>=allocation || !row){refuseSurface(3,surface,d,plane,start-(uintptr_t)base,row);return nil;}
- const size_t bytes=(allocation+page-1)&~(page-1);
  NBBuffer *buffer=surfaceBuffer(surface,base,bytes);if(!buffer){refuseSurface(4,surface,d,plane,start-(uintptr_t)base,row);return nil;}
  NBTexture *texture=planes?textureOnSurface(buffer,d,surface,planes,plane,start-(uintptr_t)base,row):textureOnBuffer(buffer,d,start-(uintptr_t)base,row,true);
  if(!texture){refuseSurface(5,surface,d,plane,start-(uintptr_t)base,row);return nil;}
@@ -6648,8 +6670,9 @@ static void reportUnreadableLibrary(NSString *path) {
  NBDynamicLibrary *library=[NBDynamicLibrary new];library.handle=handle;if(error)*error=nil;return (id<MTLDynamicLibrary>)library;
 }
 - (id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError **)error {
- if(!url.isFileURL){if(error)*error=nbError(@"a file URL is required");return nil;}
- return [(id<MTLDevice>)self newLibraryWithFile:url.path error:error];
+ // Espresso passes scheme-less path URLs ([NSURL URLWithString:@"/System/.../default.metallib"]) where isFileURL is NO.
+ if(!url || (!url.isFileURL && (url.scheme.length || url.host.length)) || !url.path.length){if(error)*error=nbError(@"a file URL is required");return nil;}
+ return [self newLibraryWithFile:url.path error:error];
 }
 - (id<MTLLibrary>)newDefaultLibraryWithBundle:(NSBundle *)bundle error:(NSError **)error {
  NSURL *url=[bundle URLForResource:@"default" withExtension:@"metallib"];

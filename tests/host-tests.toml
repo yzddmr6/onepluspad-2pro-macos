@@ -1916,3 +1916,11 @@ needs = ["METAL_SDK"]
 run = '''
 PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_command_queue_descriptor.py "$OUT" "$METAL_SDK"
 '''
+
+[[test]]
+name = "metal-coreml-mps-spi"
+paths = ["userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm", "tests/metal/test_coreml_mps_spi.py"]
+needs = ["METAL_SDK"]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_coreml_mps_spi.py "$OUT" "$METAL_SDK"
+'''
