@@ -202,7 +202,7 @@ struct DpuModel {
   std::vector<std::pair<uint64_t, uint32_t>> writes;
   uint32_t pendingFlush = 0, status = 0, en = 0, frameCount = 1000, mdssOther = 0;
   bool latchNever = false, rawLatch = true, underrunNext = false;
-  unsigned flushWrites = 0;
+  unsigned flushWrites = 0, refusedStores = 0;
   SmmuModel *smmu = nullptr;
   std::vector<uint64_t> lastFetch;          // the PAs of the last frame's fetches (first and last pixel of every rect)
   std::vector<uint32_t> fetchIova;
@@ -219,6 +219,10 @@ struct DpuModel {
   }
   void wr(uint64_t pa, uint32_t v)
   {
+    if ((pa & 3u) || pa < kMdp || pa > kMdp + kMdpBytes - 4) {
+      ++refusedStores;
+      return;
+    }
     writes.push_back({pa, v});
     if (pa == kFlush) {
       pendingFlush |= v;
@@ -1725,6 +1729,8 @@ static void testCursorPlane()
   CHECK(r.dpu.rd(dma4 + kSrc0Addr) == sm::cursorSlotIova(0));
   CHECK(r.dpu.rd(dma4 + kSrcSize) == ((64u << 16) | 64u) && r.dpu.rd(dma4 + kOutXy) == ((300u << 16) | 200u));
   CHECK(r.dpu.rd(dma4 + kUbwcStatic) == 0xc0000101u && r.dpu.rd(dma4 + kFetchConfig) == 0x87u);
+  CHECK(r.dpu.refusedStores == 0 && r.dpu.rd(dma4 + kUnpack) == cursor::kUnpackVal &&
+        r.dpu.rd(dma4 + kOpMode) == cursor::kOpModeVal);
   CHECK(r.f.fsr() == 0 && r.f.st.underruns == 0 && r.f.st.cursorFlips == 1 && r.f.st.cursorCleans == 1);
 
   // 2. Cursor-only flip across the center seam x=1696 (x=1660, w=64 -> left 36 px on DMA4, right 28 px on DMA5).
@@ -1744,6 +1750,8 @@ static void testCursorPlane()
         r.dpu.rd(dma4 + kOutXy) == ((400u << 16) | 1660u));
   CHECK(r.dpu.rd(dma5 + kSrcSize) == ((64u << 16) | 28u) && r.dpu.rd(dma5 + kSrcXy) == 36u &&
         r.dpu.rd(dma5 + kOutXy) == ((400u << 16) | 0u));
+  CHECK(r.dpu.refusedStores == 0 && r.dpu.rd(dma5 + kUnpack) == cursor::kUnpackVal &&
+        r.dpu.rd(dma5 + kOpMode) == cursor::kOpModeVal);
   // Cursor-only flip must not write VIG0..3 registers (0x04000..0x0bfff).
   for (auto &w : r.dpu.writes)
     CHECK(w.first < kMdp + kPipes[0].base || w.first >= kMdp + kPipes[3].base + 0x2000u);

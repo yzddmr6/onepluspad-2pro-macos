@@ -13,8 +13,8 @@ constexpr unsigned kStage = 6;                   // blend stage 6, above desktop
 constexpr int32_t kHalfWidth = int32_t(kPanelWidth / 2);
 constexpr uint32_t kMaxDim = 512;
 constexpr uint32_t kFormat = 0x000237ffu;        // linear BGRA8888 with SRCC3_EN (per-pixel alpha)
-constexpr uint32_t kUnpack = 0x03020001u;        // B, G, R, A byte order
-constexpr uint32_t kOpMode = 1u << 31;           // MDSS_MDP_OP_PE_OVERRIDE
+constexpr uint32_t kUnpackVal = 0x03020001u;     // B, G, R, A byte order
+constexpr uint32_t kOpModeVal = 1u << 31;        // MDSS_MDP_OP_PE_OVERRIDE
 constexpr uint32_t kConstAlpha = 0x03ff0000u;    // DPU v12 combined 10-bit alpha: fg=0x3ff (1.0), bg=0
 // DPU v12 premultiplied blend (dpu_hw_mdss.h + dpu_crtc.c DRM_MODE_BLEND_PREMULTI + dpu_hw_lm.c color_out3):
 // FG_ALPHA=FG_CONST(0), BG_ALPHA=FG_PIXEL(2<<8), BG_INV_ALPHA(1<<10), COLOR_OUT3(1<<30).
@@ -151,8 +151,8 @@ void program(Hw &hw, uint64_t ctlPa, const Target &prev, bool prevValid, const T
         hw.wr(pipePa + kFetchConfig, defs.fetchConfig);
         hw.wr(pipePa + kQosCtrl, defs.qosCtrl);
         hw.wr(pipePa + kSrcFormat, kFormat);
-        hw.wr(pipePa + kUnpack, kUnpack);
-        hw.wr(pipePa + kOpMode, kOpMode);
+        hw.wr(pipePa + sm8750dpu::kUnpack, kUnpackVal);
+        hw.wr(pipePa + sm8750dpu::kOpMode, kOpModeVal);
         for (uint32_t ext : kPixExt) {
           hw.wr(pipePa + ext, 0);
           hw.wr(pipePa + ext + 4, 0);
