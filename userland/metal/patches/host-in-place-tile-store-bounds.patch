@@ -1,0 +1,949 @@
+Bound writable host-page and device-buffer textures under HostPageTexturePolicy::InPlaceWrites to Vulkan render-area granularity and buffer-length limits.
+
+diff --git a/crates/metal2vulkan-runtime/src/buffer.rs b/crates/metal2vulkan-runtime/src/buffer.rs
+index 94a8e43..6a20aca 100644
+--- a/crates/metal2vulkan-runtime/src/buffer.rs
++++ b/crates/metal2vulkan-runtime/src/buffer.rs
+@@ -264,6 +264,7 @@ pub(super) struct TextureTwin {
+ pub(super) struct InPlaceWatch {
+     pub(super) image: Weak<dyn Any + Send + Sync>,
+     pub(super) from_base: u64,
++    pub(super) buffer_length: u64,
+     pub(super) layout: crate::linear_plan::BufferLayout,
+     pub(super) padding_owned: bool,
+     pub(super) texel: u64,
+diff --git a/crates/metal2vulkan-runtime/src/buffer_texture.rs b/crates/metal2vulkan-runtime/src/buffer_texture.rs
+index ec9cf2b..c84c96c 100644
+--- a/crates/metal2vulkan-runtime/src/buffer_texture.rs
++++ b/crates/metal2vulkan-runtime/src/buffer_texture.rs
+@@ -1259,6 +1259,7 @@ impl Device {
+             lie,
+             layout: gpu,
+             memory,
++            length,
+         };
+         let asked = (&shape.descriptor, &shape.layout);
+         self.placement_over(CALL, Bytes::Pages(&pages), asked, past)
+diff --git a/crates/metal2vulkan-runtime/src/device/mod.rs b/crates/metal2vulkan-runtime/src/device/mod.rs
+index 790321a..e7b4911 100644
+--- a/crates/metal2vulkan-runtime/src/device/mod.rs
++++ b/crates/metal2vulkan-runtime/src/device/mod.rs
+@@ -599,6 +599,8 @@ pub(super) struct DeviceShared {
+     /// The render passes it keeps: compatible ones and those instances begin, by what each is
+     /// made of (`render_target::KeptRenderPasses`).
+     pub(super) render_passes: Mutex<KeptRenderPasses>,
++    /// Optimal render-area granularity queried once at device creation (`vkGetRenderAreaGranularity`).
++    pub(super) render_area_granularity: (u64, u64),
+     /// The caller's images that move between layouts, and the events' timeline semaphores
+     /// (`interop.rs`).
+     pub(super) interop: Interop,
+@@ -2871,6 +2873,19 @@ impl Device {
+             undo(&timelines);
+             return Err(error);
+         }
++        // SAFETY: `raw` is live; `loader_word` is restored for the Vulkan 1.0 granularity query.
++        let render_area_granularity = match unsafe {
++            loader_word.restored(|| query_render_area_granularity(&raw))
++        } {
++            Ok(granularity) => granularity,
++            Err(error) => {
++                scheduler.stop();
++                completion.stop();
++                contexts.stop();
++                undo(&timelines);
++                return Err(error);
++            }
++        };
+         // SAFETY: `physical` belongs to `instance`, created at Vulkan 1.2 or later (the compile
+         // device exists, so the description's version passed the floor).
+         let (identity, max_allocation) =
+@@ -3475,6 +3490,7 @@ impl Device {
+             depth_stencil_resolves: Mutex::new(DepthStencilResolveObjects::default()),
+             attachmentless: Mutex::default(),
+             render_passes: Mutex::default(),
++            render_area_granularity,
+             interop: Interop::default(),
+             heap_keys: Default::default(),
+             rebinds: Default::default(),
+@@ -3643,6 +3659,32 @@ impl exit_guard::InProcess for DeviceShared {
+     }
+ }
+ 
++/// Query optimal render-area granularity once at device creation via Vulkan 1.0 core
++/// `vkGetRenderAreaGranularity` on a mandatory `R8G8B8A8_UNORM` color attachment pass.
++fn query_render_area_granularity(device: &ash::Device) -> Result<(u64, u64), Error> {
++    let attachment = vk::AttachmentDescription::default()
++        .format(vk::Format::R8G8B8A8_UNORM)
++        .samples(vk::SampleCountFlags::TYPE_1)
++        .load_op(vk::AttachmentLoadOp::LOAD)
++        .store_op(vk::AttachmentStoreOp::STORE)
++        .initial_layout(vk::ImageLayout::GENERAL)
++        .final_layout(vk::ImageLayout::GENERAL);
++    let color_ref = vk::AttachmentReference::default()
++        .attachment(0)
++        .layout(vk::ImageLayout::GENERAL);
++    let subpass = vk::SubpassDescription::default()
++        .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
++        .color_attachments(std::slice::from_ref(&color_ref));
++    let info = vk::RenderPassCreateInfo::default()
++        .attachments(std::slice::from_ref(&attachment))
++        .subpasses(std::slice::from_ref(&subpass));
++    // SAFETY: `device` is live, `info` points to valid stack descriptors, and `pass` is destroyed immediately.
++    let pass = unsafe { crate::creation::render_pass(device, &info) }?;
++    let extent = unsafe { device.get_render_area_granularity(pass) };
++    unsafe { crate::release::object(device, pass) };
++    Ok((u64::from(extent.width.max(1)), u64::from(extent.height.max(1))))
++}
++
+ /// The runtime error of a refusal by the compile layer's device: an unsupported device is
+ /// `Unsupported`, anything else (an inconsistent description) `Compile`.
+ pub(super) fn device_error(error: metal2vulkan::error::Error) -> Error {
+diff --git a/crates/metal2vulkan-runtime/src/dma_buf.rs b/crates/metal2vulkan-runtime/src/dma_buf.rs
+index 4889ddc..bd9e379 100644
+--- a/crates/metal2vulkan-runtime/src/dma_buf.rs
++++ b/crates/metal2vulkan-runtime/src/dma_buf.rs
+@@ -2003,6 +2003,18 @@ pub(crate) enum PlaneRoute {
+     AtOffset = 2,
+ }
+ 
++/// Image memory bytes from texel byte 0, excluding any explicit-plane offset (`fd6_layout.c:395`).
++pub(crate) fn dma_buf_size_from_texels(
++    requirements_size: u64,
++    bound_at: Option<u64>,
++    page_offset: u64,
++) -> u64 {
++    let plane_offset = if bound_at.is_none() { page_offset } else { 0 };
++    requirements_size
++        .checked_sub(plane_offset)
++        .unwrap_or(requirements_size)
++}
++
+ /// An image over dma-buf pages made and not yet bound: its requirements, the request for its
+ /// pages, and where it binds in their import: at offset 0 of a dedicated one (`None`), or at its
+ /// texels' offset of one that is no dedicated allocation, its plane at offset 0 (`Some`:
+@@ -2013,6 +2025,7 @@ pub(super) struct Unbound {
+     requirements: vk::MemoryRequirements,
+     request: DmaBufRequest,
+     bound_at: Option<u64>,
++    page_offset: u64,
+ }
+ 
+ #[cfg(unix)]
+@@ -2023,6 +2036,11 @@ impl Unbound {
+         start..start + self.request.length
+     }
+ 
++    /// Image memory bytes from texel byte 0 (excluding explicit-plane offset before the texels).
++    pub(super) fn requirements_from_texels(&self) -> u64 {
++        dma_buf_size_from_texels(self.requirements.size, self.bound_at, self.page_offset)
++    }
++
+     /// Release the image, which no command uses and no memory is bound to, unbound.
+     pub(super) fn release(self, device: &Device) {
+         // SAFETY: the image is live and unbound, and no command uses it.
+@@ -2215,6 +2233,7 @@ impl Device {
+                 shared_files: false,
+             },
+             bound_at,
++            page_offset: offset,
+         }))
+     }
+ 
+@@ -2572,6 +2591,7 @@ impl Device {
+             requirements,
+             request,
+             bound_at,
++            ..
+         } = unbound;
+         let shared = self.shared();
+         let raw_device = shared.vk();
+diff --git a/crates/metal2vulkan-runtime/src/dma_buf/parked.rs b/crates/metal2vulkan-runtime/src/dma_buf/parked.rs
+index 349be17..2f1ba16 100644
+--- a/crates/metal2vulkan-runtime/src/dma_buf/parked.rs
++++ b/crates/metal2vulkan-runtime/src/dma_buf/parked.rs
+@@ -135,32 +135,45 @@ pub(crate) struct ParkSpot {
+     holder: Weak<dyn ParkHolder>,
+     key: ParkKey,
+     bytes: Range<u64>,
++    /// Memory footprint from texel byte 0 (used to enforce `InPlaceWrites` buffer bounds without FFI).
++    size_from_texels: u64,
+     /// Over the runtime's exported memory: counted apart.
+     exported: bool,
+ }
+ 
+ impl ParkSpot {
+     /// The spot under `import` of an image of `key` over a buffer of the host `bytes`.
+-    pub(crate) fn new(import: &Arc<HostImport>, key: ParkKey, bytes: Range<u64>) -> ParkSpot {
++    pub(crate) fn new(
++        import: &Arc<HostImport>,
++        key: ParkKey,
++        bytes: Range<u64>,
++        size_from_texels: u64,
++    ) -> ParkSpot {
+         let held: Weak<HostImport> = Arc::downgrade(import);
+         let holder: Weak<dyn ParkHolder> = held;
+         ParkSpot {
+             holder,
+             key,
+             bytes,
++            size_from_texels,
+             exported: false,
+         }
+     }
+ 
+     /// The spot under `pages`, a buffer's pages of the runtime's exported memory, of an image of
+     /// `key` over them.
+-    pub(crate) fn exported(pages: &Arc<FixedPages>, key: ParkKey) -> ParkSpot {
++    pub(crate) fn exported(
++        pages: &Arc<FixedPages>,
++        key: ParkKey,
++        size_from_texels: u64,
++    ) -> ParkSpot {
+         let held: Weak<FixedPages> = Arc::downgrade(pages);
+         let holder: Weak<dyn ParkHolder> = held;
+         ParkSpot {
+             holder,
+             key,
+             bytes: 0..0,
++            size_from_texels,
+             exported: true,
+         }
+     }
+@@ -191,6 +204,7 @@ impl ParkSpot {
+             import,
+             key: self.key,
+             bytes: self.bytes,
++            size_from_texels: self.size_from_texels,
+             moved,
+             since: now_ms(),
+             exported: self.exported,
+@@ -207,6 +221,7 @@ pub(crate) struct ParkedImage {
+     import: Arc<DmaBufPages>,
+     key: ParkKey,
+     bytes: Range<u64>,
++    size_from_texels: u64,
+     /// A submission made its first move: it rests in `GENERAL` on the device's queue family.
+     moved: bool,
+     /// When it was parked, in the residency's milliseconds.
+@@ -216,6 +231,9 @@ pub(crate) struct ParkedImage {
+ }
+ 
+ impl ParkedImage {
++    pub(crate) fn size_from_texels(&self) -> u64 {
++        self.size_from_texels
++    }
+     /// When it was parked, in the residency's milliseconds.
+     pub(crate) fn since(&self) -> u64 {
+         self.since
+@@ -274,10 +292,12 @@ impl ParkedImages {
+         self.count.store(images.len(), Ordering::Release);
+     }
+ 
+-    /// The latest parked image of `key`, taken out.
+-    pub(crate) fn take(&self, key: &ParkKey) -> Option<ParkedImage> {
++    /// Take the latest parked image matching `key` whose memory from texel byte 0 fits in `max_bytes`.
++    pub(crate) fn take_within(&self, key: &ParkKey, max_bytes: u64) -> Option<ParkedImage> {
+         let mut images = lock(&self.images);
+-        let at = images.iter().rposition(|image| image.key == *key)?;
++        let at = images
++            .iter()
++            .rposition(|image| image.key == *key && image.size_from_texels <= max_bytes)?;
+         let image = images.remove(at);
+         self.count.store(images.len(), Ordering::Release);
+         Some(image)
+diff --git a/crates/metal2vulkan-runtime/src/linear_plan.rs b/crates/metal2vulkan-runtime/src/linear_plan.rs
+index d1413f8..1baf4f5 100644
+--- a/crates/metal2vulkan-runtime/src/linear_plan.rs
++++ b/crates/metal2vulkan-runtime/src/linear_plan.rs
+@@ -1602,24 +1602,32 @@ pub(super) fn holding(
+     ))
+ }
+ 
+-/// Whether a render pass that keeps a texture `width` texels wide over `layout`'s texels in tile
+-/// memory stores it back within the bytes an image over them may hold, in a buffer of
+-/// `buffer_length` bytes: a tile store reaching the texture's right or bottom edge writes whole
+-/// 16x4-texel blocks, so up to 15 texels past a row's last and 3 rows past its last row. Every
+-/// row's block must end within its pitch, and the last block within the buffer; one slice only.
+-pub(super) fn tile_store_fits(layout: &BufferLayout, width: u64, buffer_length: u64) -> bool {
+-    const TILE: (u64, u64) = (16, 4);
+-    if layout.slices != 1 || width == 0 || !layout.row_bytes.is_multiple_of(width) {
++/// Whether a render pass storing `tile.0`x`tile.1` blocks (from `vkGetRenderAreaGranularity`)
++/// keeps every row within `row_pitch` and the last block within `buffer_length`; one slice only.
++pub(crate) fn tile_store_fits(
++    layout: &BufferLayout,
++    width: u64,
++    buffer_length: u64,
++    tile: (u64, u64),
++) -> bool {
++    if tile.0 == 0 || tile.1 == 0 || layout.slices != 1 || width == 0 || layout.rows == 0
++        || layout.row_bytes == 0 || layout.row_bytes % width != 0
++    {
+         return false;
+     }
+-    let block_row = width.next_multiple_of(TILE.0) * (layout.row_bytes / width);
+-    let last_row = layout.rows.next_multiple_of(TILE.1) - 1;
+-    layout.row_pitch >= block_row
+-        && layout
+-            .offset
+-            .saturating_add(layout.row_pitch.saturating_mul(last_row))
+-            .saturating_add(block_row)
+-            <= buffer_length
++    let texel_bytes = layout.row_bytes / width;
++    let Some(block_row) = width.checked_next_multiple_of(tile.0).and_then(|w| w.checked_mul(texel_bytes)) else {
++        return false;
++    };
++    let Some(last_row) = layout.rows.checked_next_multiple_of(tile.1).and_then(|r| r.checked_sub(1)) else {
++        return false;
++    };
++    let Some(end) = layout.row_pitch.checked_mul(last_row)
++        .and_then(|b| layout.offset.checked_add(b))
++        .and_then(|b| b.checked_add(block_row)) else {
++        return false;
++    };
++    layout.row_pitch >= block_row && end <= buffer_length
+ }
+ 
+ /// Whether a linear image over `layout`'s texels, whose subresources take `size` bytes each from
+diff --git a/crates/metal2vulkan-runtime/src/tests/linear_plan.rs b/crates/metal2vulkan-runtime/src/tests/linear_plan.rs
+index e2f5960..9067bcb 100644
+--- a/crates/metal2vulkan-runtime/src/tests/linear_plan.rs
++++ b/crates/metal2vulkan-runtime/src/tests/linear_plan.rs
+@@ -3215,3 +3215,102 @@ fn earliest_row(gpu: &BufferLayout, texel: u64, offset: u64) -> (u32, u32) {
+     }
+     panic!("byte {offset} lies in no row of {gpu:?}");
+ }
++
++#[test]
++fn in_place_writes_tile_store_and_room_bounds() {
++    use crate::in_place::{Refusal, ShadowCause};
++    use crate::linear_plan::tile_store_fits;
++    use crate::texture::device_holds_for_policy;
++    use crate::texture::in_place_image::{host_in_place_room, host_tile_store_refusal};
++    use crate::texture_placement::{InPlaceRefusal, TexturePlacement, TextureShadowReason};
++    use metal2vulkan::device::HostPageTexturePolicy;
++
++    let mk = |offset, row_bytes, row_pitch, rows, slices, slice_pitch| BufferLayout {
++        offset,
++        row_bytes,
++        row_pitch,
++        rows,
++        slices,
++        slice_pitch,
++    };
++    let tile = (16, 4);
++    let policy = HostPageTexturePolicy::InPlaceWrites;
++    let color = ImageUsageFlags::COLOR_ATTACHMENT | ImageUsageFlags::SAMPLED;
++    let storage = ImageUsageFlags::STORAGE | ImageUsageFlags::SAMPLED;
++    let sampled = ImageUsageFlags::SAMPLED | ImageUsageFlags::TRANSFER_SRC;
++
++    // Granularity-driven tile_store_fits checks (16x4, 1x1, 32x8, zero/overflow).
++    assert!(tile_store_fits(&mk(0, 64, 64, 16, 1, 0), 16, 1024, tile));
++    assert!(!tile_store_fits(&mk(0, 128, 128, 18, 1, 0), 32, 2304, tile));
++    assert!(tile_store_fits(&mk(0, 128, 128, 18, 1, 0), 32, 2304, (1, 1)));
++    assert!(!tile_store_fits(&mk(0, 64, 64, 16, 1, 0), 16, 1024, (32, 8)));
++    assert!(!tile_store_fits(&mk(0, 64, 64, 4, 1, 0), 8, 4096, tile));
++    assert!(!tile_store_fits(&mk(0, 64, 64, 0, 1, 0), 16, 4096, tile));
++    assert!(!tile_store_fits(&mk(0, 64, 64, 16, 1, 0), 16, 4096, (0, 4)));
++    assert!(!tile_store_fits(
++        &mk(u64::MAX - 16, 64, 64, 16, 1, 0),
++        16,
++        u64::MAX,
++        tile,
++    ));
++
++    // Host-page refusal classifies as Refusal::Placement (not BytesBetweenRows).
++    let icon = mk(0, 128, 128, 18, 1, 0);
++    let (refusal, why) =
++        host_tile_store_refusal(policy, false, color, 32, &icon, 2304, tile).expect("refused");
++    assert_eq!(refusal, Refusal::Placement);
++    assert_eq!(
++        ShadowCause::Refused(refusal, why).placement(),
++        TexturePlacement::Shadow(TextureShadowReason::Refused(InPlaceRefusal::Placement))
++    );
++    assert!(host_tile_store_refusal(policy, false, storage, 32, &icon, 2304, tile).is_some());
++    assert!(host_tile_store_refusal(policy, false, sampled, 32, &icon, 2304, tile).is_none());
++
++    // Tight last row (16x16, row_pitch=128, buffer_length=1984) passes tile_store_fits
++    // (15*128 + 64 == 1984) but caps room to 1984 so 2048-byte requirements cannot spill into
++    // an enclosing 4 KiB imported host page or adjacent heap resource.
++    let tight = mk(0, 64, 128, 16, 1, 0);
++    assert!(host_tile_store_refusal(policy, false, color, 16, &tight, 1984, tile).is_none());
++    assert_eq!(host_in_place_room(policy, false, color, &tight, 1984, 4096), 1984);
++    assert_eq!(host_in_place_room(policy, false, sampled, &tight, 1984, 4096), 4096);
++
++    // Route::Device preserves packed Ok(Between::Nothing) so alias_unbound classifies refusals as
++    // Placement and guards widened plans (undeclared_usage adding STORAGE) per candidate plan.
++    assert_eq!(
++        device_holds_for_policy(policy, false, Ok(Between::Nothing), true, &icon, 32, 2304, tile),
++        Ok(Between::Nothing)
++    );
++    assert!(
++        device_holds_for_policy(
++            policy,
++            false,
++            Err("apart".to_owned()),
++            true,
++            &icon,
++            32,
++            2304,
++            tile,
++        )
++        .is_err()
++    );
++    let surface = mk(0, 400, 448, 50, 1, 0);
++    assert_eq!(
++        device_holds_for_policy(
++            policy,
++            false,
++            Err("apart".to_owned()),
++            true,
++            &surface,
++            100,
++            24576,
++            tile,
++        ),
++        Ok(Between::Unobserved)
++    );
++
++    // Explicit-plane dma-buf requirements include page_offset when bound_at is None,
++    // and start at texel byte 0 when bound_at is Some(offset).
++    assert_eq!(crate::dma_buf::dma_buf_size_from_texels(2048 + 512, None, 512), 2048);
++    assert_eq!(crate::dma_buf::dma_buf_size_from_texels(2048, Some(512), 512), 2048);
++    assert_eq!(crate::dma_buf::dma_buf_size_from_texels(256, None, 512), 256);
++}
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 41aba45..8f13526 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -91,7 +91,8 @@ use super::image_plan::{
+ use super::in_place::{self, PagesClass, Refusal, ShadowCause, Verdict};
+ use super::key_hash::KeyMap;
+ use super::linear_plan::{
+-    aliases, check_linear_limits, linear_lack, tile_store_fits, Between, LinearImage, LinearLack,
++    aliases, check_linear_limits, linear_lack, tile_store_fits, Between, BufferLayout, LinearImage,
++    LinearLack,
+ };
+ use super::memory::{BoundMemory, MemoryClass, Placement, FD_BLOCKS_HANDLE};
+ use super::nan_clear;
+@@ -183,7 +184,7 @@ pub(super) mod heap_two_planes;
+ pub(crate) mod held_depth;
+ pub(crate) mod host_copy;
+ pub(crate) mod host_shadow;
+-mod in_place_image;
++pub(crate) mod in_place_image;
+ pub(super) mod kept_image;
+ mod lazy_shadow;
+ pub(super) mod linear_alignment;
+@@ -2062,6 +2063,48 @@ pub(super) fn image_aspects(format: Format) -> ImageAspectFlags {
+     }
+ }
+ 
++/// Promote padded device-buffer rows under `InPlaceWrites` when `tile`-aligned stores fit.
++pub(crate) fn device_holds_for_policy(
++    policy: HostPageTexturePolicy,
++    checking: bool,
++    holds: Result<Between, String>,
++    writes: bool,
++    layout: &BufferLayout,
++    width: u64,
++    buffer_length: u64,
++    tile: (u64, u64),
++) -> Result<Between, String> {
++    if policy != HostPageTexturePolicy::InPlaceWrites || checking {
++        return holds;
++    }
++    match holds {
++        Err(_) if layout.shared_bytes() == 0 && (!writes || tile_store_fits(layout, width, buffer_length, tile)) => {
++            Ok(Between::Unobserved)
++        }
++        holds => holds,
++    }
++}
++
++impl Device {
++    pub(super) fn device_holds(
++        &self,
++        holds: Result<Between, String>,
++        plan: &ImagePlan,
++        texels: &Texels,
++        width: u32,
++    ) -> Result<Between, String> {
++        let (policy, checking, writes) = (
++            self.compile_device().policy().host_page_textures,
++            in_place::checking(),
++            in_place_image::writes_in_place(plan.usage),
++        );
++        device_holds_for_policy(
++            policy, checking, holds, writes, &texels.layout, u64::from(width),
++            texels.buffer.length(), self.shared().render_area_granularity,
++        )
++    }
++}
++
+ fn image_error(call: &'static str, refusal: ImageRefusal) -> Error {
+     match refusal {
+         ImageRefusal::NotAFormat => invalid(call, Problem::Texture(TextureProblem::NotAFormat)),
+@@ -2950,32 +2993,7 @@ impl Device {
+                 self.host_shadowed(shadowed, (usage, &plan), descriptor, pending)?
+             }
+             Route::Device { holds } => {
+-                // Rows that lie apart alias the buffer's bytes, written too, under
+-                // `HostPageTexturePolicy::InPlaceWrites`: the bytes between them are no texel's,
+-                // and a program that pads its framebuffers (a window server's) keeps nothing
+-                // there. A written texture's tile stores must stay within its rows
+-                // (`linear_plan::tile_store_fits`). Rows that share bytes stay refused.
+-                let policy = self.compile_device().policy().host_page_textures;
+-                let writes = usage.intersects(
+-                    TextureUsage::RENDER_TARGET
+-                        | TextureUsage::SHADER_WRITE
+-                        | TextureUsage::SHADER_ATOMIC,
+-                );
+-                let holds = match holds {
+-                    Err(_)
+-                        if policy == HostPageTexturePolicy::InPlaceWrites
+-                            && texels.layout.shared_bytes() == 0
+-                            && (!writes
+-                                || tile_store_fits(
+-                                    &texels.layout,
+-                                    u64::from(layout.extent[0]),
+-                                    texels.buffer.length(),
+-                                )) =>
+-                    {
+-                        Ok(Between::Unobserved)
+-                    }
+-                    holds => holds,
+-                };
++                let holds = self.device_holds(holds, &plan, &texels, layout.extent[0]);
+                 let over = (&*texels, &holds, usage);
+                 match self.alias_over_device(&plan, (descriptor, layout), over, &facts)? {
+                     Ok((image, count)) => {
+@@ -3503,6 +3521,11 @@ impl Device {
+         (texels, between, usage): (&Texels, Between, TextureUsage),
+         facts: &ImageFacts<'_>,
+     ) -> Result<Result<(LinearMade, bool), (String, ShadowCause)>, Error> {
++        if let Some((refusal, why)) =
++            self.tile_store_refusal(plan, &texels.layout, texels.buffer.length())
++        {
++            return Ok(Err((why.clone(), ShadowCause::Refused(refusal, why))));
++        }
+         // The buffer lies in a block of the runtime's buffers allocated exportable.
+         let mut blocks = false;
+         let memory = match texels.buffer.bound_memory() {
+@@ -3564,7 +3587,7 @@ impl Device {
+         let (_, buffer_offset, type_index) = texels.buffer.memory();
+         let memory_offset = buffer_offset + texels.layout.offset;
+         let raw_device = self.shared().vk();
+-        let room = texels.buffer.memory_room() - texels.layout.offset;
++        let room = self.in_place_room(plan, &texels.layout, texels.buffer.length(), texels.buffer.memory_room().saturating_sub(texels.layout.offset));
+         let held = between.held();
+         // Why an image the device made does not hold exactly Metal's texels in the buffer's
+         // memory: `None` where it does (`aliases`) and takes memory of the buffer's type.
+@@ -3769,6 +3792,9 @@ impl Device {
+         let ShadowCause::Refused(refusal, first) = cause else {
+             return Ok(None);
+         };
++        if self.tile_store_refusal(plan, &texels.layout, texels.buffer.length()).is_some() {
++            return Ok(None);
++        }
+         // An exported dma-buf buffer's memory, or a block of the runtime's own buffers exportable
+         // as a dma-buf too.
+         let exported = (texels.buffer.exported())
+@@ -3819,13 +3845,15 @@ impl Device {
+             slice_pitch: exported_texels.slice_pitch,
+             type_index,
+         };
++        let room = self.in_place_room(plan, &texels.layout, texels.buffer.length(), texels.buffer.memory_room().saturating_sub(texels.layout.offset));
+         if let Some(pages) = parks.as_ref().filter(|_| bind) {
+-            if let Some(image) = pages.parked_images().take(&key) {
++            if let Some(image) = pages.parked_images().take_within(&key, room) {
+                 let shared = self.shared();
+                 shared.residency.unparked(self, 1);
+                 shared.counts.exported_dma_buf_image_taken();
++                let size_from_texels = image.size_from_texels();
+                 let (made, moved) = image.taken();
+-                let park = Some(crate::dma_buf::parked::ParkSpot::exported(pages, key));
++                let park = Some(crate::dma_buf::parked::ParkSpot::exported(pages, key, size_from_texels));
+                 return Ok(Some(Ok(Some(ExportedImage { made, park, moved }))));
+             }
+         }
+@@ -3844,7 +3872,6 @@ impl Device {
+             row_pitch: report.row_pitch,
+             array_pitch: report.array_pitch,
+         };
+-        let room = texels.buffer.memory_room() - texels.layout.offset;
+         let unobserved = texels.buffer.padding_unobserved();
+         if !aliases(&texels.layout, 0, room, &image, unobserved) {
+             // SAFETY: the image is live and unbound, and no command uses it.
+@@ -3864,7 +3891,7 @@ impl Device {
+         match self.bind_exported_dma_buf_image(unbound, &exported_texels)? {
+             Ok(made) => {
+                 let park =
+-                    parks.map(|pages| crate::dma_buf::parked::ParkSpot::exported(&pages, key));
++                    parks.map(|pages| crate::dma_buf::parked::ParkSpot::exported(&pages, key, image.size));
+                 Ok(Some(Ok(Some(ExportedImage {
+                     made,
+                     park,
+diff --git a/crates/metal2vulkan-runtime/src/texture/in_place_image.rs b/crates/metal2vulkan-runtime/src/texture/in_place_image.rs
+index 2d5ac42..8778af8 100644
+--- a/crates/metal2vulkan-runtime/src/texture/in_place_image.rs
++++ b/crates/metal2vulkan-runtime/src/texture/in_place_image.rs
+@@ -102,15 +102,19 @@ use crate::error::{internal, vulkan, Error, RuntimeGap};
+ use crate::framebuffer_fetch::storage_candidate;
+ use crate::image_plan::{plan_image, ImageFacts, ImagePlan};
+ use crate::in_place::{self, Access, Padding, PagesClass, Refusal, RowEnds, Verdict};
+-use crate::linear_plan::{check_linear_limits, linear_lack, BufferLayout, LinearLack};
++use crate::linear_plan::{
++    check_linear_limits, linear_lack, tile_store_fits, BufferLayout, LinearLack,
++};
+ use crate::shadow_copy_back::WordView;
+ use crate::shadow_copy_in::CopyIn;
+ use crate::texture_descriptor::{texture_usage, TextureDescriptor};
+ use crate::{release, Device};
+ use ash::vk;
+ use metal2vulkan::bind::ShadowTexelView;
++use metal2vulkan::device::HostPageTexturePolicy;
+ use metal2vulkan::error::LinearNeed;
+ use metal2vulkan::metal::TextureUsage;
++use metal2vulkan::vk::ImageUsageFlags;
+ use std::any::Any;
+ use std::ops::Range;
+ use std::sync::atomic::AtomicBool;
+@@ -210,6 +214,56 @@ fn rows_not_held(layout: &BufferLayout, plan: &ImagePlan) -> Option<(Refusal, St
+     })
+ }
+ 
++pub(crate) fn writes_in_place(usage: ImageUsageFlags) -> bool {
++    usage.intersects(
++        ImageUsageFlags::COLOR_ATTACHMENT | ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | ImageUsageFlags::STORAGE,
++    )
++}
++
++fn guard_host_tile_store(policy: HostPageTexturePolicy, checking: bool, usage: ImageUsageFlags) -> bool {
++    policy == HostPageTexturePolicy::InPlaceWrites && !checking && writes_in_place(usage)
++}
++
++/// Refuse writable in-place images whose `tile`-aligned stores overrun `row_pitch` or `buffer_length`.
++pub(crate) fn host_tile_store_refusal(
++    policy: HostPageTexturePolicy,
++    checking: bool,
++    usage: ImageUsageFlags,
++    width: u32,
++    layout: &BufferLayout,
++    buffer_length: u64,
++    tile: (u64, u64),
++) -> Option<(Refusal, String)> {
++    if !guard_host_tile_store(policy, checking, usage)
++        || tile_store_fits(layout, u64::from(width), buffer_length, tile)
++    {
++        return None;
++    }
++    Some((
++        Refusal::Placement,
++        format!(
++            "its {}x{} tile store for {width}x{} at offset {} (pitch {}, row {}, {} slice(s)) exceeds {buffer_length} bytes",
++            tile.0, tile.1, layout.rows, layout.offset, layout.row_pitch, layout.row_bytes, layout.slices,
++        ),
++    ))
++}
++
++/// Bound writable `InPlaceWrites` images to `buffer_length` so requirements never spill into page/heap tails.
++pub(crate) fn host_in_place_room(
++    policy: HostPageTexturePolicy,
++    checking: bool,
++    usage: ImageUsageFlags,
++    layout: &BufferLayout,
++    buffer_length: u64,
++    memory_room_from_texels: u64,
++) -> u64 {
++    if guard_host_tile_store(policy, checking, usage) {
++        memory_room_from_texels.min(buffer_length.saturating_sub(layout.offset))
++    } else {
++        memory_room_from_texels
++    }
++}
++
+ /// The refusal of an image in place over dma-buf pages of `kind` (`dma_buf.rs`).
+ fn dma_buf_refusal(kind: crate::dma_buf::DmaBufRefusal) -> Refusal {
+     use crate::dma_buf::DmaBufRefusal as D;
+@@ -495,6 +549,18 @@ impl Device {
+         Ok((made, PagesClass::DmaBuf))
+     }
+ 
++    pub(super) fn tile_store_refusal(&self, plan: &ImagePlan, layout: &BufferLayout, buffer_length: u64) -> Option<(Refusal, String)> {
++        let (policy, checking) = (self.compile_device().policy().host_page_textures, in_place::checking());
++        host_tile_store_refusal(
++            policy, checking, plan.usage, plan.extent[0], layout, buffer_length, self.shared().render_area_granularity,
++        )
++    }
++
++    pub(super) fn in_place_room(&self, plan: &ImagePlan, layout: &BufferLayout, buffer_length: u64, raw_room: u64) -> u64 {
++        let policy = self.compile_device().policy().host_page_textures;
++        host_in_place_room(policy, in_place::checking(), plan.usage, layout, buffer_length, raw_room)
++    }
++
+     /// [`in_place_image`](Self::in_place_image) of `class` alone.
+     fn in_place_image_of(
+         &self,
+@@ -507,11 +573,18 @@ impl Device {
+         if let Some(refused) = rows_not_held(&layout, plan) {
+             return Ok(Err(refused));
+         }
++        let buffer_length = texels.buffer.length();
++        if let Some(refused) = self.tile_store_refusal(plan, &layout, buffer_length) {
++            return Ok(Err(refused));
++        }
+         // A refusal of the caller's source that stands for every range of pages holding the one it
+         // refused (`DmaBufStandingRefusal`), with those pages: a later plan whose bind would ask
+         // for such a range takes it, its source unasked.
+         let mut stood: Option<(Range<u64>, (Refusal, String))> = None;
+         let mut make = |plan: &ImagePlan| -> Result<InPlace, Error> {
++            if let Some(refused) = self.tile_store_refusal(plan, &layout, buffer_length) {
++                return Ok(Err(refused));
++            }
+             // An image of the plan parked at the texels, taken, asks no source.
+             #[cfg(unix)]
+             if let Some(taken) = self.take_parked(plan, descriptor, texels, class)? {
+@@ -560,6 +633,7 @@ impl Device {
+             texels.buffer.watch_in_place(InPlaceWatch {
+                 image: Arc::downgrade(&image_any),
+                 from_base: texels.buffer.offset_in_host_pages() + layout.offset,
++                buffer_length,
+                 layout,
+                 padding_owned: texels.padding_owned(),
+                 texel: texels.texel_bytes(),
+@@ -608,7 +682,7 @@ impl Device {
+         facts: &ImageFacts<'_>,
+     ) -> Result<Result<(), (Refusal, String)>, Error> {
+         let lie = texels.host_lie(class, self.shared().in_place.line());
+-        let over = (&texels.layout, in_place_memory(texels, class)?);
++        let over = (&texels.layout, in_place_memory(texels, class)?, texels.buffer.length());
+         let made = (plan, descriptor);
+         if let Some(refused) = self.in_place_unmade(made, (&lie, storable), over, facts)? {
+             return Ok(Err(refused));
+@@ -645,17 +719,22 @@ impl Device {
+         &self,
+         (plan, descriptor): (&ImagePlan, &TextureDescriptor),
+         (lie, storable): (&HostLie, bool),
+-        (layout, memory): (&BufferLayout, ModifierMemory),
++        (layout, memory, buffer_length): (&BufferLayout, ModifierMemory, u64),
+         facts: &ImageFacts<'_>,
+     ) -> Result<Option<(Refusal, String)>, Error> {
+         if let Some(refused) = rows_not_held(layout, plan) {
+             return Ok(Some(refused));
+         }
++        if let Some(refused) = self.tile_store_refusal(plan, layout, buffer_length) {
++            return Ok(Some(refused));
++        }
+         let Some(refused) = self.unmade(plan, memory, facts)? else {
+             return Ok(None);
+         };
+         for wider in &self.in_place_plans(plan, descriptor, (lie, storable), facts) {
+-            if self.unmade(wider, memory, facts)?.is_none() {
++            if self.tile_store_refusal(wider, layout, buffer_length).is_none()
++                && self.unmade(wider, memory, facts)?.is_none()
++            {
+                 return Ok(None);
+             }
+         }
+@@ -806,6 +885,9 @@ impl Device {
+         if let Some(refused) = self.pitch_rule_forced(texels) {
+             return Ok(Err(refused));
+         }
++        if let Some(refused) = self.tile_store_refusal(plan, &texels.layout, texels.buffer.length()) {
++            return Ok(Err(refused));
++        }
+         match in_place_memory(texels, class)? {
+             ModifierMemory::Own => self.copy_unplaced(plan, texels, facts),
+             ModifierMemory::DmaBuf if class == PagesClass::DmaBufInImport => {
+@@ -858,7 +940,7 @@ impl Device {
+         let layout = texels.layout;
+         let (memory, buffer_offset, type_index) = texels.buffer.memory();
+         let at = buffer_offset + layout.offset;
+-        let room = texels.buffer.memory_room().saturating_sub(layout.offset);
++        let room = self.in_place_room(plan, &layout, texels.buffer.length(), texels.buffer.memory_room().saturating_sub(layout.offset));
+         let (made, pitched) = match self.own_unbound(plan, &layout, facts)? {
+             Ok(made) => made,
+             Err(refused) => return Ok(Err(refused)),
+@@ -904,7 +986,7 @@ impl Device {
+         let layout = texels.layout;
+         let (memory, buffer_offset, type_index) = texels.buffer.memory();
+         let at = buffer_offset + layout.offset;
+-        let room = texels.buffer.memory_room().saturating_sub(layout.offset);
++        let room = self.in_place_room(plan, &layout, texels.buffer.length(), texels.buffer.memory_room().saturating_sub(layout.offset));
+         let (made, pitched) = match self.in_place_unbound(plan, &layout, facts)? {
+             Ok(made) => made,
+             Err(refused) => return Ok(Err(refused)),
+@@ -955,13 +1037,24 @@ impl Device {
+             slice_pitch: layout.slice_pitch,
+         };
+         match self.dma_buf_image_unbound(plan, facts, &dma_texels)? {
+-            Ok(unbound) => Ok(Ok(Unplaced::DmaBuf {
+-                unbound,
+-                pages,
+-                imports,
+-                type_index,
+-                at,
+-            })),
++            Ok(unbound) => {
++                let room = self.in_place_room(plan, &layout, texels.buffer.length(), u64::MAX);
++                let size = unbound.requirements_from_texels();
++                if size > room {
++                    unbound.release(self);
++                    return Ok(Err((
++                        Refusal::Placement,
++                        format!("its dma-buf image takes {size} bytes from texels, past the buffer's {room} bytes"),
++                    )));
++                }
++                Ok(Ok(Unplaced::DmaBuf {
++                    unbound,
++                    pages,
++                    imports,
++                    type_index,
++                    at,
++                }))
++            }
+             Err((kind, why)) => Ok(Err((dma_buf_refusal(kind), why))),
+         }
+     }
+@@ -1011,7 +1104,7 @@ impl Device {
+         };
+         let from_base = texels.buffer.offset_in_host_pages() + layout.offset;
+         let at = import.base + from_base;
+-        let room = import.room.saturating_sub(from_base);
++        let room = self.in_place_room(plan, &layout, texels.buffer.length(), import.room.saturating_sub(from_base));
+         let pitches = (layout.row_pitch, layout.slice_pitch);
+         let (raw, requirements) = match self.in_import_image_unbound(plan, facts, at, pitches)? {
+             Ok(made) => made,
+@@ -1106,7 +1199,7 @@ impl Device {
+                 let from_base = texels.buffer.offset_in_host_pages() + texels.layout.offset;
+                 let import = match pages.in_one_dma_buf_import(true) {
+                     Ok(import) => import.filter(|import| {
+-                        let room = import.room.saturating_sub(from_base);
++                        let room = self.in_place_room(plan, &texels.layout, texels.buffer.length(), import.room.saturating_sub(from_base));
+                         import.base + from_base == at
+                             && placed(&requirements, at, room, import.type_index).is_ok()
+                     }),
+@@ -1165,6 +1258,7 @@ impl Device {
+                     row_pitch: layout.row_pitch,
+                     slice_pitch: layout.slice_pitch,
+                 };
++                let size_from_texels = unbound.requirements_from_texels();
+                 let made = match self.bind_dma_buf_image(unbound, &dma_texels)? {
+                     Ok(made) => made,
+                     Err((kind, why)) => {
+@@ -1180,7 +1274,7 @@ impl Device {
+                     false => {
+                         self.shared().counts.dma_buf_image_missed();
+                         let key = park_key(plan, texels, at, type_index);
+-                        Some(ParkSpot::new(pages.import(), key, host_bytes(texels)))
++                        Some(ParkSpot::new(pages.import(), key, host_bytes(texels), size_from_texels))
+                     }
+                 };
+                 let image = self.dma_buf_texture_image(
+@@ -1230,14 +1324,16 @@ impl Device {
+         };
+         let at = start + texels.buffer.offset_in_host_pages() + texels.layout.offset;
+         let key = park_key(plan, texels, at, type_index);
+-        let Some(image) = parked.take(&key) else {
++        let room = self.in_place_room(plan, &texels.layout, texels.buffer.length(), u64::MAX);
++        let Some(image) = parked.take_within(&key, room) else {
+             return Ok(None);
+         };
+         let shared = self.shared();
+         shared.residency.unparked(self, 1);
+         shared.counts.dma_buf_image_taken();
++        let size_from_texels = image.size_from_texels();
+         let (made, moved) = image.taken();
+-        let park = ParkSpot::new(pages.import(), key, host_bytes(texels));
++        let park = ParkSpot::new(pages.import(), key, host_bytes(texels), size_from_texels);
+         let image = self.dma_buf_texture_image(
+             made,
+             plan.clone(),
+@@ -1698,9 +1794,8 @@ impl Device {
+                 return Err(Error::NotImplemented(RuntimeGap::RebindTextures));
+             };
+             let raw = made.raw;
+-            if made.requirements.memory_type_bits & (1 << type_index) == 0
+-                || !at.is_multiple_of(made.requirements.alignment.max(1))
+-            {
++            let room = self.in_place_room(image.plan(), &watch.layout, watch.buffer_length, pages.room().saturating_sub(watch.from_base));
++            if placed(&made.requirements, at, room, type_index).is_err() {
+                 // SAFETY: the image is live and unbound, and no command uses it.
+                 unsafe { release::object(raw_device, raw) };
+                 return Err(Error::NotImplemented(RuntimeGap::RebindTextures));
+@@ -1850,7 +1945,7 @@ impl Device {
+         };
+         let raw = made.raw;
+         let at = base + watch.from_base;
+-        let room = pages.room().saturating_sub(watch.from_base);
++        let room = self.in_place_room(image.plan(), layout, watch.buffer_length, pages.room().saturating_sub(watch.from_base));
+         let lies = made.report.offset == 0
+             && made.report.row_pitch == layout.row_pitch
+             && (layout.slices == 1 || made.report.array_pitch == layout.slice_pitch);
+@@ -1925,8 +2020,18 @@ impl Device {
+                 row_pitch: watch.layout.row_pitch,
+                 slice_pitch: watch.layout.slice_pitch,
+             };
+-            let made = self.dma_buf_image(image.plan(), &facts, &texels)?;
+-            let made = made.map_err(|_| Error::NotImplemented(RuntimeGap::RebindTextures))?;
++            let unbound = self
++                .dma_buf_image_unbound(image.plan(), &facts, &texels)?
++                .map_err(|_| Error::NotImplemented(RuntimeGap::RebindTextures))?;
++            let room =
++                self.in_place_room(image.plan(), &watch.layout, watch.buffer_length, u64::MAX);
++            if unbound.requirements_from_texels() > room {
++                unbound.release(self);
++                return Err(Error::NotImplemented(RuntimeGap::RebindTextures));
++            }
++            let made = self
++                .bind_dma_buf_image(unbound, &texels)?
++                .map_err(|_| Error::NotImplemented(RuntimeGap::RebindTextures))?;
+             let objects = ImageObjects::imported(self, made.raw, made.import);
+             remade.0.push((image, objects));
+         }
+@@ -1963,7 +2068,7 @@ impl Device {
+         };
+         let from_placement = into + watch.from_base;
+         let at = placement.offset + from_placement;
+-        let room = placement.size().saturating_sub(from_placement);
++        let room = self.in_place_room(image.plan(), &watch.layout, watch.buffer_length, placement.size().saturating_sub(from_placement));
+         let pitches = (watch.layout.row_pitch, watch.layout.slice_pitch);
+         let raw_device = self.shared().vk();
+         let Ok((raw, requirements)) =
+diff --git a/crates/metal2vulkan-runtime/src/texture/route.rs b/crates/metal2vulkan-runtime/src/texture/route.rs
+index 3a1bcc3..5865730 100644
+--- a/crates/metal2vulkan-runtime/src/texture/route.rs
++++ b/crates/metal2vulkan-runtime/src/texture/route.rs
+@@ -84,6 +84,7 @@ pub(crate) struct Pages {
+     pub(crate) lie: HostLie,
+     pub(crate) layout: BufferLayout,
+     pub(crate) memory: ModifierMemory,
++    pub(crate) length: u64,
+ }
+ 
+ /// How a texture over host pages goes ([`Route::Host`]).
+@@ -173,7 +174,7 @@ impl Device {
+                         self.in_place_image_made(made, (texels, class, storable), &facts)?
+                     }
+                     Bytes::Pages(pages) => {
+-                        let over = (&pages.layout, pages.memory);
++                        let over = (&pages.layout, pages.memory, pages.length);
+                         let lie = (&pages.lie, storable);
+                         match self.in_place_unmade(made, lie, over, &facts)? {
+                             Some(refused) => Err(refused),
+@@ -195,10 +196,14 @@ impl Device {
+             // Over the device's own memory, whether the making's image aliases the bytes: the
+             // device's linear image, or one at Metal's pitch where its check passed for its pooled
+             // memory (`Device::alias_image_made`); else the cause of the shadow it is.
+-            Route::Device { holds: Ok(between) } => {
++            Route::Device { holds } => {
+                 let Bytes::Texels(texels) = bytes else {
+                     return Err(internal("host pages routed as the device's own memory"));
+                 };
++                let holds = self.device_holds(holds, &plan, texels, layout.extent[0]);
++                let Ok(between) = holds else {
++                    return Ok(Route::Device { holds }.placement());
++                };
+                 if texels.buffer.caller_memory().is_some() {
+                     return Ok(TexturePlacement::NotHostPages);
+                 }

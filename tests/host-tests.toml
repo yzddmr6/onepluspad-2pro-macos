@@ -1970,3 +1970,19 @@ needs = ["METAL_SDK"]
 run = '''
 PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_coreml_mps_spi.py "$OUT" "$METAL_SDK"
 '''
+
+[[test]]
+name = "metal-host-in-place-tile-store-bounds"
+paths = [
+  "userland/metal/patches/host-in-place-tile-store-bounds.patch",
+  "userland/metal/patches/series",
+  "tests/metal/host_tile_store_bounds.py",
+  "tests/metal/test_host_tile_store_bounds.rs",
+]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/host_tile_store_bounds.py \
+  userland/metal/patches/host-in-place-tile-store-bounds.patch > "$OUT/host_tile_store_bounds.rs"
+HOST_TILE_STORE_BOUNDS="$OUT/host_tile_store_bounds.rs" rustc --edition 2021 --test \
+  tests/metal/test_host_tile_store_bounds.rs -o "$OUT/t"
+"$OUT/t"
+'''
