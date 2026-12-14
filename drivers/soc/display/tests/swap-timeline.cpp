@@ -298,6 +298,157 @@ void testConcurrentInFlightWakeup()
     CHECK(observedTsNs == 816666666ULL);
 }
 
+struct FakeSwapNode {
+    uint32_t id = 0;
+    uint32_t tag = 0;
+    FakeSwapNode *next = nullptr;
+    FakeSwapNode **prev = nullptr;
+};
+
+struct FakeSwapTailq {
+    FakeSwapNode *first = nullptr;
+    FakeSwapNode **last = &first;
+
+    void insertTail(FakeSwapNode *n)
+    {
+        n->next = nullptr;
+        n->prev = last;
+        *last = n;
+        last = &n->next;
+    }
+
+    void insertHead(FakeSwapNode *n)
+    {
+        if (first) {
+            CHECK(first->prev == &first);
+            n->next = first;
+            first->prev = &n->next;
+        } else {
+            n->next = nullptr;
+            last = &n->next;
+        }
+        first = n;
+        n->prev = &first;
+    }
+
+    FakeSwapNode *popHead()
+    {
+        FakeSwapNode *n = first;
+        CHECK(n != nullptr);
+        CHECK(n->prev == &first);
+        if (n->next)
+            n->next->prev = n->prev;
+        else
+            last = n->prev;
+        *n->prev = n->next;
+        n->next = nullptr;
+        n->prev = nullptr;
+        return n;
+    }
+
+    void verifyInvariants(std::initializer_list<uint32_t> expectedIds) const
+    {
+        FakeSwapNode *const *expectedPrev = &first;
+        FakeSwapNode *cur = first;
+        for (uint32_t id : expectedIds) {
+            CHECK(cur != nullptr);
+            CHECK(cur->id == id);
+            CHECK(cur->prev == expectedPrev);
+            CHECK(*cur->prev == cur);
+            expectedPrev = &cur->next;
+            cur = cur->next;
+        }
+        CHECK(cur == nullptr);
+        CHECK(last == expectedPrev);
+    }
+
+    bool sort()
+    {
+        return sortSwapTailq(
+            &first, &last,
+            [](FakeSwapNode *n) -> FakeSwapNode *& { return n->next; },
+            [](FakeSwapNode *n) -> FakeSwapNode **& { return n->prev; },
+            [](const FakeSwapNode *n) -> uint32_t { return n->id; });
+    }
+};
+
+void testSwapTailqOrdering()
+{
+    // Empty and single-element queues are already ordered.
+    FakeSwapTailq q;
+    CHECK(!q.sort());
+    q.verifyInvariants({});
+
+    FakeSwapNode n1{10u, 1u};
+    q.insertTail(&n1);
+    CHECK(!q.sort());
+    q.verifyInvariants({10u});
+    CHECK(q.popHead() == &n1);
+    q.verifyInvariants({});
+
+    // Already sorted FIFO queue takes the fast path without modifying links.
+    FakeSwapNode f1{100u}, f2{101u}, f3{102u};
+    q.insertTail(&f1);
+    q.insertTail(&f2);
+    q.insertTail(&f3);
+    CHECK(!q.sort());
+    q.verifyInvariants({100u, 101u, 102u});
+    CHECK(q.popHead() == &f1);
+    CHECK(q.popHead() == &f2);
+    CHECK(q.popHead() == &f3);
+    q.verifyInvariants({});
+
+    // Reproduces IOMobileFramebufferLegacy::queue_move_entry_gated interleaving TAILQ_INSERT_HEAD (cursor/priority)
+    // with TAILQ_INSERT_TAIL (desktop frames): sorting restores strict monotonic swapID order and valid BSD TAILQ links.
+    FakeSwapNode s404{159404u}, s405{159405u}, s406{159406u}, s408{159408u}, s411{159411u}, s412{159412u}, s413{159413u};
+    q.insertHead(&s404);
+    q.insertHead(&s405);
+    q.insertTail(&s406);
+    q.insertTail(&s408);
+    q.insertTail(&s411);
+    q.insertHead(&s412);
+    q.insertHead(&s413);
+    q.verifyInvariants({159413u, 159412u, 159405u, 159404u, 159406u, 159408u, 159411u});
+    CHECK(q.sort());
+    q.verifyInvariants({159404u, 159405u, 159406u, 159408u, 159411u, 159412u, 159413u});
+    CHECK(!q.sort());
+    // Subsequent BSD TAILQ operations (insertHead, insertTail, popHead) remain intact after sorting.
+    FakeSwapNode s414{159414u}, s415{159415u};
+    q.insertTail(&s414);
+    q.insertHead(&s415);
+    CHECK(q.sort());
+    q.verifyInvariants({159404u, 159405u, 159406u, 159408u, 159411u, 159412u, 159413u, 159414u, 159415u});
+    for (uint32_t expected : {159404u, 159405u, 159406u, 159408u, 159411u, 159412u, 159413u, 159414u, 159415u})
+        CHECK(q.popHead()->id == expected);
+    q.verifyInvariants({});
+
+    // Unnumbered internal/dummy swaps (id == 0) stay stably ahead of numbered swaps.
+    FakeSwapNode d1{0u, 1u}, d2{0u, 2u}, m1{50u}, m2{51u};
+    q.insertTail(&m2);
+    q.insertTail(&d1);
+    q.insertTail(&m1);
+    q.insertTail(&d2);
+    CHECK(q.sort());
+    q.verifyInvariants({0u, 0u, 50u, 51u});
+    CHECK(q.popHead()->tag == 1u);
+    CHECK(q.popHead()->tag == 2u);
+    CHECK(q.popHead()->id == 50u);
+    CHECK(q.popHead()->id == 51u);
+    q.verifyInvariants({});
+
+    // Wraparound across UINT32_MAX -> 1 stays monotonic.
+    FakeSwapNode w0{0xfffffffeu}, w1{0xffffffffu}, w2{1u}, w3{2u};
+    q.insertTail(&w0);
+    q.insertTail(&w1);
+    q.insertHead(&w2);
+    q.insertHead(&w3);
+    CHECK(q.sort());
+    q.verifyInvariants({0xfffffffeu, 0xffffffffu, 1u, 2u});
+    for (uint32_t expected : {0xfffffffeu, 0xffffffffu, 1u, 2u})
+        CHECK(q.popHead()->id == expected);
+    q.verifyInvariants({});
+}
+
 }  // namespace
 
 int main()
@@ -307,5 +458,6 @@ int main()
     testAbortSwapAndDrainedQueueReconciliation();
     testOptionsAndBudgetBounds();
     testConcurrentInFlightWakeup();
+    testSwapTailqOrdering();
     return 0;
 }

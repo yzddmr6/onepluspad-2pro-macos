@@ -39,6 +39,59 @@ constexpr bool seqAfter(uint32_t a, uint32_t b)
     return static_cast<int32_t>(a - b) > 0;
 }
 
+// Strict weak ordering for queued swaps: unnumbered internal/dummy swaps (id == 0) stay ahead in arrival order;
+// numbered swaps are ordered monotonically by wrap-safe 32-bit swapID.
+constexpr bool swapIdBefore(uint32_t a, uint32_t b)
+{
+    if (a == b)
+        return false;
+    if (a == 0)
+        return true;
+    if (b == 0)
+        return false;
+    return seqAfter(b, a);
+}
+
+// Restore monotonic swapID order in IOMobileFramebufferLegacy's BSD TAILQ (kSwapQueueFirst / kSwapQueueLast).
+// IOMobileFramebufferLegacy::queue_move_entry_gated uses TAILQ_INSERT_HEAD for priority/cursor swaps, which
+// stacks newer swaps in front of older queued swaps, starves desktop frames, reverses cursor updates, and lets
+// kLastCompletedSwap jump past still-queued swaps so swap_wait releases IOSurfaces before presentation.
+template <typename Node, typename NextRef, typename PrevRef, typename GetId>
+bool sortSwapTailq(Node **first, Node ***last, NextRef nextRef, PrevRef prevRef, GetId getId)
+{
+    Node *head = *first;
+    if (!head || !nextRef(head))
+        return false;
+    bool ordered = true;
+    for (Node *cur = head; Node *nxt = nextRef(cur); cur = nxt) {
+        if (swapIdBefore(getId(nxt), getId(cur))) {
+            ordered = false;
+            break;
+        }
+    }
+    if (ordered)
+        return false;
+    Node *out = nullptr;
+    for (Node *cur = head; cur;) {
+        Node *const next = nextRef(cur);
+        const uint32_t curId = getId(cur);
+        Node **pp = &out;
+        while (*pp && !swapIdBefore(curId, getId(*pp)))
+            pp = &nextRef(*pp);
+        nextRef(cur) = *pp;
+        *pp = cur;
+        cur = next;
+    }
+    *first = out;
+    Node **prevNext = first;
+    for (Node *it = out; it; it = nextRef(it)) {
+        prevRef(it) = prevNext;
+        prevNext = &nextRef(it);
+    }
+    *last = prevNext;
+    return true;
+}
+
 enum class WaitVerdict : uint8_t {
     CompleteNow,
     NonBlockingBusy,

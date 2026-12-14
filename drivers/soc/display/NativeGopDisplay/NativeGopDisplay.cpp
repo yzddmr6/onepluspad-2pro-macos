@@ -353,6 +353,7 @@ private:
 
     bool readFramebuffer();
     bool clean_queue_gated();
+    void sortSwapQueue_gated();
     void program_hardware_gated();
     struct FrameStats;
     void sampleRow(const uint32_t *line, const uint8_t *source, unsigned pixelBytes, uint64_t y, uint64_t width, uint64_t height,
@@ -1279,11 +1280,24 @@ void NativeGopDisplay::vblFired(OSObject *owner, IOTimerEventSource *)
     display->swap_begin_gated();
 }
 
+void NativeGopDisplay::sortSwapQueue_gated()
+{
+    gopswap::sortSwapTailq(
+        &at<IOMFBSwapIORequest *>(this, kSwapQueueFirst),
+        &at<IOMFBSwapIORequest **>(this, kSwapQueueLast),
+        [](IOMFBSwapIORequest *s) -> IOMFBSwapIORequest *& { return at<IOMFBSwapIORequest *>(s, kSwapNext); },
+        [](IOMFBSwapIORequest *s) -> IOMFBSwapIORequest **& { return at<IOMFBSwapIORequest **>(s, kSwapPrev); },
+        [](const IOMFBSwapIORequest *s) -> uint32_t {
+            return at<uint32_t>(const_cast<IOMFBSwapIORequest *>(s), kSwapID);
+        });
+}
+
 // AppleParavirtDisplay::clean_queue_gated: whether a queued swap is ready to be programmed.
 bool NativeGopDisplay::clean_queue_gated()
 {
     if (at<IOMFBSwapIORequest *>(this, kCurrentSwap) || !at<IOMFBSwapIORequest *>(this, kSwapQueueFirst))
         return false;
+    sortSwapQueue_gated();
     IOMFBSwapIORequest *tail = nullptr;
     for (IOMFBSwapIORequest *it = at<IOMFBSwapIORequest *>(this, kSwapQueueFirst); it;
          it = at<IOMFBSwapIORequest *>(it, kSwapNext))
@@ -2234,10 +2248,14 @@ void NativeGopDisplay::program_hardware_gated()
         layers.mask &= ~2u;
         layers.surface[1] = nullptr;
     }
+    const bool baseSwap = (layers.mask & 1u) != 0;
+    const bool waitGpu = baseSwap || !fFlipMode || !fHwCursor || fDefer != gopcompose::kDeferAlways ||
+                         !__atomic_load_n(&fLastFlipped, __ATOMIC_ACQUIRE) ||
+                         __atomic_load_n(&fUnfinished, __ATOMIC_ACQUIRE);
     DisplayHoldSnapshot holdSnap{};
-    const bool hasHold = gpuHoldSnapshot(&holdSnap) && holdSnap.watermark != 0;
+    const bool hasHold = waitGpu && gpuHoldSnapshot(&holdSnap) && holdSnap.watermark != 0;
     uint32_t fence = 0, retired = 0;
-    const bool fenced = !hasHold && gpuFence(&fence, &retired);
+    const bool fenced = waitGpu && !hasHold && gpuFence(&fence, &retired);
     gopcompose::LayerChange change;
     Job job = fPipe.swapJob(layers, fenced, fence, fFlipMode, &change);
     if (hasHold)
@@ -2570,7 +2588,7 @@ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
     *flipped = false;
     if (job.kind == Job::kFull && !job.refresh)
         fFrameCovered = covered;
-    if (!job.refresh) {   // the newest swap job's fence: what the panel's state needs
+    if (!job.refresh && (job.kind == Job::kFull || job.fenced)) {   // the newest base/fenced swap job's fence: what the panel's state needs
         fNeedFenced = job.fenced;
         fNeedFence = job.fence;
     }
