@@ -36,6 +36,7 @@
 #include "TouchScreenHid.h"
 #include "TouchNative.h"
 #include "TouchInject.h"
+#include "Opd2515Compat.h"
 #include "StylusHid.h"
 
 using namespace erhai;
@@ -184,6 +185,180 @@ public:
 };
 OSDefineMetaClassAndStructors(ErhaiTouchScreenHID, IOHIDDevice)
 
+// Standard 6KRO virtual keyboard + consumer HID device bound to IOHIDEventDriver.
+// Kept separate from Opd2515TouchHid so userspace apps can send injection reports
+// to the vendor-only control device without TCC Input Monitoring prompts.
+class Opd2515VirtualKeyboardHid : public IOHIDDevice {
+    OSDeclareDefaultStructors(Opd2515VirtualKeyboardHid)
+public:
+    IOReturn newReportDescriptor(IOMemoryDescriptor **desc) const override {
+        *desc = IOBufferMemoryDescriptor::withBytes(erhaiopd::kKeyboardDescriptor,
+                                                    sizeof erhaiopd::kKeyboardDescriptor,
+                                                    kIODirectionNone);
+        return *desc ? kIOReturnSuccess : kIOReturnNoMemory;
+    }
+    OSString *newTransportString() const override { return OSString::withCString("Virtual"); }
+    OSString *newManufacturerString() const override { return OSString::withCString("OPD"); }
+    OSString *newProductString() const override { return OSString::withCString("OPD2515 Virtual Keyboard"); }
+    OSString *newSerialNumberString() const override { return OSString::withCString("OPD2515-VKBD"); }
+    OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(erhaiopd::kKbdVendorId, 32); }
+    OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(erhaiopd::kKbdProductId, 32); }
+    OSNumber *newLocationIDNumber() const override { return OSNumber::withNumber(0x4f504401u, 32); }
+    OSNumber *newPrimaryUsagePageNumber() const override { return OSNumber::withNumber(1, 32); }
+    OSNumber *newPrimaryUsageNumber() const override { return OSNumber::withNumber(6, 32); }
+    IOReturn setReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits) override {
+        if (type == kIOHIDReportTypeOutput && report) return kIOReturnSuccess;
+        return kIOReturnUnsupported;
+    }
+};
+OSDefineMetaClassAndStructors(Opd2515VirtualKeyboardHid, IOHIDDevice)
+
+// Vendor-only control HID device (VID 0x27c6, PID 0x9969).  Matches both
+// OPDTouchControl and ErhaiVKeyboard; forwards Report ID 7 key packets to
+// the sibling Opd2515VirtualKeyboardHid instance.
+class Opd2515TouchHid : public IOHIDDevice {
+    OSDeclareDefaultStructors(Opd2515TouchHid)
+    IOLock *lock = nullptr;
+    Opd2515VirtualKeyboardHid *kbd = nullptr;
+    uint8_t lastMods = 0;
+    uint8_t lastKeys[6] = {};
+    uint32_t injectCount = 0;
+    uint16_t rectX0 = 0, rectY0 = 0, rectX1 = 0, rectY1 = 0;
+    uint8_t rectFlags = 0;
+
+    static void sendBytes(Opd2515VirtualKeyboardHid *target, const uint8_t *bytes, size_t len) {
+        if (!target) return;
+        auto *buf = IOBufferMemoryDescriptor::withBytes(bytes, len, kIODirectionNone);
+        if (!buf) return;
+        (void)target->handleReport(buf);
+        buf->release();
+    }
+
+    void deliverKeyboardLocked(uint8_t mods, const uint8_t keys[6]) {
+        Opd2515VirtualKeyboardHid *target = kbd;
+        if (target) target->retain();
+        IOLockUnlock(lock);
+        uint8_t bytes[9] = {erhaiopd::kReportKeyboard, mods, 0};
+        for (unsigned i = 0; i < 6; ++i) bytes[3 + i] = keys[i];
+        sendBytes(target, bytes, sizeof bytes);
+        if (target) target->release();
+    }
+
+public:
+    bool init(OSDictionary *dict = nullptr) override {
+        if (!IOHIDDevice::init(dict)) return false;
+        lock = IOLockAlloc();
+        return lock != nullptr;
+    }
+    void free() override {
+        if (lock) { IOLockFree(lock); lock = nullptr; }
+        IOHIDDevice::free();
+    }
+    void setKeyboard(Opd2515VirtualKeyboardHid *target) {
+        if (!lock) return;
+        IOLockLock(lock);
+        kbd = target;
+        IOLockUnlock(lock);
+    }
+    void clearKeys() {
+        if (!lock) return;
+        IOLockLock(lock);
+        if (!lastMods && !lastKeys[0] && !lastKeys[1] && !lastKeys[2] &&
+            !lastKeys[3] && !lastKeys[4] && !lastKeys[5]) {
+            IOLockUnlock(lock);
+            return;
+        }
+        lastMods = 0;
+        memset(lastKeys, 0, sizeof lastKeys);
+        uint8_t zero[6] = {};
+        deliverKeyboardLocked(0, zero);
+    }
+    void handleClose(IOService *client, IOOptionBits options) override {
+        clearKeys();
+        IOHIDDevice::handleClose(client, options);
+    }
+
+    IOReturn newReportDescriptor(IOMemoryDescriptor **desc) const override {
+        *desc = IOBufferMemoryDescriptor::withBytes(erhaiopd::kControlDescriptor,
+                                                    sizeof erhaiopd::kControlDescriptor,
+                                                    kIODirectionNone);
+        return *desc ? kIOReturnSuccess : kIOReturnNoMemory;
+    }
+    OSString *newTransportString() const override { return OSString::withCString("SPI"); }
+    OSString *newManufacturerString() const override { return OSString::withCString("OPD"); }
+    OSString *newProductString() const override { return OSString::withCString("OPD2515 Touch Control"); }
+    OSString *newSerialNumberString() const override { return OSString::withCString("OPD2515-COMPAT"); }
+    OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(erhaiopd::kVendorId, 32); }
+    OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(erhaiopd::kProductId, 32); }
+    OSNumber *newLocationIDNumber() const override { return OSNumber::withNumber(0x4f504400u, 32); }
+    OSNumber *newPrimaryUsagePageNumber() const override { return OSNumber::withNumber(0xff00, 32); }
+    OSNumber *newPrimaryUsageNumber() const override { return OSNumber::withNumber(1, 32); }
+
+    IOReturn setReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits options) override {
+        if (type != kIOHIDReportTypeOutput || !report || !lock) return kIOReturnUnsupported;
+        const vm_size_t length = report->getLength();
+        if (!length || length > 64) return kIOReturnBadArgument;
+        uint8_t bytes[64]{};
+        if (report->readBytes(0, bytes, length) != length)
+            return kIOReturnBadArgument;
+        const auto packet = erhaiopd::parseOutput(bytes, length, uint8_t(options & 0xff));
+        switch (packet.kind) {
+        case erhaiopd::InjectKind::Keys: {
+            IOLockLock(lock);
+            if (lastMods == packet.mods && memcmp(lastKeys, packet.keys, sizeof lastKeys) == 0) {
+                IOLockUnlock(lock);
+                return kIOReturnSuccess;
+            }
+            lastMods = packet.mods;
+            memcpy(lastKeys, packet.keys, sizeof lastKeys);
+            const uint32_t seq = ++injectCount;
+            deliverKeyboardLocked(packet.mods, packet.keys);
+            sm8750_cpu_input_boost();
+            sm8750_gpu_input_boost();
+            if (seq <= 5) {
+                IOLog("Opd2515TouchHid: inject #%u mods=%#x k0=%#x\n", seq, packet.mods, packet.keys[0]);
+            }
+            return kIOReturnSuccess;
+        }
+        case erhaiopd::InjectKind::Clear:
+            clearKeys();
+            return kIOReturnSuccess;
+        case erhaiopd::InjectKind::Consumer: {
+            IOLockLock(lock);
+            Opd2515VirtualKeyboardHid *target = kbd;
+            if (target) target->retain();
+            const uint32_t seq = ++injectCount;
+            IOLockUnlock(lock);
+            if (packet.consumer) {
+                sm8750_cpu_input_boost();
+                sm8750_gpu_input_boost();
+                uint8_t down[5] = {erhaiopd::kReportConsumer,
+                                   uint8_t(packet.consumer), uint8_t(packet.consumer >> 8), 0, 0};
+                sendBytes(target, down, sizeof down);
+            }
+            uint8_t up[5] = {erhaiopd::kReportConsumer, 0, 0, 0, 0};
+            sendBytes(target, up, sizeof up);
+            if (target) target->release();
+            if (seq <= 5) {
+                IOLog("Opd2515TouchHid: inject #%u consumer=%#x\n", seq, packet.consumer);
+            }
+            return kIOReturnSuccess;
+        }
+        case erhaiopd::InjectKind::Rect:
+            IOLockLock(lock);
+            rectX0 = packet.x0; rectY0 = packet.y0; rectX1 = packet.x1; rectY1 = packet.y1;
+            rectFlags = packet.flags;
+            IOLockUnlock(lock);
+            return kIOReturnSuccess;
+        case erhaiopd::InjectKind::Config:
+        case erhaiopd::InjectKind::None:
+        default:
+            return kIOReturnSuccess;
+        }
+    }
+};
+OSDefineMetaClassAndStructors(Opd2515TouchHid, IOHIDDevice)
+
 class ErhaiTouchHID : public IOService {
     OSDeclareDefaultStructors(ErhaiTouchHID)
     Pin bus[4]{}, interrupt{};
@@ -220,6 +395,9 @@ class ErhaiTouchHID : public IOService {
     PatRotation rotation{};
     bool contactsDown = false;
     ErhaiStylusHID *pen=nullptr;
+    Opd2515TouchHid *opd=nullptr;
+    Opd2515VirtualKeyboardHid *opdKbd=nullptr;
+    bool publishOpdCompat();
     erhaitouch::stylus::NtPen penCodec{};
     uint32_t penWanted=0;
     uint8_t penApplied=0;
@@ -574,6 +752,66 @@ bool ErhaiTouchHID::publishNative() {
     publishNativeProps();
     IOLog("ErhaiTouch: native touch screen published (%u-byte descriptor, displayUUID=%s)\n",
           kScreenDescriptor.length, uuid[0] ? uuid : "none");
+    return true;
+}
+
+bool ErhaiTouchHID::publishOpdCompat() {
+    auto *kbd = new Opd2515VirtualKeyboardHid;
+    if (!kbd || !kbd->init()) {
+        OSSafeReleaseNULL(kbd);
+        IOLog("ErhaiTouch: Opd2515VirtualKeyboardHid init failed\n");
+        return false;
+    }
+    kbd->setProperty("Built-In", true);
+    if (!kbd->attach(this)) {
+        OSSafeReleaseNULL(kbd);
+        IOLog("ErhaiTouch: Opd2515VirtualKeyboardHid attach failed\n");
+        return false;
+    }
+    if (!kbd->start(this)) {
+        kbd->detach(this);
+        OSSafeReleaseNULL(kbd);
+        IOLog("ErhaiTouch: Opd2515VirtualKeyboardHid start failed\n");
+        return false;
+    }
+    kbd->registerService();
+
+    auto *dev = new Opd2515TouchHid;
+    if (!dev || !dev->init()) {
+        OSSafeReleaseNULL(dev);
+        kbd->terminate(kIOServiceSynchronous);
+        kbd->release();
+        IOLog("ErhaiTouch: Opd2515TouchHid init failed\n");
+        return false;
+    }
+    dev->setProperty("Opd2515TouchHid", 1ULL, 32);
+    dev->setProperty("Opd2515TouchMode", 0ULL, 32);
+    dev->setProperty("Opd2515TouchModeSeq", 0ULL, 32);
+    dev->setProperty("Opd2515GestureAction", 0ULL, 32);
+    dev->setProperty("Opd2515GestureActionSeq", 0ULL, 32);
+    dev->setProperty("Opd2515Orient", 0ULL, 32);
+    dev->setProperty("Opd2515OrientSeq", 0ULL, 32);
+    dev->setProperty("Built-In", true);
+    dev->setKeyboard(kbd);
+    if (!dev->attach(this)) {
+        OSSafeReleaseNULL(dev);
+        kbd->terminate(kIOServiceSynchronous);
+        kbd->release();
+        IOLog("ErhaiTouch: Opd2515TouchHid attach failed\n");
+        return false;
+    }
+    if (!dev->start(this)) {
+        dev->detach(this);
+        OSSafeReleaseNULL(dev);
+        kbd->terminate(kIOServiceSynchronous);
+        kbd->release();
+        IOLog("ErhaiTouch: Opd2515TouchHid start failed\n");
+        return false;
+    }
+    dev->registerService();
+    opdKbd = kbd;
+    opd = dev;
+    IOLog("ErhaiTouch: Opd2515TouchHid control + virtual keyboard published\n");
     return true;
 }
 
@@ -1161,6 +1399,8 @@ void ErhaiTouchHID::releaseBus() {
     if (injectNext) { IOFreeData(injectNext, sizeof(InjectScript)); injectNext = nullptr; }
     if (injectPlay) { IOFreeData(injectPlay, sizeof(InjectScript)); injectPlay = nullptr; }
     if(pen){releasePen();pen->terminate(kIOServiceSynchronous);pen->release();pen=nullptr;}
+    if(opd){opd->clearKeys();opd->setKeyboard(nullptr);opd->terminate(kIOServiceSynchronous);opd->release();opd=nullptr;}
+    if(opdKbd){opdKbd->terminate(kIOServiceSynchronous);opdKbd->release();opdKbd=nullptr;}
     if (configured) {
         interrupt.regs[2]=interrupt.intr;
         interrupt.regs[0]=interrupt.control;
@@ -1217,6 +1457,7 @@ bool ErhaiTouchHID::start(IOService *provider) {
     if(!pen->attach(this)){OSSafeReleaseNULL(pen);releaseBus();IOService::stop(provider);return false;}
     if(!pen->start(this)){pen->detach(this);OSSafeReleaseNULL(pen);releaseBus();IOService::stop(provider);return false;}
     pen->registerService();
+    publishOpdCompat();
 
     screenLock = IOLockAlloc();
     if (!screenLock) { releaseBus(); IOService::stop(provider); return false; }
