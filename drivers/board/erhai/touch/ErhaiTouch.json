@@ -43,6 +43,14 @@
       "IOProbeScore": 3000,
       "DigitizerCollectionDispatch": true,
       "DisplayIntegrated": true
+    },
+    "Opd2515HIDEventDriver": {
+      "CFBundleIdentifier": "com.apple.iokit.IOHIDFamily",
+      "IOClass": "IOHIDEventDriver",
+      "IOProviderClass": "IOHIDInterface",
+      "VendorID": 1575,
+      "ProductID": 1,
+      "IOProbeScore": 3000
     }
   },
   "vtable": [
@@ -57,6 +65,24 @@
     },
     {
       "class": "ErhaiTouchScreenHID",
+      "base": "IOHIDDevice",
+      "base_kext": "com.apple.iokit.IOHIDFamily",
+      "slots": 334,
+      "ignore_slots": [
+        16
+      ]
+    },
+    {
+      "class": "Opd2515TouchHid",
+      "base": "IOHIDDevice",
+      "base_kext": "com.apple.iokit.IOHIDFamily",
+      "slots": 334,
+      "ignore_slots": [
+        16
+      ]
+    },
+    {
+      "class": "Opd2515VirtualKeyboardHid",
       "base": "IOHIDDevice",
       "base_kext": "com.apple.iokit.IOHIDFamily",
       "slots": 334,
