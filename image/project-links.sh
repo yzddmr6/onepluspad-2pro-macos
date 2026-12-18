@@ -56,3 +56,6 @@ bt=/Library/Preferences/com.apple.MobileBluetooth.debug
     /usr/bin/defaults delete "$bt" ScanEnhancements && printf 'project-links: %s ScanEnhancements removed\n' "$bt"
 /usr/bin/defaults read "$bt" GATT 2>/dev/null | /usr/bin/grep -q 'MTU = 512;' ||
     { /usr/bin/defaults write "$bt" GATT -dict-add MTU -int 512 && printf 'project-links: %s GATT MTU 512\n' "$bt"; }
+kb=/Library/Preferences/com.apple.keyboardtype
+/usr/bin/defaults read "$kb" keyboardtype 2>/dev/null | /usr/bin/grep -q '"1-1575-0" = 40;' ||
+    { /usr/bin/defaults write "$kb" keyboardtype -dict-add 1-1575-0 -int 40 && printf 'project-links: %s 1-1575-0 ANSI\n' "$kb"; }

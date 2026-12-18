@@ -16,6 +16,7 @@ PROJECT = Path(__file__).resolve().parents[2]
 BINARIES = ('usr/local/bin/gop-shot', 'usr/local/bin/erhai-torch', 'usr/local/bin/erhai-pen',
             'usr/local/bin/erhai-camera', 'Applications/ErhaiCamera.app/Contents/MacOS/ErhaiCamera',
             'Applications/ErhaiStatus.app/Contents/MacOS/ErhaiStatus',
+            'Applications/ErhaiVKeyboard.app/Contents/MacOS/ErhaiVKeyboard',
             'usr/local/bin/erhai-bench', 'usr/local/bin/boot-switch', 'usr/local/libexec/sm8750-usb-shell',
             'usr/local/libexec/erhai-osk', 'usr/local/libexec/erhai-thermald',
             'usr/local/libexec/ErhaiCameraExtension.systemextension/Contents/MacOS/ErhaiCameraExtension',
@@ -23,6 +24,7 @@ BINARIES = ('usr/local/bin/gop-shot', 'usr/local/bin/erhai-torch', 'usr/local/bi
 DEV_BINARIES = ('usr/local/bin/erhai-bt-probe', 'usr/local/bin/erhai-abi-probe')
 REQUIRED = (*BINARIES, *DEV_BINARIES, 'Applications/ErhaiCamera.app/Contents/Info.plist',
             'Applications/ErhaiStatus.app/Contents/Info.plist',
+            'Applications/ErhaiVKeyboard.app/Contents/Info.plist',
             'Applications/ErhaiStatus.app/Contents/Resources/AppIcon.icns',
             'Applications/ErhaiStatus.app/Contents/Resources/en.lproj/Localizable.strings',
             'Applications/ErhaiStatus.app/Contents/Resources/zh-Hans.lproj/Localizable.strings',
@@ -34,7 +36,8 @@ REQUIRED = (*BINARIES, *DEV_BINARIES, 'Applications/ErhaiCamera.app/Contents/Inf
             'Library/LaunchDaemons/org.erhai.thermald.plist',
             'Library/LaunchDaemons/org.erhai.camera.extension.plist',
             'Library/LaunchAgents/org.erhai.osk.plist',
-            'Library/LaunchAgents/org.erhai.status.plist')
+            'Library/LaunchAgents/org.erhai.status.plist',
+            'Library/LaunchAgents/org.erhai.vkeyboard.plist')
 
 
 def install_entries(directory, development=False):
@@ -81,7 +84,7 @@ def version():
         PROJECT / 'boot/stage0/handoff.h',
         PROJECT / 'tools/boot-switch/boot-switch.c',
         PROJECT / 'tools/boot-switch/build.py',
-        *(PROJECT / 'userland' / name for name in ('gop-shot', 'torch', 'stylus', 'bench', 'camera', 'camera-extension', 'usb-shell', 'osk', 'thermald', 'bt-probe', 'abi-probe', 'menubar', 'video-service')),
+        *(PROJECT / 'userland' / name for name in ('gop-shot', 'torch', 'stylus', 'bench', 'camera', 'camera-extension', 'usb-shell', 'osk', 'thermald', 'bt-probe', 'abi-probe', 'menubar', 'video-service', 'vkeyboard')),
         PROJECT / 'drivers/soc/frametrace/FrameTrace.h',
         *sorted((PROJECT / 'drivers/soc/camera').glob('*.h')),
         # The video service's Info.plist is the video driver's decoder list, built from its sources.
@@ -147,6 +150,8 @@ def _container_compile():
                     'org.erhai.abi-probe', abi_bin], check=True)
     abi_bin.chmod(0o755)
     subprocess.run([sys.executable, PROJECT / 'tools/boot-switch/build.py', work], check=True,
+                   env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
+    subprocess.run([sys.executable, PROJECT / 'userland/vkeyboard/build.py', work], check=True,
                    env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
 
 

@@ -87,6 +87,16 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 '''
 
 [[test]]
+name = "touch-opd-compat"
+paths = ["drivers/board/erhai/touch/"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/board/erhai/touch drivers/board/erhai/touch/tests/opd-compat.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "vkeyboard-layout"
+paths = ["userland/vkeyboard/"]
+run = "cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/vkeyboard userland/vkeyboard/VKeyLayout.c userland/vkeyboard/tests/vkey_layout_host.c -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "touch-irq"
 paths = ["drivers/board/erhai/touch/", "drivers/common/tlmm/", "drivers/common/irq/", "boards/erhai/board.toml"]
 run = '''
