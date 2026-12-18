@@ -202,7 +202,61 @@ static void test_fence_known_only_at_fence_done(void) {
     assert(s.gpu_render_ms.n == 0);
 }
 
+static void test_display_fence_intervals(void) {
+    /* A hold covers the direct fence when jobs merge, including across the reserved zero. */
+    ErhaiTraceEntry gpu[] = {
+        {ms_to_ticks(1), kErhaiTraceGpuSubmit, UINT32_MAX, 42, 0},
+        {ms_to_ticks(2), kErhaiTraceGpuSubmit, 1, 42, 0},
+        {ms_to_ticks(6), kErhaiTraceGpuRetire, UINT32_MAX, UINT32_MAX - 1, 0},
+        {ms_to_ticks(9), kErhaiTraceGpuRetire, 1, UINT32_MAX, 0},
+    };
+    ErhaiTraceEntry disp[] = {
+        {ms_to_ticks(1), kErhaiTraceSwapProgram, 1, UINT32_MAX, 10},
+        {ms_to_ticks(10), kErhaiTraceFenceDone, 10, 1, 7},
+        {ms_to_ticks(11), kErhaiTraceShown, 10, 1, 0},
+    };
+    ErhaiTraceSummary s;
+    assert(erhaiTraceAnalyzeEntries(gpu, 4, 0, disp, 3, 0, kNumer, kDenom, 120, &s) == 0);
+    assert(s.gpu_render_ms.n == 1 && approx(s.gpu_render_ms.mean, 7, 0.001));
+
+    assert(s.gpu_prior_overlap_ms.n == 1 && approx(s.gpu_prior_overlap_ms.mean, 4, 0.001));
+    assert(s.gpu_final_tail_ms.n == 1 && approx(s.gpu_final_tail_ms.mean, 3, 0.001));
+
+    /* Deferred fence, then the same interval with the predecessor already retired. */
+    disp[0].b = 0;
+    assert(erhaiTraceAnalyzeEntries(gpu, 4, 0, disp, 3, 0, kNumer, kDenom, 120, &s) == 0);
+    assert(s.gpu_prior_overlap_ms.n == 1 && approx(s.gpu_prior_overlap_ms.mean, 4, 0.001));
+    gpu[1].t = ms_to_ticks(7);
+    ErhaiTraceEntry idle[] = {gpu[2], gpu[1], gpu[3]};
+    assert(erhaiTraceAnalyzeEntries(idle, 3, 0, disp, 3, 0, kNumer, kDenom, 120, &s) == 0);
+    assert(s.gpu_prior_overlap_ms.n == 1 && s.gpu_prior_overlap_ms.mean == 0);
+    assert(s.gpu_final_tail_ms.n == 1 && approx(s.gpu_final_tail_ms.mean, 2, 0.001));
+    assert(erhaiTraceAnalyzeEntries(idle + 1, 2, 1, disp, 3, 0, kNumer, kDenom, 120, &s) == 0);
+    assert(s.gpu_render_ms.n == 1 && !s.gpu_prior_overlap_ms.n && !s.gpu_final_tail_ms.n);
+
+    gpu[1].t = ms_to_ticks(2);
+    gpu[3].a = 2;
+    assert(erhaiTraceAnalyzeEntries(gpu, 4, 0, disp, 3, 0, kNumer, kDenom, 120, &s) == 0);
+    assert(s.gpu_render_ms.n == 1 && !s.gpu_prior_overlap_ms.n && !s.gpu_final_tail_ms.n);
+
+    /* Recovery skipped fence 1. The next retirement covers only (1, 2]. */
+    disp[0].b = 1;
+    gpu[3].b = 1;
+    assert(erhaiTraceAnalyzeEntries(gpu, 4, 0, disp, 3, 0, kNumer, kDenom, 120, &s) == 0);
+    assert(s.gpu_render_ms.n == 0);
+
+    /* An unfenced refresh cannot confirm the failed hold's fence. */
+    ErhaiTraceEntry retry[] = {disp[0], disp[1], {ms_to_ticks(10.5), kErhaiTraceFenceDone, 10, 0, 9}, disp[2]};
+    retry[0].b = 0;
+    retry[1].c = 6;
+    gpu[3].a = 1;
+    gpu[3].b = UINT32_MAX;
+    assert(erhaiTraceAnalyzeEntries(gpu, 4, 0, retry, 4, 0, kNumer, kDenom, 120, &s) == 0);
+    assert(s.shown_frames == 1 && !s.gpu_render_ms.n);
+}
+
 int main(void) {
+    test_display_fence_intervals();
     test_pipeline_decomposition();
     test_ring_wrap_and_fence_wrap();
     test_fence_known_only_at_fence_done();

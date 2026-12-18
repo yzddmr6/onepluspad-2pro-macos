@@ -18,7 +18,8 @@ Sm8750Thermal 的 `kern.erhai_cpu.mode`：0 恢复启动档，1 固定档，2 �
 - `erhai-bench wakeup [s=10] [interval_us=1000] [stress=0]`：cyclictest 式周期性绝对时间唤醒延迟（macOS `mach_wait_until`，Linux `clock_nanosleep(TIMER_ABSTIME)`），支持空闲（`stress=0`）与满载（`stress=8`）。
 - `erhai-bench stream [mb=64] [iters=10] [threads]`：标准 McCalpin STREAM（Copy、Scale、Add、Triad）多线程内存带宽测试，输出中位数与最佳值（MB/s）。
 - `erhai-bench storage <dir> [mb=256] [rand_ops=4000]`：在指定目录的临时文件上测 1 MiB 顺序写/读与 4 KiB 随机读/写（macOS `F_NOCACHE`，Linux `O_DIRECT` + `fsync`），完后删除临时文件。
-- `erhai-bench trace <on|off|dump|capture [s=10] [prefix]|analyze <gpu.bin> <disp.bin>>`：开关并读取 `Sm8750Gpu` 与 `NativeGopDisplay` 的默认关闭时间戳环（`machdep.erhai_trace_{gpu,display}[_on]`），输出 JSON 格式的帧间隔与每帧各段耗时分解（提交、GPU 渲染、等栅栏、翻页锁存、GPU 频率）。
+- `erhai-bench trace <on|off|dump|capture [s=10] [prefix]|analyze <gpu.bin> <disp.bin>>`：开关并读取 `Sm8750Gpu` 与 `NativeGopDisplay` 的默认关闭时间戳环（`machdep.erhai_trace_{gpu,display}[_on]`），输出 JSON 格式的帧间隔与每帧各段耗时分解（提交、GPU 提交至完成、等栅栏、翻页锁存、GPU 频率）。
+  `gpu_render_ms` 统计显示所等栅栏从提交到驱动记录完成的总时间。若该栅栏单独完成且有连续的前一次完成记录，`gpu_prior_overlap_ms` 统计提交后至前序栅栏完成的重叠时间（前序已完成时为零），`gpu_final_tail_ms` 统计余下时间。两者依据驱动时间戳，无法确定硬件执行起点。请分别查看样本数 `n`，各项分位数不能直接相加。
 - `erhai-bench touchlat [samples=50] [settle_ms=150]`：触摸移动注入到首个上屏帧锁存的延迟（macOS `machdep.erhai_touch_inject` `move_abs` 到首个 `kErhaiTraceShown`；Linux `uinput` 移动到首个 `drm_vblank_event_delivered`）。
 - `erhai-bench telemetry [s=10]`：采集 CPU 各簇频率驻留增量、GPU 频率、电池电流/电压/温度。
 - `erhai-bench modes [WxH]`（macOS）：列出主屏的全部显示模式（含 HiDPI 档位），带 `WxH` 时把当前会话切到该尺寸的 HiDPI 模式；要在控制台用户的会话里运行。
