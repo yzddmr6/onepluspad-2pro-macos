@@ -4,6 +4,7 @@ render the board reservations both sides share."""
 from pathlib import Path
 import re
 import struct
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 PAGE = 4096
@@ -94,21 +95,26 @@ def extract(path):
     return {name: layout[name] for name in ('banks', 'granted', 'reserved')}
 
 
-def board_reserved_regions():
-    """Return (ramoops_start, ramoops_size, [(start, end), ...]) from boards/erhai/erhai.dts."""
+def board_reserved_regions(board_cfg=None):
+    """Return (ramoops_start, ramoops_size, [(start, end), ...]) for the board."""
     dts = (ROOT / 'boards/erhai/erhai.dts').read_text()
     board = dts.split('reserved-memory {', 1)[1].split('\n    };', 1)[0]
     regions = []
     for cells in re.findall(r'\breg\s*=\s*<([^>]+)>', board):
         regions.extend(pairs(struct.pack('>4I', *(int(x, 0) for x in cells.split()))))
+    # Android's adspslpi reservation can end inside the image window checked by Sm8750Adsp.
+    if board_cfg is None:
+        board_cfg = tomllib.loads((ROOT / 'boards/erhai/board.toml').read_text())
+    adsp = board_cfg['adsp']
+    regions.append((adsp['image_base'], adsp['image_base'] + adsp['image_size']))
     match = re.search(r'ramoops@[0-9a-f]+\s*\{[^}]*reg\s*=\s*<([^>]+)>', dts)
     ra, rb = pairs(struct.pack('>4I', *(int(x, 0) for x in match[1].split())))[0]
     return ra, rb - ra, regions
 
 
-def render_board_reserved_header():
-    """Generate ErhaiBoardReserved.h directly from boards/erhai/erhai.dts."""
-    ra, rsize, regions = board_reserved_regions()
+def render_board_reserved_header(board_cfg=None):
+    """Generate the shared UEFI and DarwinLoader reservations."""
+    ra, rsize, regions = board_reserved_regions(board_cfg)
     rows = ',\n'.join(f'    {{{a:#x}ULL, {b:#x}ULL}}' for a, b in regions)
     return (
         '// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
@@ -133,8 +139,7 @@ def physical_layout(banks, hlos, reserved):
     banks = sorted(banks)
     if any(b > c for (_,b),(c,_) in zip(banks,banks[1:])):
         raise ValueError('DDR banks overlap')
-    # Include the board's firmware display, hypervisor and ramoops reservations
-    # even when ABL omits their named nodes in the live Linux FDT.
+    # Keep the board minimum even when the live FDT omits or shortens a reservation.
     _, _, fixed = board_reserved_regions()
     retained.extend(fixed)
     hlos = merge(hlos)

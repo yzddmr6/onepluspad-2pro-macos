@@ -974,6 +974,14 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertEqual(id_cfg['adt']['chosen']['erhai-boot']['u64'],
                          {'sdam-ppid': 0x71, 'sdam-offset': 0x50, 'sdam-stage-offset': 0x70})
 
+        adsp_board = self.root / 'adsp.toml'
+        adsp_board.write_text(orig_board.replace('image_size = 0x05080000', 'image_size = 0x05100000'))
+        self.assertNotEqual(build_mod['firmware_version'](False, adsp_board), fw0_ram)
+        self.assertNotEqual(build_mod['firmware_version'](True, adsp_board), fw0_esp)
+        memory = runpy.run_path(str(repo / 'tools/erhai-memory.py'))
+        header = memory['render_board_reserved_header'](tomllib.loads(adsp_board.read_text()))
+        self.assertIn('{0x9ee00000ULL, 0xa3f00000ULL}', header)
+
         board_file.write_text(orig_board.replace('settle_us = 200', 'settle_us = 250'))
         self.assertEqual(build_mod['firmware_version'](True), fw0_esp)
         self.assertEqual(util_mod['version'](), u0)

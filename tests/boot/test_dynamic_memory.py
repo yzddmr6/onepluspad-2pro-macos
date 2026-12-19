@@ -195,6 +195,28 @@ class DynamicMemoryTest(unittest.TestCase):
     def test_real_16gb_live_fdt_matches_python_bit_for_bit(self):
         self.assert_matches_python_oracle(LIVE_16G)
 
+    def test_live_adsp_reservation_cannot_shrink_the_firmware_window(self):
+        cells = [('#address-cells', u32(2)), ('#size-cells', u32(2))]
+        low = (0x80000000, 0x80000000)
+        high = (0x880000000, 0x280000000)
+        path = self.root / 'adsp.dtb'
+        # Android vendor_boot can report 76.5 MiB. Erhai Linux reserves 80.5 MiB.
+        for size, end in ((0x4c80000, 0xa3e80000), (0x5100000, 0xa3f00000)):
+            with self.subTest(size=hex(size)):
+                path.write_bytes(build_fdt(('', cells, [
+                    ('ddr-regions', [('region0', reg_pairs(low)), ('region1', reg_pairs(high))], []),
+                    ('memory', [('device_type', b'memory\0'), ('reg', reg_pairs(low, high))], []),
+                    ('reserved-memory', cells, [
+                        ('adspslpi@9ee00000', [('reg', reg_pairs((0x9ee00000, size)))], []),
+                    ]),
+                ])))
+                self.assert_matches_python_oracle(path)
+                layout = self.run_parse(path)
+                for key in ('outside', 'outside_eligible'):
+                    runs = layout[key]
+                    self.assertFalse(any(a < end and b > 0x9ee00000 for a, b in runs), key)
+                    self.assertIn(end, [a for a, _ in runs], key)
+
     def test_synthetic_12gb_8gb_and_multihole_fdts_match_python(self):
         # 12 GB SKU: 2 GiB low + 10 GiB high with ramoops hole near top.
         fdt_12g = build_fdt(('', [('#address-cells', u32(2)), ('#size-cells', u32(2))], [

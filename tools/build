@@ -964,6 +964,7 @@ def firmware_version(esp, board_config=None):
     board_cfg = tomllib.loads(board_config.read_text())
     layout = _layout_names()
     fw_board = {
+        'adsp_image': [board_cfg['adsp']['image_base'], board_cfg['adsp']['image_size']],
         'spmi': board_cfg['adt']['chosen']['erhai-torch']['u64'],
         'input': board_cfg['input'],
         'boot': board_cfg.get('boot', {}),

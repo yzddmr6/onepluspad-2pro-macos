@@ -2478,6 +2478,7 @@ paths = [
   "tools/erhai-memory.py",
   "firmware/erhai/uefi-erhai.patch",
   "boards/erhai/erhai.dts",
+  "boards/erhai/board.toml",
   "tests/boot/test_dynamic_memory.c",
   "tests/boot/test_dynamic_memory.py",
   "tests/boot/memory_oracle.py",

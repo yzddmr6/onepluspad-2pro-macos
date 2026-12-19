@@ -110,8 +110,10 @@ def main():
     for name in ("Handoff.h", "MemoryHandoff.inc", "DarwinLoader.c", "DarwinLoader.inf", "DarwinBundle.c",
                  "DarwinBundle.h", "ErhaiMemoryFdt.h", "ErhaiMemoryFdt.c"):
         shutil.copyfile(repo / "boot/darwin" / name, driver / name)
-    shutil.copyfile(firmware / "Platforms/OnePlus/erhaiPkg/Library/MemoryMapLib/ErhaiBoardReserved.h",
-                    driver / "ErhaiBoardReserved.h")
+    memory_rules = runpy.run_path(str(repo / "tools/erhai-memory.py"))
+    reservations = memory_rules["render_board_reserved_header"](board_cfg)
+    for directory in (board / "Library/MemoryMapLib", driver):
+        (directory / "ErhaiBoardReserved.h").write_text(reservations)
     shutil.copyfile(repo / "firmware/diagnostic/Checkpoint.h", driver / "Checkpoint.h")
 
     bm_src = repo / "firmware/boot-manager"

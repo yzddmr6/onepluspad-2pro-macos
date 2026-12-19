@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Apply the storage-free diagnostic profile to a staged firmware tree."""
 from pathlib import Path
-import runpy
 import shutil
 import sys
 
@@ -61,8 +60,6 @@ edit(mem_dir / "MemoryMapLib.inf", "  MemoryMapLib.c", "  MemoryMapLib.c\n  Erha
 shutil.copyfile(diag.parent / "erhai/DiagnosticMemory.c.inc", mem_dir / "DiagnosticMemory.c.inc")
 for name in ("ErhaiMemoryFdt.h", "ErhaiMemoryFdt.c"):
     shutil.copyfile(REPO / "boot/darwin" / name, mem_dir / name)
-mem_mod = runpy.run_path(str(REPO / "tools/erhai-memory.py"))
-(mem_dir / "ErhaiBoardReserved.h").write_text(mem_mod["render_board_reserved_header"]())
 
 sec = qcom / "PakalaPkg/Library/PlatformSecLib/PlatformSec.c"
 inf = sec.with_name("PlatformSecLib.inf")
