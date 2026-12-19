@@ -9,11 +9,15 @@ import os
 from pathlib import Path
 import plistlib
 import pty
+import select
 import shlex
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import unittest.mock
 
@@ -195,6 +199,104 @@ class TransportTest(unittest.TestCase):
             commands = [json.loads(line) for line in log.read_text().splitlines()]
             self.assertEqual(commands, [['-s', 'FIXTURE', 'getvar', 'current-slot'],
                               ['-s', 'FIXTURE', '-S', '256M', 'flash', 'macos', str(root / 'disk image.sparse')]])
+
+    def test_init_keeps_pid1_alive_across_tty_hangup(self):
+        init_src = (REPO / 'boot/installer/init').read_text()
+        gadget_start = init_src.index('g=/sys/kernel/config/usb_gadget/erhai-installer')
+        tail = init_src[gadget_start:]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fake_bin = root / 'bin'
+            fake_bin.mkdir()
+            gadget = root / 'config/usb_gadget/erhai-installer'
+            (gadget / 'functions').mkdir(parents=True)
+            (root / 'udc/a600000.usb').mkdir(parents=True)
+            cmdline = root / 'cmdline'
+            cmdline.write_text('androidboot.serialno=FIXTURE\n')
+            stty_log = root / 'stty.log'
+
+            real_stty = shutil.which('stty')
+            self.assertIsNotNone(real_stty)
+            (fake_bin / 'stty').write_text(
+                f'#!/bin/sh\nprintf "%s %s\\n" "$PPID" "$*" >>{shlex.quote(str(stty_log))}\n'
+                f'exec {shlex.quote(real_stty)} "$@"\n'
+            )
+            (fake_bin / 'stty').chmod(0o755)
+            server_text = (REPO / 'boot/installer/server').read_text()
+            if sys.platform == 'darwin':
+                server_text = server_text.replace('PATH=/bin ', 'PATH=/bin:/usr/bin ')
+            fake_server = fake_bin / 'installer-server'
+            fake_server.write_text(server_text)
+            fake_server.chmod(0o755)
+
+            m1, s1 = pty.openpty()
+            m2, s2 = pty.openpty()
+            tty_node = root / 'ttyGS0'
+            os.symlink(os.ttyname(s1), tty_node)
+
+            harness = (
+                f'export PATH={shlex.quote(str(fake_bin))}:/usr/bin:/bin\n'
+                'USB_VENDOR=0x1d6b\n'
+                'USB_PRODUCT=0x0104\n'
+                + tail.replace('/sys/kernel/config/usb_gadget/erhai-installer', str(gadget))
+                      .replace('/sys/class/udc/*', f'{root}/udc/*')
+                      .replace('/proc/cmdline', str(cmdline))
+                      .replace('/dev/ttyGS0', str(tty_node))
+                      .replace('/bin/installer-server', str(fake_server))
+            )
+            script = root / 'run-init.sh'
+            script.write_text(harness)
+
+            def read_until(fd, needle, timeout=5.0):
+                buf = b''
+                deadline = time.monotonic() + timeout
+                while needle not in buf:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        self.fail(f'timed out waiting for {needle!r}; got {buf!r}')
+                    if not select.select([fd], [], [], rem)[0]:
+                        self.fail(f'timed out waiting for {needle!r}; got {buf!r}')
+                    chunk = os.read(fd, 4096)
+                    if not chunk:
+                        self.fail(f'unexpected EOF waiting for {needle!r}; got {buf!r}')
+                    buf += chunk
+                return buf
+
+            proc = subprocess.Popen(['sh', str(script)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                os.write(m1, b'I1 echo first\n')
+                first = read_until(m1, b'END I1 0')
+                self.assertIn(b'BEGIN I1\nfirst\n', first)
+
+                # Swap ttyGS0 to the second PTY, then hang up the first PTY (real EOF).
+                tmp_link = root / 'ttyGS0.next'
+                os.symlink(os.ttyname(s2), tmp_link)
+                os.replace(tmp_link, tty_node)
+                os.close(m1)
+                m1 = None
+                os.close(s1)
+                s1 = None
+
+                os.write(m2, b'I2 echo second\n')
+                second = read_until(m2, b'END I2 0')
+                self.assertIn(b'BEGIN I2\nsecond\n', second)
+                self.assertIsNone(proc.poll(), 'init shell exited on server EOF instead of staying PID 1')
+            finally:
+                proc.terminate()
+                try:
+                    _, stderr = proc.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    _, stderr = proc.communicate()
+                for fd in (m1, s1, m2, s2):
+                    if fd is not None:
+                        os.close(fd)
+
+            self.assertEqual(proc.returncode, -signal.SIGTERM)
+            self.assertEqual(stderr, '')
+            self.assertEqual((gadget / 'UDC').read_text().strip(), 'a600000.usb')
+            stty_entries = stty_log.read_text().splitlines()
+            self.assertEqual(stty_entries, [f'{proc.pid} raw -echo', f'{proc.pid} raw -echo'])
 
 
 if __name__ == '__main__':

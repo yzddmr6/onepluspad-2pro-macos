@@ -64,6 +64,11 @@ mkdir "$g/functions/acm.GS0"
 ln -s "$g/functions/acm.GS0" "$g/configs/c.1/acm.GS0"
 set -- /sys/class/udc/*
 echo "${1##*/}" >"$g/UDC"
-# Raw framing avoids prompts, echo, newline translation and terminal signals.
-stty -F /dev/ttyGS0 raw -echo
-exec /bin/installer-server </dev/ttyGS0 >/dev/ttyGS0 2>&1
+# Keep /init as PID 1: USB disconnect hangs up ttyGS0 (f_acm.c acm_disable ->
+# u_serial.c tty_hangup), making installer-server exit on EOF. Exiting PID 1
+# panics the kernel (panic=10) into boot_a instead of letting SESSION_SECONDS
+# return to fastboot; reopening ttyGS0 blocks in u_serial until reconnect.
+while :; do
+    # Raw framing avoids prompts, echo, newline translation and terminal signals.
+    { stty raw -echo; /bin/installer-server; } </dev/ttyGS0 >/dev/ttyGS0 2>&1
+done

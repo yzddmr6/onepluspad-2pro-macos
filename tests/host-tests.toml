@@ -977,7 +977,7 @@ run = "python3 tests/installer/test_install.py"
 
 [[test]]
 name = "installer-transport"
-paths = ["tests/installer/test_transport.py", "tools/installer/", "boot/installer/server"]
+paths = ["tests/installer/test_transport.py", "tools/installer/", "boot/installer/init", "boot/installer/server"]
 run = "python3 tests/installer/test_transport.py"
 
 [[test]]
