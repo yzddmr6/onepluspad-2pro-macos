@@ -79,11 +79,13 @@
 "panel.switch.cancel" = "取消";
 "panel.switch.ubuntu" = "重启到 Ubuntu";
 "panel.switch.android" = "重启到 Android";
+"panel.switch.fastboot" = "重启到 Fastboot";
 
 "switch.target.linux" = "Ubuntu";
 "switch.target.android" = "Android";
 "switch.target.macos" = "macOS";
 "switch.target.menu" = "启动菜单";
+"switch.target.fastboot" = "Fastboot";
 "switch.confirmTitle" = "要重启到 %@ 吗？";
 "switch.confirmBody" = "系统将正常重启；有未保存工作的 App 会提示你保存。";
 "switch.confirmButton" = "重启";

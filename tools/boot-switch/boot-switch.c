@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
  * Boot switcher and boot-guard helper:
- *   Linux: list, default <macos|linux|android>, next <macos|linux|android|menu>, clear-attempts, dump, boot-stage
- *   macOS: next <macos|linux|android|menu>, clear-attempts
+ *   Linux: list, default <macos|linux|android>, next <macos|linux|android|menu|fastboot>, clear-attempts, dump, boot-stage
+ *   macOS: next <macos|linux|android|menu|fastboot>, clear-attempts
  *
  * Mailbox writes use `boot/stage0/handoff.h` (PMIC SDAM2 nvmem sysfs on Linux,
  * ErhaiBootMailbox IOKit service on macOS). On Linux, ESP operations verify `macos_esp`
@@ -49,12 +49,12 @@ struct cli_opts {
 static void usage(FILE *out)
 {
 #ifdef __APPLE__
-    fprintf(out, "usage:\n  boot-switch next <macos|linux|android|menu> [--no-reboot]\n"
+    fprintf(out, "usage:\n  boot-switch next <macos|linux|android|menu|fastboot> [--no-reboot]\n"
                  "  boot-switch clear-attempts\n");
 #else
     fprintf(out, "usage:\n  boot-switch list [--config FILE]\n"
                  "  boot-switch default <macos|linux|android> [--config FILE]\n"
-                 "  boot-switch next <macos|linux|android|menu> [--no-reboot] [--mailbox-file FILE]\n"
+                 "  boot-switch next <macos|linux|android|menu|fastboot> [--no-reboot] [--mailbox-file FILE]\n"
                  "  boot-switch clear-attempts [--mailbox-file FILE]\n"
                  "  boot-switch dump [--mailbox-file FILE]\n"
                  "  boot-switch boot-stage [--mailbox-file FILE]\n");
@@ -69,7 +69,8 @@ static int parse_target(const char *s, const char **canonical, unsigned *id_out)
     if (strcasecmp(s, "linux") == 0 || strcasecmp(s, "ubuntu") == 0) {
         *canonical = "linux"; *id_out = STAGE0_ID_LINUX; return 0;
     }
-    if (strcasecmp(s, "menu") == 0)    { *canonical = "menu";    *id_out = STAGE0_ID_MENU;    return 0; }
+    if (strcasecmp(s, "menu") == 0)     { *canonical = "menu";     *id_out = STAGE0_ID_MENU;     return 0; }
+    if (strcasecmp(s, "fastboot") == 0) { *canonical = "fastboot"; *id_out = STAGE0_ID_FASTBOOT; return 0; }
     return -1;
 }
 
@@ -223,7 +224,7 @@ static int run_config_py(int is_write, const char *toml_path, const char *target
 {
     const char *canonical = NULL;
     unsigned id = 0;
-    if (is_write && (parse_target(target_os, &canonical, &id) != 0 || id == STAGE0_ID_MENU)) {
+    if (is_write && (parse_target(target_os, &canonical, &id) != 0 || !stage0_id_is_os(id))) {
         fprintf(stderr, "boot-switch: unknown operating system '%s' (expected macos, linux or android)\n", target_os);
         return -1;
     }
@@ -580,7 +581,7 @@ int main(int argc, char **argv)
     if (strcmp(opts.cmd, "default") == 0) {
         const char *canonical = NULL;
         unsigned target_id = STAGE0_ID_NONE;
-        if (parse_target(opts.target, &canonical, &target_id) != 0 || target_id == STAGE0_ID_MENU) {
+        if (parse_target(opts.target, &canonical, &target_id) != 0 || !stage0_id_is_os(target_id)) {
             fprintf(stderr, "boot-switch: unknown operating system '%s' (expected macos, linux or android)\n", opts.target);
             return 1;
         }
@@ -596,7 +597,7 @@ int main(int argc, char **argv)
         const char *canonical = NULL;
         unsigned target_id = STAGE0_ID_NONE;
         if (parse_target(opts.target, &canonical, &target_id) != 0) {
-            fprintf(stderr, "boot-switch: unknown boot target '%s' (expected macos, linux, android or menu)\n", opts.target);
+            fprintf(stderr, "boot-switch: unknown boot target '%s' (expected macos, linux, android, menu or fastboot)\n", opts.target);
             return 2;
         }
 #ifdef __linux__

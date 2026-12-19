@@ -79,11 +79,13 @@
 "panel.switch.cancel" = "Cancel";
 "panel.switch.ubuntu" = "Restart to Ubuntu";
 "panel.switch.android" = "Restart to Android";
+"panel.switch.fastboot" = "Restart to Fastboot";
 
 "switch.target.linux" = "Ubuntu";
 "switch.target.android" = "Android";
 "switch.target.macos" = "macOS";
 "switch.target.menu" = "Boot Menu";
+"switch.target.fastboot" = "Fastboot";
 "switch.confirmTitle" = "Restart to %@?";
 "switch.confirmBody" = "macOS will restart normally; apps with unsaved work will prompt you to save.";
 "switch.confirmButton" = "Restart";

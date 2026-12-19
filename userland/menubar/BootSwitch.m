@@ -13,6 +13,7 @@ static NSString *canonicalSwitchTarget(NSString *target) {
     NSString *lower = [target lowercaseString];
     if ([lower isEqualToString:@"linux"] || [lower isEqualToString:@"ubuntu"]) return @"linux";
     if ([lower isEqualToString:@"android"]) return @"android";
+    if ([lower isEqualToString:@"fastboot"]) return @"fastboot";
     if ([lower isEqualToString:@"none"]) return @"none";
     return nil;
 }

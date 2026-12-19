@@ -287,6 +287,7 @@ typedef struct {
     bool show_card;
     bool show_linux;
     bool show_android;
+    bool show_fastboot;
     double card_height;
     double linux_x;
     double linux_y;
@@ -294,6 +295,9 @@ typedef struct {
     double android_x;
     double android_y;
     double android_w;
+    double fastboot_x;
+    double fastboot_y;
+    double fastboot_w;
 } ErhaiSwitchCardLayout;
 
 static inline ErhaiSwitchCardLayout erhai_compute_switch_layout(bool have_linux,
@@ -305,20 +309,13 @@ static inline ErhaiSwitchCardLayout erhai_compute_switch_layout(bool have_linux,
     const double full_w = 312.0;
     const double half_w = 152.0;
     const double right_x = 172.0;
+    const double row_step = 38.0;
     const double btn_y = has_pending ? 41.0 : 9.0;
 
-    if (!have_linux && !have_android) {
-        if (!has_pending) {
-            return out;
-        }
-        out.show_card = true;
-        out.card_height = 40.0;
-        return out;
-    }
-
     out.show_card = true;
-    out.card_height = has_pending ? 80.0 : 48.0;
+    out.show_fastboot = true;
     if (have_linux && have_android) {
+        out.card_height = has_pending ? 118.0 : 86.0;
         out.show_linux = true;
         out.linux_x = pad_x;
         out.linux_y = btn_y;
@@ -327,16 +324,32 @@ static inline ErhaiSwitchCardLayout erhai_compute_switch_layout(bool have_linux,
         out.android_x = right_x;
         out.android_y = btn_y;
         out.android_w = half_w;
+        out.fastboot_x = pad_x;
+        out.fastboot_y = btn_y + row_step;
+        out.fastboot_w = full_w;
     } else if (have_linux) {
+        out.card_height = has_pending ? 80.0 : 48.0;
         out.show_linux = true;
         out.linux_x = pad_x;
         out.linux_y = btn_y;
-        out.linux_w = full_w;
-    } else {
+        out.linux_w = half_w;
+        out.fastboot_x = right_x;
+        out.fastboot_y = btn_y;
+        out.fastboot_w = half_w;
+    } else if (have_android) {
+        out.card_height = has_pending ? 80.0 : 48.0;
         out.show_android = true;
         out.android_x = pad_x;
         out.android_y = btn_y;
-        out.android_w = full_w;
+        out.android_w = half_w;
+        out.fastboot_x = right_x;
+        out.fastboot_y = btn_y;
+        out.fastboot_w = half_w;
+    } else {
+        out.card_height = has_pending ? 80.0 : 48.0;
+        out.fastboot_x = pad_x;
+        out.fastboot_y = btn_y;
+        out.fastboot_w = full_w;
     }
     return out;
 }

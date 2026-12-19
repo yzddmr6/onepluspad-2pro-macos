@@ -62,6 +62,7 @@ static NSString *localizedTargetName(NSString *target) {
     if ([lower isEqualToString:@"android"]) return L(@"switch.target.android");
     if ([lower isEqualToString:@"macos"]) return L(@"switch.target.macos");
     if ([lower isEqualToString:@"menu"]) return L(@"switch.target.menu");
+    if ([lower isEqualToString:@"fastboot"]) return L(@"switch.target.fastboot");
     return target;
 }
 
@@ -954,7 +955,7 @@ static int runCliSwitch(int argc, const char *argv[]) {
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--switch") == 0) {
             if (i + 1 >= argc || argv[i + 1][0] == '-') {
-                fprintf(stderr, "ErhaiStatus: --switch requires <linux|android|none>\n");
+                fprintf(stderr, "ErhaiStatus: --switch requires <linux|android|fastboot|none>\n");
                 return 2;
             }
             target = argv[++i];

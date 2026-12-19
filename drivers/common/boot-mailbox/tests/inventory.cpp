@@ -35,7 +35,9 @@ int main(void)
     assert(erhai_boot_request_allowed(mask, STAGE0_ID_ANDROID));
     assert(!erhai_boot_request_allowed(mask, STAGE0_ID_LINUX));
     assert(erhai_boot_request_allowed(mask, STAGE0_ID_MENU));
+    assert(erhai_boot_request_allowed(mask, STAGE0_ID_FASTBOOT));
     assert(!erhai_boot_request_allowed(mask, STAGE0_ID_NONE));
+    assert(!erhai_boot_request_allowed(mask, 6u));
 
     /* macOS + Linux only (temp boot / no Android): have-android false, have-linux true. */
     const uint8_t mac_lnx[4] = { static_cast<uint8_t>(STAGE0_OS_MACOS | STAGE0_OS_LINUX), 0, 0, 0 };
@@ -47,7 +49,7 @@ int main(void)
     assert(!erhai_boot_request_allowed(mask, STAGE0_ID_ANDROID));
     assert(erhai_boot_request_allowed(mask, STAGE0_ID_MENU));
 
-    /* Empty inventory: no OS target allowed, menu still allowed. */
+    /* Empty inventory: no OS target allowed, menu and fastboot still allowed. */
     const uint8_t empty[4] = { 0, 0, 0, 0 };
     assert(erhai_boot_decode_installed_os(empty, 4, &mask) && mask == 0u);
     assert(!erhai_boot_have_android(mask) && !erhai_boot_have_linux(mask));
@@ -55,6 +57,15 @@ int main(void)
     assert(!erhai_boot_request_allowed(mask, STAGE0_ID_LINUX));
     assert(!erhai_boot_request_allowed(mask, STAGE0_ID_ANDROID));
     assert(erhai_boot_request_allowed(mask, STAGE0_ID_MENU));
+    assert(erhai_boot_request_allowed(mask, STAGE0_ID_FASTBOOT));
+
+    /* Power-off clears only pending fastboot requests. */
+    assert(erhai_boot_clear_on_poweroff(STAGE0_ID_FASTBOOT));
+    assert(!erhai_boot_clear_on_poweroff(STAGE0_ID_NONE));
+    assert(!erhai_boot_clear_on_poweroff(STAGE0_ID_ANDROID));
+    assert(!erhai_boot_clear_on_poweroff(STAGE0_ID_MACOS));
+    assert(!erhai_boot_clear_on_poweroff(STAGE0_ID_LINUX));
+    assert(!erhai_boot_clear_on_poweroff(STAGE0_ID_MENU));
 
     return 0;
 }

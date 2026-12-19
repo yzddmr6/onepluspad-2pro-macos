@@ -213,6 +213,27 @@ static inline const char *boot_target_id(stage0_u32 target)
 }
 
 /*
+ * Whether UEFI should immediately execute ErhaiEnterFastboot() for a consumed
+ * Stage 0 handoff record. Suppressed when the SDAM2 one-shot request could not
+ * be cleared (avoiding a fastboot loop) or when the user held a volume key to
+ * enter the boot menu.
+ */
+static inline int boot_handoff_wants_fastboot(const struct stage0_record *handoff)
+{
+    if (!handoff) {
+        return 0;
+    }
+    if ((handoff->flags & STAGE0_HF_REQ_CLEAR_ERR) != 0U) {
+        return 0;
+    }
+    if ((handoff->keys & STAGE0_KEY_VOL_MASK) != 0U ||
+        (handoff->flags & STAGE0_HF_FORCE_MENU) != 0U) {
+        return 0;
+    }
+    return handoff->target == STAGE0_ID_FASTBOOT;
+}
+
+/*
  * Map (entries, configured default and countdown, a valid handoff record, and
  * whether BOOT.PREV.BIN exists on the ESP) to the effective default, countdown
  * and notice.
@@ -261,6 +282,9 @@ static inline struct boot_menu_decision boot_apply_handoff_policy_ex(
             }
         } else if (force_menu) {
             d.menu_countdown_sec = -1;
+        } else if (handoff->target == STAGE0_ID_FASTBOOT) {
+            d.menu_countdown_sec = -1;
+            d.notice             = "Fastboot request failed";
         }
     }
 

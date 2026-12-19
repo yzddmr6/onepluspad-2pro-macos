@@ -7,6 +7,6 @@ BOOL erhaiHaveLinux(void);
 BOOL erhaiHaveAndroid(void);
 NSString * _Nullable erhaiPendingNext(void);
 
-// target: "linux", "ubuntu", "android", or "none".
+// target: "linux", "ubuntu", "android", "fastboot", or "none".
 // When restart is YES and target is not "none", sends kAERestart to loginwindow.
 BOOL erhaiPerformSwitch(NSString * _Nonnull target, BOOL restart, NSString * _Nullable * _Nullable errorOut);

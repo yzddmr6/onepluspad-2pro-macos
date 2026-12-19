@@ -378,11 +378,7 @@ STATIC VOID FilterUninstalledEntries(UNIXNU_CONFIG *Config, stage0_u32 Installed
 
 VOID ErhaiApplyStage0Handoff(UNIXNU_CONFIG *Config)
 {
-    if (Config == NULL || Config->EntryCount == 0) {
-        return;
-    }
-
-    mConfiguredTimeout   = Config->Timeout;
+    mConfiguredTimeout   = (Config != NULL) ? Config->Timeout : 0;
     mFailedMask          = 0;
     mCountedCurrentEntry = FALSE;
     mHaveHandoffRecord   = FALSE;
@@ -414,6 +410,10 @@ VOID ErhaiApplyStage0Handoff(UNIXNU_CONFIG *Config)
                     Handoff.target, Handoff.request_target, Handoff.keys, Handoff.flags, Handoff.boot_mode,
                     Handoff.attempts[0], Handoff.attempts[1], Handoff.attempts[2], Handoff.attempts[3]);
         MenuCheckpoint(Line);
+        if (boot_handoff_wants_fastboot(&Handoff)) {
+            MenuCheckpoint("Menu one-shot fastboot\n");
+            (VOID)ErhaiEnterFastboot(GetEntryMailbox(), "OneShot");
+        }
     } else if (HaveSdam && stage0_sdam_guard_read(&Sdam, &Guard)) {
         // Temporary RAM boots enter UEFI without Stage 0; still honor active guard counts.
         stage0_record_zero(&Handoff);
@@ -424,6 +424,10 @@ VOID ErhaiApplyStage0Handoff(UNIXNU_CONFIG *Config)
         MenuCheckpoint("Menu handoff absent; guard record active\n");
     } else {
         MenuCheckpoint("Menu handoff absent\n");
+    }
+
+    if (Config == NULL || Config->EntryCount == 0) {
+        return;
     }
 
     mInstalledOs = ProbeInstalledOs(Config, mHaveAndroid, &mHasMacosPrev);

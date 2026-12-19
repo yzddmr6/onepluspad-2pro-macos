@@ -131,8 +131,30 @@ static void test_handoff_menu_policy(void)
     /* Explicit STAGE0_ID_MENU request forces the menu on Mac-style timeout=0 multi-OS. */
     memset(&h, 0, sizeof(h));
     h.target = STAGE0_ID_MENU;
+    assert(!boot_handoff_wants_fastboot(&h));
     d = boot_apply_handoff_policy(triple_ids, 6, 2, 0, &h);
     assert(d.default_index == 2 && d.menu_countdown_sec == -1 && d.notice == NULL);
+
+    /* Explicit STAGE0_ID_FASTBOOT request triggers UEFI ErhaiEnterFastboot unless suppressed by
+     * REQ_CLEAR_ERR or a held volume key; if ErhaiEnterFastboot returns an error, policy holds menu. */
+    memset(&h, 0, sizeof(h));
+    h.target = STAGE0_ID_FASTBOOT;
+    h.flags  = STAGE0_HF_REQ_CLEARED;
+    assert(boot_handoff_wants_fastboot(&h));
+    d = boot_apply_handoff_policy(triple_ids, 6, 0, 0, &h);
+    assert(d.menu_countdown_sec == -1 && d.notice != NULL && strstr(d.notice, "Fastboot") != NULL);
+
+    h.keys = STAGE0_KEY_VOL_DOWN;
+    assert(!boot_handoff_wants_fastboot(&h));
+    d = boot_apply_handoff_policy(triple_ids, 6, 0, 0, &h);
+    assert(d.menu_countdown_sec == -1 && d.notice == NULL);
+
+    memset(&h, 0, sizeof(h));
+    h.target = STAGE0_ID_FASTBOOT;
+    h.flags  = STAGE0_HF_REQ_CLEAR_ERR;
+    assert(!boot_handoff_wants_fastboot(&h));
+    d = boot_apply_handoff_policy(triple_ids, 6, 0, 0, &h);
+    assert(d.menu_countdown_sec == -1 && d.notice != NULL && strstr(d.notice, "cleared") != NULL);
 
     /* A request that stage 0 could not clear pauses at the menu with an explanation
      * and never switches default_index to the uncleared request target. */
@@ -729,7 +751,7 @@ static void test_picker_layout_touch_and_assets(void)
             }
         }
     }
-    /* Verify all 6 actual BootHandoff.h notice strings are translated in gPickerNotices. */
+    /* Verify all 7 actual BootHandoff.h notice strings are translated in gPickerNotices. */
     const char *ids_n[] = { "macos", "android" };
     struct stage0_record hr;
     memset(&hr, 0, sizeof(hr));
@@ -741,13 +763,16 @@ static void test_picker_layout_touch_and_assets(void)
     memset(&hr, 0, sizeof(hr));
     hr.attempts[STAGE0_ATTEMPT_BOOT_BIN] = BOOT_GUARD_PAUSE_ATTEMPTS;
     const char *n_prev = boot_apply_handoff_policy_ex(ids_n, 2U, 0U, 3, &hr, 1).notice;
-    const char *handoff_notices[6] = {
-        n_clear, n_missing, n_prev,
+    memset(&hr, 0, sizeof(hr));
+    hr.target = STAGE0_ID_FASTBOOT;
+    const char *n_fastboot = boot_apply_handoff_policy_ex(ids_n, 2U, 0U, 3, &hr, 0).notice;
+    const char *handoff_notices[7] = {
+        n_clear, n_missing, n_prev, n_fastboot,
         boot_entry_pause_notice("macos"),
         boot_entry_pause_notice("linux"),
         boot_entry_pause_notice("other"),
     };
-    for (unsigned i = 0U; i < 6U; ++i) {
+    for (unsigned i = 0U; i < 7U; ++i) {
         assert(handoff_notices[i] != NULL);
         unsigned matched = 0U;
         for (unsigned j = 0U; j < PICKER_NOTICE_COUNT; ++j) {
