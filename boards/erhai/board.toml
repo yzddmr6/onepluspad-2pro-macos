@@ -468,6 +468,16 @@ gpio_ppid = 0x18d
 gpio_vol_down_bit = 0x01
 gpio_vol_up_bit = 0x00
 
+[touch]
+# Linux sm8750-erhai.dts (nt36536@0, spi4 pins 48..51, irq gpio162, 12 MHz max SPI clock).
+tlmm = 0x0f100000
+miso = 48
+mosi = 49
+clk = 50
+cs = 51
+irq = 162
+spi_max_hz = 12000000
+
 [rtc]
 # Linux sm8750-erhai.dts: pmk8550_sdam_2 rtc-offset@bc.
 sdam_offset = 0xbc

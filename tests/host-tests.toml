@@ -1048,9 +1048,16 @@ run = "python3 boot/menu/test_config.py"
 
 [[test]]
 name = "boot-manager"
-paths = ["firmware/boot-manager/", "boot/stage0/handoff.h", "tools/gen-picker-assets.py"]
+paths = ["firmware/boot-manager/", "drivers/common/include/Sm8750Sha256.h", "boot/stage0/handoff.h", "tools/gen-picker-assets.py", "tools/boot-stage-darwin.py", "boards/erhai/board.toml", "pins/vendor-firmware.lock.toml"]
 run = '''
-cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all firmware/boot-manager/tests/test_boot_manager.c -o "$OUT/t"
+python3 - > "$OUT/ErhaiBootBoard.h" <<'PY'
+import runpy, tomllib
+from pathlib import Path
+render = runpy.run_path('tools/boot-stage-darwin.py')['render_boot_board_header']
+print(render(tomllib.loads(Path('boards/erhai/board.toml').read_text()),
+             tomllib.loads(Path('pins/vendor-firmware.lock.toml').read_text())))
+PY
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" -Idrivers/common/include firmware/boot-manager/tests/test_boot_manager.c -o "$OUT/t"
 "$OUT/t"
 python3 firmware/boot-manager/tests/test_menu_watchdog.py
 FONT=/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc

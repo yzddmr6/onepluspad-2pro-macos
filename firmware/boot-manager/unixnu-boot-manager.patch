@@ -931,7 +931,7 @@ index e3e4619..fd3fc80 100644
 +  if (Picker && !EFI_ERROR (gBS->LocateProtocol (&gEfiAbsolutePointerProtocolGuid, NULL, (VOID **)&Touch)) &&
 +      (Touch != NULL) && (Touch->Mode != NULL)) {
 +    EFI_ABSOLUTE_POINTER_STATE  Drain;
-+    if (!EFI_ERROR (Touch->GetState (Touch, &Drain))) {
++    while (!EFI_ERROR (Touch->GetState (Touch, &Drain))) {
 +      TouchDown = (Drain.ActiveButtons & EFI_ABSP_TouchActive) != 0;
 +    }
 +    TouchEvent           = EventCount;
@@ -1199,7 +1199,7 @@ index e3e4619..fd3fc80 100644
 +  }
 +  if (Touch != NULL) {
 +    EFI_ABSOLUTE_POINTER_STATE  Drain;
-+    if (!EFI_ERROR (Touch->GetState (Touch, &Drain))) {
++    while (!EFI_ERROR (Touch->GetState (Touch, &Drain))) {
 +      TouchDown = (Drain.ActiveButtons & EFI_ABSP_TouchActive) != 0;
 +    }
    }

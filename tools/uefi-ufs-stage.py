@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Stage the read-only UFS driver (ESP + optional Linux rootfs window) and upstream Ext4Dxe in a firmware tree."""
 import argparse
+import hashlib
+import tomllib
 import re
 import shutil
 from pathlib import Path
@@ -56,10 +58,24 @@ def stage(tree, esp_name, linux_rootfs_name):
     shutil.copyfile(LOADER / "BaseUcs2Utf8Lib.inf", redfish / "Library/BaseUcs2Utf8Lib/BaseUcs2Utf8Lib.inf")
 
     # The ESP volume is mounted before the launcher runs; UniXNU.efi and Ext4Dxe.efi stay on the ESP, out of the FD.
+    # Updates replace the FD, not arbitrary files on the ESP. Keep the panel image with its driver.
+    name = 'novatek/nt36536-xn242.bin'
+    pins = tomllib.loads((ROOT / 'pins/vendor-firmware.lock.toml').read_text())['file']
+    pin = next(f for f in pins if f['path'] == name)
+    image = (ROOT / 'firmware/vendor/erhai' / name).read_bytes()
+    if len(image) != pin['size'] or hashlib.sha256(image).hexdigest() != pin['sha256']:
+        raise ValueError(f'{name} does not match its firmware pin')
+    with (board / 'BootManager/TouchFirmware.h').open('w') as header:
+        header.write('STATIC CONST UINT8 mTouchFirmware[] = {\n')
+        for offset in range(0, len(image), 16):
+            header.write(','.join(f'0x{b:02x}' for b in image[offset:offset + 16]) + ',\n')
+        header.write('};\n')
+
     drivers = ["MdeModulePkg/Universal/Disk/UnicodeCollation/EnglishDxe/EnglishDxe.inf",
                "MdeModulePkg/Universal/Disk/DiskIoDxe/DiskIoDxe.inf",
                "FatPkg/EnhancedFatDxe/Fat.inf",
-               "erhaiPkg/UfsEsp/UfsEspDxe.inf"]
+               "erhaiPkg/UfsEsp/UfsEspDxe.inf",
+               "erhaiPkg/BootManager/ErhaiTouchDxe.inf"]
     launcher = "erhaiPkg/BootManager/UniXNULaunchDxe.inf"
 
     def replace_exact(text, old, new, label):

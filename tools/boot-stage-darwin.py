@@ -10,7 +10,7 @@ import shutil
 import tomllib
 
 
-def render_boot_board_header(board_cfg):
+def render_boot_board_header(board_cfg, pins_cfg):
     """C constants for the menu drivers from boards/erhai/board.toml; a missing optional key disables its feature."""
     spmi = board_cfg["adt"]["chosen"]["erhai-torch"]["u64"]
     inp = board_cfg["input"]
@@ -21,6 +21,13 @@ def render_boot_board_header(board_cfg):
     sdam_offset = stage0.get("sdam_offset", 0)
     sdam_stage_offset = stage0.get("sdam_stage_offset", 0)
     reason = boot.get("menu", {})
+    touch = board_cfg["touch"]
+    panel = board_cfg["display"]["panel"]["active"]
+    pin = next((f for f in pins_cfg.get("file", [])
+                if f.get("path") == "novatek/nt36536-xn242.bin"), None)
+    if pin is None:
+        raise ValueError("pins/vendor-firmware.lock.toml has no novatek/nt36536-xn242.bin entry")
+    digest = ",".join(f"0x{pin['sha256'][i:i + 2]}" for i in range(0, 64, 2))
     values = [
         ("ERHAI_SPMI_CORE", spmi["spmi-core"], "UL"),
         ("ERHAI_SPMI_CONFIG", spmi["spmi-config"], "UL"),
@@ -41,9 +48,23 @@ def render_boot_board_header(board_cfg):
         ("ERHAI_REBOOT_REASON_OFFSET", reason.get("reboot_reason_offset", 0), "U"),
         ("ERHAI_REBOOT_REASON_SHIFT", reason.get("reboot_reason_shift", 0), "U"),
         ("ERHAI_REBOOT_MODE_BOOTLOADER", reason.get("reboot_mode_bootloader", 0), "U"),
+        ("ERHAI_TOUCH_TLMM", touch["tlmm"], "UL"),
+        ("ERHAI_TOUCH_MISO_GPIO", touch["miso"], "U"),
+        ("ERHAI_TOUCH_MOSI_GPIO", touch["mosi"], "U"),
+        ("ERHAI_TOUCH_CLK_GPIO", touch["clk"], "U"),
+        ("ERHAI_TOUCH_CS_GPIO", touch["cs"], "U"),
+        ("ERHAI_TOUCH_IRQ_GPIO", touch["irq"], "U"),
+        ("ERHAI_TOUCH_SPI_MAX_HZ", touch["spi_max_hz"], "U"),
+        # NT36536 reports portrait coordinates; the picker uses landscape GOP pixels.
+        ("ERHAI_TOUCH_RAW_W", panel[1], "U"),
+        ("ERHAI_TOUCH_RAW_H", panel[0], "U"),
+        ("ERHAI_TOUCH_DISP_W", panel[0], "U"),
+        ("ERHAI_TOUCH_DISP_H", panel[1], "U"),
+        ("ERHAI_TOUCH_FW_SIZE", pin["size"], "U"),
     ]
-    return "/* SPDX-License-Identifier: BSD-2-Clause-Patent */\n#pragma once\n" + "".join(
+    header = "/* SPDX-License-Identifier: BSD-2-Clause-Patent */\n#pragma once\n" + "".join(
         f"#define {name:<30} {value:#x}{suffix}\n" for name, value, suffix in values)
+    return header + f"#define ERHAI_TOUCH_FW_SHA256 {{{digest}}}\n"
 
 
 def check_mailbox_mapping(memory_map_c, base):
@@ -117,11 +138,13 @@ def main():
     bm_src = repo / "firmware/boot-manager"
     bm_dir = board / "BootManager"
     bm_dir.mkdir()
-    board_header = render_boot_board_header(board_cfg)
+    board_header = render_boot_board_header(board_cfg, tomllib.loads((repo / "pins/vendor-firmware.lock.toml").read_text()))
     (bm_dir / "ErhaiBootBoard.h").write_text(board_header)
     for name in ("ButtonsLogic.h", "ErhaiBootTerminal.h", "ErhaiButtonsDxe.c", "ErhaiButtonsDxe.inf", "ErhaiSdam.h",
+                 "ErhaiTouchDxe.c", "ErhaiTouchDxe.inf", "TouchLogic.h",
                  "UniXNULaunchDxe.c", "UniXNULaunchDxe.inf"):
         shutil.copyfile(bm_src / name, bm_dir / name)
+    shutil.copyfile(repo / "drivers/common/include/Sm8750Sha256.h", bm_dir / "Sm8750Sha256.h")
     shutil.copyfile(repo / "firmware/diagnostic/Checkpoint.h", bm_dir / "Checkpoint.h")
     shutil.copyfile(repo / "boot/darwin/Handoff.h", bm_dir / "Handoff.h")
     (bm_dir / "BoardPartition.h").write_text(
