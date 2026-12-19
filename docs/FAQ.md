@@ -78,6 +78,36 @@ Release 提供不含 Apple 文件、没有和 Apple 内核扩展链接过的预�
 
 壁纸、屏幕保护程序、唤醒时要不要密码和 Spotlight 都和原生一样。安全方面的不同见[安全说明](../SECURITY.md)。
 
+## 原装键盘盖怎么复制粘贴
+
+按 **左 Alt+C** 复制，按 **左 Alt+V** 粘贴。键盘盖按 Mac 的位置排列修饰键：空格两侧是 Command（⌘），外侧是 Option（⌥）。所以空格左边的 `Alt` 是 Command，再往左的 `Win` 是 Option，左 `Ctrl` 仍是 Control。
+
+如果习惯用 **Win+C** 和 **Win+V**，可以临时互换两侧的 Command 和 Option。注意，右 `Ctrl` 默认是右 Option，互换后会变成右 Command。下例只匹配吸附的键盘盖，不改蓝牙键盘。
+
+吸附键盘盖后，先在终端查看现有映射：
+
+```sh
+cover='{"VendorID":0x22d9,"ProductID":0x3869,"Transport":"Serial","PrimaryUsagePage":1,"PrimaryUsage":6}'
+hidutil property --matching "$cover" --get UserKeyMapping
+```
+
+**只在匹配到一个设备且 `UserKeyMapping` 为 `(null)` 或空列表时继续。** 下列命令会替换该设备的全部 `UserKeyMapping` 映射。请在同一个终端窗口运行：
+
+```sh
+hidutil property --matching "${cover:?}" --set '{"UserKeyMapping":[
+  {"HIDKeyboardModifierMappingSrc":0x7000000E2,"HIDKeyboardModifierMappingDst":0x7000000E3},
+  {"HIDKeyboardModifierMappingSrc":0x7000000E3,"HIDKeyboardModifierMappingDst":0x7000000E2},
+  {"HIDKeyboardModifierMappingSrc":0x7000000E6,"HIDKeyboardModifierMappingDst":0x7000000E7},
+  {"HIDKeyboardModifierMappingSrc":0x7000000E7,"HIDKeyboardModifierMappingDst":0x7000000E6}
+]}'
+```
+
+重启或移除键盘服务后，临时映射失效。要立即还原，先重新运行查询命令，确认只有上面四条映射再清空：
+
+```sh
+hidutil property --matching "${cover:?}" --set '{"UserKeyMapping":[]}'
+```
+
 ## 怎么看版本
 
 - 终端运行 `ioreg -p IODeviceTree -n chosen -r -l`：`system-firmware-version` 是项目版本和 12 位提交号，`firmware-version` 是 DarwinBoot 和 UEFI 的钉住提交。

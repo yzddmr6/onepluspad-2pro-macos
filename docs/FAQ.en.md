@@ -78,6 +78,36 @@ Only what had to change:
 
 The wallpaper, screen saver, password on wake and Spotlight are the same as on native macOS. Security differences are described in [security](../SECURITY.en.md).
 
+## How do I copy and paste on the official keyboard cover
+
+Press **Left Alt+C** to copy and **Left Alt+V** to paste. The cover follows the Mac layout: Command (⌘) sits on either side of the space bar, with Option (⌥) one key farther out. That makes the left `Alt` key Command and the `Win` key Option. Left `Ctrl` is still Control.
+
+If you prefer **Win+C** and **Win+V**, you can temporarily swap Command and Option on both sides. This also changes right `Ctrl` from right Option to right Command. The example below targets only the attached cover, not Bluetooth keyboards.
+
+With the cover attached, check the current mapping in Terminal:
+
+```sh
+cover='{"VendorID":0x22d9,"ProductID":0x3869,"Transport":"Serial","PrimaryUsagePage":1,"PrimaryUsage":6}'
+hidutil property --matching "$cover" --get UserKeyMapping
+```
+
+**Continue only if exactly one device matches and `UserKeyMapping` is `(null)` or an empty list.** The next command replaces the entire `UserKeyMapping` list for that device. Run it in the same Terminal window:
+
+```sh
+hidutil property --matching "${cover:?}" --set '{"UserKeyMapping":[
+  {"HIDKeyboardModifierMappingSrc":0x7000000E2,"HIDKeyboardModifierMappingDst":0x7000000E3},
+  {"HIDKeyboardModifierMappingSrc":0x7000000E3,"HIDKeyboardModifierMappingDst":0x7000000E2},
+  {"HIDKeyboardModifierMappingSrc":0x7000000E6,"HIDKeyboardModifierMappingDst":0x7000000E7},
+  {"HIDKeyboardModifierMappingSrc":0x7000000E7,"HIDKeyboardModifierMappingDst":0x7000000E6}
+]}'
+```
+
+The mapping expires when the system restarts or the keyboard service is removed. To undo it sooner, repeat the query and clear the list only if it still contains just the four mappings above:
+
+```sh
+hidutil property --matching "${cover:?}" --set '{"UserKeyMapping":[]}'
+```
+
 ## How to check the version
 
 - In Terminal, run `ioreg -p IODeviceTree -n chosen -r -l`: `system-firmware-version` is the project version and 12-character commit, `firmware-version` the pinned DarwinBoot and UEFI commits.
