@@ -37,6 +37,7 @@
 #include "../CopyRows.h"
 #include "GopCompose.h"
 #include "GopFence.h"
+#include "GopFrameInfo.h"
 #include "GopRefresh.h"
 #include "GopShotDiagnostics.h"
 #include "../Sm8750Dpu/Sm8750DpuFlipClient.h"           // sm8750PrepareSurface: how the copy's kept maps prepare a surface
@@ -2328,6 +2329,36 @@ static void testTimedPresent()
     CHECK(evaluatePresent(nextEdge + (P * 7) / 8, aged) == PresentVerdict::HoldUntilEdge);
 }
 
+static void testFrameInfo()
+{
+    static const char *const expected[] = {
+        "Presentation_time",
+        "Presentation_delta",
+        "Requested_presentation",
+        "Flags",
+        "CA_mode",
+    };
+    for (unsigned i = 0; i < 5; ++i) {
+        unsigned count = 0, mask = ~0u;
+        char key[64];
+        std::memset(key, 'x', sizeof key);
+        CHECK(gopframeinfo::supported(i, &count, &key, &mask));
+        CHECK(count == 5 && mask == 0);
+        CHECK(!std::strcmp(key, expected[i]));
+        for (unsigned j = unsigned(std::strlen(expected[i])) + 1; j < sizeof key; ++j)
+            CHECK(key[j] == 0);
+    }
+    unsigned count = 0, mask = ~0u;
+    char key[64];
+    std::memset(key, 'x', sizeof key);
+    CHECK(!gopframeinfo::supported(5, &count, &key, &mask));
+    CHECK(count == 5 && mask == 0);
+    for (unsigned j = 0; j < sizeof key; ++j)
+        CHECK(key[j] == 0);
+    CHECK(!gopframeinfo::supported(~0u, &count, &key, &mask));
+    CHECK(count == 5 && mask == 0);
+}
+
 int main()
 {
     testPresentationContent();
@@ -2338,6 +2369,7 @@ int main()
     testTimedPresent();
     testFencePoll();
     testColorLog();
+    testFrameInfo();
   testGeometry();
   testParallelRows();
   testPixels();
