@@ -77,7 +77,8 @@ def build(text, stage):
     pack = stage / 'erhai-sensors.pack'
     result = subprocess.run([sys.executable, '-I', GENERATOR, '--rom-config', stage / 'rom',
                              '--persist', stage / 'persist/sensors', '--soc0', stage / 'soc0', '--out', pack],
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                            encoding='utf-8', errors='replace')
     need(result.returncode == 0, 'Sensor pack: ' + result.stdout.strip())
     print(result.stdout.strip(), flush=True)
     return pack

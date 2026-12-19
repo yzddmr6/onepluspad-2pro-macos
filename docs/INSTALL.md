@@ -30,7 +30,7 @@
 
 | 项目 | 要求 |
 | --- | --- |
-| 系统 | x86_64 Linux。`/dev/kvm` 存在，当前用户能读写（在 `kvm` 组里） |
+| 系统 | x86_64 Linux（含开启 KVM 的 Windows WSL2）。`/dev/kvm` 存在，当前用户能读写（在 `kvm` 组里） |
 | Python | 3.12 或更新 |
 | 程序 | Ubuntu 24.04 上运行 `sudo apt install git tar cpio dpkg zstd file busybox-static qemu-system-x86 mtools python3-cryptography liblzfse1`。构建开始前的检查会列出缺少的每一项 |
 | 空间 | `--output` 所在的文件系统有 35 GiB 可用空间，并支持稀疏文件（ext4、XFS、Btrfs 都可以）。在同一个输出目录里再次构建需要约 25 GiB |
@@ -42,18 +42,20 @@
 
 | 项目 | 要求 |
 | --- | --- |
-| 系统 | Linux 或 macOS。可以和构建用的电脑是同一台 |
+| 系统 | Linux、macOS 或 Windows。可以和构建用的电脑是同一台 |
 | Python | 3.11 或更新 |
-| 程序 | `fastboot`（Android platform-tools；Ubuntu 上运行 `sudo apt install fastboot adb`） |
+| 程序 | `fastboot`（Android platform-tools；Ubuntu 上运行 `sudo apt install fastboot adb`，Windows 上使用 Google Platform Tools 的 `fastboot.exe`） |
 | 文件 | 与构建时相同版本的源码，以及构建出的安装包目录 |
 | 连接 | 一根 USB-C 数据线 |
 
-Linux 电脑先装一次 udev 规则（在源码目录里运行）。它让当前用户能打开安装环境的 USB 串口，并让 ModemManager 不去碰这个串口。没装或是旧版时，安装器在启动平板之前就会停下并给出这两条命令。macOS 电脑不需要这一步。
+Linux 电脑先装一次 udev 规则（在源码目录里运行）。它让当前用户能打开安装环境的 USB 串口，并让 ModemManager 不去碰这个串口。没装或是旧版时，安装器在启动平板之前就会停下并给出这两条命令。macOS 和 Windows 电脑不需要这一步。
 
 ```sh
 sudo install -m 644 tools/installer/70-onepluspad-2pro-macos-installer.rules /etc/udev/rules.d/
 sudo udevadm control --reload
 ```
+
+Windows 电脑直接运行 `python tools\install`，不需要 `usbipd` 透传 USB。平板进入 bootloader fastboot 后，若设备管理器里显示未装驱动的 `Android`（`VID_18D1&PID_D00D`），装一次官方 Google USB Driver 并为其选用 `Android Bootloader Interface`。RAM 安装环境的 USB 串口由系统自带的 `usbser.sys` 接管，不需要另装驱动；如果此前用 `usbipd` 绑定过平板，先在管理员终端运行 `usbipd unbind --all` 释放。在 WSL2 里构建安装包时，按[构建安装包](#构建安装包)直接在 WSL2 中运行 `tools/build`，构建完成后在 Windows 上运行 `python tools\install`，`--bundle` 指向 `\\wsl.localhost\<发行版>\...`，`--work` 放在 Windows 本地磁盘。
 
 ### 进入 fastboot
 
@@ -541,7 +543,7 @@ python3 tools/install restore-android --serial SERIAL \
 
 | 信息 | 含义 | 怎么办 |
 | --- | --- | --- |
-| `Installer USB serial did not appear` | 120 秒内没有出现安装环境的 USB 串口 | 换数据线或 USB 口，确认 udev 规则已装；仍不行用 `--port` 指定（Linux `/dev/ttyACM0`，macOS `/dev/cu.usbmodem…`） |
+| `Installer USB serial did not appear` | 120 秒内没有出现安装环境的 USB 串口 | 换数据线或 USB 口，Linux 确认 udev 规则已装、Windows 确认未被 `usbipd` 占用；仍不行用 `--port` 指定（Linux `/dev/ttyACM0`，macOS `/dev/cu.usbmodem…`，Windows `COM4`） |
 | `Multiple serial devices; select one with --port` | 电脑上有多个可能的串口 | 用 `--port` 指定 |
 | `Wrong tablet model`、`Wrong board project ID`、`Serial port belongs to a different tablet` | 不是受支持的机型，或 `--serial` 不是这台平板 | 核对型号和 `fastboot devices` 的序列号 |
 | `The boot firmware cannot build a memory map from this tablet's device tree` | 启动固件无法处理这台平板的设备树 | 什么都没写。提 Issue |

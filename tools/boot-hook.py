@@ -90,7 +90,9 @@ def sha256_hex(data):
 
 
 def read_regular(path, limit):
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    # Windows lacks O_NONBLOCK and opens raw descriptors in text mode without O_BINARY.
+    flags = os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0)
+    fd = os.open(path, flags)
     with os.fdopen(fd, 'rb') as handle:
         st = os.fstat(handle.fileno())
         need(stat.S_ISREG(st.st_mode), f'{path}: input must be a regular file')
@@ -800,7 +802,8 @@ def seal_boot_image(payload, capacity, avb_meta, avbtool, output_path):
     try:
         with os.fdopen(fd, 'wb') as handle:
             handle.write(payload)
-        subprocess.run([*cmd, '--image', str(tmp_path)], check=True, capture_output=True, text=True)
+        subprocess.run([*cmd, '--image', str(tmp_path)], check=True, capture_output=True, text=True,
+                       encoding='utf-8', errors='replace')
         os.replace(tmp_path, output_path)
     except Exception:
         tmp_path.unlink(missing_ok=True)

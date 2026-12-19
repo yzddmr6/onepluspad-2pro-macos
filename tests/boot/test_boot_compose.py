@@ -252,6 +252,30 @@ class Compose(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'overlapping splash framebuffer range inconsistently'):
                 H['ensure_splash_dtb'](source, base, size)
 
+    def test_read_regular_windows_flags(self):
+        import os
+        import types
+        import unittest.mock
+        sample = self.root / 'sample.bin'
+        sample.write_bytes(b'\x00\x1a\r\nhello')
+        seen_flags = []
+        sentinel_binary = 0x8000
+
+        def fake_open(path, flags):
+            seen_flags.append(flags)
+            return os.open(path, os.O_RDONLY | getattr(os, 'O_BINARY', 0))
+
+        fake_os = types.SimpleNamespace(
+            O_RDONLY=os.O_RDONLY,
+            O_BINARY=sentinel_binary,
+            open=fake_open,
+            fdopen=os.fdopen,
+            fstat=os.fstat,
+        )
+        with unittest.mock.patch.dict(H['read_regular'].__globals__, {'os': fake_os}):
+            self.assertEqual(H['read_regular'](sample, 64), b'\x00\x1a\r\nhello')
+        self.assertEqual(seen_flags, [os.O_RDONLY | sentinel_binary])
+
 
 if __name__ == '__main__':
     unittest.main()

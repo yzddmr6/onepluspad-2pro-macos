@@ -225,7 +225,7 @@ class Installer:
         self.channel.download('/run/gpt.bin', backup / 'gpt.bin')
         need(digest(backup / 'gpt.bin') == self.channel.run('sha256sum /run/gpt.bin').split()[0],
              'GPT backup transfer mismatch; refusing writes')
-        (backup / 'table.txt').write_text(self.raw)
+        (backup / 'table.txt').write_text(self.raw, encoding='utf-8', newline='\n')
         current = backup / 'current'
         current.mkdir()
         for name in TRIPLET:
@@ -555,11 +555,13 @@ class Installer:
             stream.flush()
             os.fsync(stream.fileno())
         temporary.replace(path)
-        fd = os.open(self.work, os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        # Windows CRT rejects os.open() on a directory handle; skip directory fsync there.
+        if sys.platform != 'win32':
+            fd = os.open(self.work, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
 
     def resume(self):
         self.validate_bundle()
@@ -753,6 +755,7 @@ class Installer:
                 macos=menu_config.MacosEntry(args=TRIAL_BOOT_ARGS),
             ),
             encoding='utf-8',
+            newline='\n',
         )
         self.reconnect()
         self.install_files([(trial_toml, 'EFI/UniXNU/unixnu.toml')], esp)
@@ -1041,6 +1044,7 @@ class Installer:
                     macos=menu_config.MacosEntry(args=TRIAL_BOOT_ARGS),
                 ),
                 encoding='utf-8',
+                newline='\n',
             )
             self.channel.reboot_bootloader()
             need(self.fb.variable('current-slot') == 'a', 'Active slot changed')

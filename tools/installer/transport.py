@@ -1,23 +1,27 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""POSIX USB ACM transport; Python standard library only, Linux and macOS."""
+"""USB ACM transport; Python standard library only, Linux, macOS and Windows."""
 import base64
 import binascii
 from collections import deque
 import glob
-import grp
 import gzip
 import os
 from pathlib import Path
 import plistlib
-import select
 import shlex
 import subprocess
 import sys
-import termios
 import time
-import tty
 from xml.parsers.expat import ExpatError
 import zlib
+
+if sys.platform == 'win32':
+    import win32_serial
+else:
+    import grp
+    import select
+    import termios
+    import tty
 
 
 RULE = '70-onepluspad-2pro-macos-installer.rules'
@@ -111,6 +115,8 @@ def installer_ports(serial=None):
     """Ports the RAM installer of tablet `serial` may be on. Its gadget reports the tablet serial number
     (boot/installer/init), which leaves out other ACM devices, such as the macOS debug gadget that
     the trial boot brings up on the same tablet."""
+    if sys.platform == 'win32':
+        return win32_serial.installer_ports(serial)
     linux = [p for p in glob.glob('/dev/ttyACM*') if serial is None or usb_serial(Path(p).name) == serial]
     if linux and UDEV.exists():
         # udev makes a node's /dev/serial/by-id link after its rules have set the node's group and mode
@@ -127,32 +133,50 @@ def installer_ports(serial=None):
 class Serial:
     def __init__(self, path=None, timeout=120, serial=None):
         deadline = time.monotonic() + timeout
+        self.win_port = None
         while True:
-            paths = [path] if path else installer_ports(serial)
-            paths = [p for p in paths if Path(p).exists()]
+            if sys.platform == 'win32':
+                paths = ([path] if win32_serial.port_exists(path) else []) if path else installer_ports(serial)
+            else:
+                paths = [path] if path else installer_ports(serial)
+                paths = [p for p in paths if Path(p).exists()]
             if len(paths) > 1:
                 raise ValueError('Multiple serial devices; select one with --port')
             if paths:
-                break
+                if sys.platform != 'win32':
+                    break
+                try:
+                    self.win_port = win32_serial.Win32Serial(paths[0])
+                    break
+                except FileNotFoundError:
+                    # SetupAPI reports a newly enumerated COM port slightly before usbser.sys publishes \\.\COMx.
+                    pass
             if time.monotonic() >= deadline:
                 raise TimeoutError('Installer USB serial did not appear')
             time.sleep(1)
-        try:
-            self.fd = os.open(paths[0], os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
-        except PermissionError:
-            raise PermissionError(ACCESS_HELP) from None
-        tty.setraw(self.fd)
-        settings = termios.tcgetattr(self.fd)
-        settings[4] = settings[5] = termios.B115200
-        termios.tcsetattr(self.fd, termios.TCSANOW, settings)
+        if sys.platform != 'win32':
+            try:
+                self.fd = os.open(paths[0], os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+            except PermissionError:
+                raise PermissionError(ACCESS_HELP) from None
+            tty.setraw(self.fd)
+            settings = termios.tcgetattr(self.fd)
+            settings[4] = settings[5] = termios.B115200
+            termios.tcsetattr(self.fd, termios.TCSANOW, settings)
         self.partial = b''
         self.lines = deque()
         self.sequence = 0
 
     def close(self):
-        os.close(self.fd)
+        if self.win_port is not None:
+            self.win_port.close()
+        else:
+            os.close(self.fd)
 
     def write(self, data, deadline):
+        if self.win_port is not None:
+            self.win_port.write(data, deadline)
+            return
         view = memoryview(data)
         while view:
             if not select.select([], [self.fd], [], max(0, deadline - time.monotonic()))[1]:
@@ -161,11 +185,14 @@ class Serial:
 
     def line(self, deadline):
         while not self.lines:
-            if not select.select([self.fd], [], [], max(0, deadline - time.monotonic()))[0]:
-                raise TimeoutError('Serial response timed out')
-            chunk = os.read(self.fd, 1 << 20)
-            if not chunk:
-                raise ConnectionError('Installer serial disconnected')
+            if self.win_port is not None:
+                chunk = self.win_port.read(deadline)
+            else:
+                if not select.select([self.fd], [], [], max(0, deadline - time.monotonic()))[0]:
+                    raise TimeoutError('Serial response timed out')
+                chunk = os.read(self.fd, 1 << 20)
+                if not chunk:
+                    raise ConnectionError('Installer serial disconnected')
             *complete, self.partial = (self.partial + chunk).split(b'\n')
             self.lines.extend(complete)
         return self.lines.popleft().rstrip(b'\r')
@@ -245,7 +272,8 @@ class Fastboot:
         command = [*self.base, *map(str, args)]
         print('HOST ' + shlex.join(command), flush=True)
         result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                text=True, timeout=1800 if 'flash' in args else 120)
+                                text=True, encoding='utf-8', errors='replace',
+                                timeout=1800 if 'flash' in args else 120)
         # Print before raising: the bootloader's reason for a refusal is only in this output.
         print(result.stdout.strip(), flush=True)
         result.check_returncode()

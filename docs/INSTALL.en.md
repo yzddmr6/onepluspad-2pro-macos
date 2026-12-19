@@ -30,7 +30,7 @@ The bundle has to be built locally; see [why](FAQ.en.md#why-do-i-have-to-build-i
 
 | Item | Requirement |
 | --- | --- |
-| System | x86_64 Linux. `/dev/kvm` exists and the current user can read and write it (is in the `kvm` group) |
+| System | x86_64 Linux (including Windows WSL2 with KVM enabled). `/dev/kvm` exists and the current user can read and write it (is in the `kvm` group) |
 | Python | 3.12 or newer |
 | Programs | On Ubuntu 24.04: `sudo apt install git tar cpio dpkg zstd file busybox-static qemu-system-x86 mtools python3-cryptography liblzfse1`. The check at the start of the build lists everything that is missing |
 | Space | 35 GiB free on the file system of `--output`, which must support sparse files (ext4, XFS and Btrfs do). Building again in the same output directory needs about 25 GiB |
@@ -42,18 +42,20 @@ Prebuilt mode needs no Docker, no Xcode, no KDK and no Apple account.
 
 | Item | Requirement |
 | --- | --- |
-| System | Linux or macOS. It can be the build computer |
+| System | Linux, macOS or Windows. It can be the build computer |
 | Python | 3.11 or newer |
-| Programs | `fastboot` (Android platform-tools; on Ubuntu, `sudo apt install fastboot adb`) |
+| Programs | `fastboot` (Android platform-tools; on Ubuntu, `sudo apt install fastboot adb`; on Windows, `fastboot.exe` from Google Platform Tools) |
 | Files | The source of the same version used for the build, and the bundle directory the build produced |
 | Connection | A USB-C data cable |
 
-On Linux, install the udev rule once (run in the source directory). It lets the current user open the USB serial port of the installer environment and keeps ModemManager away from that port. Without it, or with an older copy, the installer stops before booting the tablet and prints these two commands. A macOS computer does not need this step.
+On Linux, install the udev rule once (run in the source directory). It lets the current user open the USB serial port of the installer environment and keeps ModemManager away from that port. Without it, or with an older copy, the installer stops before booting the tablet and prints these two commands. macOS and Windows computers do not need this step.
 
 ```sh
 sudo install -m 644 tools/installer/70-onepluspad-2pro-macos-installer.rules /etc/udev/rules.d/
 sudo udevadm control --reload
 ```
+
+On Windows, run `python tools\install` directly; no `usbipd` USB forwarding is needed. When the tablet is in bootloader fastboot, if Device Manager shows an unbound `Android` device (`VID_18D1&PID_D00D`), install the official Google USB Driver once and assign `Android Bootloader Interface` to it. The RAM installer's USB serial port uses Windows' built-in `usbser.sys` without extra drivers; if the tablet was previously bound with `usbipd`, release it first from an elevated shell with `usbipd unbind --all`. When building in WSL2, run `tools/build` inside WSL2 as in [Building the bundle](#building-the-bundle), then run `python tools\install` natively on Windows with `--bundle` pointing to `\\wsl.localhost\<distro>\...` and `--work` on a local Windows drive.
 
 ### Entering fastboot
 
@@ -541,7 +543,7 @@ When the installer fails after starting the RAM installer environment (a preview
 
 | Message | Meaning | What to do |
 | --- | --- | --- |
-| `Installer USB serial did not appear` | The USB serial port of the installer environment did not appear within 120 seconds | Try another cable or USB port and make sure the udev rule is installed; otherwise name the port with `--port` (Linux `/dev/ttyACM0`, macOS `/dev/cu.usbmodem…`) |
+| `Installer USB serial did not appear` | The USB serial port of the installer environment did not appear within 120 seconds | Try another cable or USB port (on Linux make sure the udev rule is installed; on Windows make sure `usbipd` is not holding the device); otherwise name the port with `--port` (Linux `/dev/ttyACM0`, macOS `/dev/cu.usbmodem…`, Windows `COM4`) |
 | `Multiple serial devices; select one with --port` | The computer has more than one candidate port | Name it with `--port` |
 | `Wrong tablet model`, `Wrong board project ID`, `Serial port belongs to a different tablet` | Not a supported model, or `--serial` is not this tablet | Check the model and the serial number in `fastboot devices` |
 | `The boot firmware cannot build a memory map from this tablet's device tree` | The boot firmware cannot handle this tablet's device tree | Nothing was written. Open an issue |
