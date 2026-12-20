@@ -1,0 +1,167 @@
+SPDX-License-Identifier: MIT
+
+Strip enclosing `Type::Array` wrappers from struct buffer pointees in
+`metal2vulkan-air`'s `abi::check::pointee_check` when `air.struct_type_info`
+(`buffer.layout`) is present. Metal shaders that pass storage or uniform
+buffers as references to unsized or fixed-size arrays of structs
+(`constant T (&buf)[]` or `constant T (&buf)[64]`, emitted throughout
+Blender's Metal backend) produce LLVM AIR pointer pointees of `[0 x %struct.T]`
+or `[64 x %struct.T]` while `air.arg_type_size` and `air.struct_type_info`
+describe one element `T`. Previously `pointee_check` compared `air.arg_type_size`
+and bounded `air.struct_type_info` against the outer array's `alloc_size`
+(`0` or `64 * sizeof(T)`), rejecting valid pipelines with
+`Abi(TypeSizeMismatch)` on `air.arg_type_size` (issue #407).
+
+diff --git a/crates/metal2vulkan-air/src/abi/args.rs b/crates/metal2vulkan-air/src/abi/args.rs
+index 2e901c4..bbf4d49 100644
+--- a/crates/metal2vulkan-air/src/abi/args.rs
++++ b/crates/metal2vulkan-air/src/abi/args.rs
+@@ -93,7 +93,7 @@ pub(super) fn field_holder(
+ }
+ 
+ /// `ty` with every enclosing array removed, so an array of members is the member it holds.
+-fn strip_arrays(m: &Module, ty: TypeId) -> TypeId {
++pub(super) fn strip_arrays(m: &Module, ty: TypeId) -> TypeId {
+     let mut ty = ty;
+     // Each step reaches a type interned before the one it came from, so this terminates.
+     while let Some(Type::Array { elem, .. }) = m.types().get(ty) {
+diff --git a/crates/metal2vulkan-air/src/abi/check.rs b/crates/metal2vulkan-air/src/abi/check.rs
+index 17ae8ac..96aadc1 100644
+--- a/crates/metal2vulkan-air/src/abi/check.rs
++++ b/crates/metal2vulkan-air/src/abi/check.rs
+@@ -173,7 +173,7 @@ fn entry(
+         }
+         if let (Some(layouts), Some(pointee)) = (layouts, pointees.param(e.func, p.param as usize))
+         {
+-            pointee_check(abi, layouts, p, pointee, &arg_site, meter)?;
++            pointee_check(m, abi, layouts, p, pointee, &arg_site, meter)?;
+         }
+     }
+     outputs(m, e, *ret, site)?;
+@@ -450,6 +450,7 @@ fn read_through_constant(role: &ParamRole, space: Option<AddrSpace>) -> bool {
+ /// `air.arg_type_size`, `air.arg_type_align_size`, `air.buffer_size`, and `air.struct_type_info` of
+ /// a pointer parameter against the DataLayout of its pointee.
+ pub(super) fn pointee_check(
++    m: &Module,
+     abi: &AirAbi,
+     layouts: &TypeLayouts,
+     p: &ParamBinding,
+@@ -461,6 +462,19 @@ pub(super) fn pointee_check(
+         ParamRole::Buffer(b) | ParamRole::ArgumentBuffer(b) | ParamRole::Threadgroup(b) => b,
+         _ => return Ok(()),
+     };
++    // A reference to an array of structs (`constant T (&)[]` or `constant T (&)[n]`) has an IR
++    // pointee of `[0 x %T]` or `[n x %T]`, while `air.arg_type_size` and `air.struct_type_info`
++    // describe one element `T` (just as `args::field_holder` strips enclosing arrays).
++    let pointee = if buffer.layout.is_some() {
++        let elem = super::args::strip_arrays(m, pointee);
++        if matches!(m.types().get(elem), Some(Type::Struct { .. })) {
++            elem
++        } else {
++            pointee
++        }
++    } else {
++        pointee
++    };
+     let Some(layout) = layouts.get(pointee) else {
+         return Ok(());
+     };
+diff --git a/crates/metal2vulkan-air/src/abi/tests.rs b/crates/metal2vulkan-air/src/abi/tests.rs
+index e946018..537b0c0 100644
+--- a/crates/metal2vulkan-air/src/abi/tests.rs
++++ b/crates/metal2vulkan-air/src/abi/tests.rs
+@@ -2716,6 +2716,12 @@ fn pointee_size_and_layout_checks() {
+     let i32t = b.int(32);
+     let st = b.struct_ty(&[f32t, i32t]);
+     let arr = b.array(i32t, 4);
++    let st_unsized = b.array(st, 0);
++    let st_fixed = b.array(st, 64);
++    let st_row = b.array(st, 4);
++    let st_nested = b.array(st_row, 2);
++    let empty_st = b.struct_ty(&[]);
++    let empty_arr = b.array(empty_st, 4);
+     let m = b.finish().unwrap();
+     let mut me = meter();
+     let layouts = TypeLayouts::new(m.data_layout(), m.types(), &mut me).unwrap();
+@@ -2770,7 +2776,7 @@ fn pointee_size_and_layout_checks() {
+         name: None,
+     };
+     let check = |abi: &AirAbi, p: &ParamBinding, pointee| {
+-        pointee_check(abi, &layouts, p, pointee, &site, &mut meter()).map_err(abi_kind)
++        pointee_check(&m, abi, &layouts, p, pointee, &site, &mut meter()).map_err(abi_kind)
+     };
+     let fields = abi(vec![member(0, 4, 0, None), member(4, 4, 0, None)]);
+     let s0 = Some(StructRef(0));
+@@ -2863,6 +2869,72 @@ fn pointee_size_and_layout_checks() {
+     // An array pointee.
+     let whole = abi(vec![member(0, 4, 4, None)]);
+     assert_eq!(check(&whole, &param(Some(16), None, None, s0), arr), Ok(()));
++    // A reference to an unsized, fixed-size, or nested array of structs (`constant T (&)[]`,
++    // `constant T (&)[64]`, `constant T (&)[2][4]`): `air.arg_type_size` and
++    // `air.struct_type_info` describe one element `T`.
++    assert_eq!(
++        check(&fields, &param(Some(8), Some(4), None, s0), st_unsized),
++        Ok(())
++    );
++    assert_eq!(
++        check(&fields, &param(Some(8), Some(4), Some(64 * 8), s0), st_fixed),
++        Ok(())
++    );
++    assert_eq!(
++        check(&fields, &param(Some(8), Some(4), Some(8 * 8), s0), st_nested),
++        Ok(())
++    );
++    assert_eq!(
++        check(&fields, &param(Some(12), Some(4), None, s0), st_unsized),
++        Err(AbiError::TypeSizeMismatch)
++    );
++    assert_eq!(
++        check(&fields, &param(Some(64 * 8), Some(4), Some(64 * 8), s0), st_fixed),
++        Err(AbiError::TypeSizeMismatch)
++    );
++    assert_eq!(
++        check(&fields, &param(Some(8), Some(4), Some(64 * 8 + 4), s0), st_fixed),
++        Err(AbiError::TypeSizeMismatch)
++    );
++    assert_eq!(
++        check(&past, &param(Some(8), Some(4), None, s0), st_unsized),
++        Err(AbiError::StructInfoMismatch)
++    );
++    assert_eq!(
++        check(&past, &param(Some(8), Some(4), Some(64 * 8), s0), st_fixed),
++        Err(AbiError::StructInfoMismatch)
++    );
++    // Per `air.buffer_size` divisibility rules, any non-zero multiple of the element size passes.
++    assert_eq!(
++        check(&fields, &param(Some(8), Some(4), Some(65 * 8), s0), st_fixed),
++        Ok(())
++    );
++    // Without `air.struct_type_info`, the pointee is not stripped.
++    assert_eq!(
++        check(&plain, &param(Some(64 * 8), Some(4), Some(64 * 8), None), st_fixed),
++        Ok(())
++    );
++    let mut tg_plain = param(Some(64 * 8), Some(4), None, None);
++    let ParamRole::Buffer(tg_arg) = tg_plain.role else {
++        unreachable!("a buffer")
++    };
++    tg_plain.role = ParamRole::Threadgroup(tg_arg);
++    assert_eq!(check(&plain, &tg_plain, st_fixed), Ok(()));
++    let mut tg_struct = param(Some(8), Some(4), None, s0);
++    let ParamRole::Buffer(tg_sarg) = tg_struct.role else {
++        unreachable!("a buffer")
++    };
++    tg_struct.role = ParamRole::Threadgroup(tg_sarg);
++    assert_eq!(check(&fields, &tg_struct, st_fixed), Ok(()));
++    // An array of empty structs stays safe against divide-by-zero on `air.buffer_size`.
++    assert_eq!(
++        check(&plain, &param(Some(0), Some(1), None, s0), empty_arr),
++        Ok(())
++    );
++    assert_eq!(
++        check(&plain, &param(Some(0), Some(1), Some(4), s0), empty_arr),
++        Err(AbiError::TypeSizeMismatch)
++    );
+ 
+     // The member walk follows nested layouts with an explicit stack: a chain far past the
+     // nesting cap (decode refuses one, but the walk does not rely on that) is checked on a

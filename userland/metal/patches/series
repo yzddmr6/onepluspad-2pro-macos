@@ -25,3 +25,4 @@ metal-wake-room-waiter.patch
 unheld-memoryless-colors-left-out.patch
 adreno-830-dont-care-store.patch
 metal-varyings-map-infinities.patch
+abi-struct-array-pointee.patch
