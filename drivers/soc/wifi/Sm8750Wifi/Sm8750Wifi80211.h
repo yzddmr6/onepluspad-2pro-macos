@@ -723,8 +723,9 @@ errno_t Sm8750Wifi80211::apple80211(bool set, sm8750wifi::a80211::Req &rq, const
   uint32_t probes = 0;
   bool live = false;
   IOLockLock(fLock);
+  // A background publication needs no SCAN_DONE. Pick it up at the next list boundary.
+  if (scanSet || (!set && type == kScanResult && fScanEnds.refreshBeforeRead(*fState))) refreshScanLocked();
   if (scanSet) {
-    refreshScanLocked();
     scanReqInfo(rq, io, ask, fScratch);
     live = scanAskLive(*fState, ask);
     probes = scanAskProbes(*fState, ask, probe);
@@ -959,6 +960,7 @@ void Sm8750Wifi80211::refreshScanLocked()
     ++snap.count;
   }
   OSSafeReleaseNULL(property);
+  fScanEnds.pendingList = false;
   ++fListRefreshes;
 }
 

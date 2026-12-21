@@ -4007,9 +4007,6 @@ uint64_t gBgScanAt, gBgScanNext;
 // with scanExpire; the access point of an association that ended by itself is its suspect, and until gBgScanQuickUntil the
 // idle scans come every kBgScanQuickS s, so that a network back on the air is in the list (and airportd's next scan) soon.
 constexpr uint32_t kBgScanQuickS = 30, kBgScanQuickMs = 600000, kScanExpireRounds = 2;
-// Beside an association the channel is left only once the port has been open this long (the handshake's and DHCP's frames
-// first: review of today's merges, #1); the menu's live scans wait for the same.
-constexpr uint32_t kBgScanAfterOpenMs = 10000;
 bool gBgScanIdle, gBgSuspectSet;
 uint8_t gBgSuspect[6];
 uint64_t gBgScanQuickUntil;
@@ -4020,8 +4017,10 @@ bool bgScanEvent(uint32_t id, const uint8_t *payload, uint32_t length)
   // both background ids are taken (a late event of a scan an earlier pass left behind ends nothing of this one: review #5)
   if (!wmiParseScanEvent(ev, payload, length) || (ev.scanId != kBgScanId && ev.scanId != kBgScanId + 1)) return false;
   if (gBgScan != kBgScanSent || ev.scanId != gBgScanIdNow) return true;
-  if (ev.type & kWmiScanEvStartFailed) gBgScanRefused = true;
-  if (ev.type & (kWmiScanEvCompleted | kWmiScanEvDequeued | kWmiScanEvStartFailed)) gBgScanDone = true;
+  if (ev.type & (kWmiScanEvCompleted | kWmiScanEvDequeued | kWmiScanEvStartFailed)) {
+    gBgScanRefused = !scanCompleted(ev);
+    gBgScanDone = true;
+  }
   return true;
 }
 
@@ -4409,7 +4408,7 @@ struct Level8 {
   uint16_t lastReason = 0;
   KeyComplete key;
   bool keyAnswered = false;
-  int32_t rssiDbm = 0;   // this association's beacon signal from the device counters; the snapshot reads it
+  BeaconSignal beacon;
 };
 Level8 gL8;
 uint8_t gL8Out[kStaOutBytes + 64];   // a command of level 8's own (a key is 25 words and its bytes)
@@ -4516,7 +4515,7 @@ extern "C" int sm8750_wifi_assoc_snapshot(struct sm8750_wifi_assoc_snapshot *out
   }
   out->channel = uint16_t(gSta.choice.channel ? gSta.choice.channel : gSta.choice.net.channel);
   out->frequency_mhz = gSta.choice.freq ? gSta.choice.freq : gSta.choice.net.freq;
-  const int32_t beacons = __atomic_load_n(&gL8.rssiDbm, __ATOMIC_RELAXED);
+  const int32_t beacons = gL8.beacon.read();
   out->rssi_dbm = beacons ? beacons : gSta.choice.rssi ? gSta.choice.rssi : gSta.choice.net.rssi;
   const PhyMetrics metrics = phyMetrics(gSta.phy, gSta.choice.net);
   out->rate_mbps = metrics.rateMbps;
@@ -5749,8 +5748,12 @@ bool level8Counters(uint32_t id, const uint8_t *payload, uint32_t length)
     if (wmiGet(r, 0) != gLink.options.vdevId) continue;
     v.seen = true;
     v.beaconSnr = wmiGet(r, 1);
-    if (const int32_t snr = int32_t(v.beaconSnr))
-      __atomic_store_n(&gL8.rssiDbm, gLink.caps.db2dbm ? snr : snr + kNoiseFloorDbm, __ATOMIC_RELAXED);
+    const int32_t snr = int32_t(v.beaconSnr);
+    if (gL8.live && snr && (gLink.caps.db2dbm || snr > 0)) {
+      const int32_t dbm = gLink.caps.db2dbm ? snr : snr + kNoiseFloorDbm;
+      if (gL8.beacon.update(dbm, gL8.linkUpTold && gSta.authorized) && gArgs.bgScanS && gBgScan == kBgScanOver)
+        gBgScan = kBgScanArmed;
+    }
     v.dataSnr = wmiGet(r, 2);
     v.txFrames = wmiGet(r, 3) + wmiGet(r, 4) + wmiGet(r, 5) + wmiGet(r, 6);
     v.rxFrames = wmiGet(r, 7);
@@ -6056,6 +6059,7 @@ void level8Follow(uint64_t now)
   const bool up = live && gSta.vdevUp;
   if (live && !gL8.live) {
     gL8.earlyEap.clear();
+    gL8.beacon.reset();
     gL8.live = true;
     gL8.associatedAt = now;
     const bool enterprise = staEnterpriseActive(gSta);
@@ -6802,15 +6806,14 @@ void liveBgEnded(bool ran)
   if (ended) note("level 7: Sm8750WifiLiveScanV1 asks up to %u end with the background scan (%s)", ended, ran ? "ran" : "did not run");
 }
 
-__attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, uint64_t openedAt, bool stopping, bool idle = false)
+__attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, bool mayScan, bool stopping, bool idle = false)
 {
   if (gUserControl.radioStop() || (!idle && !gUserControl.allowed(gUserControl.read()))) return;
   // (review of ee9980a, #3) with the menu binding on (sm8750-wifi-apple80211), a scan again every sm8750-wifi-bgscan s while
   // associated, so that the menu's snapshot follows the networks around; without it only the fast pass's one
   if (gBgScan == kBgScanOver && gArgs.bgScanS && gBgScanNext && now >= gBgScanNext && !stopping) gBgScan = kBgScanArmed;
   // (one scan at a time: the menu's scan for a name first)
-  if (gBgScan == kBgScanArmed && !stopping && !nameScanActive(gNameScan) &&
-      (idle || (gSta.step == kStaAssociated && now >= openedAt + kBgScanAfterOpenMs))) {
+  if (gBgScan == kBgScanArmed && !stopping && !nameScanActive(gNameScan) && mayScan) {
     static WmiScanRequest request;   // a few hundred bytes: not on the ladder's stack
     request = gLink.request;         // level 6's channels (the regulatory list's), its dwell times
     gBgScanIdNow = kBgScanId + (gBgScanCount & 1u);   // the two ids in turn: a late event of the last one ends nothing
@@ -6862,8 +6865,8 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, uint64
                gBgSuspectSet ? (looked ? "; the lost access point looked for" : "; the lost access point kept: nothing heard") : "",
                gLink.scan.count);
         if (looked) gBgSuspectSet = false;
-      } else if (gLink.scan.round) {
-        --gLink.scan.round;
+      } else {
+        scanRoundAbort(gLink.scan);
       }
     }
     // (review of ee9980a, #1 and #6) a list is published only from a scan that ran to its end and found more than it began
@@ -6873,7 +6876,7 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, uint64
     // entries' signals and ages are the scan's; and one that forgot a network is published, so that airportd stops seeing it)
     const bool publish = gBgScanDone && !gBgScanRefused && (gLink.scan.count > gBgScanSeed || gBgScanSeed > 1 || expired);
     note("level 7: the background scan %s after %llu ms: %u network(s) in the list (%u before it), %s",
-         gBgScanRefused ? "was refused at its start" : gBgScanDone ? "ended" : stopping ? "was cut short by the stop" : "ran out of time",
+         gBgScanRefused ? "did not complete" : gBgScanDone ? "ended" : stopping ? "was cut short by the stop" : "ran out of time",
          (unsigned long long)(now - gBgScanAt), gLink.scan.count, gBgScanSeed,
          publish ? "published" : "not published: the list published before stays");
     if (publish) publishScan(owner, gLink.scan, gArgs.bssid != 0);
@@ -7294,7 +7297,7 @@ __attribute__((noinline)) void userStopScans()
   }
   nameScanStop(ECANCELED, "the radio's user control or a join");
   // an idle round cut short counts for nothing (Sm8750WifiScanExpireV1)
-  if (gBgScanIdle && gBgScan == kBgScanSent && gLink.scan.round) --gLink.scan.round;
+  if (gBgScanIdle && gBgScan == kBgScanSent) scanRoundAbort(gLink.scan);
   gBgScanIdle = false;
   // The background scans go on after the stop: the one cut short, or the next one, is armed and goes out at the next turn
   // that may scan (with no station, or 10 s after the next association's port opened). Dropping them here left a join that
@@ -7484,7 +7487,7 @@ int level7(IOService *owner)
     linkRun(gLink, now);
     countryTurn(owner, now, false);
     if (gArgs.level >= 8) level8Turn(now);
-    if ((request.nativeOwner && gArgs.bgScanS) || gLive.bgRide) bgScanTurn(owner, now, 0, false, true);
+    if ((request.nativeOwner && gArgs.bgScanS) || gLive.bgRide) bgScanTurn(owner, now, true, false, true);
     liveScanTurn(owner, now, true);
     if (gLink.step == kLinkStopped || mhiHealth(gMhiIo, gBoot.bhi).dead()) { why = "the idle firmware stopped"; break; }
     // Preserve the 20 ms between-join idle cadence from Wi-Fi pin 3365412e Sm8750Wifi.cpp.
@@ -7545,13 +7548,12 @@ int level7(IOService *owner)
     // sm8750-wifi-droptest=S: once, S s after the port first opened, the station leaves (its own deauthentication) and the
     // rejoin must bring it back without anybody
     if (gArgs.level >= 8 && gSta.authorized && !firstOpenAt) firstOpenAt = now;
+    const bool mayScan = !stopping && stationMayScan(gSta, gL8.linkUpTold, gL8.authorizedAt, now);
     if (firstOpenAt) {
       restartTurn(owner, now, firstOpenAt, stopping);
-      bgScanTurn(owner, now, firstOpenAt, stopping);
+      bgScanTurn(owner, now, mayScan, stopping);
     }
-    // (the channel is taken from an association only once its port has been open as long as a background scan waits)
-    liveScanTurn(owner, now, !stopping && gSta.step == kStaAssociated && gSta.authorized && !gSta.disconnect && firstOpenAt &&
-                                 now >= firstOpenAt + kBgScanAfterOpenMs);
+    liveScanTurn(owner, now, mayScan);
     const uint32_t user = gUserControl.read();
     const WifiJoinRequest request = joinRequest();
     if (!stopping && (gUserControl.pending(user) || gUserControl.radioStop())) {

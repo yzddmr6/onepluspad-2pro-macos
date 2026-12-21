@@ -2043,6 +2043,37 @@ static void testOffice()
   CHECK(scanAdd(list, better.rx) && list.entries[0].rssi == -55);   // the same round: its strongest
   CHECK(scanAdd(list, farNow.rx) && list.entries[0].rssi == -55);
 
+  WmiScanEvent event{};
+  event.type = kWmiScanEvCompleted;
+  event.reason = kWmiScanReasonCompleted;
+  CHECK(scanCompleted(event));
+  event.reason = kWmiScanReasonCancelled;
+  CHECK(!scanCompleted(event));
+  event.reason = kWmiScanReasonCompleted;
+  event.type = kWmiScanEvDequeued;
+  CHECK(!scanCompleted(event));
+  event.type = kWmiScanEvStartFailed;
+  CHECK(!scanCompleted(event));
+  scanRoundBegin(list);
+  CHECK(scanAdd(list, near.rx) && list.entries[0].rssi == -40);
+  scanRoundAbort(list);
+  CHECK(list.round == 1 && !list.roundFrames);
+  // A directed scan can hear the same BSS before another background scan begins.
+  CHECK(scanAdd(list, farNow.rx) && list.entries[0].rssi == -82);
+  scanRoundBegin(list);
+  CHECK(scanAdd(list, near.rx) && list.entries[0].rssi == -40);
+  scanRoundAbort(list);
+  scanRoundBegin(list);
+  CHECK(scanAdd(list, farNow.rx) && list.entries[0].rssi == -82);
+  scanRoundBegin(list);
+  CHECK(scanAdd(list, near.rx));
+  scanRoundAbort(list);
+  scanRoundBegin(list);
+  Beacon another(0, 2, -55);
+  CHECK(scanAdd(list, another.rx));
+  CHECK(scanExpire(list, 2, near.frame + 16, nullptr) == 1 && list.count == 1);
+  CHECK(list.entries[0].rssi == -55);
+
   // a full list of entries from round 1 (the first is the network the station is on); round 2 hears a newcomer
   ScanListWith<> full;
   full.round = 1;

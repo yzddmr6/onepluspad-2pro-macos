@@ -136,7 +136,7 @@ enum : int32_t { kLqmOff = -2, kLqmMinimallyViable = 20, kLqmPoor = 50, kLqmGood
 inline int32_t linkQuality(bool authorized, int32_t rssiDbm)
 {
   if (!authorized) return kLqmOff;
-  if (!rssiDbm || rssiDbm >= -75) return kLqmGood;
+  if (!rssiDbm || rssiDbm >= kMacRoamTriggerDbm) return kLqmGood;
   return rssiDbm >= -82 ? kLqmPoor : kLqmMinimallyViable;
 }
 
@@ -1554,6 +1554,12 @@ struct ScanEnds {
   uint32_t radioAsked = 0, radioDone = 0;  // the last serial asked of the radio, the last one whose end went out
   uint32_t listSeen = 0;                   // the published lists counted at the last look
   bool listKnown = false;
+  bool pendingList = false;
+
+  bool refreshBeforeRead(const State &s) const
+  {
+    return pendingList && s.power && !s.cacheCleared && !s.cursor;
+  }
 };
 
 inline ScanEndKind scanEndKind(uint32_t scanType, bool radioAsked)
@@ -1585,6 +1591,7 @@ inline uint32_t scanEndsFromRadio(ScanEnds &e, uint32_t done)
 inline bool scanListChanged(ScanEnds &e, uint32_t published)
 {
   const bool changed = e.listKnown && published != e.listSeen;
+  if (changed) e.pendingList = true;
   e.listSeen = published;
   e.listKnown = true;
   return changed;

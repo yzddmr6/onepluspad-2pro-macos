@@ -16,6 +16,38 @@
 
 namespace sm8750wifi {
 
+// Keep the DHCP grace from Sm8750Wifi.cpp (5b5d6019c) on every association, including rejoins.
+constexpr uint32_t kBgScanAfterOpenMs = 10000;
+inline bool stationMayScan(const Sta &sta, bool linkUp, uint64_t authorizedAt, uint64_t now)
+{
+  return linkUp && sta.step == kStaAssociated && sta.authorized && !sta.disconnect &&
+         now >= authorizedAt && now - authorizedAt >= kBgScanAfterOpenMs;
+}
+
+// The radio owns the edge. Only the current reading crosses to the Apple80211 snapshot.
+struct BeaconSignal {
+  int32_t dbm = 0;
+  bool weak = false;
+
+  int32_t read() const { return __atomic_load_n(&dbm, __ATOMIC_RELAXED); }
+  void reset()
+  {
+    __atomic_store_n(&dbm, 0, __ATOMIC_RELAXED);
+    weak = false;
+  }
+
+  bool update(int32_t sample, bool authorized)
+  {
+    // Ignore empty/full signed readings (ath12k/core.h ATH12K_INVALID_RSSI_EMPTY and FULL).
+    if (sample <= -128 || sample >= -1) return false;
+    __atomic_store_n(&dbm, sample, __ATOMIC_RELAXED);
+    if (!authorized) return false;
+    const bool wasWeak = weak;
+    weak = sample <= kMacRoamTriggerDbm;
+    return weak && !wasWeak;
+  }
+};
+
 // The ends of an ask that did not scan (the errno the front end logs): the radio may not scan now, or no scan ran.
 constexpr int kLiveBusyError = 16, kLiveNoScanError = 5;   // EBUSY, EIO (Darwin)
 

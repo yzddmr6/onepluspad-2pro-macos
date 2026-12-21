@@ -876,6 +876,83 @@ static StaOptions fastOptions()
   return o;
 }
 
+static void testFiveGhzCandidates()
+{
+  const uint16_t cap = kDot11CapEss | kDot11CapPrivacy;
+  const uint8_t radar[6] = {0x3c, 0x52, 0x10, 0x22, 0x1b, 0x51};
+  const std::vector<uint8_t> enterprise = {1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 1, 0, 0};
+  const auto direct = beacon(kAp5, kName, sizeof kName, true, true, cap, enterprise);
+  const auto passive = beacon(radar, kName, sizeof kName, true, true, cap, enterprise);
+  for (bool reversed : {false, true}) {
+    for (int signal : {-83, -82, -74, -73, -72, -33}) {
+      ScanListWith<> list;
+      if (reversed) addToList(list, passive, 5260, signal);
+      addToList(list, direct, 5180, -73);
+      if (!reversed) addToList(list, passive, 5260, signal);
+      Sta s = chooser(list, nullptr);
+      CHECK(staSetProfile(s, kName, sizeof kName, Sm8750WifiSecWpa2Enterprise, nullptr));
+      const auto c = stadetail::choose(s);
+      CHECK(c.found && c.freq == (signal > -73 ? 5260u : 5180u));
+      CHECK(c.passive == (signal > -73) && c.radar == c.passive);
+      s.options.flags &= ~kStaFlagRadarOk;
+      CHECK(stadetail::choose(s).freq == 5180);
+      s.options.flags |= kStaFlagRadarOk;
+      CHECK(staSetProfile(s, kName, sizeof kName, Sm8750WifiSecWpa2Enterprise, kAp5));
+      CHECK(stadetail::choose(s).freq == 5180);
+    }
+  }
+  for (bool wrongSecurity : {true, false}) {
+    Model m;
+    m.reg.seen = true;
+    m.reg.ruleCount = 2;
+    m.reg.rule[0] = RegRule{5170, 5250, 80, 23, 0};
+    m.reg.rule[1] = RegRule{5250, 5330, 80, 23, kRegRuleFlagRadar};
+    chanListBuild(m.chanList, m.reg, true);
+    for (uint8_t i = 0; i < 4; ++i) {
+      const uint8_t other[6] = {0x3c, 0x52, 0x10, 0x22, 0x1b, i};
+      const auto psk = beacon(other, kName, sizeof kName, true, true, cap);
+      addToList(m.list, wrongSecurity ? psk : beacon(other, kName, sizeof kName, true, true, cap, enterprise),
+                wrongSecurity ? 5260 : 5180, wrongSecurity ? -30 - i : -73 - i);
+    }
+    addToList(m.list, wrongSecurity ? direct : passive, wrongSecurity ? 5180 : 5260, wrongSecurity ? -73 : -33);
+    m.deauthAfterUpMs = 1500;
+    m.begin(fastOptions(), true, Sm8750WifiSecWpa2Enterprise);
+    CHECK(m.run() == kStaDone && staEnterpriseActive(m.sta));
+    CHECK(m.sta.choice.candidates == 5 && m.sta.candCount == 4);
+    CHECK(m.startFreq == (wrongSecurity ? 5180u : 5260u));
+    CHECK(bool(m.startInfo & kWmiChanInfoPassive) == !wrongSecurity);
+    CHECK(m.authFreqs.size() == 1 && m.authFreqs[0] == m.startFreq);
+    CHECK(!m.sta.authorized);
+  }
+}
+
+static void testScanAfterRejoin()
+{
+  BeaconSignal signal;
+  CHECK(!signal.update(-74, true) && signal.read() == -74);
+  CHECK(signal.update(-75, true) && !signal.update(-76, true));
+  for (int bad : {0, -1, -128, 2, -129}) CHECK(!signal.update(bad, true) && signal.read() == -76);
+  CHECK(!signal.update(-79, true));
+  CHECK(!signal.update(-74, true) && signal.update(-75, true));
+  signal.reset();
+  CHECK(signal.read() == 0);
+  CHECK(!signal.update(-78, false) && signal.update(-78, true));
+  Sta station;
+  station.step = kStaAssociated;
+  const uint64_t now = 90000;
+  CHECK(!stationMayScan(station, true, 0, now));
+  station.authorized = true;
+  CHECK(!stationMayScan(station, false, 0, now));
+  CHECK(!stationMayScan(station, true, now + 1, now));
+  CHECK(!stationMayScan(station, true, now - 9999, now));
+  CHECK(stationMayScan(station, true, now - 10000, now));
+  station.disconnect = kStaDiscBeaconMiss;
+  CHECK(!stationMayScan(station, true, 0, now));
+  station.disconnect = 0;
+  station.step = kStaTeardown;
+  CHECK(!stationMayScan(station, true, 0, now));
+}
+
 static void testJoinWpa2()
 {
   Model m;
@@ -1075,7 +1152,7 @@ static void testFailures()
     m.begin(fastOptions());
     CHECK(m.run() == kStaDone && m.startFreq == 5200 && !(m.startInfo & kWmiChanInfoPassive) && m.sta.choice.cls == kStaClass5);
   }
-  {   // the order of the candidates: 5 GHz not radar, then radar, then 2.4 GHz, whatever their strength
+  {   // the stronger 5 GHz candidate first, then the other 5 GHz channel and finally 2.4 GHz
     Model m;
     m.reg.seen = true;
     m.reg.ruleCount = 3;
@@ -1093,8 +1170,8 @@ static void testFailures()
     m.deauthAfterUpMs = 100;
     m.begin(fastOptions());
     CHECK(m.run() == kStaDone && m.sta.candCount == 3 && m.sta.candAt == 2);
-    CHECK(m.sta.cand[0].cls == kStaClass5 && m.sta.cand[1].cls == kStaClassRadar && m.sta.cand[2].cls == kStaClass24);
-    CHECK(m.authFreqs.size() == 7 && m.authFreqs[0] == 5200 && m.authFreqs[3] == 5260 && m.authFreqs[6] == 2437);
+    CHECK(m.sta.cand[0].cls == kStaClassRadar && m.sta.cand[1].cls == kStaClass5 && m.sta.cand[2].cls == kStaClass24);
+    CHECK(m.authFreqs.size() == 7 && m.authFreqs[0] == 5260 && m.authFreqs[3] == 5200 && m.authFreqs[6] == 2437);
     CHECK(m.hasReport(kStaRepCandidate, 3));
   }
   {   // a network found by our scan (the beacon arrives while it runs; the first scan is the directed one on 5 GHz)
@@ -1597,6 +1674,8 @@ int main()
   testReorderQueues();
   testPeerMap();
   testChoice();
+  testFiveGhzCandidates();
+  testScanAfterRejoin();
   testJoinWpa2();
   testJoinOpen();
   testFailures();

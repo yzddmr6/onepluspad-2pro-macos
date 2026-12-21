@@ -1054,7 +1054,24 @@ inline ScanEntry *scanAdd(ScanList &list, const WmiMgmtRx &rx)
 inline void scanRoundBegin(ScanList &list)
 {
   ++list.round;
+  // A cancelled round can leave this number on its entries. Keep it distinct until now
+  // so a directed probe between full scans can also replace the discarded peak.
+  for (uint32_t i = 0; i < list.count; ++i)
+    if (list.entries[i].heardRound == list.round) --list.entries[i].heardRound;
   list.roundFrames = 0;
+}
+
+inline void scanRoundAbort(ScanList &list)
+{
+  if (!list.round) return;
+  --list.round;
+  list.roundFrames = 0;
+}
+
+inline bool scanCompleted(const WmiScanEvent &event)
+{
+  return (event.type & kWmiScanEvCompleted) && !(event.type & (kWmiScanEvDequeued | kWmiScanEvStartFailed)) &&
+         event.reason == kWmiScanReasonCompleted;
 }
 
 inline uint32_t scanExpire(ScanList &list, uint32_t keep, const uint8_t *suspect, const uint8_t *keepBssid)

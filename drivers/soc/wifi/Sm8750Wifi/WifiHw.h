@@ -690,6 +690,8 @@ constexpr uint32_t kWmiRxStatusBad = kWmiRxStatusErrCrc | kWmiRxStatusErrDecrypt
 // The signal strength of a received management frame is the signal-to-noise ratio the firmware reports plus the noise floor,
 // which is what its own host uses when it has measured none of its own.
 constexpr int32_t kNoiseFloorDbm = -95;
+// Apple Platform Deployment, Wi-Fi roaming support in Apple devices, Mac trigger threshold.
+constexpr int32_t kMacRoamTriggerDbm = -75;
 // 802.11 management frames the scan delivers: the frame control's type and subtype, and where the addresses are.
 constexpr uint32_t kDot11FcTypeMask = 0x0c, kDot11FcSubtypeMask = 0xf0, kDot11FcTypeManagement = 0x00;
 constexpr uint32_t kDot11SubtypeProbeResponse = 0x50, kDot11SubtypeBeacon = 0x80;

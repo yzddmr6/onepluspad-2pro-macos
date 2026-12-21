@@ -63,9 +63,8 @@ constexpr uint32_t kStaFlagNextAp = 1u << 10;     // an access point that does n
 constexpr uint32_t kStaFlagsDefault = kStaFlagParams | kStaFlagPeerData | kStaFlagPeerMap | kStaFlagPrefer5 |
                                       kStaFlagRadarOk | kStaFlagDeauth | kStaFlagTxPower | kStaFlagDirected | kStaFlagNextAp;
 
-// The order the candidates are tried in, by their channel's class: a 5 GHz channel the station may transmit on at once, then a
-// radar (passive) 5 GHz one, then 2.4 GHz, then a 5 GHz one weaker than minRssi5. Each try's class is logged, which separates
-// "transmission on a passive or radar channel is blocked" from "our frame is wrong everywhere".
+// Keep radar distinct for diagnostics and passive operation. A permitted radar channel competes
+// on signal with other 5 GHz channels. Below minRssi5 both yield to 2.4 GHz.
 enum StaClass : uint32_t { kStaClass5 = 0, kStaClassRadar = 1, kStaClass24 = 2, kStaClassWeak5 = 3 };
 constexpr unsigned kStaCandidatesMax = 6;
 
@@ -455,11 +454,30 @@ inline uint32_t classOf(const Sta &s, const StaChoice &c)
   return c.radar ? kStaClassRadar : kStaClass5;
 }
 
-// Every access point of the profile's network out of the scan list (the names compared byte for byte), in the order they are
-// tried: the profile's access point first when it names one in the list; then by class (with bit 3) — 5 GHz not radar, 5 GHz
-// radar, 2.4 GHz, weak 5 GHz — and the strongest first inside a class; a radar channel only with bit 4. Returns how many were
-// kept (at most `capacity`); `total` counts every entry of the name, `radar` those left out for their radar channel, `hidden`
-// the list's entries that do not say their name (a directed probe is what can name them).
+struct SecurityChoice {
+  bool rsn = false, saeActive = false, saeH2e = false;
+  uint8_t groupCipher = 0, pairwise = 0, akm = 0;
+};
+inline bool selectSecurity(uint8_t security, const ScanEntry &n, SecurityChoice &s);
+
+struct CandidateRank {
+  bool compatible, preferred;
+  uint32_t band;
+  int32_t rssi;
+  bool radar;
+
+  bool before(const CandidateRank &other) const
+  {
+    if (compatible != other.compatible) return compatible;
+    if (preferred != other.preferred) return preferred;
+    if (band != other.band) return band < other.band;
+    if (rssi != other.rssi) return rssi > other.rssi;
+    return !radar && other.radar;
+  }
+};
+
+// Rank before limiting the list. Incompatible entries cannot crowd out a usable BSS, but remain
+// available to report a security error when no candidate matches the profile.
 inline uint32_t chooseAll(const Sta &s, StaChoice *out, uint32_t capacity, uint32_t &total, uint32_t &radar, uint32_t &hidden)
 {
   total = radar = hidden = 0;
@@ -467,7 +485,8 @@ inline uint32_t chooseAll(const Sta &s, StaChoice *out, uint32_t capacity, uint3
   if (!s.env.scan || !out || !capacity) return 0;
   const ScanList &list = *s.env.scan;
   uint32_t kept = 0;
-  int32_t keys[kStaCandidatesMax + 1] = {};
+  CandidateRank keys[kStaCandidatesMax] = {};
+  if (capacity > kStaCandidatesMax) capacity = kStaCandidatesMax;
   for (uint32_t i = 0; i < list.count; ++i) {
     const ScanEntry &e = list.entries[i];
     if (e.hidden) {
@@ -494,11 +513,13 @@ inline uint32_t chooseAll(const Sta &s, StaChoice *out, uint32_t capacity, uint3
       continue;
     }
     c.cls = classOf(s, c);
-    // a smaller key is tried first
-    int32_t key = ((s.options.flags & kStaFlagPrefer5) ? int32_t(c.cls) * 1000 : 0) - c.rssi;
-    if (s.bssidGiven && sameMac(e.bssid, s.bssidPref)) key = -100000;
+    SecurityChoice selection;
+    const bool prefer5 = s.options.flags & kStaFlagPrefer5;
+    const uint32_t band = !prefer5 || c.cls == kStaClassRadar ? kStaClass5 : c.cls;
+    const CandidateRank key{selectSecurity(s.security, e, selection), s.bssidGiven && sameMac(e.bssid, s.bssidPref),
+                            band, c.rssi, prefer5 && c.radar};
     uint32_t at = kept;
-    while (at > 0 && keys[at - 1] > key) --at;
+    while (at > 0 && key.before(keys[at - 1])) --at;
     if (at >= capacity) continue;
     const uint32_t last = kept < capacity ? kept : capacity - 1;
     for (uint32_t k = last; k > at; --k) {
@@ -535,20 +556,19 @@ inline StaChoice choose(const Sta &s)
 // and 802.1X (AKM 1), while WPA2-Enterprise-SHA256 requires AKM 5 + PMF without downgrade; WPA3-SAE
 // requires AKM 8, CCMP pairwise & group, MFPC, BIP-CMAC-128, a valid RSNXE (if present), and an AP
 // RSN[+RSNXE] that fits the 802.1X LINK buffer.
-inline bool securityFits(Sta &s)
+inline bool selectSecurity(uint8_t security, const ScanEntry &n, SecurityChoice &s)
 {
-  const ScanEntry &n = s.choice.net;
   const ScanSecurity &sec = n.security;
   s.saeActive = false;
   s.saeH2e = false;
-  if (s.security == Sm8750WifiSecOpen) {   // open
+  if (security == Sm8750WifiSecOpen) {   // open
     s.rsn = false;
     s.groupCipher = s.pairwise = s.akm = 0;
     return !(n.capability & kDot11CapPrivacy) && !sec.rsn && !sec.wpa1;
   }
   if (!sec.rsn || sec.truncated) return false;
   if (!(sec.pairwise & (1u << kRsnCipherCcmp))) return false;
-  if (s.security == Sm8750WifiSecSae) {   // WPA3-SAE
+  if (security == Sm8750WifiSecSae) {   // WPA3-SAE
     if (!(sec.akm & (1u << kRsnAkmSae))) return false;
     if (sec.groupCipher != kRsnCipherCcmp) return false;
     if (!(sec.rsnCaps & kRsnCapMfpCapable) || sec.mgmtCipher != kRsnMgmtCipherBipCmac128) return false;
@@ -565,7 +585,7 @@ inline bool securityFits(Sta &s)
     s.akm = kRsnAkmSae;
     return true;
   }
-  if (sm8750_wifi_security_is_enterprise(s.security)) {
+  if (sm8750_wifi_security_is_enterprise(security)) {
     if (!n.rsnElementLength || n.rsnElementLength > sizeof(sm8750_wifi_8021x_link::ap_rsn)) return false;
     if (sec.groupCipher != kRsnCipherCcmp && sec.groupCipher != kRsnCipherTkip) return false;
     const bool canEntPmf = (sec.akm & (1u << kRsnAkm8021xSha256)) != 0 && (sec.rsnCaps & kRsnCapMfpCapable) != 0 &&
@@ -577,7 +597,7 @@ inline bool securityFits(Sta &s)
       s.akm = kRsnAkm8021xSha256;
       return true;
     }
-    if (s.security == Sm8750WifiSecWpa2EnterpriseSha256) return false;
+    if (security == Sm8750WifiSecWpa2EnterpriseSha256) return false;
     if (sec.rsnCaps & kRsnCapMfpRequired) return false;
     if (!(sec.akm & (1u << kRsnAkm8021x))) return false;
     s.rsn = true;
@@ -586,7 +606,7 @@ inline bool securityFits(Sta &s)
     s.akm = kRsnAkm8021x;
     return true;
   }
-  if (s.security != Sm8750WifiSecWpa2Psk) return false;
+  if (security != Sm8750WifiSecWpa2Psk) return false;
   if (sec.groupCipher != kRsnCipherCcmp && sec.groupCipher != kRsnCipherTkip) return false;
   const bool canPmf = (sec.akm & (1u << kRsnAkmPskSha256)) != 0 && (sec.rsnCaps & kRsnCapMfpCapable) != 0 &&
                       sec.mgmtCipher == kRsnMgmtCipherBipCmac128 && sec.groupCipher == kRsnCipherCcmp;
@@ -604,6 +624,19 @@ inline bool securityFits(Sta &s)
   s.pairwise = kRsnCipherCcmp;
   s.akm = kRsnAkmPsk;
   return true;
+}
+
+inline bool securityFits(Sta &s)
+{
+  SecurityChoice selected;
+  const bool fits = selectSecurity(s.security, s.choice.net, selected);
+  s.saeActive = selected.saeActive;
+  s.saeH2e = selected.saeH2e;
+  s.rsn = selected.rsn;
+  s.groupCipher = selected.groupCipher;
+  s.pairwise = selected.pairwise;
+  s.akm = selected.akm;
+  return fits;
 }
 
 // The station's parameters, in the order this chip's own host sends them after a virtual device: the transmit

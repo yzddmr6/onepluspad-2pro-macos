@@ -1106,6 +1106,35 @@ int main()
       CHECK(!scanListChanged(e, 7) && !scanListChanged(e, 7) && scanListChanged(e, 8) && !scanListChanged(e, 8));
       CHECK(scanListChanged(e, 11) && !scanListChanged(e, 11));   // several lists between two looks: one event
     }
+    {   // A background publication during GET11 must not replace the second record or consume a live scan.
+      Rig bg;
+      ScanEnds ends;
+      CHECK(!scanListChanged(ends, 3));
+      bg.st.scan.count = 2;
+      bg.st.scan.bss[0] = network(1, "campus", 5180, -73, true);
+      bg.st.scan.bss[1] = network(2, "campus", 5260, -77, true);
+      CHECK(!bg.ask(false, kScanResult, kScanResultBytes27).error);
+      CHECK(scanListChanged(ends, 4) && !ends.refreshBeforeRead(bg.st));
+      CHECK(!bg.ask(false, kScanResult, kScanResultBytes27).error);
+      ScanResult current;
+      std::memcpy(&current, bg.at(0), sizeof current);
+      CHECK(current.channel.channel == 52 && current.rssi == -77 && !ends.refreshBeforeRead(bg.st));
+      CHECK(bg.ask(false, kScanResult, kScanResultBytes27).error == kErrEndOfResults);
+      CHECK(!scanListChanged(ends, 4) && ends.refreshBeforeRead(bg.st));
+      if (ends.refreshBeforeRead(bg.st)) {
+        bg.st.scan.bss[0] = network(3, "campus", 5260, -33, true);
+        ends.pendingList = false;
+      }
+      CHECK(!bg.ask(false, kScanResult, kScanResultBytes27).error);
+      std::memcpy(&current, bg.at(0), sizeof current);
+      CHECK(current.rssi == -33 && current.bssid[5] == 3 && scanEndsFromRadio(ends, 1) == 0);
+      CHECK(!bg.ask(true, kScanCacheClear, 0, false).error);
+      CHECK(scanListChanged(ends, 5) && !ends.refreshBeforeRead(bg.st));
+      CHECK(bg.ask(false, kScanResult, kScanResultBytes27).error == kErrEndOfResults);
+      bg.st.cacheCleared = false;
+      bg.st.power = false;
+      CHECK(!ends.refreshBeforeRead(bg.st));
+    }
     Answer a = r.ask(true, kScanReq, 5528);
     CHECK(a.error == 0 && (a.effects & kDoScanStarted) && r.st.scanRequests == 1);
     // The user-client/raw-get loop returns 0 for each complete record, then exactly 5 at the list end.  The tail after the
