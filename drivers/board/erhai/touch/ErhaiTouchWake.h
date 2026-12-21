@@ -30,14 +30,12 @@ static constexpr unsigned kMaxDrainFrames = 8;
 
 // Linux drivers/input/touchscreen/nt36536/nt36536.h NVT_TOUCH_ESD_CHECK_PERIOD (1500 ms).
 static constexpr uint32_t kAwakeCheckMs = 1500;
-// Bounded idle wait in healthy Active state when GPIO162 IRQ is live and UUID is bound (Sm8750Irq.h wakeLogMs 60 s).
+// Bounded idle wait in healthy Active state when GPIO162 IRQ is live (Sm8750Irq.h wakeLogMs 60 s).
 static constexpr uint32_t kActiveIdleWaitMs = 60000;
 // Sm8750Irq.h wakeLogMs 60 s idle window; zero SPI or GPIO polling while display is asleep.
 static constexpr uint32_t kAsleepWaitMs = 60000;
 // Sm8750Irq.h waitFor 20 ms fallback poll when the TLMM summary SPI is unavailable.
 static constexpr uint32_t kFallbackPollMs = 20;
-// Nt36536.cpp nativeDeferred 500 ms displayUUID lookup cadence before NativeGopDisplay publishes.
-static constexpr uint32_t kDeferredUuidMs = 500;
 // Linux drivers/input/touchscreen/nt36536/nt36536.c 2 ms frame yield when latched burst exceeds 8 frames.
 static constexpr uint32_t kDrainYieldMs = 2;
 
@@ -90,7 +88,7 @@ struct TouchWakeMachine {
     // Advances the wake/active state machine by one bounded pass and returns the
     // deadline duration (ms) for assert_wait_deadline_with_leeway.
     template <class Ops>
-    uint32_t step(Ops &ops, bool wantSleep, bool irqLive, bool deferredUuid)
+    uint32_t step(Ops &ops, bool wantSleep, bool irqLive)
     {
         if (wantSleep) {
             if (phase != WakePhase::Asleep) {
@@ -138,7 +136,7 @@ struct TouchWakeMachine {
             phase = WakePhase::Active;
         }
 
-        ops.syncPenAndUuid();
+        ops.syncPen();
         unsigned serviced = 0;
         while (serviced < kMaxDrainFrames && ops.irqLatched()) {
             ops.maskAndClearIrq();
@@ -152,7 +150,7 @@ struct TouchWakeMachine {
         }
         if (ops.irqLatched()) return kDrainYieldMs;
         ops.armIrq();
-        return !irqLive ? kFallbackPollMs : (deferredUuid ? kDeferredUuidMs : kActiveIdleWaitMs);
+        return !irqLive ? kFallbackPollMs : kActiveIdleWaitMs;
     }
 };
 

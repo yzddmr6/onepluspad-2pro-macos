@@ -111,6 +111,19 @@ paths = ["drivers/board/erhai/touch/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/board/erhai/touch drivers/board/erhai/touch/tests/wake.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "touch-display-sync"
+paths = ["drivers/board/erhai/touch/", "drivers/common/include/Sm8750DisplayFollow.h", "drivers/common/include/tests/display_follow_fixture.h", "boards/erhai/board.toml"]
+run = '''
+python3 drivers/board/erhai/touch/board-header.py boards/erhai/board.toml "$OUT/TouchBoard.h"
+mkdir -p "$OUT/host/IOKit" "$OUT/host/libkern/c++"
+for h in IOKit/IOLib.h IOKit/IOLocks.h IOKit/IOMessage.h IOKit/IONotifier.h IOKit/IOService.h libkern/c++/OSBoolean.h libkern/c++/OSNumber.h libkern/c++/OSString.h; do
+  echo '#include "display_follow_fixture.h"' > "$OUT/host/$h"
+done
+c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/host" -I"$OUT" -Idrivers/common/include/tests -Idrivers/common/include -Idrivers/board/erhai/touch drivers/board/erhai/touch/tests/display-sync.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "touch-spi-timing"
 paths = ["drivers/board/erhai/touch/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/board/erhai/touch drivers/board/erhai/touch/tests/spi-timing.cpp -o $OUT/t && $OUT/t"

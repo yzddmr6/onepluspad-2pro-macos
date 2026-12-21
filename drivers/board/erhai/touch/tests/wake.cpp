@@ -30,7 +30,7 @@ struct FakeTouchHw {
         ++sleepCalls;
     }
 
-    void syncPenAndUuid() { ++syncCalls; }
+    void syncPen() { ++syncCalls; }
 
     bool checkFirmwareAlive()
     {
@@ -109,9 +109,9 @@ int main()
         m.expectedFwVer = 0x12;
 
         // Sleep: masks IRQ, returns bounded 60 s idle wait, zero SPI reads while asleep.
-        assert(m.step(hw, true, true, false) == kAsleepWaitMs);
+        assert(m.step(hw, true, true) == kAsleepWaitMs);
         assert(m.phase == WakePhase::Asleep && m.sleeps == 1 && !hw.irqArmed);
-        assert(m.step(hw, true, true, false) == kAsleepWaitMs);
+        assert(m.step(hw, true, true) == kAsleepWaitMs);
         assert(m.sleeps == 1 && hw.sleepCalls == 2 && hw.checkCalls == 0 && hw.frameReads == 0);
 
         // Panel resets TDDI SRAM across sleep, 1 stale edge cleared on Wake, then 3 edges arrive.
@@ -119,14 +119,14 @@ int main()
         hw.pendingEdges = 4;  // Wake maskAndClearIrq consumes 1, leaving 3 real edges
         hw.raceEdgeAfterDrain = true;
 
-        const uint32_t waitMs = m.step(hw, false, true, false);
+        const uint32_t waitMs = m.step(hw, false, true);
         assert(waitMs == kActiveIdleWaitMs);
         assert(m.phase == WakePhase::Active);
         assert(m.wakes == 1 && m.aliveChecks == 0 && m.aliveSkips == 0 && m.reloads == 1);
         assert(m.drainedFrames == 3 && hw.frameReads == 3 && hw.irqArmed);
         // The edge arriving at armIrq() stays latched for the next pass and interrupts immediately.
         assert(hw.irqLatched());
-        assert(m.step(hw, false, true, false) == kActiveIdleWaitMs);
+        assert(m.step(hw, false, true) == kActiveIdleWaitMs);
         assert(hw.frameReads == 4 && !hw.irqLatched() && hw.irqArmed);
     }
 
@@ -136,18 +136,18 @@ int main()
     {
         FakeTouchHw hw;
         TouchWakeMachine m;
-        assert(m.step(hw, true, true, false) == kAsleepWaitMs);
+        assert(m.step(hw, true, true) == kAsleepWaitMs);
         hw.firmwareAlive = true;
         hw.pendingEdges = 3;  // 1 cleared on Wake + 2 frames in Active
 
-        assert(m.step(hw, false, true, false) == kActiveIdleWaitMs);
+        assert(m.step(hw, false, true) == kActiveIdleWaitMs);
         assert(m.phase == WakePhase::Active);
         assert(m.wakes == 1 && m.aliveChecks == 0 && m.aliveSkips == 0 && m.reloads == 1);
         assert(m.drainedFrames == 2 && hw.frameReads == 2 && hw.irqArmed);
 
         // Non-sleep FwCheckOrReload probe (forceReload == false) uses checkFirmwareAlive().
         m.phase = WakePhase::FwCheckOrReload;
-        assert(m.step(hw, false, true, false) == kActiveIdleWaitMs);
+        assert(m.step(hw, false, true) == kActiveIdleWaitMs);
         assert(m.aliveChecks == 1 && m.aliveSkips == 1 && m.reloads == 1);
     }
 
@@ -156,16 +156,16 @@ int main()
     {
         FakeTouchHw hw;
         TouchWakeMachine m;
-        m.step(hw, true, true, false);
+        m.step(hw, true, true);
         hw.firmwareAlive = false;
         hw.reloadOk = false;
 
-        assert(m.step(hw, false, true, false) == kAwakeCheckMs);
+        assert(m.step(hw, false, true) == kAwakeCheckMs);
         assert(m.phase == WakePhase::FwCheckOrReload && m.reloadFailures == 1 && m.forceReload);
         assert(!hw.irqArmed);
 
         hw.reloadOk = true;
-        assert(m.step(hw, false, true, false) == kActiveIdleWaitMs);
+        assert(m.step(hw, false, true) == kActiveIdleWaitMs);
         assert(m.phase == WakePhase::Active && m.reloads == 1 && !m.forceReload && hw.irqArmed);
     }
 
@@ -176,10 +176,10 @@ int main()
         hw.pendingEdges = 1;
         hw.nextFrameRecovery = true;
 
-        assert(m.step(hw, false, true, false) == kDrainYieldMs);
+        assert(m.step(hw, false, true) == kDrainYieldMs);
         assert(m.phase == WakePhase::FwCheckOrReload && m.forceReload);
 
-        assert(m.step(hw, false, true, false) == kActiveIdleWaitMs);
+        assert(m.step(hw, false, true) == kActiveIdleWaitMs);
         assert(m.phase == WakePhase::Active && m.reloads == 1 && !m.forceReload && hw.irqArmed);
     }
 
@@ -189,10 +189,10 @@ int main()
         TouchWakeMachine m;
         hw.pendingEdges = kMaxDrainFrames + 3;
 
-        assert(m.step(hw, false, true, false) == kDrainYieldMs);
+        assert(m.step(hw, false, true) == kDrainYieldMs);
         assert(m.phase == WakePhase::Active && hw.frameReads == kMaxDrainFrames && !hw.irqArmed);
 
-        assert(m.step(hw, false, true, false) == kActiveIdleWaitMs);
+        assert(m.step(hw, false, true) == kActiveIdleWaitMs);
         assert(m.phase == WakePhase::Active && hw.frameReads == kMaxDrainFrames + 3 && hw.irqArmed);
     }
 
@@ -205,11 +205,10 @@ int main()
         hw.pendingEdges = 0;
         TouchWakeMachine m;
 
-        assert(m.step(hw, false, true, false) == kActiveIdleWaitMs);
+        assert(m.step(hw, false, true) == kActiveIdleWaitMs);
         assert(m.phase == WakePhase::Active && hw.irqArmed && hw.frameReads == 0);
-        // Deferred UUID and IRQ-down fallback intervals remain distinct from live Active.
-        assert(m.step(hw, false, true, true) == kDeferredUuidMs && hw.frameReads == 0);
-        assert(m.step(hw, false, false, false) == kFallbackPollMs && hw.frameReads == 0);
+        // IRQ-down fallback interval remains distinct from live Active.
+        assert(m.step(hw, false, false) == kFallbackPollMs && hw.frameReads == 0);
     }
 
     return 0;
