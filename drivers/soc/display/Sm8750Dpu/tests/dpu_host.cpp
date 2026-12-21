@@ -4,7 +4,7 @@
 //     MDP clock off; with the gate open, every load lies in GCC's two words, DISPCC, MDSS/DPU, the two DSI controllers or the
 //     DSI PHYs' common and lane words, never in VBIF, REGDMA or the DP controller, and a PLL's words only with that PLL powered;
 //   - the decoders: rect sizes, the source format and its memory byte order, splash origins, multirect, CTL paths, LM source
-//     selects, PCC S3.15 coefficients, INTF and DSI timing, the Ubuntu mode match (144/120/90/60), the refresh arithmetic;
+//     selects, PCC S3.15 coefficients, INTF and DSI timing, the CSOT XN242 mode match (120/90), the refresh arithmetic;
 //   - the path verdict on a modelled boot-loader state (two VIG pipes, CTL0, LM0/LM1, DSC, INTF1+INTF2) and its flip flush mask;
 //   - the SMMU scan (group match under a mask, the bank registers only at level 2, the route verdicts) and the level-3 walk.
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. dpu_host.cpp -o /tmp/dpu_host && /tmp/dpu_host
@@ -439,9 +439,10 @@ static void testPcc()
   d.pcc[kPccCoef[2][2] / 4] = 0x4ccd;   // blue 0.6: a warm Night Light matrix
   p = viewPcc(d);
   CHECK(!p.identity && p.m[2][2] == 600);
-  CHECK(kPccCoef[0][0] == 0x10 && kPccCoef[0][1] == 0x14 && kPccCoef[1][0] == 0x1c && kPccCoef[2][2] == 0x30);
-  d.pcc[0x14 / 4] = 0x1000;   // output R from input G (msm's PCC_GREEN_R_OFF): an off-diagonal term of row R
-  CHECK(viewPcc(d).m[0][1] == 125 && viewPcc(d).m[1][0] == 0);
+  CHECK(kPccCoef[0][0] == 0x10 && kPccCoef[0][1] == 0x1c && kPccCoef[1][0] == 0x14 && kPccCoef[2][2] == 0x30);
+  d.pcc[0x1c / 4] = 0x1000;   // output R from input G (SM8750 input-major grouping: +0x1c = in G -> out R)
+  d.pcc[0x14 / 4] = 0x2000;   // output G from input R (SM8750 input-major grouping: +0x14 = in R -> out G)
+  CHECK(viewPcc(d).m[0][1] == 125 && viewPcc(d).m[1][0] == 250);
 }
 
 static void testTiming()
@@ -464,8 +465,9 @@ static void testTiming()
   f.vsyncPeriod = 4620 * htotal;   // 60 Hz: the VFP doubled by a whole frame
   CHECK(viewIntf(f).vtotal == 4620 && viewIntf(f).vfp == 4620 - 2242);
 
+  // CSOT XN242 per-link 120 Hz timing (boards/erhai/board.toml, linux-sm8750 panel-novatek-nt36536.c csot_xn242_modes).
   Soc soc;
-  dsiTiming(soc, 0, 16, 16, 427, 117, 2, 104, 2136, 68);
+  dsiTiming(soc, 0, 32, 64, 566, 50, 2, 230, 2400, 26);
   DsiRegs d{};
   d.ctrl = soc.regs[kDsi[0] + kDsiCtrl];
   d.activeH = soc.regs[kDsi[0] + kDsiActiveH];
@@ -476,21 +478,24 @@ static void testTiming()
   d.compress = soc.regs[kDsi[0] + kDsiVidCompress];
   DsiTiming dt = viewDsi(d);
   CHECK(dt.enabled && dt.video && !dt.command && dt.lanes == 4 && dt.clockLane && dt.compression);
-  CHECK(dt.hfp == 117 && dt.hsync == 16 && dt.hbp == 16 && dt.hactive == 427 && dt.htotal == 576);
-  CHECK(dt.vfp == 68 && dt.vsync == 2 && dt.vbp == 104 && dt.vactive == 2136 && dt.vtotal == 2310);
-  CHECK(matchMode(dt, true) == 1 && kModes[1].hz == 120);
-  CHECK(matchMode(dt, false) == -1);   // a single link would be 117
-  dt.hfp = 21;
-  CHECK(matchMode(dt, true) == 0);     // 144 Hz: HFP 42
-  dt.hfp = 309;
-  CHECK(matchMode(dt, true) == 2);     // 90 Hz: HFP 618
-  dt.hfp = 117;
-  dt.vtotal = 4620;
-  dt.vfp = 2378;
-  CHECK(matchMode(dt, true) == 3 && kModes[3].hz == 60);
-  // The modes' totals: 3498 x 2310 at 120 Hz (the panel driver's 969 646 kHz pixel clock), 4620 lines at 60 Hz.
-  CHECK(modeHtotal(kModes[1]) == 3498 && modeVtotal(kModes[1]) == 2310 && modeVtotal(kModes[3]) == 4620);
-  CHECK(uint64_t(modeHtotal(kModes[1])) * modeVtotal(kModes[1]) * 120 / 1000 == 969645);
+  CHECK(dt.hfp == 50 && dt.hsync == 32 && dt.hbp == 64 && dt.hactive == 566 && dt.htotal == 712);
+  CHECK(dt.vfp == 26 && dt.vsync == 2 && dt.vbp == 230 && dt.vactive == 2400 && dt.vtotal == 2658);
+  CHECK(sizeof kModes / sizeof kModes[0] == 2);
+  CHECK(matchMode(dt, true) == 0 && kModes[0].hz == 120);
+  CHECK(matchMode(dt, false) == -1);   // a single link would be HFP 50, not the pair's 100
+  dt.hfp = 210;
+  dt.hsync = 80;
+  dt.hbp = 160;
+  dt.vbp = 52;
+  dt.vtotal = 2480;
+  CHECK(matchMode(dt, true) == 1 && kModes[1].hz == 90);
+  dt.hfp = 211;
+  CHECK(matchMode(dt, true) == -1);
+  // CSOT XN242 mode totals and pixel clocks (linux-sm8750 csot_xn242_modes): 3684x2658@120 Hz (1 175 048 kHz), 4292x2480@90 Hz (957 974 kHz).
+  CHECK(modeHtotal(kModes[0]) == 3684 && modeVtotal(kModes[0]) == 2658);
+  CHECK(uint64_t(modeHtotal(kModes[0])) * modeVtotal(kModes[0]) * 120 / 1000 == 1175048);
+  CHECK(modeHtotal(kModes[1]) == 4292 && modeVtotal(kModes[1]) == 2480);
+  CHECK(uint64_t(modeHtotal(kModes[1])) * modeVtotal(kModes[1]) * 90 / 1000 == 957974);
 }
 
 static void testRefresh()

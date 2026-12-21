@@ -3,10 +3,11 @@
 //   - the DCS short packet and its FIFO words; one command on both links: the stores in order, low power, sent in the vertical
 //     blanking (by the hardware's block or, without it, triggered in the front porch), every word restored as found; the
 //     refusals (not video mode, the FIFO in use, no software trigger, a command that is not a sleep command, a busy DMA);
-//   - display sleep: 0x28, >= 20 ms, 0x10, >= 100 ms, INTF2 stopped before INTF1, both stopped, the panel halves asleep; wake:
-//     the INTF flush, INTF1 and INTF2 started together and in phase, counting in lockstep, 0x11, >= 120 ms, 0x29; 50 cycles;
-//   - the failures: a DMA that never finishes (the link left alone, nothing after it), an engine that does not stop (the panel
-//     brought back), an engine that does not start; DCS only; high speed;
+//   - display sleep: 0x28, >= 20 ms, 0x10, >= 100 ms, INTF1 stopped first, CTL reset and handed off to INTF2, INTF2 stopped,
+//     programmable fetch cleared; wake: DSI host reset, command-only 0x11, >= 120 ms, 0x29, video mode restored, CTL reset,
+//     programmable fetch and bonded route restored, INTF1 and INTF2 started together and in phase, counting in lockstep; 50 cycles;
+//   - the failures: a DMA that never finishes (the link left alone, nothing after it), INTF1 that does not stop (the panel
+//     brought back), INTF2 that does not stop after handoff, engines that do not start on wake; DCS only; high speed;
 //   - nothing written outside the guard's registers: never TLMM (the panel's reset and supply pins).
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. dpu_panel_host.cpp -o /tmp/dpu_panel_host && /tmp/dpu_panel_host
 #include "DpuPanel.h"
@@ -105,45 +106,84 @@ static void testRefusals()
   }
 }
 
+static int findStoreFrom(const model::Dpu &m, size_t start, uint64_t pa, uint32_t v)
+{
+  for (size_t k = start; k < m.stores.size(); ++k)
+    if (m.stores[k].pa == pa && m.stores[k].v == v) return int(k);
+  return -1;
+}
+
 static void testSleepWake()
 {
   model::Dpu m;
+  const uint32_t progFetch = (kVActiveEnd + 20) * model::kHtotal;
+  for (unsigned i = 1; i <= 2; ++i) {
+    m.regs[intfReg(i, kIntfConfig)] = kIntfConfigProgFetch;
+    m.regs[intfReg(i, kIntfProgFetch)] = progFetch;
+    m.intf[i].fetch = progFetch;
+  }
+  m.retainBusyVideo[0] = m.retainBusyVideo[1] = true;
   m.sleepMs(3);
   const LivePath p = readPath(m);
   CHECK(p.ok);
   Result off = panelOff(m, p, Options());
-  CHECK(off.ok && off.enginesStopped && off.step == 4);
+  CHECK(off.ok && off.enginesStopped && off.step == 5);
+  CHECK(off.fetch.config[0] == kIntfConfigProgFetch && off.fetch.config[1] == kIntfConfigProgFetch);
+  CHECK(off.fetch.start[0] == progFetch && off.fetch.start[1] == progFetch);
+  CHECK((m.rd(intfReg(1, kIntfConfig)) & kIntfConfigProgFetch) == 0 && (m.rd(intfReg(2, kIntfConfig)) & kIntfConfigProgFetch) == 0);
   const model::Dcs *d28 = m.firstDcs(0x28, 0), *d10 = m.firstDcs(0x10, 0), *e28 = m.firstDcs(0x28, 1), *e10 = m.firstDcs(0x10, 1);
   CHECK(d28 && d10 && e28 && e10);
   if (d28 && d10) CHECK(d10->ns - d28->ns >= 20000000ull);
-  const int stop2 = m.firstStore(intfReg(2, kIntfEn), 0), stop1 = m.firstStore(intfReg(1, kIntfEn), 0);
-  CHECK(stop2 >= 0 && stop1 > stop2);                                  // the slave first
-  if (d10 && stop2 >= 0) CHECK(m.stores[size_t(stop2)].ns - d10->ns >= 100000000ull);   // 100 ms after sleep-in
+  const int stop1 = m.firstStore(intfReg(1, kIntfEn), 0), stop2 = m.firstStore(intfReg(2, kIntfEn), 0);
+  const int offReset = m.firstStore(ctlReg(0, kCtlSwReset), 1);
+  const int handoffActive = m.firstStore(ctlReg(0, kCtlIntfActive), kDsiIntfSlave);
+  const int handoffMaster = m.firstStore(ctlReg(0, kCtlIntfMaster), 0);
+  CHECK(stop1 >= 0 && offReset > stop1 && handoffActive > offReset && handoffMaster > offReset && stop2 > handoffActive);
+  if (d10 && stop1 >= 0) CHECK(m.stores[size_t(stop1)].ns - d10->ns >= 100000000ull);   // 100 ms after sleep-in
   CHECK(!m.intf[1].on && !m.intf[2].on && m.half[0].sleeping && m.half[1].sleeping && !m.half[0].displayOn);
   const uint32_t f1 = m.intf[1].frames, f2 = m.intf[2].frames;
   m.sleepMs(1000);   // asleep: no frames, no fetch
   CHECK(m.intf[1].frames == f1 && m.intf[2].frames == f2 && m.rd(intfReg(1, kIntfStatus)) == 0);
   const size_t before = m.stores.size();
-  Result on = panelOn(m, p, Options(), true);
+  Result on = panelOn(m, p, Options(), true, off.fetch);
   CHECK(on.ok && on.engines.ok && on.engines.rate.lockstep && on.engines.latchUs >= 0);
-  CHECK(m.stores[before].pa == ctlReg(0, kCtlIntfFlush) && m.stores[before + 1].pa == ctlReg(0, kCtlFlush));
-  CHECK(m.stores[before + 2].pa == intfReg(1, kIntfEn) && m.stores[before + 3].pa == intfReg(2, kIntfEn));
-  CHECK(m.stores[before + 3].ns - m.stores[before + 2].ns < 1000 && m.desync == 0);
+  const int wakeDsiReset0 = findStoreFrom(m, before, dsiReg(0, kDsiSwReset), 1);
+  const int wakeDsiReset1 = findStoreFrom(m, before, dsiReg(1, kDsiSwReset), 1);
+  const int wakeProg1 = findStoreFrom(m, before, intfReg(1, kIntfProgFetch), progFetch);
+  const int wakeFetch1 = findStoreFrom(m, before, intfReg(1, kIntfConfig), kIntfConfigProgFetch);
+  const int wakeProg2 = findStoreFrom(m, before, intfReg(2, kIntfProgFetch), progFetch);
+  const int wakeFetch2 = findStoreFrom(m, before, intfReg(2, kIntfConfig), kIntfConfigProgFetch);
+  const int wakeRouteActive = findStoreFrom(m, before, ctlReg(0, kCtlIntfActive), kIntfFlushDsi);
+  const int wakeRouteMaster = findStoreFrom(m, before, ctlReg(0, kCtlIntfMaster), kDsiIntfMaster);
+  const int wakeStart1 = findStoreFrom(m, before, intfReg(1, kIntfEn), 1);
+  const int wakeStart2 = findStoreFrom(m, before, intfReg(2, kIntfEn), 1);
+  CHECK(wakeDsiReset0 >= 0 && wakeDsiReset1 > wakeDsiReset0);
+  CHECK(wakeProg1 > wakeDsiReset1 && wakeFetch1 > wakeProg1 && wakeProg2 > wakeFetch1 && wakeFetch2 > wakeProg2);
+  CHECK(wakeRouteActive > wakeFetch2 && wakeRouteMaster > wakeRouteActive);
+  CHECK(wakeStart1 > wakeRouteMaster && wakeStart2 == wakeStart1 + 1);
+  if (wakeStart1 >= 0 && wakeStart2 >= 0) CHECK(m.stores[size_t(wakeStart2)].ns - m.stores[size_t(wakeStart1)].ns < 1000);
+  CHECK(m.desync == 0);
+  CHECK(m.rd(intfReg(1, kIntfConfig)) == kIntfConfigProgFetch && m.rd(intfReg(2, kIntfConfig)) == kIntfConfigProgFetch);
+  CHECK(m.rd(intfReg(1, kIntfProgFetch)) == progFetch && m.rd(intfReg(2, kIntfProgFetch)) == progFetch);
   CHECK(m.intf[1].on && m.intf[2].on && m.intf[1].frames > f1 && m.intf[1].frames - f1 == m.intf[2].frames - f2);
   const model::Dcs *d11 = m.firstDcs(0x11, 0), *d29 = nullptr;
   for (const model::Dcs &x : m.dcs)
     if (x.command == 0x29 && x.link == 1 && d11 && x.ns > d11->ns) d29 = &x;
   CHECK(d11 && d29);
-  if (d11 && d29) CHECK(d29->ns - d11->ns >= 120000000ull);
+  if (d11 && d29) {
+    CHECK(d29->ns - d11->ns >= 120000000ull);
+    if (wakeStart1 >= 0) CHECK(d29->ns < m.stores[size_t(wakeStart1)].ns);   // command-only wake DCS sent before restarting engines
+  }
   CHECK(!m.half[0].sleeping && !m.half[1].sleeping && m.half[0].displayOn && m.half[1].displayOn);
   CHECK(m.glitches == 0 && clean(m));
   // 50 cycles
   unsigned ok = 0;
   for (unsigned k = 0; k < 50; ++k) {
     m.sleepMs(3 * k % 17);
-    ok += panelOff(m, p, Options()).ok;
+    const Result cycleOff = panelOff(m, p, Options());
+    ok += cycleOff.ok;
     m.sleepMs(500);
-    ok += panelOn(m, p, Options(), true).ok;
+    ok += panelOn(m, p, Options(), true, cycleOff.fetch).ok;
   }
   CHECK(ok == 100 && m.desync == 0 && m.glitches == 0 && m.half[0].displayOn && clean(m));
 }
@@ -167,31 +207,33 @@ static void testFailures()
     const Result r = panelOff(m, readPath(m), Options());
     CHECK(!r.ok && r.step == 2 && !r.restored && m.storesTo(intfReg(2, kIntfEn)) == 0);
   }
-  {   // INTF2 does not stop: brought back (EN = 1 again), sleep-out, display-on
-    model::Dpu m;
-    m.engineStuck[1] = true;
-    m.sleepMs(3);
-    const Result r = panelOff(m, readPath(m), Options());
-    CHECK(!r.ok && r.step == 3 && r.restored && std::strstr(r.why, "INTF2"));
-    CHECK(m.half[0].displayOn && !m.half[0].sleeping && m.rd(intfReg(2, kIntfEn)) == 1 && m.intf[1].on && m.intf[2].on);
-    CHECK(m.firstStore(intfReg(1, kIntfEn), 0) < 0);   // the master was never stopped
-  }
-  {   // INTF1 does not stop: INTF2 (stopped) started again at INTF1's frame start, in phase; the panel back
+  {   // INTF1 (master) does not stop: undo cancels EN = 0, sleep-out, display-on
     model::Dpu m;
     m.engineStuck[0] = true;
     m.sleepMs(3);
     const Result r = panelOff(m, readPath(m), Options());
-    CHECK(!r.ok && r.step == 4 && r.restored && m.desync == 0 && m.intf[1].on && m.intf[2].on && m.half[1].displayOn);
+    CHECK(!r.ok && r.step == 3 && r.restored && std::strstr(r.why, "master"));
+    CHECK(m.half[0].displayOn && !m.half[0].sleeping && m.rd(intfReg(1, kIntfEn)) == 1 && m.intf[1].on && m.intf[2].on);
+    CHECK(m.desync == 0 && m.firstStore(intfReg(2, kIntfEn), 0) < 0);   // slave was never handed off or stopped
   }
-  {   // the engines do not start at the wake: reported, no DCS sent into a stopped link
+  {   // INTF2 (slave) does not stop after handoff: step 4 fails; CTL reset rejects non-quiescent INTF2 so undo cannot restore
+    model::Dpu m;
+    m.engineStuck[1] = true;
+    m.sleepMs(3);
+    const Result r = panelOff(m, readPath(m), Options());
+    CHECK(!r.ok && r.step == 4 && !r.restored && std::strstr(r.why, "INTF2"));
+    CHECK(m.firstStore(intfReg(1, kIntfEn), 0) >= 0 && !m.intf[1].on && m.intf[2].on);
+  }
+  {   // the engines do not start at the wake: command-only DCS ran first, then startEngines fails at step 4
     model::Dpu m;
     m.sleepMs(3);
     const LivePath p = readPath(m);
-    CHECK(panelOff(m, p, Options()).ok);
+    const Result off = panelOff(m, p, Options());
+    CHECK(off.ok);
     m.engineDead[0] = m.engineDead[1] = true;
     const size_t dcs = m.dcs.size();
-    const Result r = panelOn(m, p, Options(), true);
-    CHECK(!r.ok && r.step == 1 && std::strstr(r.why, "running") && m.dcs.size() == dcs);
+    const Result r = panelOn(m, p, Options(), true, off.fetch);
+    CHECK(!r.ok && r.step == 4 && !r.scanoutRestored && std::strstr(r.why, "running") && m.dcs.size() == dcs + 4);
   }
   {   // DCS only: the engines keep running
     model::Dpu m;
@@ -201,7 +243,7 @@ static void testFailures()
     o.engines = false;
     const Result off = panelOff(m, p, o);
     CHECK(off.ok && !off.enginesStopped && m.intf[1].on && m.half[0].sleeping && m.storesTo(intfReg(1, kIntfEn)) == 0);
-    const Result on = panelOn(m, p, o, false);
+    const Result on = panelOn(m, p, o, false, off.fetch);
     CHECK(on.ok && m.half[0].displayOn && !m.half[1].sleeping && m.storesTo(intfReg(2, kIntfEn)) == 0);
   }
 }
