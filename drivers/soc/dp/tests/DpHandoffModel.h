@@ -161,7 +161,7 @@ public:
   DpuClaims claims = kPanelPath;
   std::vector<Notice> notices;
   std::vector<uint8_t> sinkEdid = makeEdid(kHd60);
-  uint32_t maxTrainedRate = kDpHbr2Khz;
+  uint32_t maxTrainedRate = kDpHbr3Khz;
   unsigned maxTrainedLanes = 4;
   Pattern unplugDuring = Pattern::Disabled;
   bool healthy = true, failStart = false;
@@ -176,7 +176,8 @@ public:
 
   void signal(bool high, bool irq = false, uint8_t pin = 3)
   {
-    std::array<uint8_t, kNotifyBytes> wire{0x0c, 0x80, 0, 0, 0, 0, 0, 0, 0x16, 0, 1, 0xff};
+    // pmic_glink_hdr: USBC_PAN owner, PMIC_GLINK_NOTIFY, DP SVID and USBC_NOTIFY_IND.
+    std::array<uint8_t, kNotifyBytes> wire{0x0c, 0x80, 0, 0, 2, 0, 0, 0, 0x16, 0, 1, 0xff};
     wire[14] = pin == 4 ? kMuxUsb3Dp : kMuxDp4;
     wire[20] = uint8_t(pin | (high ? 0x40 : 0) | (irq ? 0x80 : 0));
     const PortEvent event = decodePortEvent(wire.data(), wire.size());
@@ -298,7 +299,7 @@ public:
   bool setPhy(uint32_t rate, unsigned lanes, unsigned swing, unsigned preemphasis)
   {
     CHECK(auxOpen && pins.hpd && !swing && !preemphasis && pattern == Pattern::Disabled);
-    CHECK(validDpLink({rate, lanes}) && rate <= kDpHbr2Khz && lanes <= plugPlan(pins).lanes);
+    CHECK(validDpLink({rate, lanes}) && rate <= kDpHbr3Khz && lanes <= plugPlan(pins).lanes);
     ++phyAttempts;
     phy = {rate, lanes};
     return true;

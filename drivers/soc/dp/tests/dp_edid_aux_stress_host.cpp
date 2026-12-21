@@ -1,6 +1,5 @@
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Build: c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I.. -I../../Sm8750Dpu -I../../Sm8750UsbHost -I../../Sm8750Dwc3 -I"${dp_stress_tables:=$(mktemp -d)}$(python3 ../../../tooling/dp/dp-phy-tables.py header ../../../data/dp "${dp_stress_tables:?}/DpQmpTables.h")" dp_edid_aux_stress_host.cpp -o /tmp/dp_edid_aux_stress_host && /tmp/dp_edid_aux_stress_host ; dp_stress_rc=$?; rm -f "${dp_stress_tables:?}/DpQmpTables.h"; rmdir "$dp_stress_tables"; exit "$dp_stress_rc"
 #include "DpHandoffModel.h"
 #include "DpQmpPhy.h"
 
@@ -205,17 +204,30 @@ void testAdmission()
   CHECK(buildDpExternalModes(info, fullLink, DpPixelFormat::Rgb8).count == 1);
   ++info.modes[0].timing.pixelKhz;
   CHECK(dpStreamFits(info.modes[0].timing, fullLink));
-  CHECK(!buildDpExternalModes(info, fullLink, DpPixelFormat::Rgb8).count);
-  CHECK(!buildDpExternalModes(info, {kDpHbr3Khz, 4}, DpPixelFormat::Rgb8).count);
+  CHECK(buildDpExternalModes(info, fullLink, DpPixelFormat::Rgb8).count == 1);
+  constexpr DpLink hbr3{kDpHbr3Khz, 4};
+  CHECK(buildDpExternalModes(info, hbr3, DpPixelFormat::Rgb8).count == 1);
+
+  // Four RGB8 lanes: 8 payload bits per symbol, with 62 of 64 symbols available per TU.
+  for (DpLink link : {fullLink, hbr3}) {
+    const uint32_t limit = link.rateKhz * 4 * 8 * 62 / (24 * 64);
+    for (uint32_t clock : {limit - 1, limit, limit + 1}) {
+      info.modes[0].timing.pixelKhz = clock;
+      CHECK(edidModeFits(info.modes[0].timing, link));
+      const auto modes = buildDpExternalModes(info, link, DpPixelFormat::Rgb8);
+      CHECK(modes.count == (clock <= limit ? 1u : 0u));
+      if (modes.count) CHECK(modes.modes[0].pixelHz == clock * 1000u);
+    }
+  }
 }
 
 enum class Training { Connect, Fallback, Oscillate };
 enum class FaultAt { None, Caps, PatternWrite, StatusRead, PatternStop };
 
-constexpr std::array<DpLink, 9> kFallback{{
-    {kDpHbr2Khz, 4}, {kDpHbrKhz, 4}, {kDpRbrKhz, 4},
-    {kDpHbr2Khz, 2}, {kDpHbrKhz, 2}, {kDpRbrKhz, 2},
-    {kDpHbr2Khz, 1}, {kDpHbrKhz, 1}, {kDpRbrKhz, 1},
+constexpr std::array<DpLink, 12> kFallback{{
+    {kDpHbr3Khz, 4}, {kDpHbr2Khz, 4}, {kDpHbrKhz, 4}, {kDpRbrKhz, 4},
+    {kDpHbr3Khz, 2}, {kDpHbr2Khz, 2}, {kDpHbrKhz, 2}, {kDpRbrKhz, 2},
+    {kDpHbr3Khz, 1}, {kDpHbr2Khz, 1}, {kDpHbrKhz, 1}, {kDpRbrKhz, 1},
 }};
 
 struct TrainingAttempt {
@@ -335,7 +347,7 @@ struct StressSink {
     attempt.drive = {swing, preemphasis};
     DpQmpPhySettings settings;
     CHECK(lookupDpQmpPhy(rate, attempt.drive, settings));
-    const bool high = rate == kDpHbr2Khz;
+    const bool high = rate == kDpHbr2Khz || rate == kDpHbr3Khz;
     const auto &swingTable = high ? sm8750_dp_qmp_swing_hbr3_hbr2 : sm8750_dp_qmp_swing_hbr_rbr;
     const auto &preTable = high ? sm8750_dp_qmp_pre_emphasis_hbr3_hbr2 : sm8750_dp_qmp_pre_emphasis_hbr_rbr;
     CHECK(settings.rate->link_clk_hz == rate * 1000u);
@@ -353,7 +365,7 @@ struct StressSink {
         break;
       case Pattern::Tps1:
       case Pattern::Tps2:
-        CHECK(us == (pattern == Pattern::Tps1 ? 100u : 400u) && ++statusDelays <= 198);
+        CHECK(us == (pattern == Pattern::Tps1 ? 100u : 400u) && ++statusDelays <= 16 * kFallback.size());
         break;
       default:
         CHECK(false);
@@ -445,7 +457,7 @@ void testNativeAuxErrors()
       CHECK(sink.attempts.size() == unsigned(probed) && result.attempts == unsigned(probed));
       if (probed) {
         const auto &attempt = sink.attempts.front();
-        CHECK(attempt.stops == 1 && attempt.link.rateKhz == kDpHbr2Khz && attempt.link.lanes == 4);
+        CHECK(attempt.stops == 1 && attempt.link.rateKhz == kDpHbr3Khz && attempt.link.lanes == 4);
         CHECK(attempt.crPolls == unsigned(stage != FaultAt::PatternWrite));
         CHECK(attempt.eqPolls == unsigned(stage == FaultAt::PatternStop));
       }
@@ -485,7 +497,7 @@ void testFallbackAndQmp()
         CHECK(attempt.crPolls == 1 && attempt.eqPolls == 6 && attempt.drive == sink.request);
         CHECK(attempt.driveChanges == unsigned(swing || preemphasis));
       }
-      CHECK(sink.statusDelays == 63);
+      CHECK(sink.statusDelays == (1 + 6) * kFallback.size());
       CHECK(port.hpd(sink, false, false, 0) == Hotplug::Disconnected && sink.teardowns == 1 && !sink.streaming);
     }
   }
@@ -497,7 +509,7 @@ void testFallbackAndQmp()
   checkFallback(oscillating);
   for (const auto &attempt : oscillating.attempts)
     CHECK(attempt.crPolls == 16 && !attempt.eqPolls && attempt.driveChanges == 15);
-  CHECK(oscillating.statusDelays == 144);
+  CHECK(oscillating.statusDelays == 16 * kFallback.size());
 }
 
 void testHpdStorm()
@@ -536,7 +548,7 @@ void testHpdStorm()
     checkPanel();
 
     h.maxTrainedLanes = 4;
-    h.maxTrainedRate = kDpHbr2Khz;
+    h.maxTrainedRate = kDpHbr3Khz;
     h.unplugDuring = i % 2 ? Pattern::Tps2 : Pattern::Tps1;
     plug(h, pin);
     parked(h);
@@ -550,7 +562,7 @@ void testHpdStorm()
     h.maxTrainedRate = kDpHbrKhz;
     plug(h, pin);
     active(h, kDpHbrKhz, 2, 1920, 1080, 148500000);
-    CHECK(h.probes == probes + 2 && h.phyAttempts == attempts + (pin == 3 ? 6u : 3u));
+    CHECK(h.probes == probes + 2 && h.phyAttempts == attempts + 1 + (pin == 3 ? 7u : 3u));
     CHECK(h.streamStarts == starts + 1 && h.notices.size() == 2 * i + 1);
     CHECK(h.external.submit(1) && h.vblank(h.external.begin()));
     CHECK(h.external.submit(2) && h.external.submit(3));
@@ -593,5 +605,5 @@ int main()
   testNativeAuxErrors();
   testFallbackAndQmp();
   testHpdStorm();
-  std::puts("Sm8750Dp EDID/AUX stress: passed (352 EDID retry scripts, 20 native AUX faults, 30 QMP settings, 256 HPD cycles)");
+  std::puts("Sm8750Dp EDID/AUX stress: passed (352 EDID retry scripts, 20 native AUX faults, 40 QMP settings, 256 HPD cycles)");
 }

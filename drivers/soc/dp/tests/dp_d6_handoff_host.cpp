@@ -1,6 +1,5 @@
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Build: c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I.. dp_d6_handoff_host.cpp -o /tmp/dp_d6_handoff_host && /tmp/dp_d6_handoff_host
 // D6 handoff model. AUX, the work loop, scanout, and IOMFB callbacks are simulated.
 // DpHotplug supplies the EDID, link training, IRQ recovery, and timing admission.
 #include "DpHandoffModel.h"
@@ -25,7 +24,7 @@ void testDebounceAndIrqStorm()
   h.advance(Handoff::kDebounceMs - 1);
   CHECK(!h.probes && !h.irqReads && h.notices.empty());
   h.advance(1);
-  active(h, kDpHbr2Khz, 4, 1920, 1080, 148500000);
+  active(h, kDpHbr3Khz, 4, 1920, 1080, 148500000);
   CHECK(h.probes == 1 && h.phyAttempts == 1 && h.edidReads == 8);
 
   CHECK(h.external.submit(1) && h.external.submit(2) && h.external.submit(3));
@@ -66,7 +65,7 @@ void testDebounceAndIrqStorm()
   const Flip interrupted = h.external.begin();
   for (unsigned i = 0; i < 1024; ++i) h.signal(true, true);
   h.run();
-  active(h, kDpHbr2Khz, 4, 1920, 1080, 148500000);
+  active(h, kDpHbr3Khz, 4, 1920, 1080, 148500000);
   CHECK(h.irqReads == 4 && h.probes == 3 && h.streamStarts == 3 && h.teardowns == 2);
   CHECK(h.notices.size() == 5 && h.notices[3].generation == interrupted.generation && !h.notices[3].connected);
   CHECK((h.external.completed.back() == Completion{interrupted, false}) && !h.vblank(interrupted));
@@ -89,7 +88,7 @@ void testTrainingUnplugAndStreamRollback()
     CHECK(h.teardowns == 1 && h.notices.empty() && h.external.completed.empty());
     CHECK(h.panel.present(panelFlip));
     plug(h);
-    active(h, kDpHbr2Khz, 4, 1920, 1080, 148500000);
+    active(h, kDpHbr3Khz, 4, 1920, 1080, 148500000);
     unplug(h);
     parked(h);
   }
@@ -108,7 +107,7 @@ void testTrainingUnplugAndStreamRollback()
   unplug(h);
   h.failStart = false;
   plug(h);
-  active(h, kDpHbr2Khz, 4, 1920, 1080, 148500000);
+  active(h, kDpHbr3Khz, 4, 1920, 1080, 148500000);
   unplug(h);
   parked(h);
 }
@@ -118,12 +117,12 @@ void testModeAdmission()
   Handoff h;
   h.sinkEdid = makeEdid(kUhd60, {kCta, displayId()});
   plug(h);
-  active(h, kDpHbr2Khz, 4, 3840, 2160, 594000000);
+  active(h, kDpHbr3Khz, 4, 3840, 2160, 594000000);
   CHECK(h.port.modes().count == 5); // duplicate UHD60 DTD and VIC share a timing
   unplug(h);
 
   plug(h, 4); // pin D leaves two lanes for DP
-  active(h, kDpHbr2Khz, 2, 3840, 2160, 297000000);
+  active(h, kDpHbr3Khz, 2, 3840, 2160, 297000000);
   CHECK(h.port.modes().count == 4 && h.port.modes().modes[0].pixelHz == 241500000);
   CHECK(h.port.modes().modes[1].pixelHz == 148500000 && h.port.modes().modes[2].refresh16_16 == (24u << 16));
   CHECK(h.selected == h.port.modes().modes[3] && h.selected.refresh16_16 == (30u << 16));
@@ -134,7 +133,7 @@ void testModeAdmission()
   const unsigned attempts = h.phyAttempts;
   plug(h); // four lanes routed, but the sink trains at HBR on two lanes
   active(h, kDpHbrKhz, 2, 1920, 1080, 148500000);
-  CHECK(h.phyAttempts == attempts + 5 && h.port.modes().count == 1);
+  CHECK(h.phyAttempts == attempts + 7 && h.port.modes().count == 1);
   unplug(h);
 
   h.maxTrainedRate = kDpHbr2Khz;
@@ -165,7 +164,7 @@ void testSleepAndWake()
   for (Sleep domain : {Sleep::Display, Sleep::System}) {
     h.sinkEdid = makeEdid(kHd60, {kCta});
     plug(h);
-    active(h, kDpHbr2Khz, 4, 1920, 1080, 148500000); // admitted base DTD stays preferred over UHD
+    active(h, kDpHbr3Khz, 4, 1920, 1080, 148500000); // admitted base DTD stays preferred over UHD
     CHECK(h.panel.submit(1) && h.external.submit(1) && h.external.submit(2));
     const Flip panelFlip = h.panel.begin();
     const Flip stale = h.external.begin();
@@ -196,7 +195,7 @@ void testSleepAndWake()
     h.advance(Handoff::kDebounceMs - 1);
     CHECK(h.probes == probes && h.edidReads == reads && h.notices.size() == notices);
     h.advance(1);
-    active(h, kDpHbr2Khz, 2, 2560, 1440, 241500000);
+    active(h, kDpHbr3Khz, 2, 2560, 1440, 241500000);
     CHECK(h.probes == probes + 1 && h.edidReads == reads + 16 && !h.irqReads);
     CHECK(h.external.submit(stale.swap));
     const Flip fresh = h.external.begin();
