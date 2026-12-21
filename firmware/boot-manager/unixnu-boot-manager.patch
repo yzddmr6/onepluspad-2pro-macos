@@ -269,7 +269,7 @@ index 08f07b8..b56b407 100644
      //
      // Global (config + kits) first, then the entry's own, /chosen last.
 diff --git a/package/UniXNUPkg/Library/UniXNULib/Internal.h b/package/UniXNUPkg/Library/UniXNULib/Internal.h
-index e3a1220..f20cd5e 100644
+index e3a1220..31e925b 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/Internal.h
 +++ b/package/UniXNUPkg/Library/UniXNULib/Internal.h
 @@ -20,6 +20,7 @@
@@ -317,7 +317,7 @@ index e3a1220..f20cd5e 100644
    //
    // Injection, after kits are merged in.
    //
-@@ -314,6 +320,92 @@ UniXNUConfigLoad (
+@@ -314,6 +320,97 @@ UniXNUConfigLoad (
    OUT UNIXNU_CONFIG   *Config
    );
  
@@ -407,10 +407,15 @@ index e3a1220..f20cd5e 100644
 +  OUT CHAR16        **OutOptions
 +  );
 +
++VOID
++ErhaiEnsureTouchReady (
++  OUT UINTN  *ElapsedMs OPTIONAL
++  );
++
  // ---------------------------------------------------------------------------
  // Volumes and files (Volume.c)
  // ---------------------------------------------------------------------------
-@@ -617,6 +709,66 @@ UniXNUUiOcLikeDrawStatus (
+@@ -617,6 +714,66 @@ UniXNUUiOcLikeDrawStatus (
    IN CONST CHAR16   *Text
    );
  
@@ -477,7 +482,7 @@ index e3a1220..f20cd5e 100644
  VOID
  UniXNULogoRender (
    OUT EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Buffer,
-@@ -628,22 +780,28 @@ UniXNULogoRender (
+@@ -628,22 +785,28 @@ UniXNULogoRender (
  // Menu (Menu.c)
  // ---------------------------------------------------------------------------
  
@@ -512,7 +517,7 @@ index e3a1220..f20cd5e 100644
  **/
  VOID
  UniXNUMenuRunTools (
-@@ -654,16 +812,17 @@ UniXNUMenuRunTools (
+@@ -654,16 +817,17 @@ UniXNUMenuRunTools (
  /**
    Ask the user to confirm an entry that has a `confirm` text. Without choices only the Enter key (the power key on a device with
    hardware keys) confirms and any other key cancels. With choices, Up/Down step through them and a final Cancel (selected first),
@@ -535,7 +540,7 @@ index e3a1220..f20cd5e 100644
  
  #endif
 diff --git a/package/UniXNUPkg/Library/UniXNULib/Main.c b/package/UniXNUPkg/Library/UniXNULib/Main.c
-index c54a57a..6df1e8f 100644
+index c54a57a..cf28adb 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/Main.c
 +++ b/package/UniXNUPkg/Library/UniXNULib/Main.c
 @@ -57,10 +57,10 @@ UniXNURun (
@@ -553,15 +558,15 @@ index c54a57a..6df1e8f 100644
  
    //
    // A boot manager waits for people; the 5 minute BDS watchdog does not.
-@@ -104,6 +104,8 @@ UniXNURun (
-   ZeroMem (&Stats, sizeof (Stats));
+@@ -106,6 +106,8 @@ UniXNURun (
    UniXNUInjectDrivers (ImageHandle, &Config, &Stats);
    UniXNUInjectAcpi (&Config, &Stats);
-+
-+  ErhaiApplyStage0Handoff (&Config);
  
++  ErhaiApplyStage0Handoff (&Config);
++
    UniXNUUiInit (&Config, &Ui);
  
+   UnicodeSPrint (
 @@ -118,18 +120,18 @@ UniXNURun (
      (UINT32)Stats.AcpiInstalled
      );
@@ -586,7 +591,7 @@ index c54a57a..6df1e8f 100644
          continue;
        }
  
-@@ -150,7 +150,7 @@ UniXNURun (
+@@ -150,7 +152,7 @@ UniXNURun (
  
      if ((Entry->Type == UniXNUEntryAction) && (Entry->Action == UniXNUActionTools)) {
        UniXNUMenuRunTools (&Ui, &Config);
@@ -595,7 +600,7 @@ index c54a57a..6df1e8f 100644
        continue;
      }
  
-@@ -160,12 +160,13 @@ UniXNURun (
+@@ -160,12 +162,13 @@ UniXNURun (
      }
  
      //
@@ -613,18 +618,19 @@ index c54a57a..6df1e8f 100644
    }
  }
 diff --git a/package/UniXNUPkg/Library/UniXNULib/Menu.c b/package/UniXNUPkg/Library/UniXNULib/Menu.c
-index e3e4619..fd3fc80 100644
+index e3e4619..75da8fb 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/Menu.c
 +++ b/package/UniXNUPkg/Library/UniXNULib/Menu.c
-@@ -12,6 +12,7 @@
+@@ -12,6 +12,8 @@
  **/
  
  #include "Internal.h"
 +#include "PickerLogic.h"
++#include "TouchLogic.h"
  
  #define TICK_MS             100
  #define DEFAULT_ROTATE_SEC  2
-@@ -20,6 +21,24 @@
+@@ -20,6 +22,24 @@
  #define SCAN_SUSPEND  0x0102
  #endif
  
@@ -649,7 +655,7 @@ index e3e4619..fd3fc80 100644
  //
  // Physical input = a SimpleTextIn instance that sits on a device path; the
  // ConSplitter's virtual handle has none.
-@@ -27,33 +46,34 @@
+@@ -27,34 +47,60 @@
  STATIC
  UINTN
  CountInputDevices (
@@ -666,26 +672,20 @@ index e3e4619..fd3fc80 100644
  
 -  if (gST->ConIn == NULL) {
 -    return 0;
--  }
--
--  Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleTextInProtocolGuid, NULL, &Count, &Handles);
--  if (EFI_ERROR (Status)) {
--    return 0;
--  }
--
-   Physical = 0;
--  for (Index = 0; Index < Count; Index++) {
--    if (!EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiDevicePathProtocolGuid, &Path))) {
--      Physical++;
++  Physical = 0;
 +  if (gST->ConIn != NULL &&
 +      !EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleTextInProtocolGuid, NULL, &Count, &Handles))) {
 +    for (Index = 0; Index < Count; Index++) {
 +      if (!EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiDevicePathProtocolGuid, &Path))) {
 +        Physical++;
 +      }
-     }
++    }
 +    FreePool (Handles);
-+  }
+   }
+-
+-  Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleTextInProtocolGuid, NULL, &Count, &Handles);
+-  if (EFI_ERROR (Status)) {
+-    return 0;
 +  if (IncludeTouch &&
 +      !EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiAbsolutePointerProtocolGuid, NULL, &Count, &Handles))) {
 +    for (Index = 0; Index < Count; Index++) {
@@ -695,12 +695,43 @@ index e3e4619..fd3fc80 100644
 +    }
 +    FreePool (Handles);
    }
++  return Physical;
++}
+ 
+-  Physical = 0;
+-  for (Index = 0; Index < Count; Index++) {
+-    if (!EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiDevicePathProtocolGuid, &Path))) {
+-      Physical++;
++STATIC
++BOOLEAN
++HasPhysicalTouch (
++  VOID
++  )
++{
++  EFI_HANDLE  *Handles;
++  UINTN       Count;
++  UINTN       Index;
++  BOOLEAN     Found;
++  VOID        *Path;
++
++  Found = FALSE;
++  if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiAbsolutePointerProtocolGuid, NULL, &Count, &Handles))) {
++    for (Index = 0; Index < Count; Index++) {
++      if (!EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiDevicePathProtocolGuid, &Path))) {
++        Found = TRUE;
++        break;
++      }
+     }
++    FreePool (Handles);
+   }
 -
 -  FreePool (Handles);
-   return Physical;
+-  return Physical;
++  return Found;
  }
  
-@@ -62,20 +82,36 @@ VOID
+ STATIC
+@@ -62,20 +108,36 @@ VOID
  DrawCountdown (
    IN UNIXNU_UI      *Ui,
    IN UNIXNU_CONFIG  *Config,
@@ -746,7 +777,7 @@ index e3e4619..fd3fc80 100644
    } else {
      UnicodeSPrint (Line, sizeof (Line), L"Select an entry");
    }
-@@ -83,40 +119,100 @@ DrawCountdown (
+@@ -83,40 +145,100 @@ DrawCountdown (
    UniXNUUiDrawStatus (Ui, 0, Line);
  }
  
@@ -867,7 +898,7 @@ index e3e4619..fd3fc80 100644
    }
  
    RotateMs = Config->RotateSeconds * 1000;
-@@ -124,17 +220,23 @@ UniXNUMenuRun (
+@@ -124,17 +246,23 @@ UniXNUMenuRun (
      RotateMs = DEFAULT_ROTATE_SEC * 1000;
    }
  
@@ -898,15 +929,38 @@ index e3e4619..fd3fc80 100644
    if (Ui->Notice[0] != L'\0') {
      UniXNUUiDrawStatus (Ui, 2, Ui->Notice);
    }
-@@ -149,23 +251,35 @@ UniXNUMenuRun (
+@@ -149,23 +277,55 @@ UniXNUMenuRun (
      (UINT32)RotateMs
      );
  
 -  if (RemainingMs == 0) {
 -    UniXNULog ("menu: timeout 0, booting default");
 -    return Config->DefaultIndex;
--  }
--
++  DrawCountdown (Ui, Config, CountdownTarget, CountdownTerminal, HasInput, RemainingMs);
++
++  if (Picker) {
++    UINTN  TouchInitMs = 0;
++    ErhaiEnsureTouchReady (&TouchInitMs);
++    if (TouchInitMs > 0) {
++      RemainingMs = (INTN)erhai_touch_deduct_countdown ((tl_i64)RemainingMs, (tl_u64)TouchInitMs);
++    }
++    if (HasPhysicalTouch () &&
++        !EFI_ERROR (gBS->LocateProtocol (&gEfiAbsolutePointerProtocolGuid, NULL, (VOID **)&Touch)) &&
++        (Touch != NULL) && (Touch->Mode != NULL)) {
++      EFI_ABSOLUTE_POINTER_STATE  Drain;
++      while (!EFI_ERROR (Touch->GetState (Touch, &Drain))) {
++        TouchDown = (Drain.ActiveButtons & EFI_ABSP_TouchActive) != 0;
++      }
++      HasInput = TRUE;
++      if (!IsTools && ((Mode == UniXNUMenuWait) || (Config->Timeout < 0))) {
++        RemainingMs       = -1;
++        CountdownTerminal = FALSE;
++      }
++    } else {
++      Touch = NULL;
++    }
+   }
+ 
    Status = gBS->CreateEvent (EVT_TIMER, TPL_CALLBACK, NULL, NULL, &Timer);
    if (EFI_ERROR (Status)) {
 +    if (IsTools) {
@@ -928,19 +982,14 @@ index e3e4619..fd3fc80 100644
 +    KeyEvent             = EventCount;
      Events[EventCount++] = gST->ConIn->WaitForKey;
    }
-+  if (Picker && !EFI_ERROR (gBS->LocateProtocol (&gEfiAbsolutePointerProtocolGuid, NULL, (VOID **)&Touch)) &&
-+      (Touch != NULL) && (Touch->Mode != NULL)) {
-+    EFI_ABSOLUTE_POINTER_STATE  Drain;
-+    if (!EFI_ERROR (Touch->GetState (Touch, &Drain))) {
-+      TouchDown = (Drain.ActiveButtons & EFI_ABSP_TouchActive) != 0;
-+    }
++  if (Touch != NULL) {
 +    TouchEvent           = EventCount;
 +    Events[EventCount++] = Touch->WaitForInput;
 +  }
  
    UserActive      = FALSE;
    RotateAccum     = 0;
-@@ -174,11 +288,11 @@ UniXNUMenuRun (
+@@ -174,11 +334,11 @@ UniXNUMenuRun (
      INTN  Second = (RemainingMs < 0) ? -1 : (RemainingMs + 999) / 1000;
  
      if (Second != LastShownSecond) {
@@ -954,7 +1003,7 @@ index e3e4619..fd3fc80 100644
      if (EFI_ERROR (Status)) {
        break;
      }
-@@ -188,10 +302,47 @@ UniXNUMenuRun (
+@@ -188,10 +348,47 @@ UniXNUMenuRun (
        if (RemainingMs > 0) {
          RemainingMs -= TICK_MS;
          if (RemainingMs <= 0) {
@@ -1004,7 +1053,7 @@ index e3e4619..fd3fc80 100644
        }
  
        if (!UserActive && (RotateMs > 0) && (Count > 1)) {
-@@ -201,29 +352,66 @@ UniXNUMenuRun (
+@@ -201,29 +398,66 @@ UniXNUMenuRun (
            Selected    = (Selected + 1) % Count;
          }
        }
@@ -1080,7 +1129,7 @@ index e3e4619..fd3fc80 100644
        } else if ((Key.UnicodeChar >= L'1') && (Key.UnicodeChar <= L'9') && ((UINTN)(Key.UnicodeChar - L'1') < Count)) {
          Selected = Key.UnicodeChar - L'1';
          UniXNULog ("menu: key %c, booting %u", Key.UnicodeChar, (UINT32)Selected);
-@@ -231,6 +419,11 @@ UniXNUMenuRun (
+@@ -231,6 +465,11 @@ UniXNUMenuRun (
        } else if ((Key.UnicodeChar == CHAR_CARRIAGE_RETURN) || (Key.UnicodeChar == CHAR_LINEFEED) ||
                   (Key.UnicodeChar == L' ') || (Key.ScanCode == SCAN_RIGHT) || (Key.ScanCode == SCAN_SUSPEND))
        {
@@ -1092,7 +1141,7 @@ index e3e4619..fd3fc80 100644
          UniXNULog ("menu: enter, booting %u", (UINT32)Selected);
          break;
        }
-@@ -244,9 +437,22 @@ UniXNUMenuRun (
+@@ -244,9 +483,22 @@ UniXNUMenuRun (
  
    gBS->SetTimer (Timer, TimerCancel, 0);
    gBS->CloseEvent (Timer);
@@ -1115,7 +1164,7 @@ index e3e4619..fd3fc80 100644
  //
  // The Tools submenu reuses the ordinary menu loop against a temporary config
  // whose entries are the installed menu plugins plus a leading Back entry. The
-@@ -365,7 +571,7 @@ UniXNUMenuRunTools (
+@@ -365,7 +617,7 @@ UniXNUMenuRunTools (
    CopyMem (SavedNotice, Ui->Notice, sizeof (SavedNotice));
    Ui->Notice[0] = L'\0';
    for ( ; ;) {
@@ -1124,7 +1173,7 @@ index e3e4619..fd3fc80 100644
      if ((Selected == 0) || (Selected > PluginCount)) {
        break;
      }
-@@ -403,19 +609,39 @@ Done:
+@@ -403,19 +655,39 @@ Done:
  
  BOOLEAN
  UniXNUMenuConfirm (
@@ -1166,7 +1215,7 @@ index e3e4619..fd3fc80 100644
 +  *Choice   = 0;
 +  Touch     = NULL;
 +  TouchDown = FALSE;
-+  if (UniXNUUiPickerIsActive (Ui) &&
++  if (UniXNUUiPickerIsActive (Ui) && HasPhysicalTouch () &&
 +      !EFI_ERROR (gBS->LocateProtocol (&gEfiAbsolutePointerProtocolGuid, NULL, (VOID **)&Touch)) &&
 +      ((Touch == NULL) || (Touch->Mode == NULL))) {
 +    Touch = NULL;
@@ -1175,7 +1224,7 @@ index e3e4619..fd3fc80 100644
      UniXNULog ("menu: confirmation needs an input device, cancelled");
      return FALSE;
    }
-@@ -428,39 +654,121 @@ UniXNUMenuConfirm (
+@@ -428,39 +700,121 @@ UniXNUMenuConfirm (
  
    UnicodeSPrint (Line, sizeof (Line), L"%s", Entry->Confirm);
    UniXNUUiDrawStatus (Ui, 0, Line);
@@ -1199,7 +1248,7 @@ index e3e4619..fd3fc80 100644
 +  }
 +  if (Touch != NULL) {
 +    EFI_ABSOLUTE_POINTER_STATE  Drain;
-+    if (!EFI_ERROR (Touch->GetState (Touch, &Drain))) {
++    while (!EFI_ERROR (Touch->GetState (Touch, &Drain))) {
 +      TouchDown = (Drain.ActiveButtons & EFI_ABSP_TouchActive) != 0;
 +    }
    }
@@ -1247,24 +1296,24 @@ index e3e4619..fd3fc80 100644
 +        UniXNUUiDrawStatus (Ui, 1, L"");
 +      }
 +      NeedsRedraw = FALSE;
-     }
- 
--    if (EFI_ERROR (gBS->WaitForEvent (1, &gST->ConIn->WaitForKey, &Index))) {
--      return FALSE;
++    }
++
 +    if (EFI_ERROR (MenuWait (EventCount, Events, &Signaled))) {
 +      break;
      }
  
--    if (EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
+-    if (EFI_ERROR (gBS->WaitForEvent (1, &gST->ConIn->WaitForKey, &Index))) {
+-      return FALSE;
 +    if (Signaled == 0) {
 +      IdleMs += TICK_MS;
 +      if (IdleMs >= IdleLimitMs) {
 +        UniXNULog ("menu: confirmation timed out, cancelled");
 +        break;
 +      }
-       continue;
++      continue;
      }
  
+-    if (EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
 +    if ((TouchEvent != 0) && (Signaled == TouchEvent)) {
 +      EFI_ABSOLUTE_POINTER_STATE  Pt;
 +      if (EFI_ERROR (Touch->GetState (Touch, &Pt))) {
@@ -1289,9 +1338,9 @@ index e3e4619..fd3fc80 100644
 +        Key.ScanCode = SCAN_ESC;
 +      }
 +    } else if ((KeyEvent == 0) || EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
-+      continue;
-+    }
-+
+       continue;
+     }
+ 
 +    IdleMs = 0;
 +
      if (Items > 0) {
@@ -1309,7 +1358,7 @@ index e3e4619..fd3fc80 100644
          continue;
        }
      }
-@@ -468,16 +776,21 @@ UniXNUMenuConfirm (
+@@ -468,16 +822,21 @@ UniXNUMenuConfirm (
      if ((Key.UnicodeChar == CHAR_CARRIAGE_RETURN) || (Key.UnicodeChar == CHAR_LINEFEED)) {
        if (Items > 0) {
          if (Shown + 1 == Items) {
@@ -1401,10 +1450,10 @@ index 30cbb96..ef206f2 100644
      UniXNUUiOcLikeDrawStatus (Ui, Line, Text);
      return;
 diff --git a/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf b/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
-index 2128590..6d0504e 100644
+index 2128590..37409b6 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
 +++ b/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
-@@ -28,18 +28,25 @@
+@@ -28,18 +28,26 @@
    Toml.c
    Ui.c
    UiOcLike.c
@@ -1424,13 +1473,14 @@ index 2128590..6d0504e 100644
    BaseMemoryLib
    DebugLib
    DevicePathLib
++  DxeServicesLib
    FdtLib
 +  HobLib
 +  IoLib
    MemoryAllocationLib
    PcdLib
    PrintLib
-@@ -51,9 +58,11 @@
+@@ -51,9 +59,11 @@
    gEfiFileInfoGuid                ## CONSUMES
    gFdtTableGuid                   ## SOMETIMES_CONSUMES ## SOMETIMES_PRODUCES
    gLinuxEfiInitrdMediaGuid        ## SOMETIMES_PRODUCES

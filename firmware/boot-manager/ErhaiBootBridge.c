@@ -14,18 +14,21 @@
 #include "Internal.h"
 
 #include <Library/ArmSmcLib.h>
+#include <Library/DxeServicesLib.h>
 #include <Library/HobLib.h>
 #include <Library/IoLib.h>
 #include <Protocol/BlockIo.h>
 #include <Protocol/PartitionInfo.h>
 
 #include "BootHandoff.h"
+#include "Checkpoint.h"
 #include "Handoff.h"
 #include "ErhaiBootBoard.h"
 #include "ErhaiSdam.h"
 #include "ErhaiGuardStore.h"
 #include "ErhaiBootTerminal.h"
 #include "LinuxFdtTransplant.h"
+#include "TouchLogic.h"
 
 #define DARWIN_BUNDLE_PATH      L"\\EFI\\DARWIN\\BOOT.BIN"
 #define DARWIN_PREV_BUNDLE_PATH L"\\EFI\\DARWIN\\BOOT.PREV.BIN"
@@ -40,6 +43,12 @@ STATIC BOOLEAN              mHasMacosPrev;
 STATIC INTN                 mConfiguredTimeout;
 STATIC UINT64               mFailedMask;
 STATIC BOOLEAN              mCountedCurrentEntry;
+STATIC BOOLEAN              mTouchAttempted;
+
+// FILE_GUID of firmware/boot-manager/ErhaiTouchDxe.inf.
+STATIC CONST EFI_GUID mTouchDriverGuid = {
+    0x6b3f2c48, 0x9a14, 0x4e72, { 0x8f, 0x15, 0x3c, 0x9e, 0x0b, 0x71, 0xa6, 0x2d }
+};
 
 UINT32 ErhaiGetInstalledOs(VOID)
 {
@@ -297,6 +306,72 @@ EFI_STATUS ErhaiBootActionAndroid(VOID)
 EFI_STATUS ErhaiBootActionFastboot(VOID)
 {
     return ErhaiEnterFastboot(GetEntryMailbox(), "Menu");
+}
+
+VOID ErhaiEnsureTouchReady(OUT UINTN *ElapsedMs OPTIONAL)
+{
+    if (ElapsedMs != NULL) {
+        *ElapsedMs = 0;
+    }
+    if (mTouchAttempted) {
+        return;
+    }
+    mTouchAttempted = TRUE;
+
+    // ConSplitterDxe installs a virtual AbsolutePointer without a DevicePath before any
+    // hardware touch driver loads, so only skip loading if a physical touch handle exists.
+    EFI_HANDLE *Handles = NULL;
+    UINTN       Count   = 0;
+    BOOLEAN     HasPhysical = FALSE;
+    if (!EFI_ERROR(gBS->LocateHandleBuffer(ByProtocol, &gEfiAbsolutePointerProtocolGuid, NULL, &Count, &Handles))) {
+        for (UINTN i = 0; i < Count; ++i) {
+            VOID *Path = NULL;
+            if (!EFI_ERROR(gBS->HandleProtocol(Handles[i], &gEfiDevicePathProtocolGuid, &Path))) {
+                HasPhysical = TRUE;
+                break;
+            }
+        }
+        FreePool(Handles);
+    }
+    if (HasPhysical) {
+        return;
+    }
+
+    VOID *Buffer = NULL;
+    UINTN Size   = 0;
+    EFI_STATUS Status = GetSectionFromAnyFv(&mTouchDriverGuid, EFI_SECTION_PE32, 0, &Buffer, &Size);
+    if (EFI_ERROR(Status)) {
+        return;
+    }
+
+    diag_u64 StartTicks = counter();
+    EFI_HANDLE Image    = NULL;
+    Status = gBS->LoadImage(FALSE, gImageHandle, NULL, Buffer, Size, &Image);
+    FreePool(Buffer);
+    if (EFI_ERROR(Status)) {
+        if (Image != NULL) {
+            gBS->UnloadImage(Image);
+        }
+    } else {
+        UINTN   ExitDataSize = 0;
+        CHAR16 *ExitData     = NULL;
+        Status = gBS->StartImage(Image, &ExitDataSize, &ExitData);
+        if (ExitData != NULL) {
+            FreePool(ExitData);
+        }
+    }
+
+    tl_u64 Ms = erhai_touch_elapsed_ms(StartTicks, counter(), frequency());
+    if (ElapsedMs != NULL) {
+        *ElapsedMs = (UINTN)Ms;
+    }
+    CHAR8 Line[96];
+    if (EFI_ERROR(Status)) {
+        AsciiSPrint(Line, sizeof(Line), "Menu touch unavailable (%r, %u ms)\n", Status, (UINT32)Ms);
+    } else {
+        AsciiSPrint(Line, sizeof(Line), "Menu touch ready (%u ms)\n", (UINT32)Ms);
+    }
+    MenuCheckpoint(Line);
 }
 
 STATIC stage0_u32 ProbeInstalledOs(

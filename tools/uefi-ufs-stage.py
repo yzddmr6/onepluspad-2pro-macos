@@ -2,8 +2,10 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Stage the UFS driver (read-only ESP and Linux rootfs windows, writable macos_nvram window) and upstream Ext4Dxe in a firmware tree."""
 import argparse
+import hashlib
 import re
 import shutil
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -58,10 +60,29 @@ def stage(tree, esp_name, linux_rootfs_name):
     shutil.copyfile(LOADER / "BaseUcs2Utf8Lib.inf", redfish / "Library/BaseUcs2Utf8Lib/BaseUcs2Utf8Lib.inf")
 
     # The ESP volume is mounted before the launcher runs; UniXNU.efi and Ext4Dxe.efi stay on the ESP, out of the FD.
+    # Updates replace the FD, not arbitrary files on the ESP. Keep the panel image with its driver, and keep
+    # ErhaiTouchDxe out of APRIORI DXE so normal timeout=0 boots never load it; UniXNU.efi starts it from the FV.
+    fw_name = "novatek/nt36536-xn242.bin"
+    pins = tomllib.loads((ROOT / "pins/vendor-firmware.lock.toml").read_text())["file"]
+    pin = next(f for f in pins if f["path"] == fw_name)
+    image = (ROOT / "firmware/vendor/erhai" / fw_name).read_bytes()
+    if len(image) != pin["size"] or hashlib.sha256(image).hexdigest() != pin["sha256"]:
+        raise ValueError(f"{fw_name} does not match its firmware pin")
+    bm_src = ROOT / "firmware/boot-manager"
+    for name in ("ErhaiTouchDxe.c", "ErhaiTouchDxe.inf", "TouchLogic.h"):
+        shutil.copyfile(bm_src / name, board / "BootManager" / name)
+    with (board / "BootManager/TouchFirmware.h").open("w") as header:
+        header.write("/* SPDX-License-Identifier: BSD-2-Clause-Patent */\n")
+        header.write("STATIC CONST UINT8 mTouchFirmware[] = {\n")
+        for offset in range(0, len(image), 16):
+            header.write(",".join(f"0x{b:02x}" for b in image[offset:offset + 16]) + ",\n")
+        header.write("};\n")
+
     drivers = ["MdeModulePkg/Universal/Disk/UnicodeCollation/EnglishDxe/EnglishDxe.inf",
                "MdeModulePkg/Universal/Disk/DiskIoDxe/DiskIoDxe.inf",
                "FatPkg/EnhancedFatDxe/Fat.inf",
                "erhaiPkg/UfsEsp/UfsEspDxe.inf"]
+    on_demand = ["erhaiPkg/BootManager/ErhaiTouchDxe.inf"]
     launcher = "erhaiPkg/BootManager/UniXNULaunchDxe.inf"
 
     def replace_exact(text, old, new, label):
@@ -79,7 +100,7 @@ def stage(tree, esp_name, linux_rootfs_name):
         "erhai.dsc Ext4Dxe libraries",
     )
     dsc_text = replace_exact(dsc_text, "  " + launcher + "\n",
-                             "".join("  " + d + "\n" for d in [*drivers, launcher, "Ext4Pkg/Ext4Dxe/Ext4Dxe.inf"]),
+                             "".join("  " + d + "\n" for d in [*drivers, *on_demand, launcher, "Ext4Pkg/Ext4Dxe/Ext4Dxe.inf"]),
                              "erhai.dsc")
     dsc.write_text(dsc_text)
     fdf = board / "erhai.fdf"
@@ -87,7 +108,7 @@ def stage(tree, esp_name, linux_rootfs_name):
     text = replace_exact(text, "    INF " + launcher + "\n",
                          "".join("    INF " + d + "\n" for d in [*drivers, launcher]), "erhai.fdf APRIORI")
     text = replace_exact(text, "\n  INF " + launcher + "\n",
-                         "\n" + "".join("  INF " + d + "\n" for d in [*drivers, launcher]), "erhai.fdf INF")
+                         "\n" + "".join("  INF " + d + "\n" for d in [*drivers, *on_demand, launcher]), "erhai.fdf INF")
     fdf.write_text(replace_exact(text, "\n  INF UniXNUPkg/Application/UniXNU/UniXNU.inf\n", "\n", "erhai.fdf application"))
     memory = board / "Library/MemoryMapLib/MemoryMapLib.c"
     def number(name):

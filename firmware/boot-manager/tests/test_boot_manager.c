@@ -13,6 +13,8 @@
 #include "../BootHandoff.h"
 #include "../ButtonsLogic.h"
 #include "../PickerLogic.h"
+#include "ErhaiBootBoard.h"
+#include "../TouchLogic.h"
 
 #define STATIC        static
 #define CONST         const
@@ -918,6 +920,210 @@ static void test_paused_macos_selects_installer(void)
     assert(boot_decide_after_failure(BOOT_INSTALLER_ENTRY, 2, 2, 0, 0) == BOOT_FAIL_MENU_FALLBACK);
 }
 
+static void build_nt36536_frame(tl_u8 frame[ERHAI_TOUCH_FRAME_BYTES], int wide,
+    unsigned id, unsigned status, unsigned raw_x, unsigned raw_y)
+{
+    memset(frame, 0, ERHAI_TOUCH_FRAME_BYTES);
+    if (id != 0U) {
+        frame[0] = (tl_u8)((id << 3) | (status & 7U));
+        if (wide) {
+            unsigned wx = raw_x * 10U;
+            unsigned wy = raw_y * 10U;
+            frame[1] = (tl_u8)(wx >> 8);
+            frame[2] = (tl_u8)(wx & 0xffU);
+            frame[3] = (tl_u8)(wy >> 8);
+            frame[4] = (tl_u8)(wy & 0xffU);
+        } else {
+            frame[1] = (tl_u8)(raw_x >> 4);
+            frame[2] = (tl_u8)(raw_y >> 4);
+            frame[3] = (tl_u8)(((raw_x & 0xfU) << 4) | (raw_y & 0xfU));
+        }
+    }
+    tl_u8 sum = 0U;
+    for (unsigned i = 0U; i < ERHAI_TOUCH_FRAME_BYTES - 1U; ++i) {
+        sum = (tl_u8)(sum + frame[i]);
+    }
+    frame[ERHAI_TOUCH_FRAME_BYTES - 1U] = (tl_u8)(0U - sum);
+}
+
+static void test_erhai_touch_logic(void)
+{
+    /* 1. Power-on settle window, elapsed ms counter, and countdown absorption. */
+    const tl_u64 freq = 19200000ULL; /* SM8750 19.2 MHz architected counter */
+    assert(erhai_touch_settle_remain_us(0ULL, freq, 500000U) == 500000U);
+    assert(erhai_touch_settle_remain_us(freq / 5ULL, freq, 500000U) == 300000U);
+    assert(erhai_touch_settle_remain_us(freq / 2ULL, freq, 500000U) == 0U);
+    assert(erhai_touch_settle_remain_us(freq * 3ULL, freq, 500000U) == 0U);
+    assert(erhai_touch_settle_remain_us(12345ULL, 0ULL, 500000U) == 500000U);
+    assert(erhai_touch_settle_remain_us(0ULL, freq, 0U) == 0U);
+    /* High cntfrq overflow guard: 0.5 s uptime must yield <= 1 us remaining (never 500000 us). */
+    assert(erhai_touch_settle_remain_us(UINT64_MAX / 4ULL, UINT64_MAX / 2ULL, 500000U) <= 1U);
+
+    assert(erhai_touch_elapsed_ms(1000ULL, 1000ULL + (freq * 520ULL) / 1000ULL, freq) == 520ULL);
+    assert(erhai_touch_elapsed_ms(1000ULL, 1000ULL + freq * 2ULL + freq / 4ULL, freq) == 2250ULL);
+    assert(erhai_touch_elapsed_ms(500ULL, 500ULL, freq) == 0ULL);
+    assert(erhai_touch_elapsed_ms(500ULL, 400ULL, freq) == 0ULL);
+    assert(erhai_touch_elapsed_ms(0ULL, freq, 0ULL) == 0ULL);
+
+    assert(erhai_touch_deduct_countdown(-1, 550ULL) == -1);
+    assert(erhai_touch_deduct_countdown(0, 550ULL) == 0);
+    assert(erhai_touch_deduct_countdown(5000, 550ULL) == 4450);
+    assert(erhai_touch_deduct_countdown(1000, 1000ULL) == 1);
+    assert(erhai_touch_deduct_countdown(1000, 2500ULL) == 1);
+
+    /* 2. Trim ID, boot alive, and recovery frame detection. */
+    const tl_u8 good_trim[6] = { 0x15, 0x0e, 0x99, 0x23, 0x65, 0x03 };
+    const tl_u8 bad_trim[6]  = { 0x15, 0x0e, 0x00, 0x23, 0x65, 0x04 };
+    assert(erhai_touch_trim_ok(good_trim) == 1);
+    assert(erhai_touch_trim_ok(bad_trim) == 0);
+    assert(erhai_touch_boot_alive(0xa0, 0x42, (tl_u8)(255U - 0x42U)) == 1);
+    assert(erhai_touch_boot_alive(0xa0, 0x00, 0xff) == 0);
+    assert(erhai_touch_boot_alive(0xa0, 0xff, 0x00) == 0);
+    assert(erhai_touch_boot_alive(0x9f, 0x42, (tl_u8)(255U - 0x42U)) == 0);
+    assert(erhai_touch_boot_alive(0xb0, 0x42, (tl_u8)(255U - 0x42U)) == 0);
+    assert(erhai_touch_boot_alive(0xa5, 0x42, 0x00) == 0);
+
+    tl_u8 f[ERHAI_TOUCH_FRAME_BYTES];
+    memset(f, 0x77, sizeof(f));
+    assert(erhai_touch_is_recovery(f, sizeof(f)) == 1);
+
+    /* 3. Frame checksum, 12-bit/16-bit decode, portrait->landscape transform, lift, and recovery. */
+    struct erhai_touch_tracker tr;
+    erhai_touch_tracker_reset(&tr);
+    tl_u32 x = 0U, y = 0U;
+    tl_u8 active = 0U;
+    assert(erhai_touch_decode_frame(&tr, f, 1, ERHAI_TOUCH_RAW_W, ERHAI_TOUCH_RAW_H, &x, &y, &active) == -1);
+
+    build_nt36536_frame(f, 1, 1U, 1U, 100U, 200U);
+    f[64] ^= 1U;
+    assert(erhai_touch_checksum_ok(f) == 0);
+    assert(erhai_touch_decode_frame(&tr, f, 1, ERHAI_TOUCH_RAW_W, ERHAI_TOUCH_RAW_H, &x, &y, &active) == -1);
+
+    /* 16-bit mode: raw (100, 200) -> landscape (200, 2399 - 100 = 2299). */
+    build_nt36536_frame(f, 1, 1U, 1U, 100U, 200U);
+    assert(erhai_touch_decode_frame(&tr, f, 1, ERHAI_TOUCH_RAW_W, ERHAI_TOUCH_RAW_H, &x, &y, &active) == 1);
+    assert(active == 1U && x == 200U && y == 2299U);
+
+    /* Identical frame -> unchanged (0). */
+    assert(erhai_touch_decode_frame(&tr, f, 1, ERHAI_TOUCH_RAW_W, ERHAI_TOUCH_RAW_H, &x, &y, &active) == 0);
+
+    /* 12-bit mode move on same tracked id -> changed (1). */
+    build_nt36536_frame(f, 0, 1U, 2U, 2399U, 1000U);
+    assert(erhai_touch_decode_frame(&tr, f, 0, ERHAI_TOUCH_RAW_W, ERHAI_TOUCH_RAW_H, &x, &y, &active) == 1);
+    assert(active == 1U && x == 1000U && y == 0U);
+
+    /* Lift (no active fingers) -> changed (1), active=0. */
+    build_nt36536_frame(f, 1, 0U, 0U, 0U, 0U);
+    assert(erhai_touch_decode_frame(&tr, f, 1, ERHAI_TOUCH_RAW_W, ERHAI_TOUCH_RAW_H, &x, &y, &active) == 1);
+    assert(active == 0U);
+    /* Second idle frame -> unchanged (0). */
+    assert(erhai_touch_decode_frame(&tr, f, 1, ERHAI_TOUCH_RAW_W, ERHAI_TOUCH_RAW_H, &x, &y, &active) == 0);
+
+    /* Out-of-bounds raw coordinates ignored cleanly. */
+    build_nt36536_frame(f, 1, 1U, 1U, ERHAI_TOUCH_RAW_W, 100U);
+    assert(erhai_touch_decode_frame(&tr, f, 1, ERHAI_TOUCH_RAW_W, ERHAI_TOUCH_RAW_H, &x, &y, &active) == 0);
+    assert(active == 0U);
+
+    /* Non-multiple-of-10 16-bit coordinates truncate cleanly; palm/invalid status and bad IDs ignored. */
+    memset(f, 0, sizeof(f));
+    f[0] = (tl_u8)((1U << 3) | 6U); /* palm/glove status 6 ignored in boot menu */
+    f[6] = (tl_u8)((0U << 3) | 1U); /* id 0 ignored */
+    f[12] = (tl_u8)((11U << 3) | 1U); /* id 11 > 10 ignored */
+    f[18] = (tl_u8)((2U << 3) | 1U); /* valid id 2: 1009/10=100, 2009/10=200 */
+    f[19] = (tl_u8)(1009U >> 8); f[20] = (tl_u8)(1009U & 0xffU);
+    f[21] = (tl_u8)(2009U >> 8); f[22] = (tl_u8)(2009U & 0xffU);
+    f[24] = (tl_u8)((2U << 3) | 2U); /* duplicate id 2 must be ignored by seen_mask */
+    f[25] = (tl_u8)(5000U >> 8); f[26] = (tl_u8)(5000U & 0xffU);
+    f[27] = (tl_u8)(6000U >> 8); f[28] = (tl_u8)(6000U & 0xffU);
+    {
+        tl_u8 sum = 0U;
+        for (unsigned i = 0U; i < ERHAI_TOUCH_FRAME_BYTES - 1U; ++i) sum = (tl_u8)(sum + f[i]);
+        f[ERHAI_TOUCH_FRAME_BYTES - 1U] = (tl_u8)(0U - sum);
+    }
+    assert(erhai_touch_decode_frame(&tr, f, 1, ERHAI_TOUCH_RAW_W, ERHAI_TOUCH_RAW_H, &x, &y, &active) == 1);
+    assert(active == 1U && tr.tracked_id == 2U && x == 200U && y == 2299U);
+
+    /* Multi-touch stickiness: adding finger 1 keeps tracking finger 2; lifting finger 2 falls back to finger 1. */
+    memset(f, 0, sizeof(f));
+    f[0] = (tl_u8)((1U << 3) | 1U);
+    f[1] = (tl_u8)(3000U >> 8); f[2] = (tl_u8)(3000U & 0xffU);
+    f[3] = (tl_u8)(4000U >> 8); f[4] = (tl_u8)(4000U & 0xffU);
+    f[6] = (tl_u8)((2U << 3) | 2U);
+    f[7] = (tl_u8)(1000U >> 8); f[8] = (tl_u8)(1000U & 0xffU);
+    f[9] = (tl_u8)(2050U >> 8); f[10] = (tl_u8)(2050U & 0xffU);
+    {
+        tl_u8 sum = 0U;
+        for (unsigned i = 0U; i < ERHAI_TOUCH_FRAME_BYTES - 1U; ++i) sum = (tl_u8)(sum + f[i]);
+        f[ERHAI_TOUCH_FRAME_BYTES - 1U] = (tl_u8)(0U - sum);
+    }
+    assert(erhai_touch_decode_frame(&tr, f, 1, ERHAI_TOUCH_RAW_W, ERHAI_TOUCH_RAW_H, &x, &y, &active) == 1);
+    assert(active == 1U && tr.tracked_id == 2U && x == 205U && y == 2299U);
+    build_nt36536_frame(f, 1, 1U, 2U, 300U, 400U);
+    assert(erhai_touch_decode_frame(&tr, f, 1, ERHAI_TOUCH_RAW_W, ERHAI_TOUCH_RAW_H, &x, &y, &active) == 1);
+    assert(active == 1U && tr.tracked_id == 1U && x == 400U && y == 2099U);
+
+    /* Native dual-boot picker: encode physical taps independently of the driver dimensions. */
+    struct picker_layout lay;
+    assert(picker_compute_layout(3392U, 2400U, 5U, 0x1cU, &lay));
+    for (int wide = 0; wide <= 1; ++wide) {
+        for (unsigned i = 0; i < lay.count; ++i) {
+            const struct picker_slot *slot = &lay.slots[i];
+            unsigned sx = slot->x + slot->w / 2, sy = slot->y + slot->h / 2;
+            erhai_touch_tracker_reset(&tr);
+            build_nt36536_frame(f, wide, 1, 1, 2399U - sy, sx);
+            assert(erhai_touch_decode_frame(&tr, f, wide, ERHAI_TOUCH_RAW_W, ERHAI_TOUCH_RAW_H, &x, &y, &active) == 1);
+            assert(active && x == sx && y == sy);
+            assert(picker_hit_test(&lay, picker_scale_coord(x, 0, ERHAI_TOUCH_DISP_W - 1, lay.w),
+                                   picker_scale_coord(y, 0, ERHAI_TOUCH_DISP_H - 1, lay.h)) == (int)i);
+        }
+    }
+
+    /* 4. Touch event ring queue: coalesces moves, preserves down/up edges and double-taps. */
+    struct erhai_touch_queue q;
+    struct erhai_touch_sample s;
+    erhai_touch_queue_reset(&q);
+    assert(erhai_touch_queue_pop(&q, &s) == 0);
+    erhai_touch_queue_push(&q, 100U, 200U, 1U);
+    erhai_touch_queue_push(&q, 105U, 205U, 1U);
+    erhai_touch_queue_push(&q, 110U, 210U, 1U);
+    erhai_touch_queue_push(&q, 110U, 210U, 0U);
+    erhai_touch_queue_push(&q, 300U, 400U, 1U);
+    erhai_touch_queue_push(&q, 300U, 400U, 0U);
+    assert(q.count == 4U);
+    assert(erhai_touch_queue_pop(&q, &s) == 1 && s.active == 1U && s.x == 100U && s.y == 200U);
+    assert(erhai_touch_queue_pop(&q, &s) == 1 && s.active == 0U);
+    assert(erhai_touch_queue_pop(&q, &s) == 1 && s.active == 1U && s.x == 300U && s.y == 400U);
+    assert(erhai_touch_queue_pop(&q, &s) == 1 && s.active == 0U);
+    assert(erhai_touch_queue_pop(&q, &s) == 0);
+
+    /* A slide from the language button onto a system must not boot that system. */
+    const struct picker_slot *lang = &lay.slots[lay.lang_slot];
+    erhai_touch_queue_push(&q, lang->x + lang->w / 2, lang->y + lang->h / 2, 1);
+    erhai_touch_queue_push(&q, lay.slots[0].x + 1, lay.slots[0].y + 1, 1);
+    assert(erhai_touch_queue_pop(&q, &s) && s.active);
+    assert(picker_resolve_tap(0, picker_hit_test(&lay, s.x, s.y), lay.lang_slot) == PICKER_TAP_LANG);
+    assert(!erhai_touch_queue_pop(&q, &s));
+
+    /* Opening a new screen must drain old taps and preserve a held contact. */
+    for (unsigned pending = 0; pending <= ERHAI_TOUCH_QUEUE_CAP; ++pending) {
+        int held = 0;
+        for (unsigned i = 0; i < pending; ++i)
+            erhai_touch_queue_push(&q, i, i, (tl_u8)!(i & 1U));
+        while (erhai_touch_queue_pop(&q, &s))
+            held = s.active;
+        assert(held == (int)(pending & 1U));
+        assert(!q.count);
+    }
+
+    /* Overflow drops oldest while retaining latest edge. */
+    for (unsigned i = 0U; i < ERHAI_TOUCH_QUEUE_CAP + 2U; ++i) {
+        erhai_touch_queue_push(&q, i, i, (tl_u8)(i & 1U));
+    }
+    assert(q.count == ERHAI_TOUCH_QUEUE_CAP);
+    for (unsigned i = 2; i < ERHAI_TOUCH_QUEUE_CAP + 2U; ++i)
+        assert(erhai_touch_queue_pop(&q, &s) && s.x == i && s.active == (i & 1U));
+}
+
 int main(int argc, char **argv)
 {
     test_handoff_menu_policy();
@@ -929,6 +1135,7 @@ int main(int argc, char **argv)
     test_erhai_buttons_logic();
     test_installed_os_inventory_and_filtering();
     test_picker_layout_touch_and_assets();
+    test_erhai_touch_logic();
 
 #ifdef UNIXNU_TOML_SRC
     if (argc == 5) {

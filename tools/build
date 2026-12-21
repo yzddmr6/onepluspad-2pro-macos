@@ -320,8 +320,8 @@ def backlight_version():
 
 
 def touch_version():
-    panel = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())['display']['panel']
-    state = hashlib.sha256(json.dumps(panel, sort_keys=True).encode())
+    board = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())
+    state = hashlib.sha256(json.dumps([board['display']['panel'], board['touch'], board.get('tlmm', {})], sort_keys=True).encode())
     state.update(audio_tools()['compiler_inputs']('touch'))
     folder = REPO / 'drivers/board/erhai/touch'
     files = [p for p in sources(folder, recursive=False) if p.suffix in ('.cpp', '.h', '.json', '.py')]
@@ -985,9 +985,11 @@ def firmware_version(esp, board_config=None):
                                                  'ErhaiMemoryFdt.h', 'ErhaiMemoryFdt.c')]
     files += [p.relative_to(REPO).as_posix() for p in sources(REPO / 'firmware/boot-manager', recursive=False)
               if p.suffix in ('.c', '.h', '.inf', '.patch')]
-    files += ['firmware/boot-manager/generated/PickerAssets.h']
+    files += ['firmware/boot-manager/generated/PickerAssets.h', 'pins/vendor-firmware.lock.toml']
+    version.update(json.dumps([board_cfg['touch'], board_cfg['display']['panel']['active']], sort_keys=True).encode())
     files += ['boot/darwin/DarwinBoot/' + name for name in ('Entry.S', 'BootArgs.h', 'WindowSize.h', 'DarwinBoot.c')]
     if esp:
+        files += ['firmware/vendor/erhai/novatek/nt36536-xn242.bin']
         files += ['tools/uefi-ufs-stage.py', 'drivers/soc/ufs/Erhai.h', 'drivers/soc/ufs/SmmuTakeover.h',
                   'drivers/common/smmu/SmmuAsid.h']
         files += [p.relative_to(REPO).as_posix() for p in sources(REPO / 'firmware/ufs-loader', recursive=False)

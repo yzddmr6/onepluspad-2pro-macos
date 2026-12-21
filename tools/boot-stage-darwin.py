@@ -10,10 +10,13 @@ import shutil
 import tomllib
 
 
-def render_boot_board_header(board_cfg):
+def render_boot_board_header(board_cfg, pins_cfg):
     """C constants for the menu drivers from boards/erhai/board.toml; a missing optional key disables its feature."""
     spmi = board_cfg["adt"]["chosen"]["erhai-torch"]["u64"]
     inp = board_cfg["input"]
+    touch = board_cfg["touch"]
+    panel = board_cfg["display"]["panel"]["active"]
+    pin = next(f for f in pins_cfg["file"] if f["path"] == "novatek/nt36536-xn242.bin")
     boot = board_cfg.get("boot", {})
     stage0 = boot.get("stage0", {})
     mailbox = stage0.get("mailbox_base", 0)
@@ -41,6 +44,19 @@ def render_boot_board_header(board_cfg):
         ("ERHAI_REBOOT_REASON_OFFSET", reason.get("reboot_reason_offset", 0), "U"),
         ("ERHAI_REBOOT_REASON_SHIFT", reason.get("reboot_reason_shift", 0), "U"),
         ("ERHAI_REBOOT_MODE_BOOTLOADER", reason.get("reboot_mode_bootloader", 0), "U"),
+        ("ERHAI_TOUCH_TLMM", touch["tlmm"], "UL"),
+        ("ERHAI_TOUCH_MISO_GPIO", touch["miso"], "U"),
+        ("ERHAI_TOUCH_MOSI_GPIO", touch["mosi"], "U"),
+        ("ERHAI_TOUCH_CLK_GPIO", touch["clk"], "U"),
+        ("ERHAI_TOUCH_CS_GPIO", touch["cs"], "U"),
+        ("ERHAI_TOUCH_IRQ_GPIO", touch["irq"], "U"),
+        ("ERHAI_TOUCH_SPI_MAX_HZ", touch["spi_max_hz"], "U"),
+        # panel['active'] is landscape GOP (3392x2400); NT36536 reports portrait (2400x3392).
+        ("ERHAI_TOUCH_RAW_W", panel[1], "U"),
+        ("ERHAI_TOUCH_RAW_H", panel[0], "U"),
+        ("ERHAI_TOUCH_DISP_W", panel[0], "U"),
+        ("ERHAI_TOUCH_DISP_H", panel[1], "U"),
+        ("ERHAI_TOUCH_FW_SIZE", pin["size"], "U"),
     ]
     return "/* SPDX-License-Identifier: BSD-2-Clause-Patent */\n#pragma once\n" + "".join(
         f"#define {name:<30} {value:#x}{suffix}\n" for name, value, suffix in values)
@@ -119,7 +135,7 @@ def main():
     bm_src = repo / "firmware/boot-manager"
     bm_dir = board / "BootManager"
     bm_dir.mkdir()
-    board_header = render_boot_board_header(board_cfg)
+    board_header = render_boot_board_header(board_cfg, tomllib.loads((repo / "pins/vendor-firmware.lock.toml").read_text()))
     (bm_dir / "ErhaiBootBoard.h").write_text(board_header)
     for name in ("ButtonsLogic.h", "ErhaiBootTerminal.h", "ErhaiButtonsDxe.c", "ErhaiButtonsDxe.inf", "ErhaiSdam.h",
                  "ErhaiGuardStore.h", "UniXNULaunchDxe.c", "UniXNULaunchDxe.inf"):
@@ -148,6 +164,7 @@ def main():
     shutil.copyfile(bm_src / "LinuxFdtTransplant.h", unixnu_lib / "LinuxFdtTransplant.h")
     shutil.copyfile(bm_src / "ErhaiBootBridge.c", unixnu_lib / "ErhaiBootBridge.c")
     shutil.copyfile(bm_src / "PickerLogic.h", unixnu_lib / "PickerLogic.h")
+    shutil.copyfile(bm_src / "TouchLogic.h", unixnu_lib / "TouchLogic.h")
     shutil.copyfile(bm_src / "UiPicker.c", unixnu_lib / "UiPicker.c")
     shutil.copyfile(bm_src / "generated/PickerAssets.h", unixnu_lib / "PickerAssets.h")
     shutil.copyfile(repo / "firmware/diagnostic/Checkpoint.h", unixnu_lib / "Checkpoint.h")
