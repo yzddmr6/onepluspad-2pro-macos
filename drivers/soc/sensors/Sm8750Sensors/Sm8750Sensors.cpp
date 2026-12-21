@@ -39,6 +39,7 @@
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOMessage.h>
+#include <IOKit/IONotifier.h>
 #include <IOKit/hidevent/IOHIDEventService.h>
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSBoolean.h>
@@ -56,6 +57,7 @@
 #include <machine/machine_routines.h>
 #include <Sm8750AdspContract.h>
 #include <Sm8750PowerContract.h>
+#include "SensorsWatch.h"
 extern "C" {
 #include "FatVolume.h"
 #include "SensorsAddon.h"
@@ -795,47 +797,30 @@ void ssClosePort(void *, int stream)
   gStreamServer[stream] = Sm8750QrtrServer{};
 }
 
-// The services whose properties are the streams' conditions, found by class:
-// looked up every 2 s for 2 minutes, then every 30 s; retained once found. Their property-change messages (NativeGopDisplay's
-// sm8750-display-power, ErhaiKeyboard's cover) wake the main thread at once; the properties are read on each of its passes.
-struct Watched {
-  const char *cls;
-  IOService *service;
-  uint64_t next;
-  unsigned lookups;
-  IONotifier *interest;
-};
-Watched gDisplay = {"NativeGopDisplay", nullptr, 0, 0, nullptr}, gKeyboard = {"ErhaiKeyboard", nullptr, 0, 0, nullptr};
+// The services whose properties are the streams' conditions, followed by publish notifications:
+// NativeGopDisplay through Sm8750DisplayFollow.h (sm8750-display-power), ErhaiKeyboard through gIOFirstPublishNotification
+// (CoverConnected, notified via erhai-keyboard-attached) and an interest notification registered on publication.
+sm8750sensors::ConditionWatch gWatch;
 
-// Runs in the sender's context (NativeGopDisplay's gated power change, ErhaiKeyboard's thread): only wakes the main thread.
-IOReturn conditionChanged(void *, void *, UInt32 type, IOService *, void *, vm_size_t)
+void conditionWake(void *)
 {
-  if (type == kIOMessageServicePropertyChange) wake(&gMainEvents, kEvConditions);
-  return kIOReturnSuccess;
+  wake(&gMainEvents, kEvConditions);
 }
 
-IOService *watched(Watched &w, uint64_t now)
+void conditionFound(void *, const char *cls, bool interested)
 {
-  if (w.service || now < w.next) return w.service;
-  w.next = now + (++w.lookups < 60 ? 2000 : 30000);
-  OSDictionary *matching = IOService::serviceMatching(w.cls);
-  w.service = matching ? IOService::copyMatchingService(matching) : nullptr;
-  OSSafeReleaseNULL(matching);
-  if (!w.service) {
-    IOService *provider = gSelf->getProvider();
-    OSIterator *it = provider ? provider->getChildIterator(gIOServicePlane) : nullptr;
-    while (OSObject *o = it ? it->getNextObject() : nullptr)
-      if (o->metaCast(w.cls) && (w.service = OSDynamicCast(IOService, o))) {
-        w.service->retain();
-        break;
-      }
-    OSSafeReleaseNULL(it);
+  note("streams: found %s (its properties are conditions of the streams%s)",
+       cls, interested ? ", its changes wake the thread" : "");
+}
+
+void startConditionWatches()
+{
+  if (!gWatch.startDisplay(conditionWake, conditionFound, nullptr)) {
+    note("streams: failed to watch NativeGopDisplay");
   }
-  if (w.service) {
-    w.interest = w.service->registerInterest(gIOGeneralInterest, conditionChanged, nullptr, nullptr);
-    note("streams: found %s (its properties are conditions of the streams%s)", w.cls, w.interest ? ", its changes wake the thread" : "");
+  if (!gWatch.startKeyboard(conditionWake, conditionFound, nullptr)) {
+    note("streams: failed to watch ErhaiKeyboard");
   }
-  return w.service;
 }
 
 // A number or boolean property of a watched service: its value, or fallback when absent.
@@ -851,13 +836,12 @@ int64_t property(IOService *s, const char *key, int64_t fallback)
 
 const char *gLightWhy = "?", *gAccelWhy = "?";
 
-SsConditions readConditions(uint64_t now)
+SsConditions readConditions()
 {
   SsConditions c;
-  IOService *display = watched(gDisplay, now), *keyboard = watched(gKeyboard, now);
-  c.display = int(property(display, "sm8750-display-power", -1));   // unknown (not yet published) counts as on
+  c.display = gWatch.displayState();   // unknown (not yet published) counts as on
   c.lid = -1;   // ErhaiKeyboard reports attachment; display power gates the light stream.
-  c.attached = property(keyboard, "CoverConnected", 0) == 1;
+  c.attached = property(gWatch.keyboard(), "CoverConnected", 0) == 1;
   if (!gArgs.als) {
     c.light_consumer = 0;
     gLightWhy = "sm8750-sensors-als=0";
@@ -1230,6 +1214,7 @@ void Sm8750Sensors::run()
   bool first = true;
   uint32_t waitMs = gClient ? 250 : 1000;
   if (gEngine) {   // joined once this loop runs, so that a sleep's kOff always finds the thread that acknowledges it
+    startConditionWatches();
     const IOReturn r = sm8750power::join(this);
     note("streams: joined the power tree (%#x): a system sleep disables them first", r);
   }
@@ -1296,8 +1281,9 @@ void Sm8750Sensors::run()
 }
 
 // Level 4, on the main thread after the list: the guard's word, the ports, the list's sensors, the conditions, a sleep under way, then
-// the engine's tick. Returns how long the thread may wait: 250 ms while the display is on or a stream is busy (the conditions are
-// polled), 1 s at rest with the display off, shorter when the engine has a deadline, 20 ms while a sleep waits for the disables.
+// the engine's tick. Returns how long the thread may wait: 250 ms while the display is on or a stream is busy (the ALS client open
+// state is checked here; display and cover changes wake the thread), 1 s at rest with the display off, shorter when the engine has a
+// deadline, 20 ms while a sleep waits for the disables.
 uint32_t Sm8750Sensors::runStreams(uint64_t t, int state, int reason, const Sm8750AdspHealth &h)
 {
   static bool closedAfterStrike;
@@ -1332,7 +1318,7 @@ uint32_t Sm8750Sensors::runStreams(uint64_t t, int state, int reason, const Sm87
     }
   }
   ss_from_list(gEngine, gClient);
-  const SsConditions c = readConditions(t);
+  const SsConditions c = readConditions();
   ss_conditions(gEngine, &c);
   if (asleep != engineAsleep) {
     engineAsleep = asleep;

@@ -755,6 +755,18 @@ cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
 '''
 
 [[test]]
+name = "sensors-condition-watch"
+paths = ["drivers/soc/sensors/", "drivers/common/include/Sm8750DisplayFollow.h", "drivers/common/include/tests/display_follow_fixture.h"]
+run = '''
+mkdir -p "$OUT/host/IOKit" "$OUT/host/libkern/c++"
+for h in IOKit/IOLib.h IOKit/IOLocks.h IOKit/IOMessage.h IOKit/IONotifier.h IOKit/IOService.h libkern/c++/OSBoolean.h libkern/c++/OSNumber.h libkern/c++/OSString.h; do
+  echo '#include "display_follow_fixture.h"' > "$OUT/host/$h"
+done
+c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/host" -Idrivers/common/include/tests -Idrivers/common/include -Idrivers/soc/sensors/Sm8750Sensors drivers/soc/sensors/tests/condition_watch.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "thermal-channels"
 paths = ["drivers/soc/thermal/", "drivers/common/include/", "boards/erhai/board.toml"]
 run = '''
