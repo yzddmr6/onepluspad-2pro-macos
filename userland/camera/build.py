@@ -18,7 +18,7 @@ def build(output):
     driver = source.parents[1] / 'drivers/soc/camera'
     output.mkdir(parents=True, exist_ok=True)
     sdk, cc, ld, signer = (os.environ[k] for k in ('SDK', 'CC', 'LD', 'SIGNER'))
-    flags = ['-target', 'arm64e-apple-macos14.0', '-isysroot', sdk, '-O2', '-Wall', '-Wextra', '-Werror',
+    flags = ['-target', 'arm64e-apple-macos14.0', '-isysroot', sdk, '-O3', '-Wall', '-Wextra', '-Werror',
              '-fobjc-arc', '-fblocks', '-I', str(driver)]
     for name in ('CameraClient', 'main', 'App'):
         subprocess.run([cc, *flags, '-c', str(source / (name + '.m')), '-o', str(output / (name + '.o'))], check=True)
@@ -38,7 +38,7 @@ def build(output):
         subprocess.run([ld, '-arch', 'arm64e', '-platform_version', 'macos', '14.0', '26.1', '-syslibroot', sdk,
                         '-o', str(binary), str(output / 'CameraClient.o'), str(output / (entry + '.o')),
                         '-framework', 'AppKit', '-framework', 'Foundation', '-framework', 'CoreFoundation',
-                        '-framework', 'IOKit', '-lobjc', '-lSystem'], check=True)
+                        '-framework', 'CoreGraphics', '-framework', 'IOKit', '-lobjc', '-lSystem'], check=True)
         subprocess.run([signer, 'sign', '--config-file', '/dev/null', '--binary-identifier', identifier,
                         '--entitlements-xml-file', str(entitlement), str(binary)], check=True)
     print(output / 'install')

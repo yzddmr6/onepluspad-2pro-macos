@@ -7,7 +7,7 @@
 
 `phyRear`, `phyFront` and `phyPll` are shared PHY supplies; the module never forwards their disable votes to hardware. Sensor supplies are enabled DOVDD → DVDD → AVDD and withdrawn in reverse. `Ops::vote` must withdraw only this driver's vote.
 
-`CameraPreview.h` reuses the software ISP to demosaic RAW10 according to its Bayer phase, subtract the caller's black level, then rotate the image 180 degrees and emit BGRA. Sensor configuration retains the native readout (BGGR, no mirror or flip). The output ABI must report BGGR and black level 64, avoiding a second rotation.
+`ErhaiCameraIsp.h` builds on the shared `CameraIsp.h` primitives to provide a single real-time RAW10 software ISP (180-degree rotation, gain-adaptive demosaic, AWB, CCM, tone curve and 420v denoising) for the camera app, CLI and CoreMediaIO extension. Sensor configuration retains the native readout (BGGR, no mirror or flip). The output ABI must report BGGR and black level 64, avoiding a second rotation.
 
 `Sm8750Camera.cpp` integrates these components with CAMSS, CCI/software I²C, SPMI, SMMU and the UserClient. `board-header.py` generates board parameters from the supplied TOML. See [integration instructions](INTEGRATION.en.md) for the complete build and system-volume wiring.
 

@@ -7,7 +7,7 @@
 
 `phyRear`、`phyFront`、`phyPll` 是共享 PHY 电源；模块拒绝向硬件下发它们的关断投票。传感器电源按 DOVDD → DVDD → AVDD 开启、逆序撤回。`Ops::vote` 必须只撤回本驱动的投票。
 
-`CameraPreview.h` 复用软件 ISP，按 RAW10 的 Bayer 相位去马赛克、扣除调用者提供的黑电平，再将图像旋转 180° 并输出 BGRA。传感器配置保留原生读出（BGGR，不镜像不翻转），输出 ABI 应报告 BGGR 和黑电平 64，避免重复翻转。
+`ErhaiCameraIsp.h` 复用 `CameraIsp.h` 的基础原语，向相机应用、CLI 与 CoreMediaIO 扩展提供同一套实时 RAW10 软件 ISP（180° 旋转、增益自适应去马赛克、白平衡、色彩校正、色调曲线及 420v 去噪）。传感器配置保留原生读出（BGGR，不镜像不翻转），输出 ABI 应报告 BGGR 和黑电平 64，避免重复翻转。
 
 `Sm8750Camera.cpp` 将这些组件接入 CAMSS、CCI/软件 I²C、SPMI、SMMU 和 UserClient。板级参数由 `board-header.py` 从传入的 TOML 生成。完整构建和系统卷接线见 [集成说明](INTEGRATION.md)。
 

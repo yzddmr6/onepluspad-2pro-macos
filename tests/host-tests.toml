@@ -278,8 +278,8 @@ make -s -C drivers/soc/camera test OUT="$OUT" CXX="c++ -fsanitize=address,undefi
 
 [[test]]
 name = "camera-extension-isp"
-paths = ["userland/camera-extension/", "drivers/soc/camera/CameraIsp.h"]
-run = "cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -pthread -Idrivers/soc/camera -Iuserland/camera-extension userland/camera-extension/tests/isp_host.c -lm -o $OUT/t && $OUT/t"
+paths = ["userland/camera/", "userland/camera-extension/", "drivers/soc/camera/CameraIsp.h", "drivers/soc/camera/ErhaiCameraIsp.h", "drivers/soc/camera/Sm8750CameraABI.h"]
+run = "cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -pthread -Idrivers/soc/camera -Iuserland/camera -Iuserland/camera-extension userland/camera-extension/tests/isp_host.c -lm -o $OUT/t && $OUT/t"
 
 [[test]]
 name = "audio-data-source"

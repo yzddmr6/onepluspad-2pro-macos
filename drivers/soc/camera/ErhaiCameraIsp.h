@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Steady-state zero-per-frame-allocation RAW10 Bayer ISP for the Erhai CoreMediaIO camera extension:
+// Steady-state zero-per-frame-allocation RAW10 Bayer ISP shared by the Erhai camera app, CLI, and CoreMediaIO extension:
 // 180-degree rotation, gain-adaptive 5x5 Malvar-He-Cutler / 3x3 bilinear demosaic,
 // Q20 divide-free scaling, warm-preserving neutral-midtone AWB, row-normalized gain-adaptive
 // 3x3 linear CCM, C1 filmic highlight shoulder + sRGB S-curve LUT, edge-preserving 2D spatial
@@ -25,6 +25,11 @@ typedef struct {
   float digital;
   int initialized;
 } ErhaiIspAwbState;
+
+static inline float erhaiIspSensorGain(uint32_t gain, uint32_t gainUnit)
+{
+  return (float)gain / (float)(gainUnit ? gainUnit : 1024u);
+}
 
 typedef struct {
   uint8_t *tmpY;
@@ -182,7 +187,7 @@ static inline void erhaiIspInitGlobalToneLut(void) { erhaiIspInitToneLut4096(gEr
 
 static inline const uint8_t *erhaiIspToneLut4096(void)
 {
-  // Portable thread-safe one-time initialization matching drivers/soc/camera/CameraIsp.h (pthread_once_t).
+  // Portable thread-safe one-time initialization (pthread_once_t).
   static pthread_once_t once = PTHREAD_ONCE_INIT;
   pthread_once(&once, erhaiIspInitGlobalToneLut);
   return gErhaiToneLut4096;
@@ -296,9 +301,8 @@ static inline void erhaiIspUpdateAwb(const uint16_t *lin, uint32_t srcW, uint32_
                                      ErhaiIspAwbState *awb)
 {
   const uint32_t full = 1023u - black;
-  // bayer: 0=RGGB, 1=GRBG, 2=GBRG, 3=BGGR
-  const uint32_t rRow = (effBayer >> 1) & 1u;
-  const uint32_t rCol = effBayer & 1u;
+  uint32_t rRow = 0, rCol = 0;
+  sm8750BayerRedOffset(effBayer, &rRow, &rCol);
   const uint32_t bRow = rRow ^ 1u;
   const uint32_t bCol = rCol ^ 1u;
 
@@ -419,7 +423,7 @@ static inline void erhaiIspSampleRgbBilinear(const uint16_t *lin, uint32_t srcW,
   const uint16_t *rM1 = lin + (size_t)(sy - 1u) * srcW + sx;
   const uint16_t *r0 = rM1 + srcW;
   const uint16_t *rP1 = r0 + srcW;
-  const uint32_t phase = (((sy & 1u) << 1) | (sx & 1u)) ^ effBayer;
+  const uint32_t phase = sm8750BayerPhase(effBayer, sy, sx);
   switch (phase) {
   case 0u: // R site
     *outR = r0[0];
@@ -456,7 +460,7 @@ static inline void erhaiIspSampleRgb(const uint16_t *lin, uint32_t srcW, uint32_
   const uint16_t *rP2 = rP1 + srcW;
   const int32_t c0 = (int32_t)r0[0];
 
-  const uint32_t phase = (((sy & 1u) << 1) | (sx & 1u)) ^ effBayer;
+  const uint32_t phase = sm8750BayerPhase(effBayer, sy, sx);
   int32_t rv, gv, bv;
   switch (phase) {
   case 0u: { // R site

@@ -503,7 +503,7 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
               }
 
               const uint8_t *rawPtr = (const uint8_t *)(uintptr_t)(ringAddr + offset);
-              const float sensorGain = (float)f.gain / (float)(f.gainUnit ? f.gainUnit : 1024u);
+              const float sensorGain = erhaiIspSensorGain(f.gain, f.gainUnit);
               int ispRc = erhaiIspRenderEx(rawPtr, f.bytes, f.width, f.height, f.stride, f.bayer, f.black,
                                            1 /* rotate180 */, linBuf, linCap, &awb, sensorGain, &denoiseBuf,
                                            spec->is420v, p0, s0, p1, s1, spec->width, spec->height);
@@ -536,12 +536,12 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
                   consecutiveOpenFailures = 0;
                   consecutiveReconnects = 0;
                   if (sessionSent == 1 || (sessionSent % 150) == 0) {
-                    const double gainX = (double)f.gain / (double)(f.gainUnit ? f.gainUnit : 1024u);
                     os_log_debug(gLog,
                                  "delivered frames=%llu sensor=%u src=%ux%u dst=%ux%u fmt=%lu exp=%u gain=%u(%.2fx) "
                                  "awb=%.2f/%.2f dig=%.2f",
                                  (unsigned long long)totalSent, _sensor, f.width, f.height, spec->width, spec->height,
-                                 (unsigned long)fmtIdx, f.exposure, f.gain, gainX, awb.gainR, awb.gainB, awb.digital);
+                                 (unsigned long)fmtIdx, f.exposure, f.gain, (double)sensorGain, awb.gainR, awb.gainB,
+                                 awb.digital);
                   }
                 } else {
                   hadDrop = YES;

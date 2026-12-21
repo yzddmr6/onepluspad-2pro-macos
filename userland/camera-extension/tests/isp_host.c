@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host tests for ErhaiCameraIsp.h (RAW10 unpack, 5x5 Malvar-He-Cutler demosaic,
 // row-normalized 3x3 CCM, filmic tone LUT, warm-preserving AWB, 180-deg flip, 420v/BGRA, bounds).
+#include "CameraFrame.h"
 #include "ErhaiCameraIsp.h"
 
 #include <assert.h>
@@ -412,6 +413,90 @@ static void test_edge_cases_strides_and_sanitization(void)
   free(lin);
 }
 
+static void test_camera_app_matches_extension_bgra(void)
+{
+  const uint32_t sw = 1632, sh = 1224, stride = 2048;
+  const size_t rawBytes = (size_t)stride * sh;
+  uint8_t *raw = (uint8_t *)calloc(1, rawBytes);
+  uint16_t *linApp = (uint16_t *)calloc((size_t)sw * sh, sizeof(uint16_t));
+  uint16_t *linExt = (uint16_t *)calloc((size_t)sw * sh, sizeof(uint16_t));
+  assert(raw && linApp && linExt);
+
+  // Check default half-resolution geometry for front (1632x1224) and rear (2104x1560).
+  Sm8750CameraLiveFrame f = {0};
+  f.version = kSm8750CameraLiveVersion;
+  f.sensor = kSm8750CameraFront;
+  f.slot = 1u;
+  f.width = sw;
+  f.height = sh;
+  f.stride = stride;
+  f.bayer = kSm8750CameraBGGR;
+  f.black = 64u;
+  f.bytes = (uint32_t)rawBytes;
+  uint32_t defW = 0, defH = 0;
+  assert(erhaiCameraDefaultSize(&f, &defW, &defH) == 0 && defW == 816u && defH == 612u);
+  Sm8750CameraLiveFrame rearF = f;
+  rearF.width = 2104u;
+  rearF.height = 1560u;
+  assert(erhaiCameraDefaultSize(&rearF, &defW, &defH) == 0 && defW == 1052u && defH == 780u);
+
+  // Feed identical multi-frame sequences (normal 3x gain, high 12x gain, and gainUnit=0 fallback)
+  // at both the app's 816x612 resolution and the extension's 640x480 BGRA format (with padded stride).
+  static const uint32_t dims[2][2] = {{816u, 612u}, {640u, 480u}};
+  static const uint32_t gains[3][2] = {{3072u, 1024u}, {12288u, 1024u}, {2048u, 0u}};
+  static const uint16_t colors[3][3] = {{520u, 340u, 220u}, {320u, 360u, 480u}, {440u, 420u, 380u}};
+
+  for (unsigned d = 0; d < 2u; ++d) {
+    const uint32_t dw = dims[d][0], dh = dims[d][1];
+    const size_t bgraStride = (size_t)dw * 4u + (d == 1u ? 64u : 0u);
+    uint8_t *bgraApp = (uint8_t *)malloc(bgraStride * dh);
+    uint8_t *bgraExt = (uint8_t *)malloc(bgraStride * dh);
+    assert(bgraApp && bgraExt);
+
+    ErhaiIspAwbState awbApp = {0}, awbExt = {0};
+    ErhaiIspDenoiseBuf dnExt = {0};
+    for (unsigned step = 0; step < 3u; ++step) {
+      fill_bggr_color(raw, sw, sh, stride, colors[step][0], colors[step][1], colors[step][2]);
+      f.gain = gains[step][0];
+      f.gainUnit = gains[step][1];
+      memset(bgraApp, 0xA5, bgraStride * dh);
+      memset(bgraExt, 0xA5, bgraStride * dh);
+
+      assert(erhaiCameraRenderBgra(&f, raw, rawBytes, linApp, (size_t)sw * sh, &awbApp,
+                                   bgraApp, bgraStride, dw, dh) == 0);
+      const float sensorGain = erhaiIspSensorGain(f.gain, f.gainUnit);
+      assert(erhaiIspRenderEx(raw, f.bytes, f.width, f.height, f.stride, f.bayer, f.black,
+                              1 /* rotate180 */, linExt, (size_t)sw * sh, &awbExt, sensorGain, &dnExt,
+                              0 /* BGRA */, bgraExt, bgraStride, NULL, 0, dw, dh) == 0);
+
+      assert(memcmp(bgraApp, bgraExt, bgraStride * dh) == 0);
+      assert(memcmp(&awbApp, &awbExt, sizeof(awbApp)) == 0);
+    }
+    erhaiIspDenoiseFree(&dnExt);
+    free(bgraApp);
+    free(bgraExt);
+  }
+
+  // Invalid frame descriptors and truncated ring buffers must be rejected before ISP execution.
+  uint8_t tinyBgra[64 * 4];
+  ErhaiIspAwbState awbBad = {0};
+  Sm8750CameraLiveFrame bad = f;
+  bad.version = 1u;
+  assert(erhaiCameraRenderBgra(&bad, raw, rawBytes, linApp, (size_t)sw * sh, &awbBad, tinyBgra, 32u, 8u, 8u) != 0);
+  bad = f;
+  bad.slot = kSm8750CameraSlots;
+  assert(erhaiCameraRenderBgra(&bad, raw, rawBytes, linApp, (size_t)sw * sh, &awbBad, tinyBgra, 32u, 8u, 8u) != 0);
+  bad = f;
+  bad.height = 4u;
+  assert(erhaiCameraDefaultSize(&bad, &defW, &defH) != 0);
+  assert(erhaiCameraRenderBgra(&bad, raw, rawBytes, linApp, (size_t)sw * sh, &awbBad, tinyBgra, 32u, 8u, 8u) != 0);
+  assert(erhaiCameraRenderBgra(&f, raw, rawBytes - 1u, linApp, (size_t)sw * sh, &awbBad, tinyBgra, 32u, 8u, 8u) != 0);
+
+  free(raw);
+  free(linApp);
+  free(linExt);
+}
+
 int main(void)
 {
   test_ccm_and_tone_lut_invariants();
@@ -420,6 +505,7 @@ int main(void)
   test_warm_awb_and_sc820cs_420v_bounds();
   test_denoise_2d_3d_edge_and_motion();
   test_edge_cases_strides_and_sanitization();
+  test_camera_app_matches_extension_bgra();
   puts("erhai-camera-isp-host: PASS");
   return 0;
 }

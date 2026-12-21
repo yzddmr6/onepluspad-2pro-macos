@@ -21,7 +21,7 @@
 #include "CameraTables.h"
 #include "CameraReset.h"
 #include "CameraLease.h"
-#include "CameraPreview.h"
+#include "ErhaiCameraIsp.h"
 #include <algorithm>
 #include <cstdarg>
 #include <cstdio>
@@ -1451,12 +1451,17 @@ static void testStream(bool front, bool live, bool full=false) {
   CHECK(reg.at(front ? 0x3e08:0x3e09)==0 && reg.at(0x3e07)==128);
   if(live) CHECK(r.ops.liveFrames==4);
   else if (!r.ops.kept.empty()) {
-    const size_t pixels=size_t(res.width/2)*(res.height/2);
-    std::vector<float> work(pixels*3); std::vector<uint8_t> rgb(pixels*3),bgra(pixels*4); Sm8750IspStats st{};
-    CHECK(erhaiPreview(r.ops.kept.data(),res.width,res.height,res.stats.stride,kSensorBayer,64,1,
-                      work.data(),rgb.data(),bgra.data(),&st)==0);
-    CHECK(st.width==res.width/2 && st.height==res.height/2 && bgra[3]==255 && bgra[0]>0);
-    CHECK(abs(int(bgra[0])-int(bgra[1]))<8 && abs(int(bgra[1])-int(bgra[2]))<8);
+    const uint32_t ow=(res.width/2u)&~1u, oh=(res.height/2u)&~1u;
+    std::vector<uint16_t> lin(size_t(res.width)*res.height);
+    std::vector<uint8_t> bgra(size_t(ow)*oh*4u);
+    ErhaiIspAwbState awb{};
+    CHECK(erhaiIspRenderEx(r.ops.kept.data(),r.ops.kept.size(),res.width,res.height,res.stats.stride,
+                           kSensorBayer,64,1,lin.data(),lin.size(),&awb,1.0f,nullptr,
+                           0,bgra.data(),size_t(ow)*4u,nullptr,0,ow,oh)==0);
+    const uint8_t *mid=bgra.data()+((size_t)(oh/2u)*ow+(ow/2u))*4u;
+    CHECK(mid[3]==255 && mid[0]>0);
+    // Warm-preserving AWB (+3.5% R, -3.5% B) amplified by CCM keeps neutral mid-gray within +-24 counts.
+    CHECK(abs(int(mid[0])-int(mid[1]))<24 && abs(int(mid[1])-int(mid[2]))<24);
   } else CHECK(false);
   verify(r.b);
 }

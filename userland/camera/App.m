@@ -44,6 +44,7 @@
             CameraClient *client=[CameraClient new];
             BOOL ready=[client open] && [client start:sensor];
             NSDate *deadline=[NSDate dateWithTimeIntervalSinceNow:10];
+            BOOL previewShown=NO;
             while (ready && generation==atomic_load(&self->_generation)) {
                 @autoreleasepool {
                     NSBitmapImageRep *frame=[client frame];
@@ -52,6 +53,8 @@
                         break;
                     }
                     deadline=[NSDate dateWithTimeIntervalSinceNow:10];
+                    const BOOL updateStatus=!previewShown;
+                    previewShown=YES;
                     // Synchronous delivery bounds queued images to one; capture
                     // and demosaic remain off the main thread.
                     dispatch_sync(dispatch_get_main_queue(), ^{
@@ -59,7 +62,7 @@
                         self->_latest=frame;
                         NSImage *image=[[NSImage alloc] initWithSize:NSMakeSize(frame.pixelsWide,frame.pixelsHigh)];
                         [image addRepresentation:frame]; self->_view.image=image;
-                        self->_status.stringValue=@"Preview";
+                        if (updateStatus) self->_status.stringValue=@"Preview";
                     });
                 }
             }
