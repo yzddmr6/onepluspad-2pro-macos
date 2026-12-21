@@ -3,11 +3,12 @@
 // NativeGopDisplay publishes "sm8750-display-power" (boolean) on every power change call and messages
 // kIOMessageServicePropertyChange (argument: the property's name) on each change; its "sm8750-display-power-messages" = true says so
 // before it registers. A driver that wants the display's state keeps one sm8750display::Follow, calls start() once (thread context,
-// after its own setup), and reads state() whenever it needs it (lock-free, any context); an optional callback runs on each change.
+// after its own setup), and reads state() whenever it needs it (lock-free, any context); an optional callback runs on each change,
+// and an optional PublishedCallback runs whenever a NativeGopDisplay instance is adopted (at start if already published, or later).
 //
-// The callback runs in the sender's context: NativeGopDisplay's gated power change (its work loop). It may only record (atomics,
-// thread_wakeup, IOLockWakeup with a lock the driver never holds while calling NativeGopDisplay): never call back into
-// NativeGopDisplay, never block, never print at length.
+// Both callbacks run in the sender's / IOKit notification context (power changes inside NativeGopDisplay's gated work loop). They may
+// only read properties or record (atomics, thread_wakeup, IOLockWakeup, or a short lock the driver never holds while calling
+// NativeGopDisplay): never call back into NativeGopDisplay, never call registerService(), never wait on I/O, never print at length.
 //
 // The panel's instance is preferred: one with sm8750-display-power-messages replaces one without. Without the property (a NativeGopDisplay from before 2026-11-12)
 // the messages still arrive if it sends them (from 2026-11-11); state() is then what the property says, read at each message and at
@@ -58,32 +59,85 @@ marked(IOService *display)
 class Follow {
 public:
 	using Callback = void (*)(void *context, int state);
+	using PublishedCallback = void (*)(void *context, IOService *display);
 
 	// Once, thread context. False when nothing could be set up (no lock, no notification): state() then stays unknown.
 	bool
-	start(Callback callback, void *context)
+	start(Callback callback, void *context, PublishedCallback onPublished = nullptr)
 	{
 		if (lock_ != nullptr) {
 			return true;
 		}
 		callback_ = callback;
+		onPublished_ = onPublished;
 		context_ = context;
+		__atomic_store_n(&stopped_, 0u, __ATOMIC_RELEASE);
 		lock_ = IOLockAlloc();
 		if (lock_ == nullptr) {
 			return false;
 		}
 		OSDictionary *match = IOService::serviceMatching("NativeGopDisplay");
 		if (match == nullptr) {
+			callback_ = nullptr;
+			onPublished_ = nullptr;
+			context_ = nullptr;
+			IOLockFree(lock_);
+			lock_ = nullptr;
 			return false;
 		}
 		notifier_ = IOService::addMatchingNotification(gIOPublishNotification, match, &Follow::published, this, nullptr);
 		match->release();
-		return notifier_ != nullptr;
+		if (notifier_ == nullptr) {
+			stop();
+			return false;
+		}
+		return true;
+	}
+
+	// Thread context, serialized with start(). Drains both notifiers before freeing the lock.
+	void
+	stop()
+	{
+		if (lock_ == nullptr) {
+			return;
+		}
+		IOLockLock(lock_);
+		__atomic_store_n(&stopped_, 1u, __ATOMIC_RELEASE);
+		IONotifier *notifier = notifier_;
+		notifier_ = nullptr;
+		IOLockUnlock(lock_);
+		if (notifier != nullptr) {
+			notifier->remove();
+		}
+		IOLockLock(lock_);
+		IONotifier *interest = interest_;
+		IOService *display = display_;
+		interest_ = nullptr;
+		display_ = nullptr;
+		IOLockUnlock(lock_);
+		if (interest != nullptr) {
+			interest->remove();
+		}
+		OSSafeReleaseNULL(display);
+		__atomic_store_n(&state_, kUnknown, __ATOMIC_RELEASE);
+		__atomic_store_n(&marked_, 0u, __ATOMIC_RELEASE);
+		__atomic_store_n(&found_, 0u, __ATOMIC_RELEASE);
+		__atomic_store_n(&interested_, 0u, __ATOMIC_RELEASE);
+		__atomic_store_n(&messages_, 0u, __ATOMIC_RELEASE);
+		__atomic_store_n(&gen_, 0u, __ATOMIC_RELEASE);
+		callback_ = nullptr;
+		onPublished_ = nullptr;
+		context_ = nullptr;
+		IOLock *lock = lock_;
+		lock_ = nullptr;
+		__atomic_store_n(&stopped_, 0u, __ATOMIC_RELEASE);
+		IOLockFree(lock);
 	}
 
 	int state() const { return __atomic_load_n(&state_, __ATOMIC_ACQUIRE); }
 	bool dark() const { return state() == kOff; }
 	bool found() const { return __atomic_load_n(&found_, __ATOMIC_ACQUIRE) != 0; }
+	bool interested() const { return __atomic_load_n(&interested_, __ATOMIC_ACQUIRE) != 0; }
 	bool evented() const { return __atomic_load_n(&marked_, __ATOMIC_ACQUIRE) != 0 || changes() != 0; }
 	uint32_t changes() const { return __atomic_load_n(&messages_, __ATOMIC_ACQUIRE); }
 
@@ -106,6 +160,9 @@ private:
 			return kIOReturnSuccess;
 		}
 		Follow *self = static_cast<Follow *>(target);
+		if (__atomic_load_n(&self->stopped_, __ATOMIC_ACQUIRE) != 0) {
+			return kIOReturnSuccess;
+		}
 		__atomic_add_fetch(&self->messages_, 1u, __ATOMIC_ACQ_REL);
 		self->update(readState(provider));
 		return kIOReturnSuccess;
@@ -124,34 +181,50 @@ private:
 	void
 	adopt(IOService *service)
 	{
+		if (service == nullptr) {
+			return;
+		}
 		const bool m = marked(service);
 		IOLockLock(lock_);
-		if (service == display_ || (display_ != nullptr && (marked_ || !m))) {
+		if (__atomic_load_n(&stopped_, __ATOMIC_ACQUIRE) != 0 || service == display_ || (display_ != nullptr && (marked_ || !m))) {
 			IOLockUnlock(lock_);
 			return;
 		}
 		IOService *old = display_;
 		IONotifier *oldInterest = interest_;
+		const uint32_t gen = __atomic_add_fetch(&gen_, 1u, __ATOMIC_ACQ_REL);
 		service->retain();
 		display_ = service;
 		__atomic_store_n(&marked_, m ? 1u : 0u, __ATOMIC_RELEASE);
 		interest_ = service->registerInterest(gIOGeneralInterest, &Follow::interest, this, nullptr);
+		__atomic_store_n(&interested_, interest_ != nullptr ? 1u : 0u, __ATOMIC_RELEASE);
+		__atomic_store_n(&found_, 1u, __ATOMIC_RELEASE);
 		IOLockUnlock(lock_);
 		if (oldInterest != nullptr) {
 			oldInterest->remove();
 		}
 		OSSafeReleaseNULL(old);
-		__atomic_store_n(&found_, 1u, __ATOMIC_RELEASE);
-		update(readState(service));
+		const int s = readState(service);
+		if (__atomic_load_n(&stopped_, __ATOMIC_ACQUIRE) != 0 || __atomic_load_n(&gen_, __ATOMIC_ACQUIRE) != gen) {
+			return;
+		}
+		update(s);
+		if (__atomic_load_n(&stopped_, __ATOMIC_ACQUIRE) != 0 || __atomic_load_n(&gen_, __ATOMIC_ACQUIRE) != gen) {
+			return;
+		}
+		if (onPublished_ != nullptr) {
+			onPublished_(context_, service);
+		}
 	}
 
 	IOLock *lock_ = nullptr;
 	IONotifier *notifier_ = nullptr, *interest_ = nullptr;
 	IOService *display_ = nullptr;
 	Callback callback_ = nullptr;
+	PublishedCallback onPublished_ = nullptr;
 	void *context_ = nullptr;
 	int state_ = kUnknown;
-	uint32_t marked_ = 0, found_ = 0, messages_ = 0;
+	uint32_t marked_ = 0, found_ = 0, interested_ = 0, messages_ = 0, gen_ = 0, stopped_ = 0;
 };
 
 } // namespace sm8750display
