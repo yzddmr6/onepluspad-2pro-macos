@@ -875,7 +875,7 @@ The export tool creates a Vulkan device with the given driver, has the driver ex
 python3 tools/xnu-tree sync /path/to/xnu
 ```
 
-The kernel lock file fixes Apple's commit; patches are named by topic and their order is only that of `series`. With an existing XNU checkout, add `--reference /path/to/xnu-git` to reuse it. After changing and committing in the generated tree, run `python3 tools/xnu-tree export /path/to/xnu` to export the patches by commit subject and update `series`. When only implementation changes were appended, run `tools/build kernel-update` to recompile incrementally, then `boot` or `desktop` to relink the kernel collection.
+The kernel lock file fixes Apple's commit; patches are named by topic and their order is only that of `series`. With an existing XNU checkout, add `--reference /path/to/xnu-git` to reuse it. After changing and committing in the generated tree, run `python3 tools/xnu-tree export /path/to/xnu` to export patches and update `series`. Use the same checkout: `sync` records patch names in `refs/notes/xnu-tree`, which Git copies on `git commit --amend` and `git rebase`. Export keeps those names and leaves patches with unchanged diffs untouched. Only new local commits without a note are named by subject. When only implementation changes were appended, run `tools/build kernel-update` to recompile incrementally, then `boot` or `desktop` to relink the kernel collection.
 
 ### Packing step by step
 

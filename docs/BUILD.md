@@ -875,7 +875,7 @@ TU_BUILTIN_PACK="$out/builtins.pack" tools/build graphics --inputs "$inputs" --o
 python3 tools/xnu-tree sync /path/to/xnu
 ```
 
-内核锁文件确定 Apple 的提交，补丁按主题命名，顺序只看 `series`。已有 XNU 检出时加 `--reference /path/to/xnu-git` 复用。在生成的树里修改并提交后，运行 `python3 tools/xnu-tree export /path/to/xnu`，按提交主题导出补丁并更新 `series`。只追加实现改动时，运行 `tools/build kernel-update` 增量编译，再运行 `boot` 或 `desktop` 重新链接内核集合。
+内核锁文件确定 Apple 的提交，补丁按主题命名，顺序只看 `series`。已有 XNU 检出时加 `--reference /path/to/xnu-git` 复用。在生成的树里修改并提交后，运行 `python3 tools/xnu-tree export /path/to/xnu`，导出补丁并更新 `series`。请在同一检出中操作：`sync` 把补丁名记入 `refs/notes/xnu-tree`，Git 在 `git commit --amend` 和 `git rebase` 时会复制这些备注。导出时沿用原名，不重写差异未变的补丁。只有没有备注的新增本地提交才按标题命名。只追加实现改动时，运行 `tools/build kernel-update` 增量编译，再运行 `boot` 或 `desktop` 重新链接内核集合。
 
 ### 分步打包
 

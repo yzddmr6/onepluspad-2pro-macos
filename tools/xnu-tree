@@ -21,6 +21,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 LOCK = REPO / 'pins' / 'kernel.lock.toml'
+NOTES = 'refs/notes/xnu-tree'
 IDENT = ['-c', 'user.name=yzddmr6', '-c', 'user.email=46088090+yzddmr6@users.noreply.github.com']
 
 
@@ -50,6 +51,19 @@ def series(patches):
     return [line for line in lines if line and not line.startswith('#')]
 
 
+def patch_name(tree, sha):
+    note = subprocess.run(['git', '-C', str(tree), 'notes', f'--ref={NOTES}', 'show', sha],
+                          capture_output=True, text=True)
+    if note.returncode == 1:  # No note on this commit.
+        return ''
+    note.check_returncode()
+    return note.stdout.strip()
+
+
+def record_name(tree, sha, name):
+    git(tree, *IDENT, 'notes', f'--ref={NOTES}', 'add', '-f', '-m', name, sha)
+
+
 def sync(tree, reference=None):
     url, commit, patches = pin()
     names = series(patches)
@@ -65,11 +79,14 @@ def sync(tree, reference=None):
         tree.mkdir(parents=True, exist_ok=True)
         git(tree, 'init', '-q')
         git(tree, 'remote', 'add', 'origin', url)
-    inputs = [patches / name for name in names]
     git(tree, 'fetch', '-q', '--depth', '1', str(reference) if reference else 'origin', commit)
     git(tree, 'checkout', '-q', '-B', 'work', commit)
-    for path in inputs:
-        git(tree, *IDENT, 'am', '-q', '--committer-date-is-author-date', str(path))
+    # Let Git carry the filename across amend and rebase without replacing other rewrite refs.
+    git(tree, 'config', '--local', '--fixed-value', '--replace-all', 'notes.rewriteRef', NOTES, NOTES)
+    for name in names:
+        git(tree, *IDENT, 'am', '-q', '--committer-date-is-author-date', str(patches / name))
+        if patch_name(tree, 'HEAD') != name:
+            record_name(tree, 'HEAD', name)
     git(tree, 'update-ref', 'refs/xnu-tree/applied', 'HEAD')
     print(f'{tree}: {commit[:12]} + {len(names)} patches')
 
@@ -101,23 +118,32 @@ def export(tree):
     hashes = git(tree, 'rev-list', '--reverse', f'{commit}..HEAD', capture=True).split()
     names = []
     local_outputs = {}
-    seen_local = {}
+    new_notes = {}
     with tempfile.TemporaryDirectory() as temporary:
         index_file = Path(temporary) / 'index'
         for sha in hashes:
-            if next_import < len(imports) and matches_patch(tree, sha, patches / imports[next_import], index_file):
+            name = patch_name(tree, sha)
+            if (next_import < len(imports) and (not name or name == imports[next_import])
+                    and matches_patch(tree, sha, patches / imports[next_import], index_file)):
                 names.append(imports[next_import])
                 next_import += 1
                 continue
-            subject = git(tree, 'show', '-s', '--format=%f', sha, capture=True)[:60]
-            name = f'local/{subject}.patch'
-            if name in seen_local:
-                sys.exit(f'{name}: duplicate local patch name for {seen_local[name][:12]} and {sha[:12]}; '
-                         'make commit subjects distinct')
-            seen_local[name] = sha
+            if name and (name not in old or imported(name)):
+                sys.exit(f'{sha[:12]}: unexpected patch name or changed import: {name}')
+            if not name:
+                subject = git(tree, 'show', '-s', '--format=%f', sha, capture=True)[:60]
+                name = f'local/{subject}.patch'
+                new_notes[sha] = name
+            if name in names:
+                sys.exit(f'{name}: duplicate local patch name for {sha[:12]}')
+            names.append(name)
+            # A cherry-pick has no note, but can reproduce a subject-named patch exactly.
+            if name in old and matches_patch(tree, sha, patches / name, index_file):
+                continue
+            if sha in new_notes and ((patches / name).exists() or (patches / (name + '.license')).exists()):
+                sys.exit(f'{name}: duplicate local patch name for {sha[:12]}; make commit subjects distinct')
             local_outputs[name] = git(tree, 'format-patch', '-1', '--stdout', '--no-signature',
                                       '--zero-commit', '--no-stat', sha, capture=True, strip=False)
-            names.append(name)
     if next_import < len(imports):
         sys.exit(f'{imports[next_import]}: imported patch changed or missing; keep imports and add a local fix')
     for name, text in local_outputs.items():
@@ -130,7 +156,10 @@ def export(tree):
     for stale in set(old) - set(names):
         (patches / stale).unlink(missing_ok=True)
         (patches / (stale + '.license')).unlink(missing_ok=True)
-    (patches / 'series').write_text('# SPDX-License-Identifier: APSL-2.0\n' + ''.join(f'{name}\n' for name in names))
+    if names != old:
+        (patches / 'series').write_text('# SPDX-License-Identifier: APSL-2.0\n' + ''.join(f'{name}\n' for name in names))
+    for sha, name in new_notes.items():
+        record_name(tree, sha, name)
     git(tree, 'update-ref', 'refs/xnu-tree/applied', 'HEAD')
     print(f'{patches}: {len(names)} patches')
 

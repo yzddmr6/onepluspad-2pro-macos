@@ -39,7 +39,7 @@ def snapshot_dir(root):
     }
 
 
-def init_fixture(tmp):
+def init_fixture(tmp, last='local/local-second-local-change.patch'):
     base = Path(tmp)
     upstream = base / 'upstream'
     upstream.mkdir()
@@ -69,7 +69,7 @@ def init_fixture(tmp):
         ('droidvm/0001-first-import.patch', c_imp1, 'SPDX-License-Identifier: APSL-2.0\n# upstream 1\n'),
         ('local/local-first-local-change.patch', c_loc1, 'SPDX-License-Identifier: APSL-2.0\n# keep custom\n'),
         ('sm8750/0002-second-import.patch', c_imp2, 'SPDX-License-Identifier: APSL-2.0\n# upstream 2\n'),
-        ('local/local-second-local-change.patch', c_loc2, 'SPDX-License-Identifier: APSL-2.0\n'),
+        (last, c_loc2, 'SPDX-License-Identifier: APSL-2.0\n'),
     ]
     for rel, sha, lic in entries:
         text = run_git(upstream, 'format-patch', '-1', '--stdout', '--no-signature', '--zero-commit', '--no-stat', sha)
@@ -88,6 +88,8 @@ def init_fixture(tmp):
 
 
 class XnuTreeTests(unittest.TestCase):
+    topic = 'local/custom-topic.patch'
+
     def run_tool(self, proj, *args):
         return subprocess.run(
             [sys.executable, str(proj / 'tools/xnu-tree'), *args],
@@ -95,6 +97,158 @@ class XnuTreeTests(unittest.TestCase):
             stderr=subprocess.PIPE,
             text=True,
         )
+
+    def custom_tree(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        proj, upstream, patches, _ = init_fixture(tmp.name, self.topic)
+        # A valid patch need not look like the current Git's format-patch output.
+        for patch in (patches / 'local').glob('*.patch'):
+            lines = patch.read_text().splitlines(keepends=True)
+            patch.write_text(''.join(line for line in lines if not line.startswith('index ')))
+        (patches / (self.topic + '.license')).write_text('SPDX-License-Identifier: APSL-2.0\n# custom topic\n')
+        listing = patches / 'series'
+        listing.write_text(listing.read_text() + '\n# end of series\n')
+        work = Path(tmp.name) / 'work'
+        res = self.run_tool(proj, 'sync', str(work), '--reference', str(upstream))
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        run_git(work, 'config', 'user.name', 'Test User')
+        run_git(work, 'config', 'user.email', 'test@example.invalid')
+        return proj, patches, work
+
+    def test_custom_topic_round_trip_and_amend(self):
+        proj, patches, work = self.custom_tree()
+        before = snapshot_dir(patches)
+        res = self.run_tool(proj, 'export', str(work))
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(snapshot_dir(patches), before)
+
+        run_git(work, 'commit', '-q', '--amend', '--no-edit')
+        run_git(work, 'notes', '--ref=commits', 'add', '-m', 'unrelated note')
+        res = self.run_tool(proj, 'export', str(work))
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(snapshot_dir(patches), before)
+
+        (work / 'loc2.txt').write_text('changed local\n')
+        run_git(work, 'commit', '-qa', '--amend', '--no-edit')
+        run_git(work, 'commit', '-q', '--amend', '-m', 'local: revised subject')
+        res = self.run_tool(proj, 'export', str(work))
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        after = snapshot_dir(patches)
+        self.assertIn(b'+changed local\n', after[self.topic])
+        self.assertIn(b'local: revised subject', after[self.topic])
+        self.assertEqual(after, {**before, self.topic: after[self.topic]})
+
+    def test_append_names_only_the_new_patch(self):
+        proj, patches, work = self.custom_tree()
+        before = snapshot_dir(patches)
+        make_commit(work, 'new.txt', 'new\n', 'arm64: add probe')
+        res = self.run_tool(proj, 'export', str(work))
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        after = snapshot_dir(patches)
+        new = 'local/arm64-add-probe.patch'
+        self.assertEqual(set(after) - set(before), {new, new + '.license'})
+        self.assertTrue(after['series'].endswith((new + '\n').encode()))
+        self.assertEqual({name: after[name] for name in before if name != 'series'},
+                         {name: data for name, data in before.items() if name != 'series'})
+
+        (work / 'new.txt').write_text('amended probe\n')
+        run_git(work, 'commit', '-qa', '--amend', '-m', 'arm64: different subject')
+        res = self.run_tool(proj, 'export', str(work))
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        updated = snapshot_dir(patches)
+        self.assertIn(b'+amended probe', updated[new])
+        self.assertEqual(updated, {**after, new: updated[new]})
+
+    def test_move_then_drop_custom_topic(self):
+        proj, patches, work = self.custom_tree()
+        before = snapshot_dir(patches)
+        last = run_git(work, 'rev-parse', 'HEAD').strip()
+        run_git(work, 'rebase', '--onto', 'HEAD~3', 'HEAD^')
+        run_git(work, 'rebase', '--onto', 'HEAD', last + '~3', last + '^')
+        res = self.run_tool(proj, 'export', str(work))
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        after = snapshot_dir(patches)
+        self.assertEqual(after, {**before, 'series': after['series']})
+        self.assertEqual(after['series'].decode().splitlines()[2], self.topic)
+        expected = run_git(work, 'rev-parse', 'HEAD^{tree}')
+        res = self.run_tool(proj, 'sync', str(work))
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(run_git(work, 'rev-parse', 'HEAD^{tree}'), expected)
+
+        run_git(work, 'rebase', '--onto', 'HEAD~3', 'HEAD~2')
+        res = self.run_tool(proj, 'export', str(work))
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        dropped = snapshot_dir(patches)
+        self.assertEqual(set(after) - set(dropped), {self.topic, self.topic + '.license'})
+        self.assertNotIn(self.topic.encode(), dropped['series'])
+
+    def test_copied_message_does_not_claim_custom_topic(self):
+        for keep in (False, True):
+            with self.subTest(keep=keep):
+                proj, patches, work = self.custom_tree()
+                before = snapshot_dir(patches)
+                last = run_git(work, 'rev-parse', 'HEAD').strip()
+                run_git(work, 'reset', '-q', '--hard', 'HEAD^')
+                (work / 'new.txt').write_text('unrelated\n')
+                run_git(work, 'add', 'new.txt')
+                run_git(work, 'commit', '-q', '-C', last)
+                if keep:
+                    run_git(work, 'rebase', '--onto', 'HEAD', last + '^', last)
+                res = self.run_tool(proj, 'export', str(work))
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                after = snapshot_dir(patches)
+                new = 'local/local-second-local-change.patch'
+                self.assertIn(b'+unrelated', after[new])
+                self.assertNotEqual(after[new + '.license'], before[self.topic + '.license'])
+                for name in (self.topic, self.topic + '.license'):
+                    self.assertEqual(after.get(name), before[name] if keep else None)
+
+    def test_new_name_conflicts_even_before_replay_or_after_drop(self):
+        for replay in (False, True):
+            with self.subTest(replay=replay):
+                proj, patches, work = self.custom_tree()
+                before = snapshot_dir(patches)
+                last = run_git(work, 'rev-parse', 'HEAD').strip()
+                run_git(work, 'reset', '-q', '--hard', 'HEAD^')
+                make_commit(work, 'new.txt', 'new\n', 'custom: topic')
+                if replay:
+                    run_git(work, 'rebase', '--onto', 'HEAD', last + '^', last)
+                res = self.run_tool(proj, 'export', str(work))
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn('duplicate local patch name', res.stderr)
+                self.assertEqual(snapshot_dir(patches), before)
+                self.assertEqual(run_git(work, 'rev-parse', 'refs/xnu-tree/applied').strip(), last)
+
+    def test_amend_and_rebase_without_reflog(self):
+        proj, patches, work = self.custom_tree()
+        before = snapshot_dir(patches)
+        (work / 'loc2.txt').write_text('amended before reorder\n')
+        run_git(work, 'commit', '-qa', '--amend', '--no-edit')
+        run_git(work, 'commit', '-q', '--amend', '-m', 'local: revised subject')
+        last = run_git(work, 'rev-parse', 'HEAD').strip()
+        run_git(work, 'rebase', '--onto', 'HEAD~2', 'HEAD^')
+        run_git(work, 'rebase', '--onto', 'HEAD', last + '~2', last + '^')
+        run_git(work, 'reflog', 'expire', '--expire=now', '--all')
+        res = self.run_tool(proj, 'export', str(work))
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        after = snapshot_dir(patches)
+        self.assertEqual(after['series'].decode().splitlines()[3], self.topic)
+        self.assertIn(b'+amended before reorder', after[self.topic])
+        self.assertIn(b'local: revised subject', after[self.topic])
+        self.assertEqual(after, {**before, 'series': after['series'], self.topic: after[self.topic]})
+
+    def test_invalid_or_duplicate_note_fails_before_writes(self):
+        for note in ('local/unknown.patch', 'local/local-first-local-change.patch',
+                     'local/local-first-local-change.patch\n' + self.topic):
+            with self.subTest(note=note):
+                proj, patches, work = self.custom_tree()
+                before = snapshot_dir(patches)
+                run_git(work, 'notes', '--ref=xnu-tree', 'add', '-f', '-m', note)
+                res = self.run_tool(proj, 'export', str(work))
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn('patch name', res.stderr)
+                self.assertEqual(snapshot_dir(patches), before)
 
     def test_sync_then_export_unchanged_is_byte_identical(self):
         with tempfile.TemporaryDirectory() as tmp:
