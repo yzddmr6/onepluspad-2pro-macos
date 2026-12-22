@@ -1605,9 +1605,54 @@ def disk_capacity(layout, model, disk_sectors=None, android_gib=None, linux_gib=
         layout, model=model, disk_sectors=disk_sectors, android_gib=android_gib, linux_gib=linux_gib)
 
 
+def c28_dtb(dtb):
+    """OPD2413 C.28 Android root IDs. Only edit the pinned Erhai DTB or its splash variant."""
+    import struct
+    if hashlib.sha256(dtb).hexdigest() not in (
+            PIN['linux_boot']['dtb_sha256'], '154a92671662cf94efe049a6e582da134f0776c1ec48627a4a670acc52ef2f0d'):
+        sys.exit('C.28: unexpected ABL DTB')
+    # First two FDT_PROP records after the root header. Check their names, lengths and original values.
+    header = list(struct.unpack_from('>10I', dtb))
+    start = header[2] + 8
+    if dtb[header[3]:header[3] + 26] != b'qcom,msm-id\0qcom,board-id\0' or \
+            dtb[start:start + 40] != struct.pack('>10I', 3, 8, 0, 0x0100027f, 0x20000, 3, 8, 12, 0, 0):
+        sys.exit('C.28: unexpected root matching properties')
+    ids = (0x0100026a, 0x20000, 0x27f, 0x10000, 0x26a, 0x10000, 0x27f, 0x20000,
+           0x26a, 0x20000, 0x0100027f, 0x10000, 0x0100026a, 0x10000, 0x0100027f, 0x20000)
+    props = struct.pack('>24I', 3, 64, 0, *ids, 3, 8, 12, 0x40008, 0)
+    for field in (1, 3, 9):  # totalsize, off_dt_strings, size_dt_struct
+        header[field] += len(props) - 40
+    return struct.pack('>10I', *header) + dtb[40:start] + props + dtb[start + 40:]
+
+
+def c28_images(installer, loader, work):
+    """Stage both Android v2 images before manifest generation, leaving cached inputs intact."""
+    hook = runpy.run_path(str(REPO / 'tools/boot-hook.py'))
+    result = []
+    for source in (installer, loader):
+        data = source.read_bytes()
+        avb = hook["parse_avb_footer"](data)
+        if (source == installer) != bool(avb) or (avb and avb["algorithm"] != 0):
+            sys.exit(f"{source}: expected an unsigned installer with AVB NONE or a raw ESP loader")
+        parts = hook['read_v2_boot'](data)
+        if not parts or parts['second']:
+            sys.exit(f'{source}: expected a v2 boot image without a second stage')
+        page = hook['PAGE']
+        kernel = data[page:page + hook['u32'](data, 8)]  # retain exact gzip bytes
+        payload = hook['write_v2_boot'](kernel, parts['ramdisk'], c28_dtb(parts['dtb']), parts['cmdline'],
+                                        parts['version'], parts['addresses'])
+        target = work / source.name
+        if source == installer:
+            hook['seal_boot_image'](payload, len(data), avb, REPO / 'tools/build-support/avbtool.py', target)
+        else:
+            target.write_bytes(payload)
+        result.append(target)
+    return result
+
+
 def bundle(output, inputs, layout, recipe=None, esp_files=None, dry_run=False, development=False,
            model=None, disk_gib=512, disk_sectors=None, android_gib=None, linux_gib=None, cryptex_in_system=False,
-           update_only=False, prebuilt=None):
+           update_only=False, prebuilt=None, c28=False):
     """Build everything tools/install takes for one layout. The desktop step reuses the products the
     output directory already holds; the steps after it take minutes and are always redone."""
     work = output / 'bundle-work'
@@ -1687,8 +1732,13 @@ def bundle(output, inputs, layout, recipe=None, esp_files=None, dry_run=False, d
         for name in efi_names:
             shutil.copyfile(output / name, esp_stage / 'EFI/UniXNU' / name)
     title = 'Update bundle (skip disk.sparse, disk-header.sparse, esp.fat and unixnu.toml)' if update_only else 'Install bundle'
+    image = installer / 'installer.img'
+    if c28:
+        print('==> OPD2413 C.28 ABL matching for RAM installer and ESP loader', flush=True)
+        if not dry_run:
+            image, loader = c28_images(image, loader, work)
     step(title, python, REPO / 'tools/installer-pack', *(['--update-only'] if update_only else []),
-         '--installer-image', installer / 'installer.img', '--disk', disk, '--payload', payload,
+         '--installer-image', image, '--disk', disk, '--payload', payload,
          '--stage0', output / 'stage0.bin', '--uefi-esp', loader, '--layout', layout,
          *size_args,
          '--version', (REPO / 'VERSION').read_text().strip(), '--esp-files', esp_stage,
@@ -1748,6 +1798,8 @@ def main():
     parser.add_argument('--linux-gib', type=int,
                         help='total Linux (linux_rootfs + linux_data) allocation in GiB (default: 50/50 split)')
     parser.add_argument('--esp-files', type=Path, help='bundle: extra shared ESP file tree')
+    parser.add_argument('--opd2413-c28', action='store_true',
+                        help='bundle: use OPD2413 C.28 Android DTB matching IDs for both boot images')
     parser.add_argument('--update-only', action='store_true', help='bundle: package only the files for tools/install update')
     parser.add_argument('--prebuilt', metavar='DIR|URL|auto',
                         help='bundle: use verified prebuilt release archives instead of compiling XNU/drivers/graphics (no Xcode/KDK needed)')
@@ -1793,6 +1845,8 @@ def main():
         parser.error('desktop and boot with a seed require --persistent-data: the system disk is read from the macos partition')
     if args.cryptex_in_system and args.target not in ('desktop', 'volumes', 'bundle'):
         parser.error('--cryptex-in-system requires desktop, volumes or bundle')
+    if args.opd2413_c28 and (args.target != 'bundle' or args.model != 'opd2413'):
+        parser.error('--opd2413-c28 requires bundle and model opd2413')
     if args.update_only and (args.target != 'bundle' or args.esp_files):
         parser.error('--update-only requires bundle without --esp-files')
     if args.prebuilt is not None and args.from_source:
@@ -1838,7 +1892,7 @@ def _dispatch(args, output, inputs, mode, data_size):
                args.esp_files and args.esp_files.resolve(), args.dry_run, args.development, update_only=args.update_only,
                model=args.model, disk_gib=args.disk_gib, disk_sectors=args.disk_sectors,
                android_gib=args.android_gib, linux_gib=args.linux_gib, cryptex_in_system=args.cryptex_in_system,
-               prebuilt=args.prebuilt)
+               prebuilt=args.prebuilt, c28=args.opd2413_c28)
         return
     kernel = output / 'builder/out/k27/kernel.macho'
     if args.target == 'kernel-update':

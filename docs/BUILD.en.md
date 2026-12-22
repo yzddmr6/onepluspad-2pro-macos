@@ -149,6 +149,7 @@ When an output directory already holds a `desktop` build, the kernel, drivers, f
 | --- | --- |
 | `--layout` | Required. `macos`, `android-macos`, `linux-macos` or `android-linux-macos`; sets the system disk size and the boot files in the bundle |
 | `--disk-gib`, `--disk-sectors`, `--android-gib`, `--linux-gib` | The target tablet's capacity and partition sizes; see [Capacity and partitions](#capacity-and-partitions) |
+| `--opd2413-c28` | For OPD2413 C.28 when fastboot returns OKAY but stays in the bootloader (NOJUMP). Sets matching DTB IDs in both the installer and ESP loader. For storage upgrades use the measured LUN0 sector count for `--disk-sectors`, independent of nominal capacity. |
 | `--prebuilt auto\|DIR\|URL`, `--from-source` | How to build; see [Prebuilt archives](#prebuilt-archives) |
 | `--recipe` | Account settings and extra files; see [Custom account and files](#custom-account-and-files) |
 | `--update-only` | Packs only what `tools/install update` uses, as `update-<layout>`, without the system disk and the whole-ESP image |

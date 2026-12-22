@@ -149,6 +149,7 @@ Preview the installation (read-only), then add --erase-android to install:
 | --- | --- |
 | `--layout` | 必填。`macos`、`android-macos`、`linux-macos` 或 `android-linux-macos`，决定系统盘大小和安装包里的启动文件 |
 | `--disk-gib`、`--disk-sectors`、`--android-gib`、`--linux-gib` | 目标平板的容量和分区大小，见[容量与分区](#容量与分区) |
+| `--opd2413-c28` | 仅供 OPD2413 C.28 在 fastboot 返回 OKAY 后仍停在引导菜单（NOJUMP）时试用。同步调整安装器和 ESP 引导镜像的设备树匹配值。扩容机请按实际 LUN0 扇区数设置 `--disk-sectors`，不能仅凭 1 TB 标称容量推算。 |
 | `--prebuilt auto\|目录\|URL`、`--from-source` | 构建方式，见[预构建包](#预构建包) |
 | `--recipe` | 账户设置和额外文件，见[自定义账户与文件](#自定义账户与文件) |
 | `--update-only` | 只打包 `tools/install update` 用到的文件，输出 `update-<布局>`，不含系统盘和整盘 ESP |

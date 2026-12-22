@@ -48,6 +48,28 @@ def cloned_repo(base, copy_dirs):
 
 
 class BundleTest(unittest.TestCase):
+    def test_c28_matching(self):
+        build = runpy.run_path(str(REPO / 'tools/build'))
+        names = b'qcom,msm-id\0qcom,board-id\0'
+        props = struct.pack('>10I', 3, 8, 0, 0x0100027f, 0x20000, 3, 8, 12, 0, 0)
+        body = struct.pack('>II', 1, 0) + props + struct.pack('>II', 2, 9)
+        strings = 56 + len(body)
+        dtb = struct.pack('>10I', 0xd00dfeed, strings + len(names), 56, strings, 40, 17, 16, 0,
+                          len(names), len(body)) + bytes(16) + body + names
+        with self.assertRaises(SystemExit):
+            build['c28_dtb'](dtb)
+        with patch.dict(build['PIN']['linux_boot'], dtb_sha256=hashlib.sha256(dtb).hexdigest()):
+            out = build['c28_dtb'](dtb)
+        nodes = runpy.run_path(str(REPO / 'tools/erhai-memory.py'))['nodes']
+        root = nodes(out)[0]['']
+        self.assertEqual(root['qcom,board-id'], struct.pack('>II', 0x40008, 0))
+        ids = list(struct.iter_unpack('>II', root['qcom,msm-id']))
+        self.assertEqual(len(ids), 8)
+        self.assertEqual(set(ids), {(soc | flag, rev) for soc in (618, 639)
+                                    for flag in (0, 1 << 24) for rev in (1 << 16, 2 << 16)})
+        self.assertEqual(out[-len(names):], names)
+        self.assertEqual(struct.unpack_from('>I', out, 4)[0], len(out))
+
     def test_update_only(self):
         build = runpy.run_path(str(REPO / 'tools/build'))
         with tempfile.TemporaryDirectory() as tmp:
