@@ -299,6 +299,15 @@ speaker_mix = [
     0x00000000, 0x00000000, 0x20000000, 0x20000000,
     0x00002000, 0x00002000, 0x00000000, 0x00000000,
 ]
+# Stereo source each playback PCM channel carries at a CGDisplayRotation angle (0 left, 1 right),
+# for the MFC input's FL (top-left), FR (top-right), LS (bottom-left), RS (bottom-right) corner
+# speakers: the Ubuntu speaker-rotation routes (FL/RL left, FR/RR right) against Speaker.conf's slot map.
+speaker_route = [
+    [0, 1, 0, 1],  # 0 degrees
+    [1, 1, 0, 0],  # 90
+    [1, 0, 1, 0],  # 180
+    [0, 0, 1, 1],  # 270
+]
 
 [power]
 battery_layout = "oplus"

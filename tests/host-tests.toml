@@ -319,6 +319,18 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 '''
 
 [[test]]
+name = "audio-speaker-route"
+paths = ["boards/erhai/board.toml", "drivers/common/include/TouchRotation.h", "drivers/soc/audio/board-header.py", "drivers/soc/audio/SpeakerRoute.h", "drivers/soc/audio/ErhaiAudio.cpp", "drivers/soc/audio/tests/speaker_route.cpp", "tests/host-tests.toml"]
+run = '''
+grep -q 'erhai_speaker_route_for' drivers/soc/audio/ErhaiAudio.cpp
+grep -q '__atomic_load_n(&speakerDegrees' drivers/soc/audio/ErhaiAudio.cpp
+grep -q 'erhai_speaker_frame(dst,left,right,route)' drivers/soc/audio/ErhaiAudio.cpp
+python3 drivers/soc/audio/board-header.py boards/erhai/board.toml "$OUT/ErhaiAudioBoard.h"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/audio -Idrivers/common/include -I"$OUT" drivers/soc/audio/tests/speaker_route.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "audio-driver-host"
 paths = ["drivers/soc/audio/AudioDriverHost.h", "drivers/soc/audio/tests/", "drivers/soc/audio/Sm8750Audio/Sm8750AudioDevice.cpp"]
 run = '''

@@ -15,6 +15,7 @@ for key in ('tlmm', 'smmu', 'smmu_size', 'tdm_slots', 'sample_rate', 'slot_width
 def array(key, values):
     lines.append(f'static const unsigned {key}[] = {{' + ', '.join(hex(v) for v in values) + '};')
 array('erhai_speaker_mix', audio['speaker_mix'])
+array('erhai_speaker_route', [v for row in audio['speaker_route'] for v in row])
 array('erhai_tdm_pins', audio['tdm_pins'])
 array('erhai_i2c_pins', [p for pair in audio['i2c_pins'] for p in pair])
 array('erhai_amp_channels', [n for group in audio['amp_channels'] for n in group])
