@@ -3,6 +3,7 @@
 """Host unit tests for tools/boot-switch (config.py delegation, lsblk ESP gate, request write/readback and clear-attempts)."""
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -560,6 +561,67 @@ class BootSwitchTests(unittest.TestCase):
         for path in installed_files:
             self.assertFalse(path.exists(), f"file remained after uninstall: {path}")
         self.assertFalse((destdir / "usr/lib/erhai/switch/ubuntu-set.d/50-erhai-uefi").is_symlink())
+
+    def test_linux_install_requires_dpkg_divert_for_dpkg_destdir(self):
+        install_script = REPO / "tools/boot-switch/linux/install"
+        destdir = self.work / "install-missing-divert-destdir"
+        (destdir / "var/lib/dpkg").mkdir(parents=True)
+        legacy = destdir / "usr/share/applications/erhai-switch-to-android.desktop"
+        content = "[Desktop Entry]\nName=Switch to Android\n"
+        legacy.parent.mkdir(parents=True)
+        legacy.write_text(content, encoding="utf-8")
+
+        no_divert_bin = self.work / "no-divert-bin"
+        no_divert_bin.mkdir()
+        for tool in ("dirname", "mkdir", "install", "ln", "rm", "python3", "readlink", "cp", "mv", "sync"):
+            found = shutil.which(tool)
+            if found:
+                (no_divert_bin / tool).symlink_to(found)
+        sh_path = shutil.which("sh")
+        env = dict(os.environ, DESTDIR=str(destdir), BOOT_SWITCH_BIN=str(self.bin), PATH=str(no_divert_bin))
+
+        for extra_args in ((), ("--uninstall",)):
+            res = subprocess.run([sh_path, str(install_script), *extra_args], env=env, text=True, capture_output=True)
+            self.assertNotEqual(res.returncode, 0, f"expected failure without dpkg-divert for {extra_args or 'install'}")
+            self.assertIn("dpkg-divert", res.stderr)
+            self.assertEqual(legacy.read_text(encoding="utf-8"), content)
+            self.assertFalse((destdir / "usr/bin/boot-switch").exists(), "install mutated DESTDIR before preflight failed")
+
+    def test_linux_install_diverts_legacy_android_desktop_in_destdir(self):
+        if shutil.which("dpkg-divert") is None:
+            self.skipTest("dpkg-divert not available on host")
+        install_script = REPO / "tools/boot-switch/linux/install"
+        destdir = self.work / "install-divert-destdir"
+        (destdir / "var/lib/dpkg").mkdir(parents=True)
+        legacy = destdir / "usr/share/applications/erhai-switch-to-android.desktop"
+        diverted = destdir / "usr/share/applications/erhai-switch-to-android.desktop.distrib"
+        diversions_file = destdir / "var/lib/dpkg/diversions"
+        content = "[Desktop Entry]\nName=Switch to Android\n"
+        expected_stanza = [
+            "/usr/share/applications/erhai-switch-to-android.desktop",
+            "/usr/share/applications/erhai-switch-to-android.desktop.distrib",
+            "erhai-boot-switch",
+        ]
+        legacy.parent.mkdir(parents=True)
+        legacy.write_text(content, encoding="utf-8")
+
+        env = dict(os.environ, DESTDIR=str(destdir), BOOT_SWITCH_BIN=str(self.bin))
+        subprocess.run(["sh", str(install_script)], env=env, check=True)
+        self.assertFalse(legacy.exists(), "legacy Android desktop entry was not diverted")
+        self.assertEqual(diverted.read_text(encoding="utf-8"), content)
+        self.assertEqual(diversions_file.read_text(encoding="utf-8").splitlines(), expected_stanza)
+
+        # Re-running install must be idempotent without duplicating the diversion stanza.
+        subprocess.run(["sh", str(install_script)], env=env, check=True)
+        self.assertFalse(legacy.exists())
+        self.assertEqual(diverted.read_text(encoding="utf-8"), content)
+        self.assertEqual(diversions_file.read_text(encoding="utf-8").splitlines(), expected_stanza)
+
+        # --uninstall restores the original file and removes the diversion.
+        subprocess.run(["sh", str(install_script), "--uninstall"], env=env, check=True)
+        self.assertEqual(legacy.read_text(encoding="utf-8"), content)
+        self.assertFalse(diverted.exists(), "diverted .distrib file remained after uninstall")
+        self.assertEqual(diversions_file.read_text(encoding="utf-8").splitlines(), [])
 
 
 if __name__ == "__main__":

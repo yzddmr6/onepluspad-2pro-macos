@@ -53,6 +53,22 @@ legacy_coexist_lib="$root/usr/lib/erhai/coexist"
 legacy_android_desktop=/usr/share/applications/erhai-switch-to-android.desktop
 store="$root/var/lib/erhai/switch"
 
+if [ -d "$root/var/lib/dpkg" ] && ! command -v dpkg-divert >/dev/null 2>&1; then
+  echo "install: dpkg-divert is required to divert $legacy_android_desktop under ${root:-/}" >&2
+  exit 1
+fi
+
+divert_legacy_android_desktop() {
+  [ -d "$root/var/lib/dpkg" ] || return 0
+  if [ -n "$root" ]; then
+    dpkg-divert --root "$root" --package erhai-boot-switch "$1" --rename \
+      --divert "$legacy_android_desktop.distrib" "$legacy_android_desktop"
+  else
+    dpkg-divert --package erhai-boot-switch "$1" --rename \
+      --divert "$legacy_android_desktop.distrib" "$legacy_android_desktop"
+  fi
+}
+
 if [ "$mode" = uninstall ]; then
   rm -f "$uefi_hook"
   rm -f "$wants_dir/erhai-boot-healthy.service" "$unit_dir/erhai-boot-healthy.service"
@@ -61,10 +77,7 @@ if [ "$mode" = uninstall ]; then
   rm -f "$actions_dir/org.erhai.boot.switch.policy"
   rm -f "$bin_dir/boot-switch"
   rm -rf "$kit_dir"
-  if [ -z "$root" ] && command -v dpkg-divert >/dev/null 2>&1; then
-    dpkg-divert --package erhai-boot-switch --remove --rename \
-      --divert "$legacy_android_desktop.distrib" "$legacy_android_desktop"
-  fi
+  divert_legacy_android_desktop --remove
   if [ -z "$root" ] && command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "$apps_dir" 2>/dev/null || true
   fi
@@ -140,10 +153,7 @@ rm -f "$legacy_coexist_hook" "$legacy_macos_desktop" "$legacy_macos_policy"
 rm -rf "$legacy_macos_libexec" "$legacy_coexist_lib"
 ln -sfn "$kit/stage-uefi-linux" "$uefi_hook"
 
-if [ -z "$root" ] && command -v dpkg-divert >/dev/null 2>&1; then
-  dpkg-divert --package erhai-boot-switch --add --rename \
-    --divert "$legacy_android_desktop.distrib" "$legacy_android_desktop"
-fi
+divert_legacy_android_desktop --add
 
 if [ -z "$root" ] && command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "$apps_dir" 2>/dev/null || true
