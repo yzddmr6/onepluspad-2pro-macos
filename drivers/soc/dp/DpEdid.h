@@ -335,7 +335,9 @@ inline EdidStatus parseEdid(const uint8_t *bytes, size_t length, EdidInfo &info)
   if (!edidHeaderOk(bytes)) return EdidStatus::BadHeader;
   for (size_t offset = 0; offset < length; offset += kEdidBlockBytes)
     if (!edidChecksumOk(bytes + offset)) return EdidStatus::BadChecksum;
-  if (bytes[18] != 1 || bytes[19] != 4) return EdidStatus::UnsupportedVersion;
+  // Accept EDID 1.3 as well as 1.4: most HDMI sinks/docks still advertise 1.3
+  // and their layout is understood by the parser below.
+  if (bytes[18] != 1 || (bytes[19] != 3 && bytes[19] != 4)) return EdidStatus::UnsupportedVersion;
 
   EdidInfo parsed;
   const unsigned pnp = (unsigned(bytes[8]) << 8) | bytes[9];

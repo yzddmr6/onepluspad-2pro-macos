@@ -18,6 +18,13 @@
         ranges;
         ramoops@afff00000 { compatible = "ramoops"; reg = <0xa 0xfff00000 0 0x100000>; no-map; };
         framebuffer@fc800000 { reg = <0 0xfc800000 0 0x2b00000>; no-map; };
+        // fix6 PERMANENT layout only: the external display's two 2560x1440 frames (A 0xE4000000, B 0xE4E10000, 0xE10000 each).
+        // tools/erhai-memory.py folds every reg in this block into kErhaiBoardReserved, which UEFI's MemoryMapLib and
+        // DarwinLoader subtract from the low ("outside") map XNU gets; putting the extfb node here therefore needs the boot chain
+        // rebuilt. 0xE4000000..0xE5C20000 lies in the ABL-granted low run 0xE3720000..0xF3800000 (verified on
+        // tests/linux_uefi/fixtures/android-live-sanitized.dtb). The fix6 fast/default layout (in-splash 0xFD6E0000/0xFE4F0000)
+        // does not need this node; the temporary ram.img path cannot use it without the boot-chain rebuild.
+        extfb@e4000000 { reg = <0 0xe4000000 0 0x1c20000>; no-map; };
         gunyah-hyp@80000000 { reg = <0 0x80000000 0 0x1200000>; no-map; };
         /* Stock no-map regions the mainline device tree lacks; ABL lists them as RAM. */
         lost-reg-mem@9b09c000 { reg = <0 0x9b09c000 0 0x4000>; no-map; };

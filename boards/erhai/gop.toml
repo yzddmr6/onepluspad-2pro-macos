@@ -15,3 +15,9 @@ panel-height-mm = 193
 [arm-io.gop-display.u64]
 framebuffer-base = 0xfc800000
 framebuffer-size = 0x2b00000
+# fix6 PERMANENT layout only (see DpExt.h): the extfb reservation also goes into the appended Linux FDT by
+# tools/boot-hook.py / tools/boot-build-kc.py (ensure_extfb_dtb), so a Linux boot reserves it as well. The XNU ADT's memory
+# map comes from ABL's live FDT plus the boot chain's kErhaiBoardReserved (erhai.dts extfb node) and needs the boot chain
+# rebuilt to pick the node up; the fix6 fast/default layout inside the splash reservation does not use these keys.
+extfb-base = 0xe4000000
+extfb-size = 0x1c20000

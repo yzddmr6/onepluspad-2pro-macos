@@ -23,6 +23,14 @@
       "IOProviderClass": "AppleParavirtGPU",
       "IOProbeScore": 5000
     },
+    "NativeGopDisplayExternal": {
+      "CFBundleIdentifier": "org.erhai.driver.NativeGopDisplay",
+      "IOClass": "NativeGopDisplay",
+      "IOProviderClass": "AppleParavirtGPU",
+      "IOProbeScore": 5000,
+      "IOMatchCategory": "NativeGopDisplayExternal",
+      "NativeGopDisplayRole": "erhai-dp-ext"
+    },
     "AppleParavirtGPU": {
       "CFBundleIdentifier": "org.erhai.driver.NativeGopDisplay",
       "IOClass": "AppleParavirtGPU",

@@ -28,13 +28,17 @@ ESP_SHIM = "esp-shim.bin"
 BOARD_DTB = "erhai-hw.dtb"
 
 def abl_dtb(path, work, splash_region):
-    if not splash_region:
-        return path.read_bytes()
     # The stock display driver looks up /reserved-memory/splash_region. Preserve the overlay
     # sink and the rest of the released ABL tree; boot-hook names or adds that node.
     gop = tomllib.loads((BOARD / "gop.toml").read_text())["arm-io"]["gop-display"]["u64"]
     hook = runpy.run_path(str(ROOT / "tools/boot-hook.py"))
-    return hook["ensure_splash_dtb"](path.read_bytes(), gop["framebuffer-base"], gop["framebuffer-size"])
+    dtb = path.read_bytes()
+    if splash_region:
+        dtb = hook["ensure_splash_dtb"](dtb, gop["framebuffer-base"], gop["framebuffer-size"])
+    # fix6: the external display's double-buffer reservation, for a live FDT that boots a prebuilt boot chain.
+    if gop.get("extfb-base") and gop.get("extfb-size"):
+        dtb = hook["ensure_extfb_dtb"](dtb, gop["extfb-base"], gop["extfb-size"])
+    return dtb
 
 def board_dts():
     """The board DTS with a placeholder memory node: DarwinLoader sets the RAM properties of /chosen from ABL's live

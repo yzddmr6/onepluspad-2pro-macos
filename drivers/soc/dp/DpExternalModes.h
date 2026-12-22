@@ -29,6 +29,20 @@ struct DpExternalModes {
   constexpr uint32_t timingId(size_t index) const { return index < count ? kFirstTimingId + uint32_t(index) : 0; }
 };
 
+// The timing element IDs the external NativeGopDisplay publishes (DpExt.h kTimings) and the DP side selects
+// by. They are explicit, not EDID-order indices: the monitor's EDID lists 60 Hz first, but 1000 stays the
+// default 120 Hz mode fix5 ran. 1000 = 120 Hz, 1001 = 100 Hz, 1002 = 60 Hz.
+constexpr uint32_t kTimingId120Hz = 1000, kTimingId100Hz = 1001, kTimingId60Hz = 1002;
+constexpr uint32_t kDefaultTimingId = kTimingId120Hz;
+constexpr bool validDpTimingId(uint32_t id)
+{
+  return id == kTimingId120Hz || id == kTimingId100Hz || id == kTimingId60Hz;
+}
+constexpr uint32_t dpTimingRefreshHz(uint32_t id)
+{
+  return id == kTimingId120Hz ? 120u : id == kTimingId100Hz ? 100u : id == kTimingId60Hz ? 60u : 0u;
+}
+
 // Linux's pixel clock bound (DP_MAX_PIXEL_CLK_KHZ 675000 per clock, two pixels a clock on the SM8750 wide bus) lies
 // above anything 8 bpc RGB fits on HBR3 x4, so the link budget alone admits a mode.
 static_assert(uint64_t(kDpHbr3Khz) * 4 * 8 * kDpTuMaxValidSymbols / (kDpRgb8BitsPerPixel * kDpTuSize) <= 2 * 675000);

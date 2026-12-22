@@ -13,7 +13,8 @@
     "com.apple.kpi.mach": "18.0.0",
     "com.apple.kpi.private": "18.0.0",
     "com.apple.kpi.unsupported": "18.0.0",
-    "org.erhai.driver.ErhaiPower": "1.0.0"
+    "org.erhai.driver.ErhaiPower": "1.0.0",
+    "org.erhai.driver.ErhaiPump": "1.0.0"
   },
   "personalities": {
     "Sm8750Dp": {

@@ -38,6 +38,27 @@ template <class NsToAbs> bool fixedAttributes(uint32_t hz, NsToAbs nsToAbs, uint
     return true;
 }
 
+// A display with several fixed rates (external: 120 / 100 / 60): minimum interval = the fastest rate's period,
+// maximum interval = the slowest rate's period, no step. The slowest period is rounded up in both fields so a
+// mode exactly at slowHz is not excluded by a strict "period <= maximum" test (periodFixed(60) is 0x04444444,
+// a hair shorter than 1/60 s). The per-mode rates themselves come from the timing elements (PreciseSyncRate).
+template <class NsToAbs> bool rangeAttributes(uint32_t fastHz, uint32_t slowHz, NsToAbs nsToAbs, uint64_t words[kWords])
+{
+    if (fastHz < 30 || fastHz > 240 || slowHz < 30 || slowHz > 240 || slowHz > fastHz)
+        return false;
+    const uint64_t minFixed = periodFixed(fastHz);
+    const uint64_t maxFixed = ((uint64_t(1) << 32) + slowHz - 1) / slowHz;
+    const uint64_t minAbs = nsToAbs(periodNs(fastHz));
+    const uint64_t maxAbs = nsToAbs((1000000000ull + slowHz - 1) / slowHz);
+    words[kMinFixed] = minFixed;
+    words[kMinAbs] = minAbs;
+    words[kMaxFixed] = maxFixed;
+    words[kMaxAbs] = maxAbs;
+    words[kStepFixed] = 0;
+    words[kStepAbs] = 0;
+    return true;
+}
+
 // The VBL tick's next absolute deadline. due: the current one (0: none armed), now, period (all mach absolute time).
 //   - none armed: one period from now;
 //   - one still ahead (a swap submitted mid-period calls swap_begin_gated, which re-arms): kept, the phase does not move;

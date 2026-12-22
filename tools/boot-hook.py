@@ -140,6 +140,15 @@ def load_board_config(board_path, gop_path=None):
         need(gop_file.is_file(), f'{gop_file}: missing GOP configuration for splash framebuffer')
         gop = tomllib.loads(gop_file.read_text(encoding='utf-8'))['arm-io']['gop-display']['u64']
         splash_base, splash_size = gop['framebuffer-base'], gop['framebuffer-size']
+    # fix6: the external display's double-buffer reservation (boards/erhai/erhai.dts extfb@e4000000, gop.toml extfb-base/size).
+    # A RAM image boots the prebuilt boot chain, whose ErhaiBoardReserved.h predates the DTS node, so the same reservation is
+    # put into the live ABL FDT here: UEFI's MemoryMapLib and DarwinLoader both read the live FDT's /reserved-memory.
+    gop_file = Path(gop_path) if gop_path else Path(board_path).parent / 'gop.toml'
+    extfb = {}
+    if gop_file.is_file():
+        gop64 = tomllib.loads(gop_file.read_text(encoding='utf-8')).get('arm-io', {}).get('gop-display', {}).get('u64', {})
+        if 'extfb-base' in gop64 and 'extfb-size' in gop64:
+            extfb = dict(extfb_base=gop64['extfb-base'], extfb_size=gop64['extfb-size'])
 
     mailbox_base = stage0['mailbox_base']
     need(isinstance(mailbox_base, int) and not isinstance(mailbox_base, bool),
@@ -209,6 +218,7 @@ def load_board_config(board_path, gop_path=None):
         mailbox_base=mailbox_base,
         splash_base=splash_base,
         splash_size=splash_size,
+        **extfb,
         pon_ppid=inp['pon_ppid'],
         gpio_ppid=inp['gpio_ppid'],
         sdam_ppid=sdam_ppid,
@@ -647,6 +657,84 @@ def ensure_splash_dtb(dtb, base, size):
     return bytes(out)
 
 
+def ensure_extfb_dtb(dtb, base, size, name=None):
+    """Ensure /reserved-memory/<name> { reg = <base size>; no-map; } exists once (fix6 external display frame stores).
+
+    The live ABL FDT's /reserved-memory children are retained by tools/erhai-memory.py and boot/darwin/ErhaiMemoryFdt.c, so
+    this node keeps the range out of the low ("outside") memory map XNU is given. An existing node with the same range is kept
+    as it is; a different reservation overlapping the range is an error.
+    """
+    if not base or not size:
+        return dtb
+    name = name or f'extfb@{base:x}'
+    magic, _, off_struct, off_strings, off_rsv, version, last, boot_cpu, size_strings, size_struct = \
+        struct.unpack_from('>10I', dtb)
+    need(magic == 0xD00DFEED and version >= 17 and off_rsv < off_struct < off_strings, 'unexpected FDT header')
+    strings = bytearray(dtb[off_strings:off_strings + size_strings])
+
+    def str_offset(name_):
+        needle = name_.encode('ascii') + b'\0'
+        at = 0
+        while at < len(strings):
+            end = strings.index(b'\0', at)
+            if strings[at:end + 1] == needle:
+                return at
+            at = end + 1
+        strings.extend(needle)
+        return len(strings) - len(needle)
+
+    pos, path, insert, children = off_struct, [], None, []
+    while True:
+        tag = struct.unpack_from('>I', dtb, pos)[0]
+        if tag == 1:
+            end = dtb.index(b'\0', pos + 4)
+            path.append(dtb[pos + 4:end].decode('utf-8'))
+            pos = align(end + 1, 4)
+            if path[:2] == ['', 'reserved-memory'] and len(path) == 3:
+                children.append(dict(name=path[2], reg=None))
+            if path == ['', 'reserved-memory']:
+                insert = 'after-properties'
+        elif tag == 3:
+            plen, koff = struct.unpack_from('>II', dtb, pos + 4)
+            kname = bytes(strings[koff:strings.index(b'\0', koff)]).decode('utf-8')
+            if path[:2] == ['', 'reserved-memory'] and len(path) == 3 and kname == 'reg':
+                children[-1]['reg'] = dtb[pos + 12:pos + 12 + plen]
+            pos = align(pos + 12 + plen, 4)
+        elif tag == 2:
+            path.pop()
+            pos += 4
+        elif tag == 4:
+            pos += 4
+        elif tag == 9:
+            break
+        else:
+            fail('invalid FDT structure token')
+        if insert == 'after-properties' and struct.unpack_from('>I', dtb, pos)[0] not in (3, 4):
+            insert = pos
+
+    need(isinstance(insert, int), 'FDT has no /reserved-memory node')
+    want = struct.pack('>QQ', base, size)
+    hits = [c for c in children if c['name'] == name or (c['reg'] is not None and any(
+        s < base + size and base < s + ln
+        for s, ln in struct.iter_unpack('>QQ', c['reg'][:len(c['reg']) // 16 * 16])))]
+    need(len(hits) <= 1 and all(c['reg'] == want for c in hits),
+         f'FDT reserves an overlapping extfb range inconsistently ({name})')
+    if hits and hits[0]['reg'] == want:
+        return dtb
+
+    def prop(key, val):
+        return struct.pack('>III', 3, len(val), str_offset(key)) + val + bytes((-len(val)) % 4)
+
+    node_head = struct.pack('>I', 1) + name.encode('ascii') + b'\0' + bytes((-len(name) - 1) % 4)
+    node = node_head + prop('reg', want) + prop('no-map', b'') + struct.pack('>I', 2)
+    body = dtb[off_struct:insert] + node + dtb[insert:off_struct + size_struct]
+    hdr = struct.pack('>10I', magic, 0, off_struct, off_struct + len(body), off_rsv, version, last,
+                      boot_cpu, len(strings), len(body))
+    out = bytearray(hdr + dtb[40:off_struct] + body + strings)
+    struct.pack_into('>I', out, 4, len(out))
+    return bytes(out)
+
+
 def pack_meta(stage0, meta_pos, board, *, stage0_off, orig_code1, have_android, uefi_off, uefi_size,
               orig_img_size, orig_kern_size):
     buf = bytearray(stage0)
@@ -856,6 +944,8 @@ def hook_boot_image(*, android_path=None, no_android=False, stage0_path, uefi_pa
     raw_dtb = read_regular(dtb_path, board['dtb_window']) if dtb_path else uefi['dtb']
     need(bool(raw_dtb), '--no-android requires a DTB in --uefi (Android v2 ESP loader) or via --dtb')
     dtb = ensure_splash_dtb(raw_dtb, board['splash_base'], board['splash_size'])
+    if board.get('extfb_base') and board.get('extfb_size'):
+        dtb = ensure_extfb_dtb(dtb, board['extfb_base'], board['extfb_size'])
     need(len(dtb) <= board['dtb_window'], f'DTB ({len(dtb)} bytes) exceeds dtb_window ({board["dtb_window"]})')
     if bundle_path:
         shim = embed_bundle(shim, read_regular(bundle_path, RAM_IMAGE_BYTES), read_regular(manager_path, 16 << 20))

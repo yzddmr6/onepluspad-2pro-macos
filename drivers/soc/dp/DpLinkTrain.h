@@ -133,7 +133,7 @@ constexpr uint8_t dpcdPattern(DpTrainingPattern pattern)
 constexpr uint8_t dpcdLaneSet(DpDrive drive)
 {
   return uint8_t(drive.swing | (drive.swing == 3 ? 0x04 : 0) |
-                 (drive.preemphasis << 3) | (drive.preemphasis == 3 - drive.swing ? 0x20 : 0));
+                 (drive.preemphasis << 3) | (drive.preemphasis == 3 ? 0x20 : 0));
 }
 
 inline bool allLanesHaveStatus(const uint8_t *status, unsigned lanes, unsigned bits)
@@ -254,8 +254,9 @@ DpTrainResult trainWithCaps(Io &io, unsigned pinLanes, const DpReceiverCaps &cap
 {
   DpTrainResult result{.status = DpTrainStatus::InvalidCaps, .link = {},
                        .enhancedFraming = caps.enhancedFraming, .downspread = caps.downspread};
+  // 2K120 needs HBR3 x2 (HBR2 x2 cannot carry it), and the CM818 dock advertises 4K60/2K120.
+  // Try HBR3 first, then fall back to HBR2/HBR/RBR if the link/sink refuses it.
   constexpr uint32_t rates[] = {kDpHbr3Khz, kDpHbr2Khz, kDpHbrKhz, kDpRbrKhz};
-  static_assert(rates[0] == kSm8750DpMaxRateKhz);
   const unsigned maxLanes = pinLanes < caps.maxLanes ? pinLanes : caps.maxLanes;
   // Check lower rates before dropping lanes, including when CR passes but EQ fails.
   for (unsigned lanes = maxLanes; lanes; lanes /= 2) {
