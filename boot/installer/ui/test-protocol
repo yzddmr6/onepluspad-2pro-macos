@@ -41,6 +41,9 @@ def main():
         first['welcome'], {'tap': 'English'}, {'tap': '中文'}, {'tap': '开始'},
         welcome_installed, {'tap': '重装 macOS'},
         first['layouts'], {'tap': 'Android + Ubuntu + macOS'}, {'tap': 'English · US'}, {'tap': '继续'}, {'tap': '返回'},
+        first['account'], key(2, 357), {'tap': [2400, 470]}, key(0, 340),
+        {'tap': [2400, 670]}, key(0, 340), {'tap': '继续'},
+        dict(first['account'], error='password'), {'tap': '使用默认账户'},
         dict(wifi, error=None), {'tap': '刷新'}, {'tap': 'Home-5G'},
         # a, shift, S, shift, s, backspace, d; in the proxy 1, symbols, :, 2; back in the password, backspace
         key(2, 357), key(3, 412), key(2, 692), key(3, 412), key(2, 692), key(3, 2980), key(2, 1026),
@@ -70,6 +73,7 @@ def main():
         {'action': 'lang', 'value': 'en'}, {'action': 'lang', 'value': 'zh'}, {'action': 'mode', 'value': 'install'},
         {'action': 'mode', 'value': 'reinstall-macos'},
         {'action': 'layout', 'id': 'android-linux-macos', 'region': 'en_US'}, {'action': 'back'},
+        {'action': 'account', 'user': 'a', 'password': '1', 'confirm': '1'}, {'action': 'default_account'},
         {'action': 'wifi_scan'}, {'action': 'wifi_connect', 'ssid': 'Home-5G', 'psk': 'aS', 'proxy': '1:2'},
         {'action': 'back'}, {'action': 'confirm'},
         {'action': 'reboot'}, {'action': 'reboot'},

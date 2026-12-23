@@ -56,13 +56,12 @@ REGIONS = {
 }
 ASSEMBLY = REPO / 'tools/build-support/tablet.py'
 RELEASE = Path('/opt/erhai/release.json')
+DESKTOP = runpy.run_path(str(REPO / 'tools/build-support/desktop.py'))
 
 
-def recipe(region):
-    """The recipe (docs/BUILD.md, custom account and files) for REGION: the default account in its language."""
+def recipe(region, user=DESKTOP['DEFAULT_USER'], password=DESKTOP['DEFAULT_PASSWORD']):
     language, locale, zone = REGIONS[region]
-    desktop = runpy.run_path(str(REPO / 'tools/build-support/desktop.py'))
-    return (f'[settings]\nuser = "{desktop["DEFAULT_USER"]}"\npassword = "{desktop["DEFAULT_PASSWORD"]}"\n'
+    return (f'[settings]\nuser = {json.dumps(user)}\npassword = {json.dumps(password, ensure_ascii=False)}\n'
             'auto_login = true\naccessibility_keyboard = true\nskip_setup = true\n'
             f'language = "{language}"\nlocale = "{locale}"\ntime_zone = "{zone}"\n')
 
@@ -103,12 +102,13 @@ class Events:
 
 class TabletInstaller(main.Installer):
     def __init__(self, mode, layout=None, region=None, shell=None, fastboot=None, work=None, events=None,
-                 assembly=None, board_toml=main.BOARD_TOML, gop_toml=main.GOP_TOML):
+                 assembly=None, board_toml=main.BOARD_TOML, gop_toml=main.GOP_TOML, account=None):
         need(mode in MODES, f'Unknown mode {mode}')
         shell = shell or LocalSerial()
         fastboot = fastboot or LocalFastboot(shell, CFG['disk'])
         self.mode = mode
         self.region = region
+        self.account = account or {}
         self.events = events or Events()
         self.assembly_module = assembly
         self.outputs = {}
@@ -455,12 +455,15 @@ class TabletInstaller(main.Installer):
         downloads = self.work / 'downloads'
         downloads.mkdir(exist_ok=True)
         recipe_path = self.work / 'recipe.toml'
-        recipe_path.write_text(recipe(self.region))
-        self.channel.run('blockdev --setrw ' + CFG['disk'])
-        self.assembled = self.assembly()['assemble'](
-            device=CFG['disk'] + str(table.part(MACOS_NAME).number), layout=self.args.layout, recipe=recipe_path,
-            downloads=downloads, progress=self.events.transferred, model=self.model['name'],
-            prebuilt_source=assets())
+        try:
+            DESKTOP['save_private'](recipe_path, recipe(self.region, **self.account))
+            self.channel.run('blockdev --setrw ' + CFG['disk'])
+            self.assembled = self.assembly()['assemble'](
+                device=CFG['disk'] + str(table.part(MACOS_NAME).number), layout=self.args.layout, recipe=recipe_path,
+                downloads=downloads, progress=self.events.transferred, model=self.model['name'],
+                prebuilt_source=assets())
+        finally:
+            recipe_path.unlink(missing_ok=True)
         print('Assembly: ' + json.dumps(self.assembled.get('stats')), flush=True)
         self.outputs.update(self.assembled['files'])
 

@@ -165,6 +165,7 @@ class Server(tablet.Events):
         self.history = []
         self.mode = self.layout = None
         self.region = 'zh_CN'
+        self.account = {}
         self.lang = 'zh'
         self.worker = None
         self.progress = None
@@ -407,6 +408,8 @@ class Server(tablet.Events):
                 options = dict(self.options, events=self)
                 options['layout'] = self.layout
                 options['region'] = self.region
+                if self.account:
+                    options['account'] = self.account
                 self.installer = self.make(self.mode, **options)
                 self.installer.run()
         except Exception as error:
@@ -451,6 +454,7 @@ class Server(tablet.Events):
             self.lang = action.get('value', self.lang)
         elif kind == 'mode':
             self.mode = action['value']
+            self.account = {}
             self.layout = None
             if self.mode in ('install', 'reinstall-macos'):
                 self.send(self.layouts())
@@ -459,9 +463,23 @@ class Server(tablet.Events):
                 self.send(self.wifi(networks=self.scan()) if not self.online() else self.confirm())
             else:
                 self.send(self.confirm())
-        elif kind == 'layout':
+        elif kind == 'layout' and screen == 'layouts':
             self.layout = action['id']
             self.region = action.get('region', self.region)
+            self.send(dict(screen='account', error=None))
+        elif kind in ('account', 'default_account') and screen == 'account':
+            self.account = {}
+            if kind == 'account':
+                user, password = action.get('user', ''), action.get('password', '')
+                # Match image/seed_settings.py before any destructive step.
+                # macOS /etc/passwd names that also match the short-name pattern.
+                if user in ('root', 'daemon', 'nobody'):
+                    return self.send(dict(screen='account', error='reserved'))
+                if not re.fullmatch(r'[a-z][a-z0-9_]{0,30}', user):
+                    return self.send(dict(screen='account', error='user'))
+                if not password or '\0' in password or password != action.get('confirm'):
+                    return self.send(dict(screen='account', error='password'))
+                self.account = dict(user=user, password=password)
             self.send(self.wifi(networks=self.scan()) if not self.online() else self.confirm())
         elif kind == 'wifi_scan':
             self.send(self.wifi(networks=self.scan()))
@@ -512,7 +530,7 @@ def main():
         try:
             action = json.loads(line)
         except json.JSONDecodeError:
-            server.report('Unreadable message from the interface: ' + line.strip())
+            server.report('Unreadable message from the interface')
             continue
         server.handle(action)
     sys.exit(ui.wait())

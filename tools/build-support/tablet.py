@@ -351,6 +351,17 @@ def boot_a(output, boot, out):
     return {'uefi_esp': out / 'uefi-esp.img', 'stage0': out / 'stage0.bin'}
 
 
+def split_recipe(recipe, work):
+    """Only Data needs the account. Keep it out of the scratch filesystem and the ESP."""
+    if not recipe:
+        return None, {}
+    settings = tomllib.loads(Path(recipe).read_text())['settings']
+    region = work / 'region.toml'
+    lines = [f'{k} = {json.dumps(settings[k])}' for k in ('language', 'locale', 'time_zone') if k in settings]
+    region.write_text('[settings]\n' + '\n'.join(lines) + '\n')
+    return region, settings
+
+
 def esp_tree(esp, layout_name, output, payload, version, scan):
     """The files the ESP holds (tools/installer-pack esp.fat), and SCAN {name: path} under EFI/DARWIN/scan."""
     menu = runpy.run_path(str(REPO / 'boot/menu/config.py'))
@@ -388,7 +399,7 @@ def store_commit(partition, pages, present_pages):
 def assemble(device, layout, recipe, downloads, progress=None, *, out=None, model=None, prebuilt_source=None, sums=SUMS,
              apple_mirror=None, module=MODULE, programs=PROGRAMS):
     """Download the Apple files and the prebuilt archives and assemble the system disk on the macos partition DEVICE (a
-    block device) for install layout LAYOUT; RECIPE: a recipe file as tools/build --recipe takes, None for the default
+    block device) for install layout LAYOUT; RECIPE: the settings-only recipe from tools/installer/tablet.py, None for the default
     account. DOWNLOADS: an empty directory where the scratch filesystem is mounted. PROGRESS(step, done, total): 'download' in
     bytes, then 'assemble' in its steps. MODEL: the tablet's (its Wi-Fi firmware; None: the board's). PREBUILT_SOURCE: the
     release's download URL by default; APPLE_MIRROR: a directory of the IPSW members, for a test. MODULE: apfs.ko for this
@@ -470,8 +481,10 @@ def assemble(device, layout, recipe, downloads, progress=None, *, out=None, mode
         steps.add(1)
         # 3. The system disk: the desktop's recipe, the volumes (tools/build desktop), Apple's trust cache.
         assembling = time.monotonic()
-        profile = runpy.run_path(str(SUPPORT / 'desktop.py'))['desktop_recipe'](output, recipe, desktop_dir(output))
+        region, settings = split_recipe(recipe, work)
+        profile = runpy.run_path(str(SUPPORT / 'desktop.py'))['desktop_recipe'](output, region, desktop_dir(output))
         recipe_data = tomllib.loads(profile.read_text())
+        recipe_data['settings'].update(settings)
         recipe_data['base'] = profile.parent
         layout_record = build_volumes.system(tools, Path(disk), logical, images.get, recipe_data, False, tmp=work,
                                              grown=grown)
@@ -503,8 +516,8 @@ def assemble(device, layout, recipe, downloads, progress=None, *, out=None, mode
         record = version_record(roots, logical, project)
         scan = {'root-inventory.json': work / 'root-inventory.json', 'apple.trustcache': work / 'apple.trustcache',
                 'disk.json': anchor}
-        if recipe:
-            scan['recipe.toml'] = Path(recipe)
+        if region:
+            scan['recipe.toml'] = region
         esp_tree(out / 'esp', layout, output, payload, record, scan)
         files = boot_a(output, boot, out)
         stats['assemble_s'] = round(time.monotonic() - assembling)

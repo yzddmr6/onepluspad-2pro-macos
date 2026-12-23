@@ -82,7 +82,7 @@ fastboot -s SERIAL boot installer.img
 5. **安装中**：左边是百分比、剩余时间和进度条，右边是各步骤：检查设备、分区、下载（带已下载、总量和速度）、组装系统盘、写入启动。安装期间请一直接着充电器，不要关机。
 6. **安装完成**：点“重启进入 macOS”，或等 10 秒自动重启。含 Linux 的布局在这里再提示一次 Ubuntu 之后用一加 Linux 项目安装。
 
-装好的系统账户是 `erhai`，密码 `yzddmr6`，自动登录，界面语言按第 2 步选的地区。在“确认安装”之前什么都没写；停在某一屏 15 分钟不操作，平板会正常重启，回到原来的系统。
+全新安装或重装 macOS 时，在选择地区后设置管理员用户名和密码，也可选择公开的默认账户 `erhai` / `yzddmr6`。两者都会自动登录，系统会以可逆形式保存登录密码，请勿复用其他服务的密码。在“确认安装”之前什么都没写；停在某一屏 15 分钟不操作，平板会正常重启，回到原来的系统。
 
 ### 布局
 
@@ -95,7 +95,7 @@ fastboot -s SERIAL boot installer.img
 | Ubuntu + macOS | macOS，为 Ubuntu 预留分区 | Linux 系统 60 GiB、数据约 162 GiB，macOS 约 221 GiB | Linux 系统 60 GiB、数据约 41 GiB，macOS 约 100 GiB |
 | Android + Ubuntu + macOS | 原厂 Android 和 macOS，为 Ubuntu 预留分区 | Android 16 GiB，Linux 同上一行，macOS 约 221 GiB | Android 16 GiB，Linux 同上一行，macOS 约 100 GiB |
 
-macOS 一栏是系统盘的大小；另有 1 GiB 的 `macos_esp` 和 8 MiB 的 `macos_nvram`。含 Ubuntu 的布局只留出 Ubuntu 的分区，见[含 Linux 的布局：Ubuntu](#含-linux-的布局ubuntu)。自定分区大小、自定账户只在电脑路线上提供，见[构建](BUILD.md#自定义账户与文件)。
+macOS 一栏是系统盘的大小；另有 1 GiB 的 `macos_esp` 和 8 MiB 的 `macos_nvram`。含 Ubuntu 的布局只留出 Ubuntu 的分区，见[含 Linux 的布局：Ubuntu](#含-linux-的布局ubuntu)。自定分区大小只在电脑路线上提供，见[构建](BUILD.md#自定义账户与文件)。
 
 ### 会写哪些分区
 
@@ -126,7 +126,7 @@ macOS 一栏是系统盘的大小；另有 1 GiB 的 `macos_esp` 和 8 MiB 的 `
 ## 装好以后
 
 - **开机**：只装 macOS 的布局直接进 macOS；多系统布局显示启动菜单，5 秒后进 macOS。
-- **账户**：自动登录 `erhai`，密码 `yzddmr6`，是管理员。请在“终端”里运行 `passwd` 改掉密码。
+- **账户**：使用默认账户请立即用 `passwd` 改密。删除旧账户前，先验证新管理员能登录并备份主目录。自动登录、辅助键盘和输入法可能需要重新配置。
 - **核对版本**：在“终端”里运行 `sw_vers`，`ProductVersion` 应为 `27.3`，`BuildVersion` 应为 `26C62`；运行 `ioreg -p IODeviceTree -n chosen -r -l | grep system-firmware-version`，显示本项目的版本号和 12 位提交号。
 - **安装与更新**：启动菜单里多了一项“安装与更新”。它从 ESP 启动同一个安装环境，不用电脑。欢迎屏上有这几项（只列出这台平板能用的）：
 

@@ -33,6 +33,7 @@ enum {
     S_HEADER, S_FOOTER, S_HERO, S_PROJECT_VERSION, S_START, S_OTHER_LANG, S_THIS_TABLET, S_MODEL,
     S_PRODUCT, S_MEMORY, S_SYSTEMS, S_NONE, S_BATTERY, S_CHARGING, S_BOOTLOADER, S_UNLOCKED, S_LOCKED,
     S_MAINTAIN, S_INSTALLED, S_THIS_RELEASE, S_LAYOUT_TITLE, S_REGION, S_CONTINUE, S_BACK, S_WIFI_TITLE,
+    S_ACCOUNT, S_USER, S_REPEAT, S_DEFAULT, S_PUBLIC, S_RESERVED, S_BAD_USER, S_BAD_PASSWORD,
     S_WIFI_NEED, S_SCAN, S_NO_NETWORKS, S_OPEN, S_NETWORK, S_PICK_NETWORK, S_PASSWORD, S_SHOW, S_HIDE,
     S_PROXY, S_PROXY_HINT, S_CONNECT, S_CONNECTING, S_ERR_AUTH, S_ERR_DHCP, S_ERR_DNS, S_ERR_PROXY, S_ERR_TIMEOUT,
     S_CONFIRM_TITLE, S_ERASE, S_KEEP,
@@ -74,6 +75,15 @@ static const char *const STR[S_COUNT][2] = {
     [S_OPEN] = { "开放", "Open" },
     [S_NETWORK] = { "网络", "Network" },
     [S_PICK_NETWORK] = { "在左边选择网络", "Choose a network on the left" },
+    [S_ACCOUNT] = { "macOS 管理员", "macOS administrator" },
+    [S_USER] = { "用户名", "Username" },
+    [S_REPEAT] = { "确认密码", "Confirm password" },
+    [S_DEFAULT] = { "使用默认账户", "Use default account" },
+    [S_PUBLIC] = { "默认密码公开，请登录后立即更改。", "The default password is public. Change it after login." },
+    [S_RESERVED] = { "系统账户名已占用，请换一个。", "Choose a name other than a system account." },
+    [S_BAD_USER] = { "以小写字母开头，限小写字母、数字和下划线，最多 31 位。",
+                     "Start with a lowercase letter. Use up to 31 lowercase letters, digits or underscores." },
+    [S_BAD_PASSWORD] = { "密码不能为空，两次输入须一致。", "Enter the same nonempty password twice." },
     [S_PASSWORD] = { "密码", "Password" },
     [S_SHOW] = { "显示", "Show" },
     [S_HIDE] = { "隐藏", "Hide" },
@@ -301,7 +311,8 @@ static char sel_layout[64], sel_region[16];
 #define FIELD_MAX 128
 static char sel_ssid[128], tried_ssid[128], psk[FIELD_MAX], proxy[FIELD_MAX];
 static int psk_shown, kb_mode, typing_proxy;
-static lv_obj_t *ta, *proxy_ta, *kb;
+static lv_obj_t *ta, *proxy_ta, *kb, *focused_field;
+static lv_obj_t *username, *password, *repeat_password;
 static int countdown;
 static lv_timer_t *done_timer;
 static uint32_t hold_start;
@@ -598,9 +609,9 @@ static void on_key(lv_event_t *e)
     else if (!strcmp(k, "ABC"))
         kb_mode = KB_LOWER;
     else if (!strcmp(k, "←"))
-        lv_textarea_delete_char(typing_proxy ? proxy_ta : ta);
+        lv_textarea_delete_char(focused_field);
     else
-        lv_textarea_add_text(typing_proxy ? proxy_ta : ta, k);
+        lv_textarea_add_text(focused_field, k);
     lv_buttonmatrix_set_map(bm, KB_MAP[kb_mode]);
     lv_buttonmatrix_set_ctrl_map(bm, KB_CTRL[kb_mode]);
 }
@@ -613,9 +624,10 @@ static void on_field_text(lv_event_t *e)
 /* The keyboard types into the field tapped last. */
 static void on_field_tap(lv_event_t *e)
 {
-    typing_proxy = lv_event_get_target(e) == proxy_ta;
-    lv_obj_add_state(typing_proxy ? proxy_ta : ta, LV_STATE_FOCUSED);
-    lv_obj_remove_state(typing_proxy ? ta : proxy_ta, LV_STATE_FOCUSED);
+    lv_obj_remove_state(focused_field, LV_STATE_FOCUSED);
+    focused_field = lv_event_get_target(e);
+    lv_obj_add_state(focused_field, LV_STATE_FOCUSED);
+    typing_proxy = focused_field == proxy_ta;
 }
 
 /* A one-line text field over BUF, with a cursor while focused. Focus is set here, not by LVGL's click focus, which
@@ -641,10 +653,14 @@ static lv_obj_t *field(int x, int y, int w, char *buf, int focused)
     lv_obj_set_style_border_width(t, 4, LV_PART_CURSOR | LV_STATE_FOCUSED);
     lv_obj_set_style_border_side(t, LV_BORDER_SIDE_LEFT, LV_PART_CURSOR | LV_STATE_FOCUSED);
     lv_obj_set_style_anim_duration(t, 500, LV_PART_CURSOR);
-    lv_textarea_set_text(t, buf);
-    if (focused)
+    if (buf) {
+        lv_textarea_set_text(t, buf);
+        lv_obj_add_event_cb(t, on_field_text, LV_EVENT_VALUE_CHANGED, buf);
+    }
+    if (focused) {
+        focused_field = t;
         lv_obj_add_state(t, LV_STATE_FOCUSED);
-    lv_obj_add_event_cb(t, on_field_text, LV_EVENT_VALUE_CHANGED, buf);
+    }
     lv_obj_add_event_cb(t, on_field_tap, LV_EVENT_CLICKED, NULL);
     return t;
 }
@@ -684,6 +700,8 @@ static void signal_bars(lv_obj_t *p, int level)
     for (int i = 0; i < 4; i++)
         box(p, 48 + i * 18, 82 - (i + 1) * 14, 12, (i + 1) * 14, i < level ? C_FG : C_BDR, -1, 0, 3);
 }
+
+static void keyboard(void);
 
 static void build_wifi(const cJSON *m)
 {
@@ -763,6 +781,11 @@ static void build_wifi(const cJSON *m)
     l = text(root, a, F44, connecting ? C_FG : C_AMBER, rw);
     lv_obj_set_pos(l, rx, 1100);
 
+    keyboard();
+}
+
+static void keyboard(void)
+{
     kb = lv_buttonmatrix_create(root);
     lv_obj_set_pos(kb, M, 1250);
     lv_obj_set_size(kb, W - 2 * M, 960);
@@ -784,6 +807,44 @@ static void build_wifi(const cJSON *m)
     lv_buttonmatrix_set_map(kb, KB_MAP[kb_mode]);
     lv_buttonmatrix_set_ctrl_map(kb, KB_CTRL[kb_mode]);
     lv_obj_add_event_cb(kb, on_key, LV_EVENT_VALUE_CHANGED, NULL);
+}
+
+static void on_account(lv_event_t *e)
+{
+    cJSON *m = cJSON_CreateObject();
+
+    (void)e;
+    cJSON_AddStringToObject(m, "action", "account");
+    cJSON_AddStringToObject(m, "user", lv_textarea_get_text(username));
+    cJSON_AddStringToObject(m, "password", lv_textarea_get_text(password));
+    cJSON_AddStringToObject(m, "confirm", lv_textarea_get_text(repeat_password));
+    ui_send(m);
+}
+
+static void build_account(const cJSON *m)
+{
+    const char *error = jstr(m, "error");
+    int right = 1820, width = W - M - right;
+
+    lv_obj_set_pos(text(root, T(S_ACCOUNT), F96, C_FG, 0), M, 200);
+    lv_obj_set_pos(text(root, "erhai / yzddmr6", F64, C_FG, 0), M, 480);
+    lv_obj_set_pos(text(root, T(S_PUBLIC), F44, C_AMBER, 1400), M, 590);
+    lv_obj_set_pos(button(root, 800, 140, T(S_DEFAULT), 0, on_action, "default_account"), M, 760);
+    lv_obj_set_pos(button(root, 360, 140, T(S_BACK), 0, on_action, "back"), M, 990);
+    username = field(right, 200, width, NULL, 1);
+    password = field(right, 400, width, NULL, 0);
+    repeat_password = field(right, 600, width, NULL, 0);
+    lv_textarea_set_placeholder_text(username, T(S_USER));
+    lv_textarea_set_placeholder_text(password, T(S_PASSWORD));
+    lv_textarea_set_placeholder_text(repeat_password, T(S_REPEAT));
+    lv_textarea_set_password_mode(password, true);
+    lv_textarea_set_password_mode(repeat_password, true);
+    if (error)
+        lv_obj_set_pos(text(root, T(!strcmp(error, "user") ? S_BAD_USER :
+                                    !strcmp(error, "reserved") ? S_RESERVED : S_BAD_PASSWORD),
+                            F44, C_AMBER, width), right, 780);
+    lv_obj_set_pos(button(root, width, 140, T(S_CONTINUE), 1, on_account, NULL), right, 990);
+    keyboard();
 }
 
 /* ---- confirm ---- */
@@ -1079,6 +1140,8 @@ static void draw(const cJSON *m, int entering)
         build_welcome(m);
     else if (!strcmp(s, "layouts"))
         build_layouts(m);
+    else if (!strcmp(s, "account"))
+        build_account(m);
     else if (!strcmp(s, "wifi"))
         build_wifi(m);
     else if (!strcmp(s, "confirm"))
@@ -1117,7 +1180,7 @@ void ui_show(cJSON *m)
         if (!strcmp(s, "layouts")) {
             snprintf(sel_layout, sizeof sel_layout, "%s", jstr(m, "selected") ? jstr(m, "selected") : "");
             snprintf(sel_region, sizeof sel_region, "%s", jstr(m, "region") ? jstr(m, "region") : "");
-        } else if (!strcmp(s, "wifi")) {
+        } else if (!strcmp(s, "wifi") || !strcmp(s, "account")) {
             kb_mode = KB_LOWER;
             psk_shown = 0;
             typing_proxy = 0;

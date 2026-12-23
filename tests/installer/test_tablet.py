@@ -284,6 +284,7 @@ class FakeAssembly:
 
     def assemble(self, device, layout, recipe, downloads, progress, model, prebuilt_source=None):
         assert model == 'opd2413', model
+        assert recipe.stat().st_mode & 0o777 == 0o600
         self.recipes.append(Path(recipe).read_text())
         progress('download', 1 << 20, 2 << 20)
         progress('download', 2 << 20, 2 << 20)
@@ -756,6 +757,7 @@ class Protocol(unittest.TestCase):
         'welcome': {'device': dict, 'version': (str, type(None)), 'macos': (str, type(None)),
                     'installed': (dict, type(None)), 'modes': list},
         'layouts': {'disk_gb': int, 'options': list, 'selected': str, 'region': str, 'regions': list},
+        'account': {'error': (str, type(None))},
         'wifi': {'networks': list, 'connecting': (str, type(None)), 'error': (str, type(None)),
                  'download_gib': (int, float)},
         'confirm': {'erase': list, 'keep': list, 'sizes': list, 'minutes': int, 'reserved': list},
@@ -846,8 +848,12 @@ class Protocol(unittest.TestCase):
                               release=dict(version='0.14.0', macos='27.3 (26C62)'),
                               reboot=reboots.append, installer_options=options, mark=lambda: marks.append(1))
         server.start()
+        secret = 'quoted"\\value'
         actions = [dict(action='lang', value='en'), dict(action='mode', value='install'),
-                   dict(action='layout', id='android-linux-macos', region='ja_JP'), dict(action='wifi_scan'),
+                   dict(action='layout', id='android-linux-macos', region='ja_JP'),
+                   dict(action='account', user='Bad', password=secret, confirm=secret),
+                   dict(action='account', user='local_1', password=secret, confirm='wrong'),
+                   dict(action='account', user='local_1', password=secret, confirm=secret), dict(action='wifi_scan'),
                    dict(action='wifi_connect', ssid='home', psk='wrong'),
                    dict(action='wifi_connect', ssid='home', psk='right'), dict(action='back'),
                    dict(action='wifi_connect', ssid='home', psk='right'), dict(action='confirm')]
@@ -859,7 +865,7 @@ class Protocol(unittest.TestCase):
         server.handle(dict(action='reboot'))
         messages = [self.check(line) for line in sent]
         screens = collapse([m['screen'] for m in messages])
-        self.assertEqual(screens, ['welcome', 'layouts', 'wifi', 'confirm', 'wifi', 'confirm', 'progress', 'done'])
+        self.assertEqual(screens, ['welcome', 'layouts', 'account', 'wifi', 'confirm', 'wifi', 'confirm', 'progress', 'done'])
         self.assertEqual(messages[0]['modes'], ['install'])
         self.assertIn('auth', [m['error'] for m in messages if m['screen'] == 'wifi'])
         back = messages[[m['screen'] for m in messages].index('confirm') + 1]
@@ -879,9 +885,36 @@ class Protocol(unittest.TestCase):
         self.assertGreater(len(marks), len(actions))
         self.assertIn('locale = "ja_JP"', t.assembly.recipes[-1])
         log = flows.esp_files(t)[tablet.LOG].decode()
+        self.assertEqual([m['error'] for m in messages if m['screen'] == 'account'], [None, 'user', 'password'])
+        settings = tomllib.loads(t.assembly.recipes[-1])['settings']
+        self.assertEqual((settings['user'], settings['password']), ('local_1', secret))
+        self.assertFalse((server.installer.work / 'recipe.toml').exists())
+        self.assertNotIn('quoted', log + ''.join(sent))
         self.assertIn('STEP boot', log)
         if RECORDING:
             Path(RECORDING).write_text('\n'.join(sent) + '\n')
+
+    def test_account_only_when_seeding_data(self):
+        server = setup.Server(lambda line: None, mark=lambda: None)
+        server.probe = mock.Mock()
+        server.layouts = lambda: dict(screen='layouts')
+        server.confirm = lambda: dict(screen='confirm')
+        server.online = lambda: True
+        server.handle(dict(action='mode', value='reinstall-macos'))
+        server.handle(dict(action='layout', id='macos'))
+        self.assertEqual(server.current()['screen'], 'account')
+        server.handle(dict(action='account', user='root', password='a', confirm='a'))
+        self.assertEqual(server.current()['error'], 'reserved')
+        server.handle(dict(action='account', user='local', password='', confirm=''))
+        self.assertEqual(server.current()['error'], 'password')
+        server.handle(dict(action='account', user='local', password='first', confirm='first'))
+        self.assertEqual(server.current()['screen'], 'confirm')
+        server.handle(dict(action='back'))
+        server.handle(dict(action='default_account'))
+        self.assertFalse(server.account)
+        for mode in ('update', 'restore-android'):
+            server.handle(dict(action='mode', value=mode))
+            self.assertEqual(server.current()['screen'], 'confirm')
 
     def test_a_fault_outside_the_transaction_shows_the_error_screen(self):
         # The first image on a tablet: erhai-net could not start, and the screen froze on the layouts.
@@ -923,13 +956,14 @@ class Protocol(unittest.TestCase):
         server.online = lambda: True
         server.start()
         for action in [dict(action='mode', value='install'), dict(action='layout', id='macos', region='zh_CN'),
-                       dict(action='confirm')]:
+                       dict(action='default_account'), dict(action='confirm')]:
             server.handle(action)
             if server.worker:
                 server.worker.join()
         error = json.loads(sent[-1])
         self.assertEqual((error['screen'], error['step'], error['log']), ('error', 'download', tablet.LOG))
         self.assertIn('HTTP 404', error['detail'])
+        self.assertFalse((server.installer.work / 'recipe.toml').exists())
         server.handle(dict(action='back'))
         self.assertEqual(json.loads(sent[-1])['screen'], 'confirm')
         # A computer that drives the tablet over USB keeps this side from writing.

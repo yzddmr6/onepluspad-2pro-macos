@@ -82,7 +82,7 @@ The interface is touch-driven; the "English" or "中文" button on the welcome s
 5. **Installing**: on the left the percentage, the time left and a progress bar; on the right the steps: Check the tablet, Partition storage, Download (with the amount downloaded, the total and the rate), Assemble the system disk and Install the boot files. Keep the charger connected and do not power off.
 6. **Installation complete**: tap "Restart into macOS", or wait 10 seconds for the automatic restart. Layouts with Linux repeat here that Ubuntu is installed later with the OnePlus Linux project.
 
-The installed system's account is `erhai` with the password `yzddmr6`, logged in automatically, in the language of the region chosen in step 2. Nothing is written before "Confirm installation"; left on any screen for 15 minutes without a touch, the tablet restarts normally into the system it had.
+For a fresh install or macOS reinstall, set an administrator name and password after choosing the region, or choose the public default `erhai` / `yzddmr6`. Both use automatic login, which stores a recoverable password. Do not reuse a password from another service. Nothing is written before "Confirm installation"; left on any screen for 15 minutes without a touch, the tablet restarts normally into the system it had.
 
 ### Layouts
 
@@ -95,7 +95,7 @@ The installer shrinks Android's `userdata` to 16 GiB; layouts with Linux split t
 | Ubuntu + macOS | macOS, with partitions reserved for Ubuntu | Linux system 60 GiB, data about 162 GiB, macOS about 221 GiB | Linux system 60 GiB, data about 41 GiB, macOS about 100 GiB |
 | Android + Ubuntu + macOS | Stock Android and macOS, with partitions reserved for Ubuntu | Android 16 GiB, Linux as above, macOS about 221 GiB | Android 16 GiB, Linux as above, macOS about 100 GiB |
 
-The macOS column is the size of the system disk; there is also a 1 GiB `macos_esp` and an 8 MiB `macos_nvram`. The layouts with Ubuntu only reserve its partitions, see [Layouts with Linux: Ubuntu](#layouts-with-linux-ubuntu). Custom partition sizes and a custom account are offered on the computer route only, see [Building](BUILD.en.md#custom-account-and-files).
+The macOS column is the size of the system disk; there is also a 1 GiB `macos_esp` and an 8 MiB `macos_nvram`. The layouts with Ubuntu only reserve its partitions, see [Layouts with Linux: Ubuntu](#layouts-with-linux-ubuntu). Custom partition sizes are offered on the computer route only, see [Building](BUILD.en.md#custom-account-and-files).
 
 ### Partitions written
 
@@ -126,7 +126,7 @@ If the welcome screen does not offer the stopped operation (it stopped right aft
 ## After installation
 
 - **Booting**: the macOS-only layout boots straight into macOS; multi-boot layouts show the boot menu and enter macOS after 5 seconds.
-- **Account**: `erhai` logs in automatically, password `yzddmr6`, an administrator. Change the password with `passwd` in Terminal.
+- **Account**: Change the public default password immediately with `passwd`. Before deleting an account, verify another administrator can log in and back up the home directory. You may need to reconfigure automatic login, Accessibility Keyboard and input sources.
 - **Checking the version**: in Terminal, `sw_vers` should show `ProductVersion` `27.3` and `BuildVersion` `26C62`; `ioreg -p IODeviceTree -n chosen -r -l | grep system-firmware-version` shows this project's version and 12-digit commit.
 - **Install and update**: the boot menu has a new entry "Install and update". It starts the same installation environment from the ESP, without a computer. Its welcome screen offers these (only those this tablet can use):
 
