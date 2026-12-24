@@ -61,7 +61,7 @@ STATIC struct handoff *GetEntryHandoff(VOID)
     return (Handoff != NULL && Handoff->magic == HANDOFF_MAGIC) ? Handoff : NULL;
 }
 
-STATIC VOID MenuCheckpoint(CONST CHAR8 *Message)
+VOID MenuCheckpoint(CONST CHAR8 *Message)
 {
     struct mailbox *Box = GetEntryMailbox();
     if (Box != NULL && Box->base != 0) {

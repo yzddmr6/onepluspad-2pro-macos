@@ -823,6 +823,7 @@ def firmware_version(esp, board_config=None):
         'spmi': board_cfg['adt']['chosen']['erhai-torch']['u64'],
         'input': board_cfg['input'],
         'boot': board_cfg.get('boot', {}),
+        'touch': [board_cfg['touch'], board_cfg['display']['panel']['active']],
         'product_name': board_cfg['adt']['product']['string']['product-name'],
         'esp_name': layout['ESP_NAME'],
         'linux_rootfs_name': layout.get('LINUX_ROOTFS_NAME') if esp else None,
@@ -832,6 +833,8 @@ def firmware_version(esp, board_config=None):
              'tools/fw-compile-diagnostic.sh', 'firmware/diagnostic/Checkpoint.h', 'firmware/diagnostic/Banner.c',
              'firmware/diagnostic/Banner.inf', 'boot/stage0/handoff.h', 'boot/guard/boot_guard.h',
              'tools/erhai-memory.py', 'firmware/erhai', 'firmware/boot-manager', 'boot/darwin/DarwinBoot',
+             'pins/vendor-firmware.lock.toml', 'firmware/vendor/erhai/novatek/nt36536-xn242.bin',
+             *('drivers/board/erhai/touch/' + name for name in ('TouchSpiTiming.h', 'TouchSpiTlmm.h', 'Nt36536Protocol.h')),
              *('boot/darwin/' + name for name in ('Handoff.h', 'MemoryHandoff.inc', 'DarwinLoader.c', 'DarwinLoader.inf',
                                                   'DarwinBundle.c', 'DarwinBundle.h', 'ErhaiMemoryFdt.h', 'ErhaiMemoryFdt.c'))]
     if esp:

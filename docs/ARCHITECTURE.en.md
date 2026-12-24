@@ -45,7 +45,7 @@ The image is sealed with an AVB footer to the size of `boot_a`. This tablet's AB
 
 The board UEFI gives the boot menu and DarwinLoader a standard environment: UFS reads, FAT reads and writes, display and keys. It finds `macos_esp` by GPT type and name and starts `EFI/UniXNU/UniXNU.efi` on it, falling back to the previous version, `UniXNU.prev.efi`.
 
-UniXNU is a bilingual (Chinese/English) boot menu that works by touch and with the keys. It reads the systems, the default and the countdown from `EFI/UniXNU/unixnu.toml`:
+UniXNU is a bilingual (Chinese/English) boot menu that works by touch and with the keys. The touch controller has no flash, so the menu downloads its firmware during the countdown, over the protocol code the system driver uses (`drivers/board/erhai/touch/Nt36536Protocol.h`); when that fails, the keys still work. It reads the systems, the default and the countdown from `EFI/UniXNU/unixnu.toml`:
 
 - macOS: hands over to DarwinLoader with the payload `EFI/DARWIN/BOOT.BIN`;
 - Ubuntu: reads the kernel, initrd, device tree and command line in `/boot/erhai/` on `linux_rootfs` through `Ext4Dxe.efi`, carries the calibration data and memory information over from ABL's live device tree, and starts the kernel through its EFI stub; when any of the four files cannot be read, the menu does not list Ubuntu and the automatic boot does not pick it;

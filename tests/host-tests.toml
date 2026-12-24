@@ -1057,11 +1057,26 @@ run = "python3 boot/menu/test_config.py"
 
 [[test]]
 name = "boot-manager"
-paths = ["firmware/boot-manager/", "boot/stage0/handoff.h", "boot/guard/", "tools/gen-picker-assets.py"]
+paths = ["firmware/boot-manager/", "boot/stage0/handoff.h", "boot/guard/", "tools/gen-picker-assets.py", "tools/boot-stage-darwin.py",
+         "boards/erhai/board.toml", "drivers/board/erhai/touch/", "pins/vendor-firmware.lock.toml",
+         "firmware/vendor/erhai/novatek/nt36536-xn242.bin"]
 run = '''
 cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all firmware/boot-manager/tests/test_boot_manager.c -o "$OUT/t"
 "$OUT/t"
 python3 firmware/boot-manager/tests/test_menu_watchdog.py
+python3 - "$OUT" <<'PY'
+import runpy, sys, tomllib
+from pathlib import Path
+stage = runpy.run_path('tools/boot-stage-darwin.py')
+out = Path(sys.argv[1])
+(out / 'ErhaiBootBoard.h').write_text(stage['render_boot_board_header'](tomllib.loads(Path('boards/erhai/board.toml').read_text())))
+(out / 'TouchFirmware.h').write_text(stage['render_touch_firmware'](Path.cwd()))
+for name in ('Internal.h', 'Checkpoint.h', 'TouchSpiTlmm.h'):   # test_touch.c defines what ErhaiTouch.c takes from them
+    (out / name).write_text('')
+PY
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" -Idrivers/board/erhai/touch \
+    -Idrivers/board/erhai/touch/tests firmware/boot-manager/tests/test_touch.c -o "$OUT/touch"
+"$OUT/touch"
 FONT=/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc
 PIN_SHA=b76b0433203017ca80401b2ee0dd69350349871c4b19d504c34dbdd80541690a
 if [ -f "$FONT" ] && [ "$(sha256sum "$FONT" | awk '{print $1}')" = "$PIN_SHA" ] && python3 -c "import PIL" 2>/dev/null; then

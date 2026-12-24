@@ -45,7 +45,7 @@ Mac 上，iBoot 负责把内核、设备树、内存信息和信任缓存交给 
 
 板级 UEFI 给后面的启动菜单和 DarwinLoader 一个标准的环境：读 UFS、读写 FAT、显示、按键。它按 GPT 类型和名字找到 `macos_esp`，启动其中的 `EFI/UniXNU/UniXNU.efi`，失败时改用上一版的 `UniXNU.prev.efi`。
 
-UniXNU 是触控和按键都能用的中英双语启动菜单，读 `EFI/UniXNU/unixnu.toml` 里的系统、默认项和倒计时：
+UniXNU 是触控和按键都能用的中英双语启动菜单。触控芯片没有闪存，菜单在倒计时期间给它下载固件，协议代码和系统驱动是同一份（`drivers/board/erhai/touch/Nt36536Protocol.h`）；下载失败时按键照常可用。它读 `EFI/UniXNU/unixnu.toml` 里的系统、默认项和倒计时：
 
 - macOS：交给 DarwinLoader，载荷是 `EFI/DARWIN/BOOT.BIN`；
 - Ubuntu：用 `Ext4Dxe.efi` 从 `linux_rootfs` 读 `/boot/erhai/` 里的内核、initrd、设备树和命令行，把 ABL 实时设备树里的校准数据和内存信息移植过去，按 EFI stub 启动；这四个文件读不全时，菜单不列出 Ubuntu，自动启动也不选它；

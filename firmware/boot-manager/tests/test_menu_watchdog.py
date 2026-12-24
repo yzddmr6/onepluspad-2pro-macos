@@ -12,10 +12,13 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 PATCH = HERE.parent / "unixnu-boot-manager.patch"
-LINKED = [HERE.parent / "ErhaiBootBridge.c", HERE.parent / "UiPicker.c"]
+LINKED = [HERE.parent / "ErhaiBootBridge.c", HERE.parent / "ErhaiTouch.c", HERE.parent / "UiPicker.c"]
 FUNCTION = re.compile(r"^(?:[A-Za-z_][\w ]*[ *])?(\w+) ?\((?!.*;\s*$)")
 MAX_STALL_US = 1000000
 FEEDERS = {"MenuWait", "UniXNUBootEntry"}
+# What Nt36536Protocol.h waits with, NT36536_SETTLE_MS at the longest. Its only start takes about a second with the transfers.
+DELAYS = {"touch_delay_us", "touch_sleep_ms"}
+ALLOWED_SLEEP_MS_NAMES = {"NT36536_SETTLE_MS"}
 
 
 def post_image(patch):
@@ -30,23 +33,26 @@ def post_image(patch):
             header = FUNCTION.match(hunk.group(2))
             function = header.group(1) if header else None
         elif number is not None and line[:1] in (" ", "+"):
-            function = enclosing(line[1:], function)
-            yield path, number, function, line[1:]
+            current, function = next_enclosing(line[1:], function)
+            yield path, number, current, line[1:]
             number += 1
 
 
-def enclosing(text, function):
+def next_enclosing(text, function):
     if text.startswith("}"):
-        return None
+        return None, None
     match = FUNCTION.match(text)
-    return match.group(1) if match and not text.startswith("#") else function
+    if match and not text.startswith("#"):
+        name = match.group(1)
+        return name, (None if text.rstrip().endswith("}") else name)
+    return function, function
 
 
 def source_lines(path):
     function = None
     for number, text in enumerate(path.read_text().splitlines(), 1):
-        function = enclosing(text, function)
-        yield path.name, number, function, text
+        current, function = next_enclosing(text, function)
+        yield path.name, number, current, text
 
 
 def boot_manager_lines(patch_text):
@@ -69,8 +75,19 @@ def violations(lines):
         if re.match(r"\s+ErhaiMenuWatchdogKick ?\(", text) and function not in FEEDERS:
             found.append(f"{path}:{number}: {function or '?'} feeds the watchdog outside MenuWait: {text.strip()}")
         stall = re.search(r"\bStall ?\(\s*([^)]*)\)", text)
-        if stall and not (stall.group(1).isdigit() and int(stall.group(1)) <= MAX_STALL_US):
+        if stall and function not in DELAYS and not (stall.group(1).isdigit() and int(stall.group(1)) <= MAX_STALL_US):
             found.append(f"{path}:{number}: {function or '?'} stalls without feeding the watchdog: {text.strip()}")
+        if function not in DELAYS:
+            sleep_ms = re.search(r"\btouch_sleep_ms ?\(\s*([^)]*)\)", text)
+            if sleep_ms:
+                arg = sleep_ms.group(1).strip()
+                if arg not in ALLOWED_SLEEP_MS_NAMES and not (arg.isdigit() and int(arg) * 1000 <= MAX_STALL_US):
+                    found.append(f"{path}:{number}: {function or '?'} sleeps too long without feeding: {text.strip()}")
+            delay_us = re.search(r"\btouch_delay_us ?\(\s*([^)]*)\)", text)
+            if delay_us:
+                arg = delay_us.group(1).strip()
+                if not (arg.isdigit() and int(arg) <= MAX_STALL_US):
+                    found.append(f"{path}:{number}: {function or '?'} delays too long without feeding: {text.strip()}")
     return found
 
 
@@ -89,6 +106,29 @@ class MenuWatchdog(unittest.TestCase):
                                           "+  return gBS->WaitForEvent", 1)
         self.assertEqual(violations(boot_manager_lines(gated)),
                          ["MenuWait must feed the watchdog unconditionally before it waits"])
+
+    def test_rejects_long_touch_sleep(self):
+        lines = list(boot_manager_lines(PATCH.read_text()))
+        bad = [
+            (p, n, f, t.replace("touch_sleep_ms(NT36536_SETTLE_MS)", "touch_sleep_ms(35000)"))
+            for p, n, f, t in lines
+        ]
+        self.assertEqual(len(violations(bad)), 1)
+
+    def test_does_not_leak_single_line_delay_helper(self):
+        lines = list(boot_manager_lines(PATCH.read_text()))
+        synthetic = []
+        fn = None
+        for number, text in enumerate(
+            [
+                "static inline void touch_sleep_ms(unsigned ms) { gBS->Stall((UINTN)ms * 1000U); }",
+                "    gBS->Stall(2000000);",
+            ],
+            1,
+        ):
+            cur, fn = next_enclosing(text, fn)
+            synthetic.append(("Synthetic.c", number, cur, text))
+        self.assertEqual(len(violations(lines + synthetic)), 1)
 
 
 if __name__ == "__main__":
