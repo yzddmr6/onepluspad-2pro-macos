@@ -302,7 +302,7 @@ UEFI firmware build inputs
   Resources/Configs/erhai.toml. Its files carry
   Project Mu BSD-2-Clause-Patent headers where they have one; the
   repository has no separate licence file and states that its components
-  keep their original licences. drivers/board/erhai/touch/Nt36536.cpp also
+  keep their original licences. drivers/board/erhai/touch/Nt36536Protocol.h
   follows the XN242 cascade SRAM layout at that revision.
 
 Project-SunUEFI (slwyts), e195e1c7f11a2beb89648abf5c74b72d9071a66d,

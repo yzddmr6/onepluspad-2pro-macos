@@ -134,6 +134,11 @@ paths = ["drivers/board/erhai/touch/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/board/erhai/touch drivers/board/erhai/touch/tests/spi-timing.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "touch-protocol"
+paths = ["drivers/board/erhai/touch/"]
+run = "cc -std=c17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/board/erhai/touch drivers/board/erhai/touch/tests/protocol.c -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "erhai-backlight"
 paths = ["drivers/board/erhai/backlight/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/board/erhai/backlight drivers/board/erhai/backlight/tests/backlight.cpp -o $OUT/t && $OUT/t"

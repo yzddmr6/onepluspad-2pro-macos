@@ -20,12 +20,6 @@ enum class WakePhase : uint8_t {
     FwCheckOrReload,
 };
 
-// Linux drivers/input/touchscreen/nt36536/nt36536.h RST_COMPLETE_STATE (0xA0..0xAF).
-static constexpr uint8_t kResetStateInit = 0xa0;
-static constexpr uint8_t kResetStateMax = 0xaf;
-// Linux drivers/input/touchscreen/nt36536/nt36536.c nvt_fw_recovery (six 0x77 bytes).
-static constexpr uint8_t kRecoveryByte = 0x77;
-static constexpr unsigned kRecoveryBytes = 6;
 static constexpr unsigned kMaxDrainFrames = 8;
 
 // Linux drivers/input/touchscreen/nt36536/nt36536.h NVT_TOUCH_ESD_CHECK_PERIOD (1500 ms).
@@ -38,27 +32,6 @@ static constexpr uint32_t kAsleepWaitMs = 60000;
 static constexpr uint32_t kFallbackPollMs = 20;
 // Linux drivers/input/touchscreen/nt36536/nt36536.c 2 ms frame yield when latched burst exceeds 8 frames.
 static constexpr uint32_t kDrainYieldMs = 2;
-
-constexpr bool isRecoveryFrame(const uint8_t *bytes, unsigned len)
-{
-    if (!bytes || len < kRecoveryBytes) return false;
-    for (unsigned i = 0; i < kRecoveryBytes; ++i)
-        if (bytes[i] != kRecoveryByte) return false;
-    return true;
-}
-
-// Verifies NT36536 boot signature: EVENT_MAP_RESET_COMPLETE (0x130960) in 0xA0..0xAF,
-// EVENT_MAP_FWINFO (0x130978) complement fwVer + fwVerBar == 0xFF (and matching the
-// loaded image version when known), and optional report header free of 0x77 recovery bytes.
-constexpr bool bootSignatureOk(uint8_t resetState, uint8_t fwVer, uint8_t fwVerBar,
-                               const uint8_t *head6 = nullptr, uint8_t expectedFwVer = 0)
-{
-    if (resetState < kResetStateInit || resetState > kResetStateMax) return false;
-    if (!fwVer || fwVer == 0xffu || unsigned(fwVer) + unsigned(fwVerBar) != 255u) return false;
-    if (expectedFwVer && fwVer != expectedFwVer) return false;
-    if (head6 && isRecoveryFrame(head6, kRecoveryBytes)) return false;
-    return true;
-}
 
 struct TouchWakeMachine {
     WakePhase phase = WakePhase::Active;
