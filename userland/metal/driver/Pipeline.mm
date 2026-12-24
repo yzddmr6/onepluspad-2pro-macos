@@ -307,11 +307,16 @@ Pipeline *_Nullable findVariant(CodedVariants<Pipeline *> &variants, uint64_t te
         .pDynamicStates = dynamicStates,
     };
     const format::Info &depth = format::info(descriptor.depthAttachmentPixelFormat), &stencil = format::info(descriptor.stencilAttachmentPixelFormat);
+    // Adreno's separate stencil unit ignores RB_STENCIL_BUFFER_INFO when DEPTH_FORMAT is DEPTH6_16,
+    // so RenderPass runs Depth16Unorm + Stencil8 passes through a D32_SFLOAT depth target.
+    const bool promoteDepth16 = depth.format == VK_FORMAT_D16_UNORM && (stencil.aspects & VK_IMAGE_ASPECT_STENCIL_BIT);
     const VkPipelineRenderingCreateInfo rendering = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
         .colorAttachmentCount = colors,
         .pColorAttachmentFormats = formats,
-        .depthAttachmentFormat = depth.aspects & VK_IMAGE_ASPECT_DEPTH_BIT ? depth.format : VK_FORMAT_UNDEFINED,
+        .depthAttachmentFormat = promoteDepth16                            ? VK_FORMAT_D32_SFLOAT
+                                 : depth.aspects & VK_IMAGE_ASPECT_DEPTH_BIT ? depth.format
+                                                                             : VK_FORMAT_UNDEFINED,
         .stencilAttachmentFormat = stencil.aspects & VK_IMAGE_ASPECT_STENCIL_BIT ? stencil.format : VK_FORMAT_UNDEFINED,
     };
     const VkGraphicsPipelineCreateInfo info = {

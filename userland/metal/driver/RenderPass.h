@@ -69,6 +69,7 @@ private:
     }
     NSString *_Nullable describe(MTLRenderPassDescriptor *descriptor);  // or why it cannot be a pass
     NSString *_Nullable problemWithResolves() const;
+    bool promotesDepth16() const;                      // Adreno ignores separate stencil with DEPTH6_16
     void leaveOutUnused(uint8_t usedColors);
     VkRect2D inWholeBlocks(VkRect2D area, const adreno::Device *gpu) const;
     bool onlyLoads();                                  // drawing nothing in this pass changes nothing

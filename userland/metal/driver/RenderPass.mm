@@ -4,6 +4,7 @@
 #import "Events.h"
 
 #include <algorithm>
+#include <cmath>
 
 namespace {
 
@@ -71,6 +72,34 @@ VkRenderingAttachmentInfo renderingInfo(const Attachment &attachment, uint32_t l
     return info;
 }
 
+AdrenoTexture *shadowDepthFor(AdrenoDevice *device, AdrenoTexture *source, NSUInteger level, uint32_t layers,
+                              VkSampleCountFlagBits samples, bool memoryless) {
+    const MTLSize size = source->_shape.sizeOfLevel(level);
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor new];
+    desc.textureType = layers > 1 ? (samples > 1 ? MTLTextureType2DMultisampleArray : MTLTextureType2DArray)
+                                  : (samples > 1 ? MTLTextureType2DMultisample : MTLTextureType2D);
+    desc.pixelFormat = MTLPixelFormatDepth32Float;
+    desc.width = size.width;
+    desc.height = size.height;
+    desc.arrayLength = layers;
+    desc.sampleCount = samples;
+    desc.usage = MTLTextureUsageRenderTarget;
+    desc.storageMode = memoryless ? MTLStorageModeMemoryless : MTLStorageModePrivate;
+    return [[AdrenoTexture alloc] initWithDevice:device descriptor:desc];
+}
+
+void blitDepth(VkCommandBuffer commands, AdrenoTexture *src, NSUInteger srcLevel, NSUInteger srcSlice, AdrenoTexture *dst,
+               NSUInteger dstLevel, NSUInteger dstSlice, uint32_t layers, const VkRect2D &area) {
+    const int32_t right = area.offset.x + int32_t(area.extent.width), bottom = area.offset.y + int32_t(area.extent.height);
+    const VkImageBlit region = {
+        .srcSubresource = [src layersOfLevel:srcLevel slice:srcSlice count:layers],
+        .srcOffsets = {{area.offset.x, area.offset.y, 0}, {right, bottom, 1}},
+        .dstSubresource = [dst layersOfLevel:dstLevel slice:dstSlice count:layers],
+        .dstOffsets = {{area.offset.x, area.offset.y, 0}, {right, bottom, 1}},
+    };
+    vkCmdBlitImage(commands, src->_image, VK_IMAGE_LAYOUT_GENERAL, dst->_image, VK_IMAGE_LAYOUT_GENERAL, 1, &region, VK_FILTER_NEAREST);
+}
+
 }  // namespace
 
 VkRect2D join(const VkRect2D &a, const VkRect2D &b) {
@@ -125,8 +154,6 @@ NSString *RenderPass::describe(MTLRenderPassDescriptor *descriptor) {
         height = std::min(height, size.height);
         samples = one.texture->_shape.samples;
     });
-    // Turnip renders to one image for both; two that are not the same texture would need a copy.
-    if (_depth.texture && _stencil.texture && _depth.texture->_image != _stencil.texture->_image) return @"depth and stencil in two textures";
     if (descriptor.rasterizationRateMap) return @"a rasterization rate map";
     if (descriptor.visibilityResultType == MTLVisibilityResultTypeAccumulate) return @"visibility results that accumulate";
 
@@ -147,7 +174,7 @@ VkCommandBuffer RenderPass::beginPart(adreno::Device *gpu) const {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO,
         .colorAttachmentCount = _colors,
         .pColorAttachmentFormats = formats,
-        .depthAttachmentFormat = formatOf(_depth),
+        .depthAttachmentFormat = promotesDepth16() ? VK_FORMAT_D32_SFLOAT : formatOf(_depth),
         .stencilAttachmentFormat = formatOf(_stencil),
         .rasterizationSamples = _samples,
     };
@@ -165,12 +192,17 @@ bool RenderPass::onlyLoads() {
     return only;
 }
 
-// Turnip resolves depth and stencil together, by their first sample.
+bool RenderPass::promotesDepth16() const {
+    return _depth.texture && _depth.texture->_format == VK_FORMAT_D16_UNORM && _stencil.texture;
+}
+
+// Turnip resolves depth by its first sample, and Adreno ignores RB_STENCIL_BUFFER_INFO when DEPTH_FORMAT is DEPTH6_16.
 NSString *RenderPass::problemWithResolves() const {
-    if (!_depth.texture) return nil;
-    const bool depth = resolves(_depth.store) && _depth.resolveTexture, stencil = resolves(_stencil.store) && _stencil.resolveTexture;
-    if (depth && !_depth.resolveMode) return @"a depth resolve filter other than the first sample";
-    if (stencil && !(depth && _depth.resolveTexture->_image == _stencil.resolveTexture->_image)) return @"resolving stencil apart from depth";
+    if (_depth.texture && resolves(_depth.store) && _depth.resolveTexture && !_depth.resolveMode)
+        return @"a depth resolve filter other than the first sample";
+    if (promotesDepth16() && _samples > 1 && !_depth.texture.isMemoryless &&
+        (_depth.load == MTLLoadActionLoad || stores(_depth.store)))
+        return @"loading or storing a multisampled Depth16Unorm texture with a separate stencil texture";
     return nil;
 }
 
@@ -224,21 +256,79 @@ void RenderPass::record(AdrenoCommandBuffer *commandBuffer, std::span<PassPart *
     });
     targets.refresh(commands, hazards);
 
-    hazards.beginScope();
-    for (PassPart *part : parts) {
-        for (const PassPart::FenceUse &wait : part->waits) {
-            if (wait.fence) [commandBuffer waitForFence:wait.fence before:wait.units];
-            else hazards.wait(everyUnit, wait.units);
-        }
-        hazards.access(part->accesses);
-        for (const PassPart::Query &query : part->queries) vkCmdResetQueryPool(commands, query.pool, query.index, 1);
-    }
     const bool partial = onlyLoads();
+    const bool promoteDepth16 = promotesDepth16();
+    const bool loadShadow = promoteDepth16 && _depth.load == MTLLoadActionLoad && !_depth.texture.isMemoryless;
+    const bool storeShadow = promoteDepth16 && stores(_depth.store) && !_depth.texture.isMemoryless;
+    const bool resolveShadow = promoteDepth16 && resolves(_depth.store) && _depth.resolveTexture;
+    bool shadowWritten = false;
     if (matters || !partial) {
+        AdrenoTexture *shadowDepth = nil, *shadowResolve = nil;
+        if (promoteDepth16) {
+            shadowDepth = shadowDepthFor(commandBuffer->_device, _depth.texture, _depth.level, _layers, _samples,
+                                         !loadShadow && !storeShadow);
+            if (!shadowDepth || ![shadowDepth findMemory]) return [commandBuffer failWithoutMemoryFor:@"a depth attachment"];
+            commandBuffer->_upkeep.retain(shadowDepth);
+            if (resolveShadow) {
+                shadowResolve = shadowDepthFor(commandBuffer->_device, _depth.resolveTexture, _depth.resolveLevel, _layers,
+                                               VK_SAMPLE_COUNT_1_BIT, false);
+                if (!shadowResolve) return [commandBuffer failWithoutMemoryFor:@"a depth resolve attachment"];
+                commandBuffer->_upkeep.retain(shadowResolve);
+            }
+        }
+
         bool found = true;
-        forEachAttachment([&](const Attachment &one) { found &= !one.texture || [one.texture findMemory]; });
-        if (!found) return [commandBuffer failWithoutMemoryFor:@"a memoryless texture"];
         forEachAttachment([&](const Attachment &one) {
+            if (&one == &_depth && promoteDepth16 && one.texture.isMemoryless) return;
+            found &= !one.texture || [one.texture findMemory];
+        });
+        if (!found) return [commandBuffer failWithoutMemoryFor:@"a memoryless texture"];
+
+        const VkRect2D area = partial && drawn.extent.width && drawn.extent.height ? inWholeBlocks(drawn, commandBuffer->_device->_gpu)
+                                                                                   : VkRect2D{{0, 0}, {_width, _height}};
+        if (loadShadow) {
+            hazards.beginScope();
+            for (PassPart *part : parts)
+                for (const PassPart::FenceUse &wait : part->waits) {
+                    if (wait.fence) [commandBuffer waitForFence:wait.fence before:bit(UnitTransfer)];
+                    else hazards.wait(everyUnit, bit(UnitTransfer));
+                }
+            commandBuffer->_upkeep.retain(_depth.texture);
+            hazards.access(_depth.texture->_memory, bit(UnitTransfer), 0);
+            hazards.access(shadowDepth->_memory, 0, bit(UnitTransfer));
+            ::record(commands, hazards.take());
+            blitDepth(commands, _depth.texture, _depth.level, _depth.slice, shadowDepth, 0, 0, _layers, area);
+        }
+
+        hazards.beginScope();
+        for (PassPart *part : parts) {
+            for (const PassPart::FenceUse &wait : part->waits) {
+                if (wait.fence) [commandBuffer waitForFence:wait.fence before:wait.units];
+                else hazards.wait(everyUnit, wait.units);
+            }
+            hazards.access(part->accesses);
+            for (const PassPart::Query &query : part->queries) vkCmdResetQueryPool(commands, query.pool, query.index, 1);
+        }
+
+        Attachment activeDepth = _depth;
+        if (promoteDepth16) {
+            activeDepth.texture = shadowDepth;
+            activeDepth.level = 0;
+            activeDepth.slice = 0;
+            if (resolveShadow) {
+                activeDepth.resolveTexture = shadowResolve;
+                activeDepth.resolveLevel = 0;
+                activeDepth.resolveSlice = 0;
+            }
+            if (_depth.load == MTLLoadActionClear) {
+                // Quantize normalized [0, 1] clearDepth to 16-bit unorm (UINT16_MAX = 65535 for VK_FORMAT_D16_UNORM)
+                // so in-pass depth comparisons against the D32_SFLOAT shadow target match Depth16Unorm precision.
+                const float clamped = std::clamp(_depth.clear.depthStencil.depth, 0.0f, 1.0f);
+                activeDepth.clear.depthStencil.depth = std::round(clamped * float(UINT16_MAX)) / float(UINT16_MAX);
+            }
+        }
+
+        auto trackAttachment = [&](const Attachment &one) {
             if (!one.texture) return;
             // A memoryless one is of no use to anyone after its pass, and the commands do not refer to it: its memory is free for the next.
             if (!one.texture.isMemoryless) commandBuffer->_upkeep.retain(one.texture);
@@ -246,30 +336,62 @@ void RenderPass::record(AdrenoCommandBuffer *commandBuffer, std::span<PassPart *
             if (!resolves(one.store) || !one.resolveTexture) return;
             commandBuffer->_upkeep.retain(one.resolveTexture);
             hazards.access(one.resolveTexture->_memory, 0, bit(UnitAttachment));
-        });
+        };
+        for (uint32_t i = 0; i < _colors; i++) trackAttachment(_color[i]);
+        trackAttachment(activeDepth);
+        trackAttachment(_stencil);
         ::record(commands, hazards.take());
 
         VkRenderingAttachmentInfo colors[8];
         for (uint32_t i = 0; i < _colors; i++) colors[i] = renderingInfo(_color[i], _layers);
-        const VkRenderingAttachmentInfo depth = renderingInfo(_depth, _layers), stencil = renderingInfo(_stencil, _layers);
+        const VkRenderingAttachmentInfo depth = renderingInfo(activeDepth, _layers), stencil = renderingInfo(_stencil, _layers);
         const VkRenderingInfo rendering = {
             .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
             .flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT,
             // What is not drawn to need not be loaded and stored again, if the pass does nothing else to it.
-            .renderArea = partial && drawn.extent.width && drawn.extent.height ? inWholeBlocks(drawn, commandBuffer->_device->_gpu)
-                                                                               : VkRect2D{{0, 0}, {_width, _height}},
+            .renderArea = area,
             .layerCount = _layers,
             .colorAttachmentCount = _colors,
             .pColorAttachments = colors,
-            .pDepthAttachment = _depth.texture ? &depth : nullptr,
+            .pDepthAttachment = activeDepth.texture ? &depth : nullptr,
             .pStencilAttachment = _stencil.texture ? &stencil : nullptr,
         };
         vkCmdBeginRendering(commands, &rendering);
         for (PassPart *part : parts)
             if (part->commandsMatter()) vkCmdExecuteCommands(commands, 1, &part->commands);
         vkCmdEndRendering(commands);
+
+        if (storeShadow || resolveShadow) {
+            shadowWritten = true;
+            hazards.beginScope();
+            if (storeShadow) {
+                commandBuffer->_upkeep.retain(_depth.texture);
+                hazards.access(shadowDepth->_memory, bit(UnitTransfer), 0);
+                hazards.access(_depth.texture->_memory, 0, bit(UnitTransfer));
+            }
+            if (resolveShadow) {
+                commandBuffer->_upkeep.retain(_depth.resolveTexture);
+                hazards.access(shadowResolve->_memory, bit(UnitTransfer), 0);
+                hazards.access(_depth.resolveTexture->_memory, 0, bit(UnitTransfer));
+            }
+            ::record(commands, hazards.take());
+            if (storeShadow) blitDepth(commands, shadowDepth, 0, 0, _depth.texture, _depth.level, _depth.slice, _layers, area);
+            if (resolveShadow)
+                blitDepth(commands, shadowResolve, 0, 0, _depth.resolveTexture, _depth.resolveLevel, _depth.resolveSlice, _layers, area);
+        }
+
         targets.writeBack(commands, hazards);
         for (PassPart *part : parts) part->copies.writeBack(commands, hazards);
+    } else {
+        hazards.beginScope();
+        for (PassPart *part : parts) {
+            for (const PassPart::FenceUse &wait : part->waits) {
+                if (wait.fence) [commandBuffer waitForFence:wait.fence before:wait.units];
+                else hazards.wait(everyUnit, wait.units);
+            }
+            hazards.access(part->accesses);
+            for (const PassPart::Query &query : part->queries) vkCmdResetQueryPool(commands, query.pool, query.index, 1);
+        }
     }
 
     bool counted = false;
@@ -284,7 +406,8 @@ void RenderPass::record(AdrenoCommandBuffer *commandBuffer, std::span<PassPart *
         for (const PassPart::Query &query : part->queries)
             vkCmdCopyQueryPoolResults(commands, query.pool, query.index, 1, _visibility->_buffer, query.offset, sizeof(uint64_t),
                                       VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
-        for (const PassPart::FenceUse &update : part->updates) [commandBuffer updateFence:update.fence after:update.units];
+        for (const PassPart::FenceUse &update : part->updates)
+            [commandBuffer updateFence:update.fence after:update.units | (shadowWritten ? bit(UnitTransfer) : 0)];
         commandBuffer->_upkeep.absorb(std::move(part->upkeep));
     }
 }

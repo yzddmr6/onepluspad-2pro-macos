@@ -93,6 +93,7 @@ MTLDeviceLimits limitsFor(const adreno::Device *gpu) {
 // A pass resolves depth and stencil by their first sample.
 - (BOOL)supportsMSAADepthResolveFilter { return NO; }
 - (BOOL)supportsMSAAStencilResolveFilter { return NO; }
+- (BOOL)supportsSeparateDepthStencil { return YES; }
 - (BOOL)supportsIndirectStageInRegion { return NO; }
 - (BOOL)supportsMemorylessRenderTargets { return YES; }
 
