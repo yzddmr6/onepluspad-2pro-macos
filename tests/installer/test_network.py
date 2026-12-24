@@ -324,7 +324,7 @@ class SessionProxy(unittest.TestCase):
             fcs_key_pem(FCS_METADATA)
 
         self.assertEqual([line.split()[:2] for line in self.proxy.lines], [
-            ['HEAD', 'http://connectivitycheck.gstatic.com/generate_204'], ['CONNECT', 'release.example:443'],
+            ['HEAD', 'http://captive.apple.com/hotspot-detect.html'], ['CONNECT', 'release.example:443'],
             ['CONNECT', 'updates.cdn-apple.com:443'], ['CONNECT', 'wkms-public.apple.com:443']])
 
     def test_an_empty_field_takes_the_proxy_away(self):

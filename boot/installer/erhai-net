@@ -162,7 +162,7 @@ def set_clock():
     """TLS needs the real date, and the PMIC clock without Android's offset may be far behind: take it from an
     HTTP Date header, through the session's proxy if there is one. It only moves the clock; downloads are still
     checked by TLS and SHA-256."""
-    request = urllib.request.Request('http://connectivitycheck.gstatic.com/generate_204', method='HEAD')
+    request = urllib.request.Request('http://captive.apple.com/hotspot-detect.html', method='HEAD')
     try:
         with urllib.request.urlopen(request, timeout=10) as reply:
             stamp = email.utils.parsedate_to_datetime(reply.headers['Date'])
