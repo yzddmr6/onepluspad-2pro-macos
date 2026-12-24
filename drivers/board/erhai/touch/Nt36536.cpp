@@ -65,8 +65,7 @@ struct Pin {
         return true;
     }
     void configure(unsigned drive, bool out) {
-        regs[0] = (control & ~0x3ffu) | (drive << 6) | (unsigned(out) << 9) |
-                  ((control & (1u << 11)) ? (1u << 12) : 0u);
+        regs[0] = touch_tlmm_gpio(control, drive, out);
     }
     void set(bool high) {
         regs[1] = high ? 2 : 0;

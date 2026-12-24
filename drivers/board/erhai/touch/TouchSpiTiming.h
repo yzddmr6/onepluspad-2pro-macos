@@ -36,6 +36,13 @@ static inline uint64_t touch_spi_half_cycle_ticks(uint64_t cntfrq_hz, unsigned m
     return (cntfrq_hz * half_cycle_ns + 999999999ULL) / 1000000000ULL + 1;
 }
 
+/* A TLMM pin's control word: GPIO, no pull, drive in the register's steps, eGPIO kept enabled when present
+ * (Sm8750TlmmPins.h / Linux pinctrl-sm8750.c PINGROUP); the other bits stay as found. */
+static inline uint32_t touch_tlmm_gpio(uint32_t found, unsigned drive, int output)
+{
+    return (found & ~0x3ffu) | (drive << 6) | (output ? 1u << 9 : 0u) | ((found & (1u << 11)) ? (1u << 12) : 0u);
+}
+
 /* Pure-TX byte: skips MISO reads and redundant MOSI writes when consecutive bits match. queued: only the controller samples
  * these edges, so they need not have reached the pins before the next one is paced.
  * Precondition: CS=0, CLK=0, MOSI matches *mosi_high. Leaves CLK=0 without trailing low pace. */

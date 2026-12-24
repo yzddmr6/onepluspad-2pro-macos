@@ -272,7 +272,7 @@ def backlight_version():
 
 
 def touch_version():
-    return driver_key('touch', board()['display']['panel'], REPO / 'drivers/board/erhai/touch')
+    return driver_key('touch', [board()['display']['panel'], board()['touch']], REPO / 'drivers/board/erhai/touch')
 
 
 def rotate_tools():

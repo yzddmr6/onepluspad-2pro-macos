@@ -479,6 +479,13 @@ gpio_ppid = 0x18d
 gpio_vol_down_bit = 0x01
 gpio_vol_up_bit = 0x00
 
+[touch]
+# Linux sm8750-erhai.dts nt36536@0: the SE4 pins (MISO, MOSI, CLK, CS), driven as GPIO, spi-max-frequency and the interrupt.
+tlmm = 0x0f100000
+spi_pins = [48, 49, 50, 51]
+irq = 162
+spi_max_hz = 12000000
+
 [rtc]
 # Linux sm8750-erhai.dts: pmk8550_sdam_2 rtc-offset@bc.
 sdam_offset = 0xbc
