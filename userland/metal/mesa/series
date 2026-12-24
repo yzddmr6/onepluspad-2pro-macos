@@ -19,3 +19,4 @@
 0017-ir3-Do-not-bring-back-64-bit-phis.patch
 0018-ir3-Take-a-compute-thread-s-lane-from-the-hardware.patch
 0019-ir3-Let-the-fibers-that-left-a-loop-first-catch-up.patch
+0020-tu-Allow-separate-depth-and-stencil-attachments-in-d.patch

@@ -1,0 +1,984 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wuyi-levard <1681252+wuyi-levard@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 01:20:13 +0800
+Subject: [PATCH] tu: Allow separate depth and stencil attachments in dynamic
+ rendering
+
+Adreno 6xx/7xx/8xx hardware programs depth (RB_DEPTH_BUFFER_*) and separate
+stencil (RB_STENCIL_BUFFER_* with separate_stencil=true) in independent
+register banks and GMEM slots, which Turnip already uses for
+VK_FORMAT_D32_SFLOAT_S8_UINT.
+
+Extend that separate_stencil path to dynamic rendering when pDepthAttachment
+and pStencilAttachment name distinct VkImageViews (such as D32_SFLOAT or
+D32_SFLOAT_S8_UINT paired with S8_UINT, independent depth/stencil resolve
+views, lazy memoryless stencil allocation on sysmem fallback, and secondary
+command buffer inheritance).
+
+Co-Authored-By: Gemini 3 Pro <noreply@google.com>
+---
+ src/freedreno/vulkan/tu_clear_blit.cc | 184 ++++++++++++++++----------
+ src/freedreno/vulkan/tu_clear_blit.h  |   3 +
+ src/freedreno/vulkan/tu_cmd_buffer.cc | 128 ++++++++++++++----
+ src/freedreno/vulkan/tu_cmd_buffer.h  |   2 +
+ src/freedreno/vulkan/tu_image.cc      |   4 +
+ src/freedreno/vulkan/tu_image.h       |  10 +-
+ src/freedreno/vulkan/tu_lrz.cc        |   4 +-
+ src/freedreno/vulkan/tu_pass.cc       |  78 ++++++++---
+ src/freedreno/vulkan/tu_pass.h        |  15 ++-
+ src/freedreno/vulkan/tu_pipeline.cc   |   8 +-
+ 10 files changed, 308 insertions(+), 128 deletions(-)
+
+diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
+index d61c5f9..3431dec 100644
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -1866,7 +1866,7 @@ r3d_dst_gmem(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+    unsigned RB_MRT_BUF_INFO = iview->RB_MRT_BUF_INFO;
+    unsigned gmem_offset;
+ 
+-   if (att->format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
++   if (att->separate_stencil) {
+       if (!separate_stencil) {
+          gmem_offset = tu_attachment_gmem_offset(cmd, att, layer);
+       } else {
+@@ -2447,7 +2447,7 @@ event_blit_run(struct tu_cmd_buffer *cmd,
+    tu_cs_image_flag_ref(cs, fdl_view, layer);
+ 
+    if (att) {
+-      if (att->format == VK_FORMAT_D32_SFLOAT_S8_UINT && separate_stencil) {
++      if (att->separate_stencil && separate_stencil) {
+          tu_cs_emit_regs(
+             cs, A6XX_RB_RESOLVE_GMEM_BUFFER_BASE(tu_attachment_gmem_offset_stencil(
+                    cmd, att, layer)));
+@@ -4297,29 +4297,37 @@ tu_resolve_sysmem(struct tu_cmd_buffer *cmd,
+                   struct tu_cs *cs,
+                   const struct tu_image_view *src,
+                   const struct tu_image_view *dst,
++                  const struct tu_render_pass_attachment *src_att,
++                  const struct tu_render_pass_attachment *dst_att,
++                  bool is_resolve,
+                   uint32_t layer_mask,
+                   uint32_t layers,
+                   bool per_layer_rect,
+                   const VkRect2D *rect)
+ {
+-   assert(src->vk.format == dst->vk.format ||
+-          (vk_format_is_depth_or_stencil(src->image->vk.format) &&
+-           vk_format_is_depth_or_stencil(dst->image->vk.format)));
+-
+-   bool src_separate_ds = src->image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+-   bool dst_separate_ds = dst->image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT;
++   bool src_separate_ds = src_att->separate_stencil;
++   bool dst_separate_ds = dst_att->separate_stencil;
+ 
+    if (dst_separate_ds) {
+-      resolve_sysmem<CHIP>(cmd, cs, VK_FORMAT_D32_SFLOAT, VK_FORMAT_D32_SFLOAT,
+-                     src, dst, layer_mask, layers, per_layer_rect, rect,
+-                     src_separate_ds, dst_separate_ds);
+-      resolve_sysmem<CHIP>(cmd, cs, VK_FORMAT_S8_UINT, VK_FORMAT_S8_UINT,
+-                     src, dst, layer_mask, layers, per_layer_rect, rect,
+-                     src_separate_ds, dst_separate_ds);
++      VkFormat src_depth = tu_attachment_depth_format(src_att);
++      VkFormat dst_depth = tu_attachment_depth_format(dst_att);
++      if (!is_resolve || dst_att->store) {
++         resolve_sysmem<CHIP>(cmd, cs, src_depth, dst_depth,
++                              src, dst, layer_mask, layers, per_layer_rect, rect,
++                              src_separate_ds, dst_separate_ds);
++      }
++      if (!is_resolve || dst_att->store_stencil) {
++         resolve_sysmem<CHIP>(cmd, cs, VK_FORMAT_S8_UINT, VK_FORMAT_S8_UINT,
++                              src, dst, layer_mask, layers, per_layer_rect, rect,
++                              src_separate_ds, dst_separate_ds);
++      }
+    } else {
+-      resolve_sysmem<CHIP>(cmd, cs, src->vk.format, dst->vk.format,
+-                     src, dst, layer_mask, layers, per_layer_rect, rect,
+-                     src_separate_ds, dst_separate_ds);
++      VkFormat src_format = src_separate_ds
++         ? (dst_att->format == VK_FORMAT_S8_UINT ? VK_FORMAT_S8_UINT : tu_attachment_depth_format(src_att))
++         : src->vk.format;
++      resolve_sysmem<CHIP>(cmd, cs, src_format, dst->vk.format,
++                           src, dst, layer_mask, layers, per_layer_rect, rect,
++                           src_separate_ds, dst_separate_ds);
+    }
+ }
+ TU_GENX(tu_resolve_sysmem);
+@@ -5068,10 +5076,11 @@ tu_emit_clear_gmem_attachment(struct tu_cmd_buffer *cmd,
+       } else if (per_layer_render_area) {
+          tu6_emit_blit_scissor(cmd, cs, layer, false);
+       }
+-      if (att->format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
++      if (att->separate_stencil) {
++         VkFormat depth_format = tu_attachment_depth_format(att);
+          if (mask & VK_IMAGE_ASPECT_DEPTH_BIT) {
+-            uint32_t buffer_id = tu_resolve_group_include_buffer<CHIP>(resolve_group, VK_FORMAT_D32_SFLOAT);
+-            clear_gmem_attachment<CHIP>(cmd, cs, buffer_id, PIPE_FORMAT_Z32_FLOAT, 0xf,
++            uint32_t buffer_id = tu_resolve_group_include_buffer<CHIP>(resolve_group, depth_format);
++            clear_gmem_attachment<CHIP>(cmd, cs, buffer_id, vk_format_to_pipe_format(depth_format), 0xf,
+                                   tu_attachment_gmem_offset(cmd, att, layer), value);
+          }
+          if (mask & VK_IMAGE_ASPECT_STENCIL_BIT) {
+@@ -5280,10 +5289,11 @@ tu7_clear_attachment_generic_single_rect(
+                                          fdm_apply_gmem_clear_coords, state);
+       }
+ 
+-      if (att->format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
++      if (att->separate_stencil) {
++         VkFormat depth_format = tu_attachment_depth_format(att);
+          if (clear_att->aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) {
+-            uint32_t buffer_id = tu_resolve_group_include_buffer<A7XX>(resolve_group, VK_FORMAT_D32_SFLOAT);
+-            tu7_generic_layer_clear(cmd, cs, buffer_id, PIPE_FORMAT_Z32_FLOAT, mask,
++            uint32_t buffer_id = tu_resolve_group_include_buffer<A7XX>(resolve_group, depth_format);
++            tu7_generic_layer_clear(cmd, cs, buffer_id, vk_format_to_pipe_format(depth_format), mask,
+                                     false, layer, value, a);
+          }
+          if (clear_att->aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) {
+@@ -5470,10 +5480,10 @@ tu_clear_sysmem_attachment(struct tu_cmd_buffer *cmd,
+    if (!attachment->clear_mask)
+       return;
+ 
+-   if (attachment->format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
++   if (attachment->separate_stencil) {
+       if (attachment->clear_mask & VK_IMAGE_ASPECT_DEPTH_BIT) {
+-         clear_sysmem_attachment<CHIP>(cmd, cs, VK_FORMAT_D32_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT,
+-                                 a, true);
++         clear_sysmem_attachment<CHIP>(cmd, cs, tu_attachment_depth_format(attachment),
++                                 VK_IMAGE_ASPECT_COLOR_BIT, a, true);
+       }
+       if (attachment->clear_mask & VK_IMAGE_ASPECT_STENCIL_BIT) {
+          clear_sysmem_attachment<CHIP>(cmd, cs, VK_FORMAT_S8_UINT, VK_IMAGE_ASPECT_COLOR_BIT,
+@@ -5563,10 +5573,11 @@ tu7_generic_clear_attachment(struct tu_cmd_buffer *cmd,
+       } else if (per_layer_render_area) {
+          tu6_emit_blit_scissor(cmd, cs, layer, false);
+       }
+-      if (att->format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
++      if (att->separate_stencil) {
++         VkFormat depth_format = tu_attachment_depth_format(att);
+          if (att->clear_mask & VK_IMAGE_ASPECT_DEPTH_BIT) {
+-            uint32_t buffer_id = tu_resolve_group_include_buffer<A7XX>(resolve_group, VK_FORMAT_D32_SFLOAT);
+-            tu7_generic_layer_clear(cmd, cs, buffer_id, PIPE_FORMAT_Z32_FLOAT, mask,
++            uint32_t buffer_id = tu_resolve_group_include_buffer<A7XX>(resolve_group, depth_format);
++            tu7_generic_layer_clear(cmd, cs, buffer_id, vk_format_to_pipe_format(depth_format), mask,
+                                     false, layer, value, a);
+          }
+          if (att->clear_mask & VK_IMAGE_ASPECT_STENCIL_BIT) {
+@@ -5723,8 +5734,12 @@ tu_emit_blit(struct tu_cmd_buffer *cmd,
+    /* BLIT_EVENT_STORE_AND_CLEAR would presumably swallow the
+     * BLIT_EVENT_CLEAR at the start of a renderpass, and be more efficient.
+     */
++   bool clear_plane = attachment->clear_mask &&
++      (!attachment->separate_stencil ||
++       (attachment->clear_mask &
++        (separate_stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT)));
+    if (blit_event_type == BLIT_EVENT_STORE && clear_value &&
+-       attachment->clear_mask &&
++       clear_plane &&
+        use_generic_clear_for_image_clear(cmd, iview->image)) {
+       blit_event_type = BLIT_EVENT_STORE_AND_CLEAR;
+ 
+@@ -5736,11 +5751,11 @@ tu_emit_blit(struct tu_cmd_buffer *cmd,
+          else
+             aspect_mask = VK_IMAGE_ASPECT_DEPTH_BIT;
+       }
+-      if (format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT) {
++      if (attachment->separate_stencil) {
+          if (separate_stencil)
+             format = PIPE_FORMAT_S8_UINT;
+          else
+-            format = PIPE_FORMAT_Z32_FLOAT;
++            format = vk_format_to_pipe_format(tu_attachment_depth_format(attachment));
+       }
+ 
+       clear_mask = aspect_write_mask_generic_clear(format, aspect_mask);
+@@ -5753,8 +5768,8 @@ tu_emit_blit(struct tu_cmd_buffer *cmd,
+    }
+ 
+    VkFormat format = attachment->format;
+-   if (format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
+-      format = separate_stencil ? VK_FORMAT_S8_UINT : VK_FORMAT_D32_SFLOAT;
++   if (attachment->separate_stencil) {
++      format = separate_stencil ? VK_FORMAT_S8_UINT : tu_attachment_depth_format(attachment);
+    }
+ 
+    uint32_t buffer_id = tu_resolve_group_include_buffer<CHIP>(resolve_group, format);
+@@ -5981,10 +5996,9 @@ tu_end_load_store_cond_exec(struct tu_cmd_buffer *cmd,
+  * image that has no padding after its rows. Outside of it even a load faults.
+  */
+ static bool
+-tu_attachment_blocks_leave_image(struct tu_cmd_buffer *cmd, uint32_t a)
++tu_fdl_view_blocks_leave_image(struct tu_cmd_buffer *cmd, const struct fdl6_view *view)
+ {
+    const struct fd_dev_info *info = cmd->device->physical_device->info;
+-   const struct fdl6_view *view = &cmd->state.attachments[a]->view;
+    unsigned render_area_count =
+       cmd->state.per_layer_render_area ? cmd->state.pass->num_views : 1;
+ 
+@@ -6000,6 +6014,16 @@ tu_attachment_blocks_leave_image(struct tu_cmd_buffer *cmd, uint32_t a)
+    return false;
+ }
+ 
++static bool
++tu_attachment_blocks_leave_image(struct tu_cmd_buffer *cmd, uint32_t a)
++{
++   const struct tu_image_view *iview = cmd->state.attachments[a];
++   if (tu_fdl_view_blocks_leave_image(cmd, tu_image_view_fdl_view(iview, false)))
++      return true;
++   return cmd->state.pass->attachments[a].separate_stencil &&
++          tu_fdl_view_blocks_leave_image(cmd, tu_image_view_fdl_view(iview, true));
++}
++
+ template <chip CHIP>
+ void
+ tu_load_gmem_attachment(struct tu_cmd_buffer *cmd,
+@@ -6018,7 +6042,7 @@ tu_load_gmem_attachment(struct tu_cmd_buffer *cmd,
+    bool load_common = attachment->load || force_load;
+    bool load_stencil =
+       attachment->load_stencil ||
+-      (attachment->format == VK_FORMAT_D32_SFLOAT_S8_UINT && force_load);
++      (attachment->separate_stencil && force_load);
+ 
+    if (!load_common && !load_stencil)
+       return;
+@@ -6081,6 +6105,7 @@ store_cp_blit(struct tu_cmd_buffer *cmd,
+               uint32_t gmem_offset,
+               uint32_t cpp)
+ {
++   const struct fdl6_view *src_fdl_view = tu_image_view_fdl_view(src_iview, separate_stencil);
+    const struct fdl6_view *dst_fdl_view = tu_image_view_fdl_view(dst_iview, separate_stencil);
+ 
+    r2d_setup_common<CHIP>(cmd, cs, src_format, dst_format,
+@@ -6097,12 +6122,12 @@ store_cp_blit(struct tu_cmd_buffer *cmd,
+     */
+    struct tu_native_format fmt =
+       blit_format_texture<CHIP>(src_format, TILE6_2,
+-                                src_iview->view.is_mutable, true);
++                                src_fdl_view->is_mutable, true);
+    enum a6xx_format format = fmt.fmt;
+    fixup_src_format(&src_format, dst_format, &format);
+ 
+-   uint32_t src_width = dst_iview->vk.extent.width;
+-   uint32_t src_height = dst_iview->vk.extent.height;
++   uint32_t src_width = dst_fdl_view->width;
++   uint32_t src_height = dst_fdl_view->height;
+ 
+    /* With FDM offset, we may blit from an extra row/column of tiles whose
+     * source coordinates are outside of the attachment. Add an extra tile
+@@ -6133,7 +6158,7 @@ store_cp_blit(struct tu_cmd_buffer *cmd,
+                                          !util_format_is_depth_or_stencil(dst_format),
+                       .unk20 = 1,
+                       .unk22 = 1,
+-                      .mutableen = src_iview->view.is_mutable),
++                      .mutableen = src_fdl_view->is_mutable),
+                    TPL1_A2D_SRC_TEXTURE_SIZE(CHIP,
+                       .width = src_width,
+                       .height = src_height),
+@@ -6226,25 +6251,12 @@ store_3d_blit(struct tu_cmd_buffer *cmd,
+ }
+ 
+ static bool
+-tu_attachment_store_unaligned(struct tu_cmd_buffer *cmd, uint32_t a)
++tu_fdl_view_store_unaligned(struct tu_cmd_buffer *cmd, const struct fdl6_view *view)
+ {
+    struct tu_physical_device *phys_dev = cmd->device->physical_device;
+-   const struct tu_image_view *iview = cmd->state.attachments[a];
+-
+-   /* Unaligned store is incredibly rare in CTS, we have to force it to test. */
+-   if (TU_DEBUG(UNALIGNED_STORE) || tu_attachment_blocks_leave_image(cmd, a))
+-      return true;
+-
+    unsigned render_area_count =
+       cmd->state.per_layer_render_area ? cmd->state.pass->num_views : 1;
+ 
+-   /* With subsampling, the formula below doesn't work, but we already
+-    * conditionally use A2D for the unaligned blits at the edge. Just return
+-    * false here.
+-    */
+-   if (iview->image->vk.create_flags & VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT)
+-      return false;
+-
+    for (unsigned i = 0; i < render_area_count; i++) {
+       const VkRect2D *render_area = &cmd->state.render_areas[i];
+       uint32_t x1 = render_area->offset.x;
+@@ -6256,10 +6268,10 @@ tu_attachment_store_unaligned(struct tu_cmd_buffer *cmd, uint32_t a)
+        * have the required y padding in the layout (except for the last level)
+        */
+       bool need_y2_align =
+-         y2 != iview->view.height || iview->view.need_y2_align;
++         y2 != view->height || view->need_y2_align;
+ 
+       if (x1 % phys_dev->info->gmem_align_w ||
+-          (x2 % phys_dev->info->gmem_align_w && x2 != iview->view.width) ||
++          (x2 % phys_dev->info->gmem_align_w && x2 != view->width) ||
+           y1 % phys_dev->info->gmem_align_h ||
+           (y2 % phys_dev->info->gmem_align_h && need_y2_align))
+          return true;
+@@ -6268,6 +6280,28 @@ tu_attachment_store_unaligned(struct tu_cmd_buffer *cmd, uint32_t a)
+    return false;
+ }
+ 
++static bool
++tu_attachment_store_unaligned(struct tu_cmd_buffer *cmd, uint32_t a)
++{
++   const struct tu_image_view *iview = cmd->state.attachments[a];
++
++   /* Unaligned store is incredibly rare in CTS, we have to force it to test. */
++   if (TU_DEBUG(UNALIGNED_STORE) || tu_attachment_blocks_leave_image(cmd, a))
++      return true;
++
++   /* With subsampling, the formula below doesn't work, but we already
++    * conditionally use A2D for the unaligned blits at the edge. Just return
++    * false here.
++    */
++   if (iview->image->vk.create_flags & VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT)
++      return false;
++
++   if (tu_fdl_view_store_unaligned(cmd, tu_image_view_fdl_view(iview, false)))
++      return true;
++   return cmd->state.pass->attachments[a].separate_stencil &&
++          tu_fdl_view_store_unaligned(cmd, tu_image_view_fdl_view(iview, true));
++}
++
+ /* The fast path cannot handle mismatched mutability. */
+ static bool
+ tu_attachment_store_mismatched_mutability(struct tu_cmd_buffer *cmd, uint32_t a,
+@@ -6278,8 +6312,19 @@ tu_attachment_store_mismatched_mutability(struct tu_cmd_buffer *cmd, uint32_t a,
+ 
+    const struct tu_image_view *dst_iview = cmd->state.attachments[a];
+    const struct tu_image_view *src_iview = cmd->state.attachments[gmem_a];
++   const struct tu_render_pass_attachment *dst_att = &cmd->state.pass->attachments[a];
++   const struct tu_render_pass_attachment *src_att = &cmd->state.pass->attachments[gmem_a];
+ 
+-   return dst_iview->view.is_mutable != src_iview->view.is_mutable;
++   const bool resolve_s8 = src_att->separate_stencil && dst_att->format == VK_FORMAT_S8_UINT;
++   if (dst_att->store && !resolve_s8 &&
++       tu_image_view_fdl_view(dst_iview, false)->is_mutable !=
++       tu_image_view_fdl_view(src_iview, false)->is_mutable)
++      return true;
++   if ((dst_att->store_stencil || resolve_s8) &&
++       tu_image_view_fdl_view(dst_iview, true)->is_mutable !=
++       tu_image_view_fdl_view(src_iview, true)->is_mutable)
++      return true;
++   return false;
+ }
+ 
+ /* Choose the GMEM layout (use the CCU space or not) based on whether the
+@@ -6477,7 +6522,7 @@ tu_store_gmem_attachment(struct tu_cmd_buffer *cmd,
+     * D32_SFLOAT_S8_UINT to S8_UINT, we need to take that into account.
+     */
+    bool resolve_d32s8_s8 =
+-      src->format == VK_FORMAT_D32_SFLOAT_S8_UINT &&
++      src->separate_stencil &&
+       dst->format == VK_FORMAT_S8_UINT;
+ 
+    /* The fast path doesn't support picking out the last component of a D24S8
+@@ -6549,13 +6594,8 @@ tu_store_gmem_attachment(struct tu_cmd_buffer *cmd,
+                          CP_COND_REG_EXEC_0_PRED_BIT(no_fast_store_predicate));
+    }
+ 
+-   enum pipe_format src_format = vk_format_to_pipe_format(src->format);
+-   if (src_format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT)
+-      src_format = PIPE_FORMAT_Z32_FLOAT;
+-
+-   enum pipe_format dst_format = vk_format_to_pipe_format(dst->format);
+-   if (dst_format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT)
+-      dst_format = PIPE_FORMAT_Z32_FLOAT;
++   enum pipe_format src_format = vk_format_to_pipe_format(tu_attachment_depth_format(src));
++   enum pipe_format dst_format = vk_format_to_pipe_format(tu_attachment_depth_format(dst));
+ 
+    if (dst->samples > 1) {
+       /* If we hit this path, we have to disable draw states after every tile
+@@ -6672,7 +6712,10 @@ blit_subsampled_apron(struct tu_cmd_buffer *cmd,
+                       unsigned count)
+ {
+    enum pipe_format format = vk_format_to_pipe_format(vk_format);
+-   bool separate_stencil = iview->image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT && vk_format == VK_FORMAT_S8_UINT;
++   bool separate_stencil =
++      (iview->image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
++       iview->stencil_image != NULL) &&
++      vk_format == VK_FORMAT_S8_UINT;
+    const struct fdl6_view *fdl_view = tu_image_view_fdl_view(iview, separate_stencil);
+ 
+    r3d_setup<CHIP>(cmd, cs, format, format, VK_IMAGE_ASPECT_COLOR_BIT,
+@@ -6709,9 +6752,12 @@ tu_blit_subsampled_apron(struct tu_cmd_buffer *cmd,
+                          const tu_rect2d_float *src_coord,
+                          unsigned count)
+ {
+-   if (iview->image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
++   if (iview->image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
++       iview->stencil_image != NULL) {
++      VkFormat depth_format = iview->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT ?
++         VK_FORMAT_D32_SFLOAT : iview->vk.format;
+       if (store)
+-         blit_subsampled_apron<CHIP>(cmd, cs, iview, VK_FORMAT_D32_SFLOAT, layer, dst_coord, src_coord, count);
++         blit_subsampled_apron<CHIP>(cmd, cs, iview, depth_format, layer, dst_coord, src_coord, count);
+       if (store_stencil)
+          blit_subsampled_apron<CHIP>(cmd, cs, iview, VK_FORMAT_S8_UINT, layer, dst_coord, src_coord, count);
+    } else {
+diff --git a/src/freedreno/vulkan/tu_clear_blit.h b/src/freedreno/vulkan/tu_clear_blit.h
+index feffa54..42114a6 100644
+--- a/src/freedreno/vulkan/tu_clear_blit.h
++++ b/src/freedreno/vulkan/tu_clear_blit.h
+@@ -41,6 +41,9 @@ tu_resolve_sysmem(struct tu_cmd_buffer *cmd,
+                   struct tu_cs *cs,
+                   const struct tu_image_view *src,
+                   const struct tu_image_view *dst,
++                  const struct tu_render_pass_attachment *src_att,
++                  const struct tu_render_pass_attachment *dst_att,
++                  bool is_resolve,
+                   uint32_t layer_mask,
+                   uint32_t layers,
+                   bool per_layer_rect,
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 40af823..f0bbeb5 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -910,10 +910,10 @@ tu6_emit_zs(struct tu_cmd_buffer *cmd,
+    tu_cs_emit_pkt4(cs, REG_A6XX_RB_DEPTH_FLAG_BUFFER_BASE, 3);
+    tu_cs_image_flag_ref(cs, depth_fdl_view, 0);
+ 
+-   if (attachment->format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
++   if (attachment->separate_stencil ||
+        attachment->format == VK_FORMAT_S8_UINT) {
+       unsigned stencil_gmem_offset;
+-      if (attachment->format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
++      if (attachment->separate_stencil) {
+          stencil_gmem_offset = tu_attachment_gmem_offset_stencil(cmd, attachment, 0);
+       } else {
+          stencil_gmem_offset = tu_attachment_gmem_offset(cmd, attachment, 0);
+@@ -2073,8 +2073,11 @@ tu6_emit_sysmem_resolve(struct tu_cmd_buffer *cmd,
+    const struct tu_framebuffer *fb = cmd->state.framebuffer;
+    const struct tu_image_view *dst = cmd->state.attachments[a];
+    const struct tu_image_view *src = cmd->state.attachments[gmem_a];
++   const struct tu_render_pass_attachment *dst_att = &cmd->state.pass->attachments[a];
++   const struct tu_render_pass_attachment *src_att = &cmd->state.pass->attachments[gmem_a];
+ 
+-   tu_resolve_sysmem<CHIP>(cmd, cs, src, dst, layer_mask, fb->layers,
++   tu_resolve_sysmem<CHIP>(cmd, cs, src, dst, src_att, dst_att, true,
++                           layer_mask, fb->layers,
+                            cmd->state.per_layer_render_area,
+                            cmd->state.render_areas);
+ }
+@@ -2139,8 +2142,11 @@ tu6_emit_sysmem_unresolve(struct tu_cmd_buffer *cmd,
+    const struct tu_framebuffer *fb = cmd->state.framebuffer;
+    const struct tu_image_view *src = cmd->state.attachments[a];
+    const struct tu_image_view *dst = cmd->state.attachments[gmem_a];
++   const struct tu_render_pass_attachment *src_att = &cmd->state.pass->attachments[a];
++   const struct tu_render_pass_attachment *dst_att = &cmd->state.pass->attachments[gmem_a];
+ 
+-   tu_resolve_sysmem<CHIP>(cmd, cs, src, dst, layer_mask, fb->layers,
++   tu_resolve_sysmem<CHIP>(cmd, cs, src, dst, src_att, dst_att, false,
++                           layer_mask, fb->layers,
+                            cmd->state.per_layer_render_area,
+                            cmd->state.render_areas);
+ }
+@@ -3044,11 +3050,15 @@ tu_emit_input_attachments(struct tu_cmd_buffer *cmd,
+       const struct tu_image_view *iview = cmd->state.attachments[a];
+       const struct tu_render_pass_attachment *att =
+          &cmd->state.pass->attachments[a];
++      bool separate_stencil = i % 2 == 1 && att->separate_stencil;
++      const struct fdl6_view *fdl_view =
++         separate_stencil && iview->stencil_image ?
++         tu_image_view_fdl_view(iview, true) : &iview->view;
+       uint32_t dst[FDL6_TEX_CONST_DWORDS];
+       uint32_t gmem_offset = tu_attachment_gmem_offset(cmd, att, 0);
+       uint32_t cpp = att->cpp;
+ 
+-      memcpy(dst, iview->view.descriptor, FDL6_TEX_CONST_DWORDS * 4);
++      memcpy(dst, fdl_view->descriptor, FDL6_TEX_CONST_DWORDS * 4);
+ 
+       /* Cube descriptors require a different sampling instruction in shader,
+        * however we don't know whether image is a cube or not until the start
+@@ -3080,15 +3090,17 @@ tu_emit_input_attachments(struct tu_cmd_buffer *cmd,
+          }
+       }
+ 
+-      if (i % 2 == 1 && att->format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
+-         const struct fdl6_view *stencil_fdl_view = tu_image_view_fdl_view(iview, true);
++      if (separate_stencil) {
++         if (!iview->stencil_image) {
++            const struct fdl6_view *stencil_fdl_view = tu_image_view_fdl_view(iview, true);
+ 
+-         tu_desc_set_format<CHIP>(dst, FMT6_8_UINT);
+-         tu_desc_set_min_line_offset<CHIP>(dst, 0);
+-         tu_desc_set_tex_line_offset<CHIP>(dst, stencil_fdl_view->pitch);
+-         tu_desc_set_addr<CHIP>(dst, stencil_fdl_view->base_addr);
+-         tu_desc_set_array_slice_offset<CHIP>(dst, 0);
+-         tu_desc_set_ubwc<CHIP>(dst, 0);
++            tu_desc_set_format<CHIP>(dst, FMT6_8_UINT);
++            tu_desc_set_min_line_offset<CHIP>(dst, 0);
++            tu_desc_set_tex_line_offset<CHIP>(dst, stencil_fdl_view->pitch);
++            tu_desc_set_addr<CHIP>(dst, stencil_fdl_view->base_addr);
++            tu_desc_set_array_slice_offset<CHIP>(dst, 0);
++            tu_desc_set_ubwc<CHIP>(dst, 0);
++         }
+ 
+          cpp = att->samples;
+          gmem_offset = att->gmem_offset_stencil[cmd->state.gmem_layout];
+@@ -3106,7 +3118,7 @@ tu_emit_input_attachments(struct tu_cmd_buffer *cmd,
+       /* patched for gmem */
+       tu_desc_set_tile_mode<CHIP>(dst, TILE6_2);
+ 
+-      if (!iview->view.is_mutable)
++      if (!fdl_view->is_mutable)
+          tu_desc_set_swap<CHIP>(dst, WZYX);
+ 
+       /* If FDM offset is used, the last row and column extend beyond the
+@@ -4076,15 +4088,27 @@ tu_allocate_transient_attachments(struct tu_cmd_buffer *cmd, bool sysmem)
+                      VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&
+           !iview->image->mem->bo &&
+           (sysmem || rp->attachments[i].load ||
+-           rp->attachments[i].load_stencil ||
+            rp->attachments[i].store ||
+-           rp->attachments[i].store_stencil ||
++           (!iview->stencil_image &&
++            (rp->attachments[i].load_stencil ||
++             rp->attachments[i].store_stencil)) ||
+            iview == cmd->state.lrz.image_view)) {
+          VkResult result = tu_allocate_lazy_memory(cmd->device,
+                                                    iview->image->mem);
+          if (result != VK_SUCCESS)
+             return result;
+       }
++      if (iview && iview->stencil_image &&
++          !(iview->stencil_image->vk.create_flags &
++            VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&
++          !iview->stencil_image->mem->bo &&
++          (sysmem || rp->attachments[i].load_stencil ||
++           rp->attachments[i].store_stencil)) {
++         VkResult result = tu_allocate_lazy_memory(cmd->device,
++                                                   iview->stencil_image->mem);
++         if (result != VK_SUCCESS)
++            return result;
++      }
+    }
+ 
+    return VK_SUCCESS;
+@@ -7584,13 +7608,33 @@ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
+ 
+    uint32_t a = cmd->dynamic_subpasses[0].depth_stencil_attachment.attachment;
+    if (pRenderingInfo->pDepthAttachment || pRenderingInfo->pStencilAttachment) {
+-      const struct VkRenderingAttachmentInfo *common_info =
++      const struct VkRenderingAttachmentInfo *depth_info =
+          (pRenderingInfo->pDepthAttachment &&
+           pRenderingInfo->pDepthAttachment->imageView != VK_NULL_HANDLE) ?
+-         pRenderingInfo->pDepthAttachment :
+-         pRenderingInfo->pStencilAttachment;
++         pRenderingInfo->pDepthAttachment : NULL;
++      const struct VkRenderingAttachmentInfo *stencil_info =
++         (pRenderingInfo->pStencilAttachment &&
++          pRenderingInfo->pStencilAttachment->imageView != VK_NULL_HANDLE) ?
++         pRenderingInfo->pStencilAttachment : NULL;
++      const struct VkRenderingAttachmentInfo *common_info =
++         depth_info ? depth_info : stencil_info;
+       if (common_info && common_info->imageView != VK_NULL_HANDLE) {
+-         VK_FROM_HANDLE(tu_image_view, view, common_info->imageView);
++         const struct tu_image_view *view;
++         if (depth_info && stencil_info &&
++             depth_info->imageView != stencil_info->imageView) {
++            VK_FROM_HANDLE(tu_image_view, depth_view, depth_info->imageView);
++            VK_FROM_HANDLE(tu_image_view, stencil_view, stencil_info->imageView);
++            cmd->dynamic_ds_view = *depth_view;
++            cmd->dynamic_ds_view.stencil_image = stencil_view->image;
++            cmd->dynamic_ds_view.view_depth =
++               const_cast<struct fdl6_view *>(tu_image_view_fdl_view(depth_view, false));
++            cmd->dynamic_ds_view.view_stencil =
++               const_cast<struct fdl6_view *>(tu_image_view_fdl_view(stencil_view, true));
++            view = &cmd->dynamic_ds_view;
++         } else {
++            VK_FROM_HANDLE(tu_image_view, single_view, common_info->imageView);
++            view = single_view;
++         }
+          if (pRenderingInfo->pDepthAttachment) {
+             cmd->state.clear_values[a].depthStencil.depth =
+                pRenderingInfo->pDepthAttachment->clearValue.depthStencil.depth;
+@@ -7609,10 +7653,35 @@ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
+ 
+          cmd->state.attachments[a] = view;
+ 
++         const struct VkRenderingAttachmentInfo *depth_resolve =
++            (depth_info && depth_info->resolveMode != VK_RESOLVE_MODE_NONE &&
++             depth_info->resolveImageView != VK_NULL_HANDLE) ?
++            depth_info : NULL;
++         const struct VkRenderingAttachmentInfo *stencil_resolve =
++            (stencil_info && stencil_info->resolveMode != VK_RESOLVE_MODE_NONE &&
++             stencil_info->resolveImageView != VK_NULL_HANDLE) ?
++            stencil_info : NULL;
++         const struct VkRenderingAttachmentInfo *common_resolve =
++            depth_resolve ? depth_resolve : stencil_resolve;
++         const struct tu_image_view *resolve_view = NULL;
++         if (depth_resolve && stencil_resolve &&
++             depth_resolve->resolveImageView != stencil_resolve->resolveImageView) {
++            VK_FROM_HANDLE(tu_image_view, depth_rview, depth_resolve->resolveImageView);
++            VK_FROM_HANDLE(tu_image_view, stencil_rview, stencil_resolve->resolveImageView);
++            cmd->dynamic_ds_resolve_view = *depth_rview;
++            cmd->dynamic_ds_resolve_view.stencil_image = stencil_rview->image;
++            cmd->dynamic_ds_resolve_view.view_depth =
++               const_cast<struct fdl6_view *>(tu_image_view_fdl_view(depth_rview, false));
++            cmd->dynamic_ds_resolve_view.view_stencil =
++               const_cast<struct fdl6_view *>(tu_image_view_fdl_view(stencil_rview, true));
++            resolve_view = &cmd->dynamic_ds_resolve_view;
++         } else if (common_resolve) {
++            VK_FROM_HANDLE(tu_image_view, single_rview, common_resolve->resolveImageView);
++            resolve_view = single_rview;
++         }
++
+          if (!msrtss && cmd->dynamic_subpasses[0].resolve_count >
+              cmd->dynamic_subpasses[0].color_count) {
+-            VK_FROM_HANDLE(tu_image_view, resolve_view,
+-                           common_info->resolveImageView);
+             a = cmd->dynamic_subpasses[0].resolve_attachments[cmd->dynamic_subpasses[0].color_count].attachment;
+             cmd->state.attachments[a] = resolve_view;
+          }
+@@ -7625,8 +7694,6 @@ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
+              VK_ATTACHMENT_UNUSED) {
+             a = cmd->dynamic_subpasses[1].depth_stencil_attachment.attachment;
+             if (a != VK_ATTACHMENT_UNUSED) {
+-               VK_FROM_HANDLE(tu_image_view, resolve_view,
+-                              common_info->resolveImageView);
+                cmd->state.attachments[a] = resolve_view;
+             }
+          }
+@@ -8488,8 +8555,13 @@ tu6_build_depth_plane_z_mode(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+    const struct tu_subpass *subpass = cmd->state.subpass;
+ 
+    VkFormat depth_format = VK_FORMAT_UNDEFINED;
+-   if (subpass->depth_stencil_attachment.attachment != VK_ATTACHMENT_UNUSED)
+-      depth_format = pass->attachments[subpass->depth_stencil_attachment.attachment].format;
++   bool separate_stencil = false;
++   if (subpass->depth_stencil_attachment.attachment != VK_ATTACHMENT_UNUSED) {
++      const struct tu_render_pass_attachment *ds_att =
++         &pass->attachments[subpass->depth_stencil_attachment.attachment];
++      depth_format = ds_att->format;
++      separate_stencil = ds_att->separate_stencil;
++   }
+ 
+    bool fs_kill_fragments =
+       fs->variant->has_kill ||
+@@ -8544,12 +8616,12 @@ tu6_build_depth_plane_z_mode(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+ 
+    /* A6XX may hang in sysmem with this combination of states. */
+    if (CHIP == A6XX && zmode == A6XX_EARLY_Z_LATE_Z &&
+-       depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT && fs_kill_fragments &&
++       separate_stencil && fs_kill_fragments &&
+        stencil_test_enable && !depth_test_enable)
+       zmode = A6XX_LATE_Z;
+ 
+    if (CHIP == A6XX && FD_QUIRK(cmd->device->physical_device->info, QCTDD05884411_stencil_toggle) &&
+-       zmode == A6XX_EARLY_Z_LATE_Z && depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT && stencil_test_enable)
++       zmode == A6XX_EARLY_Z_LATE_Z && separate_stencil && stencil_test_enable)
+       zmode = A6XX_LATE_Z;
+ 
+    if ((stencil_test_enable && depth_format == VK_FORMAT_S8_UINT) ||
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+index a113e43..13842ab 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -770,6 +770,8 @@ struct tu_cmd_buffer
+    struct tu_subpass_attachment dynamic_custom_resolve_attachments[MAX_RTS];
+    struct tu_subpass_attachment dynamic_unresolve_attachments[MAX_RTS + 1];
+    const struct tu_image_view *dynamic_attachments[3 * (MAX_RTS + 1) + 2];
++   struct tu_image_view dynamic_ds_view;
++   struct tu_image_view dynamic_ds_resolve_view;
+    VkClearValue dynamic_clear_values[3 * (MAX_RTS + 1)];
+    struct tu_image_view dynamic_msrtss_iviews[MAX_RTS + 1];
+    struct tu_image dynamic_msrtss_images[MAX_RTS + 1];
+diff --git a/src/freedreno/vulkan/tu_image.cc b/src/freedreno/vulkan/tu_image.cc
+index 31e118d..964b818 100644
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -284,6 +284,10 @@ tu_image_view_init(struct tu_device *device,
+ 
+    TU_CALLX(device, fdl6_view_init)(&iview->view, layouts, &args, device->use_z24uint_s8uint);
+ 
++   iview->stencil_image = NULL;
++   iview->view_depth = NULL;
++   iview->view_stencil = NULL;
++
+    if (image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
+       VkImageAspectFlags other_aspect =
+          (aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) ?
+diff --git a/src/freedreno/vulkan/tu_image.h b/src/freedreno/vulkan/tu_image.h
+index 942cdfc..51b0eba 100644
+--- a/src/freedreno/vulkan/tu_image.h
++++ b/src/freedreno/vulkan/tu_image.h
+@@ -85,6 +85,7 @@ struct tu_image_view
+    struct vk_image_view vk;
+ 
+    struct tu_image *image; /**< VkImageViewCreateInfo::image */
++   struct tu_image *stencil_image; /**< separate stencil image in dynamic rendering */
+ 
+    struct fdl6_view view;
+    struct fdl6_view view_ds_other_aspect; /* for d32s8 separate depth/stencil */
+@@ -100,10 +101,11 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(tu_image_view, vk.base, VkImageView,
+ static inline const struct fdl6_view *
+ tu_image_view_fdl_view(const struct tu_image_view *iview, bool stencil)
+ {
+-   if (iview->image->vk.format != VK_FORMAT_D32_SFLOAT_S8_UINT)
+-      return &iview->view;
+-
+-   return stencil ? iview->view_stencil : iview->view_depth;
++   if (stencil && iview->view_stencil)
++      return iview->view_stencil;
++   if (!stencil && iview->view_depth)
++      return iview->view_depth;
++   return &iview->view;
+ }
+ 
+ void
+diff --git a/src/freedreno/vulkan/tu_lrz.cc b/src/freedreno/vulkan/tu_lrz.cc
+index ca0298a..290b6ef 100644
+--- a/src/freedreno/vulkan/tu_lrz.cc
++++ b/src/freedreno/vulkan/tu_lrz.cc
+@@ -1194,7 +1194,7 @@ static bool
+ tu_has_potential_stencil_feedback_loop(struct tu_cmd_buffer *cmd, const struct tu_shader *fs)
+ {
+    uint32_t ds_att = cmd->state.subpass->depth_stencil_attachment.attachment;
+-   if (ds_att == VK_ATTACHMENT_UNUSED || !vk_format_has_stencil(cmd->state.pass->attachments[ds_att].format))
++   if (ds_att == VK_ATTACHMENT_UNUSED || !tu_attachment_has_stencil(&cmd->state.pass->attachments[ds_att]))
+       return false;
+ 
+    if ((cmd->state.pipeline_feedback_loops & VK_IMAGE_ASPECT_STENCIL_BIT) ||
+@@ -1247,7 +1247,7 @@ tu_lrz_track_stencil_tag_state(struct tu_cmd_buffer *cmd, uint32_t a)
+    if (cmd->state.rp.lrz_write_disabled)
+       return;
+ 
+-   if (!vk_format_has_stencil(cmd->state.pass->attachments[a].format))
++   if (!tu_attachment_has_stencil(&cmd->state.pass->attachments[a]))
+       return;
+ 
+    const struct vk_depth_stencil_state *ds = &cmd->vk.dynamic_graphics_state.ds;
+diff --git a/src/freedreno/vulkan/tu_pass.cc b/src/freedreno/vulkan/tu_pass.cc
+index 847f7d9..6b40616 100644
+--- a/src/freedreno/vulkan/tu_pass.cc
++++ b/src/freedreno/vulkan/tu_pass.cc
+@@ -846,7 +846,7 @@ tu_render_pass_gmem_config(struct tu_render_pass *pass,
+                            att->first_subpass_idx, att->last_subpass_idx);
+ 
+             /* take into account the separate stencil: */
+-            if (att->format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
++            if (att->separate_stencil) {
+                cpp1 = (att->samples == 1);
+                att_gmem_alloc[i * 2 + 1] =
+                   tu_gmem_alloc(gmem_alloc, &num_gmem_alloc, att->samples,
+@@ -929,7 +929,7 @@ tu_render_pass_gmem_config(struct tu_render_pass *pass,
+             continue;
+ 
+          att->gmem_offset[layout] = att_gmem_alloc[2 * i]->gmem_offset;
+-         if (att->format == VK_FORMAT_D32_SFLOAT_S8_UINT)
++         if (att->separate_stencil)
+             att->gmem_offset_stencil[layout] = att_gmem_alloc[2 * i + 1]->gmem_offset;
+       }
+    }
+@@ -950,10 +950,14 @@ tu_render_pass_bandwidth_config(struct tu_render_pass *pass)
+       /* approximate tu_load_gmem_attachment */
+       if (att->load)
+          pass->gmem_bandwidth_per_pixel += att->cpp;
++      if (att->load_stencil)
++         pass->gmem_bandwidth_per_pixel += att->samples;
+ 
+       /* approximate tu_store_gmem_attachment */
+       if (att->store)
+          pass->gmem_bandwidth_per_pixel += att->cpp;
++      if (att->store_stencil)
++         pass->gmem_bandwidth_per_pixel += att->samples;
+ 
+       /* approximate tu_clear_sysmem_attachment */
+       if (att->clear_mask)
+@@ -993,6 +997,18 @@ attachment_set_ops(struct tu_device *device,
+    bool stencil_load = (stencil_load_op == VK_ATTACHMENT_LOAD_OP_LOAD);
+    bool stencil_store = (stencil_store_op == VK_ATTACHMENT_STORE_OP_STORE);
+ 
++   if (att->separate_stencil) {
++      if (att->clear_mask)
++         att->clear_mask = VK_IMAGE_ASPECT_DEPTH_BIT;
++      if (stencil_clear)
++         att->clear_mask |= VK_IMAGE_ASPECT_STENCIL_BIT;
++      if (stencil_load)
++         att->load_stencil = true;
++      if (stencil_store)
++         att->store_stencil = true;
++      return;
++   }
++
+    switch (att->format) {
+    case VK_FORMAT_D24_UNORM_S8_UINT: /* || stencil load/store */
+       if (att->clear_mask)
+@@ -1018,16 +1034,6 @@ attachment_set_ops(struct tu_device *device,
+       att->load = stencil_load;
+       att->store = stencil_store;
+       break;
+-   case VK_FORMAT_D32_SFLOAT_S8_UINT: /* separate stencil */
+-      if (att->clear_mask)
+-         att->clear_mask = VK_IMAGE_ASPECT_DEPTH_BIT;
+-      if (stencil_clear)
+-         att->clear_mask |= VK_IMAGE_ASPECT_STENCIL_BIT;
+-      if (stencil_load)
+-         att->load_stencil = true;
+-      if (stencil_store)
+-         att->store_stencil = true;
+-      break;
+    default:
+       break;
+    }
+@@ -1089,6 +1095,7 @@ tu_init_renderpass_attachment(struct tu_device *device,
+ {
+    att->format = pAttachment->format;
+    att->samples = samples;
++   att->separate_stencil = att->format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+    /* for d32s8, cpp is for the depth image, and
+     * att->samples will be used as the cpp for the stencil image
+     */
+@@ -1471,6 +1478,7 @@ tu_setup_dynamic_attachment(struct tu_render_pass_attachment *att,
+    *att = {};
+    att->format = view->vk.format;
+    att->samples = samples;
++   att->separate_stencil = att->format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+ 
+    /* for d32s8, cpp is for the depth image, and
+     * att->samples will be used as the cpp for the stencil image
+@@ -1659,11 +1667,16 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
+    }
+ 
+    if (info->pDepthAttachment || info->pStencilAttachment) {
+-      const struct VkRenderingAttachmentInfo *common_info =
++      const struct VkRenderingAttachmentInfo *depth_info =
+          (info->pDepthAttachment &&
+           info->pDepthAttachment->imageView != VK_NULL_HANDLE) ?
+-         info->pDepthAttachment :
+-         info->pStencilAttachment;
++         info->pDepthAttachment : NULL;
++      const struct VkRenderingAttachmentInfo *stencil_info =
++         (info->pStencilAttachment &&
++          info->pStencilAttachment->imageView != VK_NULL_HANDLE) ?
++         info->pStencilAttachment : NULL;
++      const struct VkRenderingAttachmentInfo *common_info =
++         depth_info ? depth_info : stencil_info;
+ 
+       if (common_info && common_info->imageView != VK_NULL_HANDLE) {
+          VK_FROM_HANDLE(tu_image_view, view, common_info->imageView);
+@@ -1671,6 +1684,10 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
+          struct tu_render_pass_attachment *att = &pass->attachments[a];
+          tu_setup_dynamic_attachment(att, view,
+                                     static_cast<VkSampleCountFlagBits>(view->image->layout->nr_samples));
++         if (depth_info && stencil_info &&
++             depth_info->imageView != stencil_info->imageView) {
++            att->separate_stencil = true;
++         }
+          uint32_t att_idx = a++;
+          subpass->input_attachments[0].attachment = att_idx;
+          subpass->depth_stencil_attachment.attachment = att_idx;
+@@ -1736,20 +1753,33 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
+          }
+ 
+          if (!att_is_msrtss) {
+-            if (common_info->resolveMode != VK_RESOLVE_MODE_NONE &&
+-                common_info->resolveImageView) {
++            const struct VkRenderingAttachmentInfo *depth_resolve =
++               (depth_info && depth_info->resolveMode != VK_RESOLVE_MODE_NONE &&
++                depth_info->resolveImageView != VK_NULL_HANDLE) ?
++               depth_info : NULL;
++            const struct VkRenderingAttachmentInfo *stencil_resolve =
++               (stencil_info && stencil_info->resolveMode != VK_RESOLVE_MODE_NONE &&
++                stencil_info->resolveImageView != VK_NULL_HANDLE) ?
++               stencil_info : NULL;
++            const struct VkRenderingAttachmentInfo *common_resolve =
++               depth_resolve ? depth_resolve : stencil_resolve;
++            if (common_resolve) {
+                struct tu_render_pass_attachment *resolve_att = &pass->attachments[a];
+                VK_FROM_HANDLE(tu_image_view, resolve_view,
+-                              common_info->resolveImageView);
++                              common_resolve->resolveImageView);
+                tu_setup_dynamic_attachment(resolve_att, resolve_view,
+                                            VK_SAMPLE_COUNT_1_BIT);
++               if (depth_resolve && stencil_resolve &&
++                   depth_resolve->resolveImageView != stencil_resolve->resolveImageView) {
++                  resolve_att->separate_stencil = true;
++               }
+                resolve_att->gmem = false;
+                attachment_set_ops(device, resolve_att,
+                                   VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                                   VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+-                                  VK_ATTACHMENT_STORE_OP_STORE,
+-                                  VK_ATTACHMENT_STORE_OP_STORE);
+-               if (common_info->resolveMode == VK_RESOLVE_MODE_CUSTOM_BIT_EXT) {
++                                  depth_resolve ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_NONE_EXT,
++                                  stencil_resolve ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_NONE_EXT);
++               if (common_resolve->resolveMode == VK_RESOLVE_MODE_CUSTOM_BIT_EXT) {
+                   resolve_subpass->depth_stencil_attachment.attachment = a++;
+                   att->will_be_resolved = false;
+                   resolve_att->used_views = info->viewMask;
+@@ -2010,8 +2040,14 @@ tu_setup_dynamic_inheritance(struct tu_cmd_buffer *cmd_buffer,
+    if (depth_format != VK_FORMAT_UNDEFINED ||
+        stencil_format != VK_FORMAT_UNDEFINED) {
+       struct tu_render_pass_attachment *att = &pass->attachments[a];
++      *att = {};
+       att->format = depth_format != VK_FORMAT_UNDEFINED ?
+          depth_format : stencil_format;
++      att->separate_stencil =
++         att->format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
++         (depth_format != VK_FORMAT_UNDEFINED &&
++          stencil_format != VK_FORMAT_UNDEFINED &&
++          depth_format != stencil_format);
+       att->samples = subpass->samples;
+       subpass->depth_stencil_attachment.attachment = a++;
+       subpass->depth_used = depth_format != VK_FORMAT_UNDEFINED;
+diff --git a/src/freedreno/vulkan/tu_pass.h b/src/freedreno/vulkan/tu_pass.h
+index dceebd5..4e4697d 100644
+--- a/src/freedreno/vulkan/tu_pass.h
++++ b/src/freedreno/vulkan/tu_pass.h
+@@ -128,7 +128,8 @@ struct tu_render_pass_attachment
+    bool gmem;
+    int32_t gmem_offset[TU_GMEM_LAYOUT_COUNT];
+    bool will_be_resolved;
+-   /* for D32S8 separate stencil: */
++   /* for D32S8 or dynamic rendering with separate depth and stencil images: */
++   bool separate_stencil;
+    bool load_stencil;
+    bool store_stencil;
+ 
+@@ -142,6 +143,18 @@ struct tu_render_pass_attachment
+    uint32_t last_subpass_idx;
+ };
+ 
++static inline VkFormat
++tu_attachment_depth_format(const struct tu_render_pass_attachment *att)
++{
++   return att->format == VK_FORMAT_D32_SFLOAT_S8_UINT ? VK_FORMAT_D32_SFLOAT : att->format;
++}
++
++static inline bool
++tu_attachment_has_stencil(const struct tu_render_pass_attachment *att)
++{
++   return att->separate_stencil || vk_format_has_stencil(att->format);
++}
++
+ struct tu_render_pass
+ {
+    struct vk_object_base base;
+diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
+index f655df7..d570f3c 100644
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -4830,13 +4830,15 @@ tu_fill_render_pass_state(struct vk_render_pass_state *rp,
+    rp->stencil_attachment_format = VK_FORMAT_UNDEFINED;
+    rp->attachments = MESA_VK_RP_ATTACHMENT_NONE;
+    if (a != VK_ATTACHMENT_UNUSED) {
+-      VkFormat ds_format = pass->attachments[a].format;
++      const struct tu_render_pass_attachment *att = &pass->attachments[a];
++      VkFormat ds_format = att->format;
+       if (vk_format_has_depth(ds_format) && subpass->depth_used) {
+          rp->depth_attachment_format = ds_format;
+          rp->attachments |= MESA_VK_RP_ATTACHMENT_DEPTH_BIT;
+       }
+-      if (vk_format_has_stencil(ds_format) && subpass->stencil_used) {
+-         rp->stencil_attachment_format = ds_format;
++      if (tu_attachment_has_stencil(att) && subpass->stencil_used) {
++         rp->stencil_attachment_format =
++            vk_format_has_stencil(ds_format) ? ds_format : VK_FORMAT_S8_UINT;
+          rp->attachments |= MESA_VK_RP_ATTACHMENT_STENCIL_BIT;
+       }
+    }
+-- 
+2.43.0
+
