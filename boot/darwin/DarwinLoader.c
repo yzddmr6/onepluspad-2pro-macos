@@ -292,6 +292,9 @@ TryBundle:
         outside_runs[i].base = memLayout.outside[i].start;
         outside_runs[i].size = memLayout.outside[i].end - memLayout.outside[i].start;
     }
+    // The fuel gauge the AP reads itself where OPLUS's overlay describes one (its EU boards); ErhaiPower reads it.
+    em_u32 gauge = 0;
+    const BOOLEAN hasGauge = em_find_i2c_device(mHandoff->fdt, EM_MAX_FDT_SIZE, "oplus,bq27z561-battery", &gauge);
     if (!darwin_adt_set_chosen_property(tree, &tree_bytes, tree_cap, "dram-base",
                                         (const UINT8 *)&memLayout.dram_base, sizeof(memLayout.dram_base)) ||
         !darwin_adt_set_chosen_property(tree, &tree_bytes, tree_cap, "dram-size",
@@ -303,11 +306,14 @@ TryBundle:
         !darwin_adt_set_chosen_property(tree, &tree_bytes, tree_cap, "darwinboot-memory-excluded",
                                         (const UINT8 *)excl_runs, memLayout.excluded_count * sizeof(struct em_run)) ||
         !darwin_adt_set_chosen_property(tree, &tree_bytes, tree_cap, "darwinboot-memory-outside",
-                                        (const UINT8 *)outside_runs, sizeof(outside_runs))) {
-        checkpoint(box, "ADT dynamic memory update failed\n");
+                                        (const UINT8 *)outside_runs, sizeof(outside_runs)) ||
+        (hasGauge && !darwin_adt_set_chosen_property(tree, &tree_bytes, tree_cap, "erhai-battery-gauge",
+                                                     (const UINT8 *)&gauge, sizeof(gauge)))) {
+        checkpoint(box, "ADT /chosen update failed\n");
         status = EFI_COMPROMISED_DATA;
         goto FailBeforeExit;
     }
+    if (hasGauge) checkpoint(box, "DarwinBoot battery gauge on I2C\n");
 
     mExpectedWindowSize = memLayout.main_span;
     UINTN pos = 0, seed = MAX_UINTN, trust = MAX_UINTN, policy = MAX_UINTN;

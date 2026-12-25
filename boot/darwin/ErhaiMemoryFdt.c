@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Freestanding live ABL FDT memory-layout parser and UEFI memory-map planner.
+// Freestanding live ABL FDT memory-layout parser and UEFI memory-map planner, and the device lookups DarwinLoader
+// publishes from the same tree.
 // Mirrors tools/erhai-memory.py so one erhai-esp.fd + UniXNU.efi + BOOT.BIN
 // adapts at boot time to any RAM SKU (e.g. 12 GB / 16 GB) without build-time maps.
 #include "ErhaiMemoryFdt.h"
@@ -490,6 +491,59 @@ int em_parse_fdt(
     }
     out->fdt_total_size = totalsize;
     return 1;
+}
+
+static int em_list_has(const em_u8 *data, em_u32 len, const char *want)
+{
+    em_u32 i = 0U;
+    while (i < len) {
+        em_u32 j = 0U;
+        while (i + j < len && data[i + j] != 0U && want[j] != '\0' && data[i + j] == (em_u8)want[j]) ++j;
+        if (i + j < len && data[i + j] == 0U && want[j] == '\0') return 1;
+        while (i < len && data[i] != 0U) ++i;
+        ++i;
+    }
+    return 0;
+}
+
+struct em_find_frame {
+    em_u8  status_ok;
+    em_u8  match;
+    em_u8  has_reg;
+    em_u32 reg;
+};
+
+int em_find_i2c_device(const void *fdt, em_size fdt_cap, const char *compatible, em_u32 *address)
+{
+    struct em_fdt h;
+    if (!compatible || !address || !em_fdt_open(fdt, fdt_cap, &h)) return 0;
+    struct em_find_frame stack[EM_MAX_DEPTH];
+    struct em_fdt_token t;
+
+    while (em_fdt_next(&h, &t) && t.tag != EM_FDT_END) {
+        if (t.depth >= EM_MAX_DEPTH) continue;
+        struct em_find_frame *f = &stack[t.depth];
+        if (t.tag == EM_FDT_BEGIN) {
+            em_zero_bytes(f, sizeof(*f));
+            f->status_ok = 1U;
+        } else if (t.tag == EM_FDT_END_NODE) {
+            // ABL merges the stock overlay's fragments into the boot DTB's disabled /erhai-abl/overlay-sink, whatever bus
+            // each targets, so only the node's own status says the board has the device. The address: 7-bit, not the
+            // general call address 0 (Linux drivers/i2c/i2c-core-base.c i2c_check_addr_validity).
+            if (f->match && f->has_reg && f->status_ok && f->reg >= 1U && f->reg <= 0x7fU) {
+                *address = f->reg;
+                return 1;
+            }
+        } else if (em_streq(t.name, "status")) {
+            f->status_ok = (em_u8)em_status_is_okay(t.data, t.len);
+        } else if (em_streq(t.name, "compatible")) {
+            f->match = (em_u8)em_list_has(t.data, t.len, compatible);
+        } else if (em_streq(t.name, "reg") && t.len == 4U) {
+            f->has_reg = 1U;
+            f->reg = em_be32(t.data);
+        }
+    }
+    return 0;
 }
 
 static int em_push_entry(

@@ -192,6 +192,40 @@ class DynamicMemoryTest(unittest.TestCase):
         for (a, b), (x, y) in zip(ddr_rows, ddr_rows[1:]):
             self.assertLessEqual(b, x, f'DDR overlap {a:#x}..{b:#x} vs {x:#x}..{y:#x}')
 
+    def run_find_i2c(self, dtb_path, compatible='oplus,bq27z561-battery'):
+        out = subprocess.check_output([str(self.bin), 'find-i2c', str(dtb_path), compatible], text=True)
+        return out.strip()
+
+    def test_i2c_device_found_when_enabled(self):
+        # The live tree ABL hands on: the boot DTB's __symbols__ point every label a stock overlay targets, here the
+        # gauge-id 2 overlays' (erhai_GDPR, erhai-O_EU) qupv3_hub_i2c1, at the disabled /erhai-abl/overlay-sink.
+        def tree(node_status=b'okay\0', compatible=b'oplus,bq27z561-battery\0', reg=0x55):
+            node = [('status', node_status), ('compatible', compatible), ('reg', u32(reg))]
+            return build_fdt(('', [('#address-cells', u32(2)), ('#size-cells', u32(2))], [
+                ('erhai-abl', [('status', b'disabled\0')], [
+                    ('overlay-sink', [('status', b'ok\0'), ('#address-cells', u32(1)), ('#size-cells', u32(0))], [
+                        ('bq27541-battery@55', node, []),
+                    ]),
+                ]),
+            ]))
+        path = self.root / 'gauge.dtb'
+        cases = {
+            'enabled': (tree(), '85'),
+            'later_in_compatible_list': (tree(compatible=b'ti,bq27z561\0oplus,bq27z561-battery\0'), '85'),
+            'node_disabled': (tree(node_status=b'disabled\0'), 'none'),
+            'other_device': (tree(compatible=b'oplus-maxim\0'), 'none'),
+            'prefix_only': (tree(compatible=b'oplus,bq27z561\0'), 'none'),
+            'longer_name': (tree(compatible=b'oplus,bq27z561-battery2\0'), 'none'),
+            'not_an_i2c_address': (tree(reg=0x80), 'none'),
+            'general_call': (tree(reg=0), 'none'),
+        }
+        for name, (blob, want) in cases.items():
+            with self.subTest(name):
+                path.write_bytes(blob)
+                self.assertEqual(self.run_find_i2c(path), want)
+        path.write_bytes(tree()[:-24])
+        self.assertEqual(self.run_find_i2c(path), 'none')
+
     def test_real_16gb_live_fdt_matches_python_bit_for_bit(self):
         self.assert_matches_python_oracle(LIVE_16G)
 

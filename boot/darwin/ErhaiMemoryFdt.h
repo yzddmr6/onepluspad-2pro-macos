@@ -94,6 +94,10 @@ int em_parse_fdt(
     em_u32 board_reserved_count,
     struct em_memory_layout *out);
 
+// Find an enabled node (status absent, "okay" or "ok") whose compatible list holds the string and whose reg is one
+// 7-bit I2C address. Returns 1 and the address when found.
+int em_find_i2c_device(const void *fdt, em_size fdt_cap, const char *compatible, em_u32 *address);
+
 // Apply the fd_map() policy (tests/boot/memory_oracle.py) to a base UEFI descriptor table,
 // returning the dynamic UEFI regions and the EFI-reclaimable outside RAM runs.
 // Returns 1 on success.

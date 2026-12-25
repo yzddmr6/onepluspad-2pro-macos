@@ -208,6 +208,21 @@ static int cmd_patch_adt(const char *dtb_path, const char *adt_in_path, const ch
     return 0;
 }
 
+static int cmd_find_i2c(const char *dtb_path, const char *compatible)
+{
+    size_t dtb_len = 0;
+    uint8_t *dtb = read_file(dtb_path, &dtb_len);
+    if (!dtb) {
+        fprintf(stderr, "cannot read %s\n", dtb_path);
+        return 2;
+    }
+    em_u32 address = 0;
+    if (em_find_i2c_device(dtb, dtb_len, compatible, &address)) printf("%u\n", address);
+    else printf("none\n");
+    free(dtb);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 3 && strcmp(argv[1], "parse") == 0) {
@@ -216,6 +231,9 @@ int main(int argc, char **argv)
     if (argc == 5 && strcmp(argv[1], "patch-adt") == 0) {
         return cmd_patch_adt(argv[2], argv[3], argv[4]);
     }
-    fprintf(stderr, "usage: %s parse DTB [BASE_TXT] | patch-adt DTB ADT_IN ADT_OUT\n", argv[0]);
+    if (argc == 4 && strcmp(argv[1], "find-i2c") == 0) {
+        return cmd_find_i2c(argv[2], argv[3]);
+    }
+    fprintf(stderr, "usage: %s parse DTB [BASE_TXT] | patch-adt DTB ADT_IN ADT_OUT | find-i2c DTB COMPATIBLE\n", argv[0]);
     return 2;
 }
