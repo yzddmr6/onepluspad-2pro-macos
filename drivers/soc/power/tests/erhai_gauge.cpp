@@ -3,6 +3,7 @@
 #include "ErhaiGauge.h"
 #include <cassert>
 #include <cstdio>
+#include <cstring>
 
 using namespace erhaipower;
 
@@ -19,6 +20,39 @@ struct SweepGauge {
         regs[reads++] = reg;
         data[0] = 0x2c;   // 300: a valid word for every field
         data[1] = 0x01;
+        return 0;
+    }
+};
+
+// A gauge that answers MACData() with its HMAC once the flow of SLUUBO7 8.2.2 was written to it, in order, and its
+// temperature unless told to fail that many times.
+struct FakeGauge {
+    uint8_t hmac[kGaugeAuthBytes];
+    uint8_t log[64][40];
+    unsigned lens[64], writes = 0, reads = 0, temperatureReads = 0, sleptMs = 0;
+    int failWrite = -1;
+    unsigned temperatureFailures = 0, temperatureAtMs[4] = {};
+    int write(uint8_t address, const uint8_t *bytes, unsigned n)
+    {
+        assert(address == 0x55 && n <= sizeof log[0]);
+        if (int(writes) == failWrite) return -5;
+        std::memcpy(log[writes], bytes, n);
+        lens[writes++] = n;
+        return 0;
+    }
+    int read(uint8_t address, uint8_t reg, uint8_t *data, unsigned n)
+    {
+        assert(address == 0x55);
+        if (reg == 0x06 && n == 2) {
+            if (temperatureReads < 4) temperatureAtMs[temperatureReads] = sleptMs;
+            ++temperatureReads;
+            if (!temperatureFailures) return 0;
+            --temperatureFailures;
+            return -5;
+        }
+        assert(reg == 0x40 && n == kGaugeAuthBytes && writes % 4 == 0 && writes && sleptMs >= 200);
+        ++reads;
+        std::memcpy(data, hmac, n);
         return 0;
     }
 };
@@ -106,6 +140,94 @@ int main()
         gaugeSweep(static_cast<SweepGauge *>(nullptr), 0x55, s, [](int) { assert(false); });
         assert(!(s.valid & gaugeFields()) && pagani_bm_has(&s, PbmStatus));
     }
+
+    // The authentication flow.
+    uint8_t challenge[kGaugeAuthBytes], expected[kGaugeAuthBytes];
+    for (unsigned i = 0; i < kGaugeAuthBytes; ++i) {
+        challenge[i] = uint8_t(0x11 * i + 3);
+        expected[i] = uint8_t(0xa5 ^ i);
+    }
+    FakeGauge g = {};
+    std::memcpy(g.hmac, expected, sizeof expected);
+    assert(gaugeHmac(g, 0x55, challenge, expected, [&](uint32_t ms) { g.sleptMs += ms; }));
+    // AltManufacturerAccess() 0x0000, the challenge at MACData(), the inverted sum, the length 0x24.
+    assert(g.lens[0] == 3 && g.log[0][0] == 0x3e && g.log[0][1] == 0 && g.log[0][2] == 0);
+    assert(g.lens[1] == 33 && g.log[1][0] == 0x40 && !std::memcmp(&g.log[1][1], challenge, sizeof challenge));
+    unsigned sum = 0;
+    for (uint8_t c : challenge) sum += c;
+    assert(g.lens[2] == 2 && g.log[2][0] == 0x60 && g.log[2][1] == uint8_t(0xff - (sum & 0xff)));
+    assert(g.lens[3] == 2 && g.log[3][0] == 0x61 && g.log[3][1] == 0x24 && g.reads == 1);
+    // Another HMAC, one byte off, is not genuine; nor is a failed transfer, which reads nothing.
+    g = {};
+    std::memcpy(g.hmac, expected, sizeof expected);
+    g.hmac[31] ^= 1;
+    assert(!gaugeHmac(g, 0x55, challenge, expected, [&](uint32_t ms) { g.sleptMs += ms; }));
+    g = {};
+    g.failWrite = 2;
+    assert(!gaugeHmac(g, 0x55, challenge, expected, [&](uint32_t ms) { g.sleptMs += ms; }) && !g.reads);
+
+    // Properties 30 and 40: SMEM item 418 with the challenge and its HMAC at sha256_rst_k0.
+    uint8_t item[kGaugeAuthAt + 2 * kGaugeAuthBytes] = {};
+    std::memcpy(item + kGaugeAuthAt, challenge, sizeof challenge);
+    std::memcpy(item + kGaugeAuthAt + kGaugeAuthBytes, expected, sizeof expected);
+    const int32_t whole = sizeof item;
+    auto sleep = [&](uint32_t ms) { g.sleptMs += ms; };
+    // Decided at the first sweep, and published only then.
+    GaugeAuth a;
+    PbmState p = {};
+    a.publish(p);
+    assert(!(p.valid & gaugeAuthFields()));
+    g = {};
+    std::memcpy(g.hmac, expected, sizeof expected);
+    assert(a.due(false));
+    gaugeAuthenticate(a, &g, 0x55, item, whole, sleep);
+    assert(a.auth == 1 && a.hmac == 1 && g.reads == 1 && g.temperatureReads == 1);
+    a.publish(p);
+    assert(p.value[PbmAuth] == 1 && p.value[PbmHmac] == 1 && (p.valid & gaugeAuthFields()) == gaugeAuthFields());
+    // Both 1: nothing again, not even when a charger comes online.
+    assert(!a.due(false) && !a.due(true) && !a.due(true));
+    // A failed transfer is 0, as init_sha256_gauge_auth has it, and the charger's next arrival tries again; a sweep
+    // without one does not.
+    a = {};
+    g = {};
+    std::memcpy(g.hmac, expected, sizeof expected);
+    g.failWrite = 1;
+    assert(a.due(true));
+    gaugeAuthenticate(a, &g, 0x55, item, whole, sleep);
+    assert(a.auth == 1 && a.hmac == 0 && !g.reads);
+    assert(!a.due(true) && !a.due(false));
+    g.failWrite = -1;
+    g.writes = 0;
+    assert(a.due(true));
+    gaugeAuthenticate(a, &g, 0x55, item, whole, sleep);
+    assert(a.auth == 1 && a.hmac == 1 && g.reads == 1);
+    // No challenge in SMEM, or a short item, is 0 without a transfer; so is a bus that did not map.
+    a = {};
+    g = {};
+    gaugeAuthenticate(a, &g, 0x55, item, -1, sleep);
+    gaugeAuthenticate(a, &g, 0x55, item, whole - 1, sleep);
+    assert(a.auth == 1 && a.hmac == 0 && !g.writes);
+    a = {};
+    gaugeAuthenticate(a, static_cast<FakeGauge *>(nullptr), 0x55, item, whole, sleep);
+    assert(a.auth == 0 && a.hmac == 0);
+    // auth: the temperature, read once more 10 ms after a failed read; two failures are 0, as many times as the sweep
+    // failed before.
+    a = {};
+    g = {};
+    std::memcpy(g.hmac, expected, sizeof expected);
+    g.temperatureFailures = 1;
+    gaugeAuthenticate(a, &g, 0x55, item, whole, sleep);
+    assert(a.auth == 1 && g.temperatureReads == 2 && g.temperatureAtMs[1] - g.temperatureAtMs[0] >= kGaugeTemperatureRetryMs);
+    a = {};
+    g = {};
+    std::memcpy(g.hmac, expected, sizeof expected);
+    g.temperatureFailures = 2;
+    gaugeAuthenticate(a, &g, 0x55, item, whole, sleep);
+    assert(a.auth == 0 && a.hmac == 1 && g.temperatureReads == 2);
+    // An auth of 0 is decided again when a charger comes online, and a 1 stays.
+    assert(!a.due(false) && a.due(true));
+    gaugeAuthenticate(a, &g, 0x55, item, whole, sleep);
+    assert(a.auth == 1 && a.hmac == 1 && g.reads == 1 && g.temperatureReads == 3);
     std::puts("PASS erhai gauge");
     return 0;
 }

@@ -88,7 +88,7 @@ constexpr uint64_t kIpcc = ERHAI_ADSP_IPCC, kAoss = ERHAI_ADSP_AOSS, kRscDrv = E
 constexpr uint64_t kCmdDb = ERHAI_ADSP_CMD_DB, kCmdDbSize = ERHAI_ADSP_CMD_DB_SIZE;
 constexpr uint64_t kAdspBase = ERHAI_ADSP_IMAGE_BASE, kAdspSize = ERHAI_ADSP_IMAGE_SIZE;
 constexpr uint64_t kDtbBase = ERHAI_ADSP_DTB_BASE, kDtbSize = ERHAI_ADSP_DTB_SIZE;
-constexpr uint32_t kPasAdsp = 1, kPasDtb = 36, kRemotePid = 2, kItemIn = 443, kItemOut = 429, kItemCrash = 423;
+constexpr uint32_t kPasAdsp = 1, kPasDtb = 36, kRemotePid = 2, kItemIn = 443, kItemOut = 429, kItemCrash = 423, kItemGaugeAuth = 418;
 constexpr uint32_t kItemGlinkDesc = 478, kItemGlinkTx = 479, kItemGlinkRx = 480, kGlinkFifo = 0x4000;
 constexpr uint32_t kFatal = 1u << 0, kReady = 1u << 1, kHandover = 1u << 2;
 constexpr uint32_t kEvSmp2p = 1, kEvGlink = 2, kEvAop = 4, kEvSend = 16;
@@ -1429,6 +1429,20 @@ extern "C" int sm8750_adsp_survey(Sm8750AdspSurvey *out) {
     if (!gStage) gStage = Sm8750AdspMapped;
     survey(out);
     return 0;
+}
+
+extern "C" int32_t sm8750_smem_gauge_auth_info(void *out, uint32_t capacity) {
+    QcomSmemPartition global;
+    uint32_t at = 0, size = 0;
+    if (qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &global) ||
+        qcom_smem_find(&gSmem, &global, kItemGaugeAuth, &at, &size))
+        return -1;
+    auto *bytes = static_cast<uint8_t *>(out);
+    for (uint32_t n = 0; n < capacity && n < size; n += 4) {
+        const uint32_t word = qcom_smem_read32(&gSmem, at + n);
+        for (uint32_t k = 0; k < 4 && n + k < capacity && n + k < size; ++k) bytes[n + k] = uint8_t(word >> (8 * k));
+    }
+    return int32_t(size);
 }
 
 extern "C" Sm8750AdspChannel *sm8750_adsp_channel(const char *name, uint32_t intent_size, uint32_t intent_count, int initiator,

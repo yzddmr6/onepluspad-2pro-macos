@@ -103,6 +103,12 @@ uint32_t sm8750_qrtr_charger_pd(uint32_t *ups);
 void sm8750_port_events(bool (*event)(void *context, const uint8_t *data, uint32_t length), void *context);
 void sm8750_port_done(void);
 
+/* ---- the battery gauge's authentication ----
+ * Copies at most capacity bytes of SMEM item 418 (SMEM_RESERVED_BOOT_INFO_FOR_APPS), oplus_gauge_auth_info_type, where XBL leaves the
+ * challenge and HMAC the pack's gauge answers it with: the item's size, or -1 when XBL left no such item. Call it after a frame from the
+ * DSP: Sm8750Power maps SMEM before it starts the DSP. Read only. */
+int32_t sm8750_smem_gauge_auth_info(void *out, uint32_t capacity);
+
 #ifdef __cplusplus
 }
 #endif

@@ -87,6 +87,7 @@ static uint8_t gaugeAddress;
 static bool gaugeReady;
 static erhaipower::GaugeRate gaugeRate;
 static sm8750tlmm::I2cBus gaugeBus;
+static erhaipower::GaugeAuth gaugeAuth;   // OPLUS battery properties 30 and 40 (ErhaiGauge.h)
 // While a pump session is wanted or closing the battery manager is read this often: the session takes the gauge
 // on its 250 ms tick (sc8547a's attach work) and counts a reading older than 1 s as failed.
 constexpr uint64_t pumpPeriodMs = 250;
@@ -311,6 +312,8 @@ static void reset(uint32_t epoch, uint32_t pd, bool ready) {
     session.epoch = epoch; session.pd = pd; session.ready = ready;
     erhai_battery_init(&session.battery);
     session.battery.external = gaugeAddress ? gaugeFields() : 0;
+    if (gaugeAddress) session.battery.external |= gaugeAuthFields();
+    gaugeAuth.publish(session.battery);
     sm8750_contract_init(&session.contract);
     sm8750_contract_allow_firmware_pdos(&session.contract, 1);
     sm8750_contract_link(&session.contract, ready);
@@ -679,11 +682,24 @@ static void charge(uint64_t now) {
     telemetry(now);
 }
 
+static void authenticateGauge() {
+    uint8_t item[kGaugeAuthAt + 2 * kGaugeAuthBytes];
+    const int32_t size = sm8750_smem_gauge_auth_info(item, sizeof item);
+    gaugeAuthenticate(gaugeAuth, gaugeReady ? &gaugeBus : nullptr, gaugeAddress, item, size,
+                      [](uint32_t ms) { IOSleep(ms); });
+    number("BatteryGaugeAuthItemBytes", size > 0 ? uint32_t(size) : 0);
+    number("BatteryGaugeAuth", uint32_t(gaugeAuth.auth));
+    number("BatteryGaugeHmac", uint32_t(gaugeAuth.hmac));
+}
+
 // Before the decision on a finished battery manager cycle (ErhaiGauge.h).
 static void readGauge(uint64_t now) {
     if (!gaugeRate.due(now)) return;
     gaugeSweep(gaugeReady ? &gaugeBus : nullptr, gaugeAddress, session.battery,
                [now](int field) { session.readAt[field] = now; });
+    PbmState &b = session.battery;
+    if (gaugeAuth.due(pagani_bm_has(&b, PbmUsbOnline) && b.value[PbmUsbOnline])) authenticateGauge();
+    gaugeAuth.publish(b);
     number("BatteryGaugeErrors", gaugeBus.errors);
 }
 

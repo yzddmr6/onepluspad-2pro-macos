@@ -113,4 +113,96 @@ inline void gaugeSweep(Bus *bus, uint8_t address, PbmState &b, Stored stored)
     }
 }
 
+// OPLUS battery properties 30 (auth) and 40 (hmac), 1 or 0, are the gauge's as well, decided as OPLUS's driver for it
+// does (oplus_hal_bq27z561.c), with SLUUBO7 8.2.2's transfers rather than its split blocks, retries and polling:
+//  - auth (bq27z561_get_battery_authenticate): the gauge answers its temperature in one of two reads 10 ms apart
+//    (bq27z561_get_battery_temperature takes TEMP_MIN, the failure, after two);
+//  - hmac (init_sha256_gauge_auth): the gauge answers a challenge with the HMAC-SHA256 that XBL, which holds the key,
+//    computed for it; a failed transfer or a missing challenge is 0. XBL leaves the 32-byte challenge and that HMAC in
+//    SMEM item 418 (SMEM_RESERVED_BOOT_INFO_FOR_APPS), as sha256_rst_k0 of oplus_gauge_auth_info_type
+//    (oplus_hal_bq27z561.h), after rst_k0, rst_k1 (44 bytes each), wls_auth_data (16), rst_k2 (44) and ufcs_k0 (16).
+inline uint64_t gaugeAuthFields() { return pagani_bm_bit(PbmAuth) | pagani_bm_bit(PbmHmac); }
+constexpr uint32_t kGaugeAuthAt = 164, kGaugeAuthBytes = 32;
+// bq27z561 Technical Reference Manual (SLUUBO7) section 8.2.2: the HMAC is in MACData() 200 ms after the length.
+constexpr uint32_t kGaugeAuthWaitMs = 200;
+constexpr uint32_t kGaugeTemperatureRetryMs = 10;
+
+constexpr uint8_t gaugeRegister(int field)
+{
+    for (const GaugeCommand &c : kGaugeCommands)
+        if (c.field == field) return c.reg;
+    return 0;
+}
+
+// The authentication flow of the same section: 0x00 to 0x3e and 0x3f (AltManufacturerAccess() 0x0000), the challenge
+// to 0x40-0x5f (MACData()) in one write, the inverted 8-bit sum of those bytes to 0x60 and the length 0x24 to 0x61 (two
+// byte writes, as OPLUS's driver writes them, where 13.1.25 asks for one word); then MACData() holds the HMAC after
+// the section's 200 ms. Bus: write(address, bytes, n) and read(address, reg, data, n), 0 on success. True when the
+// gauge answers the expected HMAC; a failed transfer is false, as another HMAC is.
+template <class Bus, class Sleep>
+inline bool gaugeHmac(Bus &bus, uint8_t address, const uint8_t challenge[kGaugeAuthBytes],
+                     const uint8_t expected[kGaugeAuthBytes], Sleep sleepMs)
+{
+    uint8_t block[1 + kGaugeAuthBytes] = {0x40};
+    uint8_t sum = 0;
+    for (uint32_t i = 0; i < kGaugeAuthBytes; ++i) {
+        block[1 + i] = challenge[i];
+        sum = uint8_t(sum + challenge[i]);
+    }
+    const uint8_t mac[] = {0x3e, 0x00, 0x00}, checksum[] = {0x60, uint8_t(~sum)}, length[] = {0x61, 0x24};
+    if (bus.write(address, mac, sizeof mac) || bus.write(address, block, sizeof block) ||
+        bus.write(address, checksum, sizeof checksum) || bus.write(address, length, sizeof length))
+        return false;
+    sleepMs(kGaugeAuthWaitMs);
+    uint8_t answer[kGaugeAuthBytes];
+    if (bus.read(address, 0x40, answer, sizeof answer)) return false;
+    uint8_t differs = 0;
+    for (uint32_t i = 0; i < kGaugeAuthBytes; ++i) differs |= uint8_t(answer[i] ^ expected[i]);
+    return !differs;
+}
+
+// When OPLUS's gauge framework decides them (oplus_mms_gauge.c): at probe, here the first sweep, and again, where one
+// is 0, when a charger comes online (oplus_mms_gauge_update_change_work, on WIRED_ITEM_ONLINE). -1 until the first
+// decision.
+struct GaugeAuth {
+    int auth = -1, hmac = -1;
+    bool online = false;
+
+    // After each sweep, with the battery manager's USB online.
+    bool due(bool chargerOnline)
+    {
+        const bool attached = chargerOnline && !online;
+        online = chargerOnline;
+        return auth < 0 || (attached && (auth == 0 || hmac == 0));
+    }
+    void publish(PbmState &b) const
+    {
+        if (auth < 0) return;
+        b.value[PbmAuth] = auth;
+        b.value[PbmHmac] = hmac;
+        b.valid |= gaugeAuthFields();
+    }
+};
+
+// Decides what is not 1 yet. bus is null when its pins did not map; item and size: what sm8750_smem_gauge_auth_info
+// copied of item 418.
+template <class Bus, class Sleep>
+inline void gaugeAuthenticate(GaugeAuth &a, Bus *bus, uint8_t address, const uint8_t *item, int32_t size,
+                              Sleep sleepMs)
+{
+    if (a.auth != 1) {
+        uint8_t word[2];
+        const uint8_t temperature = gaugeRegister(PbmTemperature);
+        bool answered = bus && !bus->read(address, temperature, word, sizeof word);
+        if (bus && !answered) {
+            sleepMs(kGaugeTemperatureRetryMs);
+            answered = !bus->read(address, temperature, word, sizeof word);
+        }
+        a.auth = answered ? 1 : 0;
+    }
+    if (a.hmac != 1)
+        a.hmac = bus && size >= int32_t(kGaugeAuthAt + 2 * kGaugeAuthBytes) &&
+                 gaugeHmac(*bus, address, item + kGaugeAuthAt, item + kGaugeAuthAt + kGaugeAuthBytes, sleepMs);
+}
+
 }  // namespace erhaipower
