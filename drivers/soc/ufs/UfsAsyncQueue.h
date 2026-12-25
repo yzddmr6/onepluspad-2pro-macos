@@ -539,13 +539,21 @@ public:
         break;
       }
     }
+    if (anyExpired) {
+      // Reap commands the controller already completed before declaring a timeout recovery.
+      const uint32_t done = queue.completedMask (outstanding);
+      if (done) reapLocked (done, now, d, &cbCount);
+      const uint64_t next = nextEarliestLocked ();
+      anyExpired = next != 0 && now >= next;
+    }
     if (!anyExpired) {
       armedDeadline = nextEarliestLocked ();
       rearmDeadline = armedDeadline;
       port.unlockIrq ();
       if (rearmDeadline) port.armTimeout (rearmDeadline);
       port.unlockTimeout ();
-      return 0;
+      if (cbCount || d.wakeCount) deliver (d, cbCount);
+      return d.wakeCount + cbCount;
     }
     beginRecoveryLocked (kUfsAsyncTimeout, now, d, &cbCount);
     port.unlockIrq ();
