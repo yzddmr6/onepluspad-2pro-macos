@@ -94,6 +94,7 @@ uint32_t pagani_bm_property(const PbmState *b, int field)
 static int wanted(const PbmState *b, unsigned field)
 {
     const unsigned flags = kFields[field].flags;
+    if (b->external & pagani_bm_bit((int)field)) return 0;
     if ((flags & F_SLOW) && !b->slow_due) return 0;
     if ((flags & F_PROBE) && layout_known(b) && !b->layout_assumed) return 0;
     if ((flags & F_LAYOUT) && !layout_known(b)) return 0;
@@ -119,7 +120,7 @@ void pagani_bm_refresh(PbmState *b, int slow)
         if (want > b->refresh_wanted) b->refresh_wanted = want;
         return;
     }
-    b->slow_due = slow || !pagani_bm_has(b, PbmFull) || !layout_known(b);
+    b->slow_due = slow || (!pagani_bm_has(b, PbmFull) && !(b->external & pagani_bm_bit(PbmFull))) || !layout_known(b);
     b->cursor = 0;
     b->in_flight = 0;
     skip_to_wanted(b);
@@ -138,7 +139,7 @@ int pagani_bm_layout_from_probes(int has12, int32_t p12, int has13, int32_t p13)
 static void clear_layout_fields(PbmState *b)
 {
     for (unsigned f = 0; f < PbmFields; ++f)
-        if (kFields[f].flags & F_LAYOUT) b->valid &= ~pagani_bm_bit((int)f);
+        if ((kFields[f].flags & F_LAYOUT) && !(b->external & pagani_bm_bit((int)f))) b->valid &= ~pagani_bm_bit((int)f);
 }
 
 /* At the end of a cycle that read the probes: the layout, and a slow cycle at once to read what depends on it. */

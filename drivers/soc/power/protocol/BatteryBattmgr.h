@@ -84,7 +84,9 @@ typedef struct {
 
 typedef struct {
     int32_t value[PbmFields];
-    uint64_t valid;                 /* bit per field: answered without error in the last cycle that read it */
+    uint64_t valid;                 /* bit per field: answered without error in the last cycle that read it, or for an
+                                       external field, known to its owner */
+    uint64_t external;              /* bit per field another reader owns: never asked of the firmware */
     uint8_t cursor, in_flight, slow_due, layout, layout_assumed, enabled;
     uint32_t refresh_wanted;        /* a set or the owner asked for a new cycle while one ran (2: a slow one) */
     uint32_t cycles_done, responses, notifications, errors, timeouts, ignored, undecided_cycles;

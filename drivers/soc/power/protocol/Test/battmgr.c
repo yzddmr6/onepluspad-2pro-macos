@@ -393,6 +393,40 @@ static void test_timeouts(void)
     CHECK(b.errors == 1 && !pagani_bm_has(&b, PbmCapacity) && pagani_bm_has(&b, PbmVoltage));
 }
 
+/* Fields another reader owns are never asked, and the protocol leaves their values and valid bits alone. */
+static void test_external(void)
+{
+    Fw f;
+    PbmState b;
+    fw_battery(&f, PbmLayoutOplus);
+    pagani_bm_init(&b);
+    b.layout = PbmLayoutOplus;
+    b.external = pagani_bm_bit(PbmCapacity) | pagani_bm_bit(PbmTemperature) | pagani_bm_bit(PbmFull);
+    b.value[PbmCapacity] = 6100;
+    b.valid = pagani_bm_bit(PbmCapacity);
+    pagani_bm_refresh(&b, 1);
+    run_cycle(&b, &f);
+    CHECK(f.asked_battery[4] == 0 && f.asked_battery[12] == 0 && f.asked_battery[17] == 0);
+    CHECK(f.asked_battery[7] == 1 && f.asked_battery[16] == 1);
+    CHECK(b.value[PbmCapacity] == 6100 && pagani_bm_has(&b, PbmCapacity));
+    CHECK(!pagani_bm_has(&b, PbmTemperature) && !pagani_bm_has(&b, PbmFull) && pagani_bm_has(&b, PbmDesign));
+    /* An owned full capacity the owner has not read yet does not make every cycle a slow one. */
+    clear_asked(&f);
+    pagani_bm_refresh(&b, 0);
+    run_cycle(&b, &f);
+    CHECK(f.asked_battery[16] == 0 && f.asked_battery[7] == 1);
+    /* Deciding the layout leaves the owner's fields alone. */
+    pagani_bm_init(&b);
+    b.external = pagani_bm_bit(PbmTemperature) | pagani_bm_bit(PbmFull);
+    b.value[PbmTemperature] = 3010;
+    b.value[PbmFull] = 10725000;
+    b.valid = b.external;
+    pagani_bm_refresh(&b, 0);
+    for (int i = 0; i < 4; ++i) run_cycle(&b, &f);
+    CHECK(b.layout == PbmLayoutOplus && b.value[PbmTemperature] == 3010 && b.value[PbmFull] == 10725000);
+    CHECK(pagani_bm_has(&b, PbmTemperature) && pagani_bm_has(&b, PbmFull));
+}
+
 int main(void)
 {
     test_probes();
@@ -403,6 +437,7 @@ int main(void)
     test_sets();
     test_messages();
     test_timeouts();
+    test_external();
     printf("PASS battery manager: %u checks\n", checks);
     return 0;
 }
