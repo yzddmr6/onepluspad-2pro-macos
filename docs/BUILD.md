@@ -795,7 +795,7 @@ tools/build desktop --inputs /path/to/inputs --output /path/to/build --esp --per
   --reset-after 0 --layout linux-macos
 ```
 
-`desktop` 必须加 `--persistent-data`：系统盘从 `macos` 分区上的存储读写。`--esp` 让启动镜像从 ESP 读取 `BOOT.BIN`；`--reset-after 0` 关闭定时复位、打开启动守卫，安装包里的系统就这样构建（不加时默认 300 秒后复位，用于试验）。`--layout` 按布局算出系统盘大小，也可以不给布局而用 `--disk-size-mib`（默认 102400）。
+`desktop` 必须加 `--persistent-data` 和 `--esp`：系统盘从 `macos` 分区上的存储读写，`BOOT.BIN` 和本机身份从 ESP 读取；`--reset-after 0` 关闭定时复位、打开启动守卫，安装包里的系统就这样构建（不加时默认 300 秒后复位，用于试验）。`--layout` 按布局算出系统盘大小，也可以不给布局而用 `--disk-size-mib`（默认 102400）。
 
 产物：
 
@@ -813,7 +813,7 @@ tools/build desktop --inputs /path/to/inputs --output /path/to/build --esp --per
 tools/build boot --inputs /path/to/inputs --output /path/to/build
 ```
 
-它构建 XNU，链接 ArmCpu、ArmDTPlatform，编译原生驱动，经 `tools/build-support/kc/` 的链接器生成内核集合，再编入带 DarwinBoot 的板级 UEFI，产物 `boot.img` 是临时启动用的 Android v2 镜像。打包已有的桌面时加 `--persistent-data --data-seed /path/to/scratch-disk.img --project-image /path/to/scratch-project.img --trust-cache /path/to/graphics.trustcache --root-image /path/to/disk.img`，这几样必须互相匹配；`desktop` 会自动生成匹配的一套。
+它构建 XNU，链接 ArmCpu、ArmDTPlatform，编译原生驱动，经 `tools/build-support/kc/` 的链接器生成内核集合，再编入带 DarwinBoot 的板级 UEFI，产物 `boot.img` 是临时启动用的 Android v2 镜像。打包已有的桌面时加 `--esp --persistent-data --data-seed /path/to/scratch-disk.img --project-image /path/to/scratch-project.img --trust-cache /path/to/graphics.trustcache --root-image /path/to/disk.img`，这几样必须互相匹配；`desktop` 会自动生成匹配的一套。这时产物是 `BOOT.BIN` 和 `boot-esp-persistent.img`，启动方法见[临时启动一个构建](#临时启动一个构建)。
 
 启动参数的默认值写在 [`tools/build`](../tools/build) 里。命令行超过 896 字节时，`tools/boot-build-kc.py` 把放不下的参数写进 Apple 设备树的 `/chosen/erhai-boot-args`，由 XNU 合并进 4096 字节的参数缓冲区。
 
@@ -950,7 +950,7 @@ if [ "$managed" = yes ]; then sudo nmcli device set "$ncm" managed yes; fi
 
 `[power.cell]` 给出充电监管用的电池参数，电压按单节算，`series` 是串联的节数。有电荷泵的板写 `[power.pump]`，充电曲线和 `BatteryLimit.h` 放在板自己驱动目录的 `charge` 里；没有电荷泵的板在 `[power.wired]` 里按充电器、电池电压和温区给出电池电流。例子见 `drivers/soc/power/tests/wired/board.toml`。
 
-还没有 ESP 的设备，用不带 `--esp` 的 `tools/build boot`，内核集合跟在 UEFI 后面；再用 `tools/boot-hook.py --no-android --ram` 在前面加上 Stage 0，得到只供 `fastboot boot` 用的镜像。这种镜像的 Stage 0 可以用 `tools/build stage0 --reboot-to-bootloader` 构建：它一开始就把 PMIC 的重启原因写成 bootloader，之后任何复位都停在 fastboot。装进 `boot_a` 的不要带这个选项。
+还没有 ESP 的设备，用不带 `--esp` 的 `tools/build boot`，内核集合跟在 UEFI 后面，不带系统盘；再用 `tools/boot-hook.py --no-android --ram` 在前面加上 Stage 0，得到只供 `fastboot boot` 用的镜像。这种镜像的 Stage 0 可以用 `tools/build stage0 --reboot-to-bootloader` 构建：它一开始就把 PMIC 的重启原因写成 bootloader，之后任何复位都停在 fastboot。装进 `boot_a` 的不要带这个选项。
 
 `tools/build bundle` 默认构建平板的安装环境。板有自己的安装环境时，用 `--installer-image <文件>` 给出：一份 AVB 封装、填满 `boot_a` 的启动镜像，镜像头和运行时的内核命令行里都有 `erhai.installer=1`，`fastboot boot` 之后在 USB 串口上运行 `boot/installer/server`，并带有 `boot/installer/device`、`boot/installer/reboot-bootloader.S` 和运行 `tools/installer/boot_slot.py` 所需的 Python。
 

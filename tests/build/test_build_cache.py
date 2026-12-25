@@ -105,6 +105,35 @@ class BundleTest(unittest.TestCase):
             self.assertTrue((full / 'original').exists())
 
 
+class SystemDiskOptionsTest(unittest.TestCase):
+    def test_the_system_disk_needs_the_esp(self):
+        # Only firmware built with --esp reads the tablet's identity; without it macOS boots the Data volume as another Mac.
+        build = runpy.run_path(str(REPO / 'tools/build'))
+        with tempfile.TemporaryDirectory() as tmp:
+            def dispatched(target, *options):
+                argv = ['tools/build', target, '--inputs', tmp, '--output', tmp, *options]
+                started = []
+                with patch.object(sys, 'platform', 'linux'), patch.object(sys, 'argv', argv), \
+                        patch.dict(build['main'].__globals__, _dispatch=lambda *a: started.append(a),
+                                   product_cache_tools=lambda: {'prune': lambda _: None, 'resolve': lambda _: None}), \
+                        patch.object(sys, 'stderr', io.StringIO()) as log:
+                    try:
+                        build['main']()
+                    except SystemExit:
+                        # The usage above the message names every option.
+                        return log.getvalue().rpartition('error: ')[2]
+                self.assertEqual(len(started), 1)
+                return None
+
+            seed = ('--data-seed', 'seed.img', '--trust-cache', 'trust.bin')
+            for target, options in (('desktop', ()), ('boot', seed)):
+                with self.subTest(target=target):
+                    self.assertIn('--esp', dispatched(target, *options, '--persistent-data') or 'built')
+                    self.assertIn('--persistent-data', dispatched(target, *options, '--esp') or 'built')
+                    self.assertIsNone(dispatched(target, *options, '--persistent-data', '--esp'))
+            self.assertIsNone(dispatched('boot'))
+
+
 class ProductCacheTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

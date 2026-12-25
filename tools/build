@@ -1119,8 +1119,6 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
     if esp:
         shim, board_dtb = boot_parts(output, inputs)
         command += ['--shim', shim, '--board-dtb', board_dtb]
-    # Files outside the build directory, mounted where they are when a container assembles the image.
-    sources = []
     if data:
         for name, path in [('data-seed', data), ('trust-cache', trust)]:
             if not path or not path.is_file():
@@ -1155,10 +1153,8 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
         system = next(v for v in layout['main']['volumes'] if v['role'] == 1)
         command += ['--root-image', root_image.resolve(), '--trust-inventory', inventory_dir.resolve() / 'inventory.json',
                     '--root-volume-uuid', system['uuid']]
-        sources += [root_image.resolve(), inventory_dir.resolve()]
         for name, path in [('data-seed', data), ('trust-cache', trust), *([('project-image', project)] if project else [])]:
             command += ['--' + name, path.resolve()]
-            sources.append(path.resolve())
         args = boot_arguments(output, True, development, reset_after, boot_args)
     else:
         args = boot_arguments(output, False, development, reset_after, boot_args)
@@ -1172,7 +1168,8 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
             # A RAM boot image carries the payload behind the FD, so its loader is compiled for this payload's size.
             revision = runpy.run_path(str(REPO / 'tools/project_identity.py'))['revision']()
             board = board_files()
-            sources += [path for path in board['PATHS'] if not path.is_relative_to(REPO)]
+            # A board's files outside this repository are mounted where they are.
+            sources = [path for path in board['PATHS'] if not path.is_relative_to(REPO)]
             mounts = [a for path in sources for a in ('-v', f'{path}:{path}:ro')]
             run('docker', 'run', '--rm', '--platform', 'linux/amd64', '--network', 'none', '--user', f'{os.getuid()}:{os.getgid()}',
                 '--memory', '14g', '--memory-swap', '20g', '--cpus', build_jobs(), '-v', f'{output}:{output}:ro',
@@ -1517,7 +1514,8 @@ def main():
     parser.add_argument('--boot-arg', action='append', default=[], metavar='NAME[=VALUE]',
                         help='development boot or desktop: add a kernel boot argument, or replace the default of the same name '
                              '(repeatable)')
-    parser.add_argument('--esp', action='store_true', help='load the separate BOOT.BIN from the ESP at boot')
+    parser.add_argument('--esp', action='store_true',
+                        help='load the separate BOOT.BIN from the ESP at boot (desktop and boot with a seed require it)')
     parser.add_argument('--persistent-data', action='store_true',
                         help='read and write the system disk on the macos partition (desktop and boot require it)')
     parser.add_argument('--cryptex-in-system', action='store_true',
@@ -1587,8 +1585,9 @@ def main():
         parser.error('bundle requires --layout (' + ', '.join(layouts) + ')')
     if args.layout and args.disk_size_mib:
         parser.error('--layout sizes the system disk; omit --disk-size-mib')
-    if (args.target == 'desktop' or (args.target == 'boot' and args.data_seed)) and not args.persistent_data:
-        parser.error('desktop and boot with a seed require --persistent-data: the system disk is read from the macos partition')
+    if (args.target == 'desktop' or (args.target == 'boot' and args.data_seed)) and not (args.persistent_data and args.esp):
+        parser.error('desktop and boot with a seed require --persistent-data and --esp: the system disk is read from the macos '
+                     'partition, and the tablet\'s identity from the ESP')
     if args.cryptex_in_system and args.target not in ('desktop', 'volumes', 'bundle'):
         parser.error('--cryptex-in-system requires desktop, volumes or bundle')
     if args.update_only and (args.target != 'bundle' or args.esp_files):
