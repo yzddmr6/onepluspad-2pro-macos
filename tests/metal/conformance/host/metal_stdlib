@@ -36,6 +36,7 @@ template <class V, class... A> V make(A... parts) {
 #define VECTORS(type)                                                                                 \
     using type##2 = vec<type, 2>; using type##3 = vec<type, 3>; using type##4 = vec<type, 4>;
 VECTORS(float) VECTORS(half) VECTORS(int) VECTORS(uint) VECTORS(short) VECTORS(ushort) VECTORS(char) VECTORS(uchar) VECTORS(bool)
+using ulong2 = vec<ulong, 2>;
 #define float2(...) make<float2>(__VA_ARGS__)
 #define float3(...) make<float3>(__VA_ARGS__)
 #define float4(...) make<float4>(__VA_ARGS__)
@@ -45,6 +46,7 @@ VECTORS(float) VECTORS(half) VECTORS(int) VECTORS(uint) VECTORS(short) VECTORS(u
 #define int3(...) make<int3>(__VA_ARGS__)
 #define int4(...) make<int4>(__VA_ARGS__)
 #define uint2(...) make<uint2>(__VA_ARGS__)
+#define ulong2(...) make<ulong2>(__VA_ARGS__)
 #define uint3(...) make<uint3>(__VA_ARGS__)
 #define uint4(...) make<uint4>(__VA_ARGS__)
 #define short2(...) make<short2>(__VA_ARGS__)
@@ -104,6 +106,16 @@ simd_vote simd_ballot(bool);
 bool simd_is_first();
 bool simd_any(bool);
 bool simd_all(bool);
+
+template <class T, int columns, int rows> struct simdgroup_matrix {
+    simdgroup_matrix() = default;
+    explicit simdgroup_matrix(T);
+    vec<T, columns * rows> &thread_elements();
+};
+template <class T, int c, int r> void simdgroup_load(simdgroup_matrix<T, c, r> &, const T *, ulong = c, ulong2 = 0, bool = false);
+template <class T, int c, int r> void simdgroup_store(simdgroup_matrix<T, c, r>, T *, ulong = c, ulong2 = 0, bool = false);
+template <class T, int n> void simdgroup_multiply_accumulate(simdgroup_matrix<T, n, n> &, simdgroup_matrix<T, n, n>, simdgroup_matrix<T, n, n>, simdgroup_matrix<T, n, n>);
+template <class T, int n> simdgroup_matrix<T, n, n> operator*(simdgroup_matrix<T, n, n>, simdgroup_matrix<T, n, n>);
 
 enum memory_order { memory_order_relaxed };
 enum class mem_flags { mem_none, mem_device, mem_threadgroup, mem_texture };

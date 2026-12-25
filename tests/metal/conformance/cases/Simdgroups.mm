@@ -283,3 +283,103 @@ fragment float4 f(float4 at [[position]], uint lane [[thread_index_in_simdgroup]
     });
     expectPixels(image, @"every fragment", ^Color(int, int) { return {1, 1, 1, 32}; });
 }
+
+// Matrices of 8x8 that a simdgroup holds together. PyTorch's kernels also take a thread's own two numbers from one and put them there, by
+// where Apple's GPUs keep them.
+CASE("simdgroups.matrices") {
+    needSimdgroups();
+    NSString *const source = @R"metal(
+typedef simdgroup_matrix<TYPE, 8, 8> Matrix;
+kernel void load(device TYPE *out [[buffer(0)]], const device TYPE *a [[buffer(1)]], constant uint &mode [[buffer(3)]]) {
+    Matrix m;
+    simdgroup_load(m, a, 16, ulong2(mode & 1 ? 3 : 0, mode & 2 ? 5 : 0), (mode & 4) != 0);
+    simdgroup_store(m, out, 8);
+}
+kernel void store(device TYPE *out [[buffer(0)]], const device TYPE *a [[buffer(1)]], constant uint &mode [[buffer(3)]]) {
+    Matrix m;
+    simdgroup_load(m, a, 8);
+    simdgroup_store(m, out, 16, ulong2(mode & 1 ? 3 : 0, mode & 2 ? 5 : 0), (mode & 4) != 0);
+}
+kernel void multiply(device TYPE *out [[buffer(0)]], const device TYPE *a [[buffer(1)]], const device TYPE *b [[buffer(2)]], constant uint &mode [[buffer(3)]],
+                     threadgroup TYPE *held [[threadgroup(0)]], uint index [[thread_index_in_threadgroup]], uint simd [[simdgroup_index_in_threadgroup]]) {
+    for (uint i = index; i < 64; i += 32) held[i] = b[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    Matrix left, right, sum(TYPE(3));
+    simdgroup_load(left, a, 8);
+    if (mode & 1) simdgroup_load(right, held, 8);
+    else simdgroup_load(right, b, 8);
+    for (uint i = 0; i < 2; i++) simdgroup_multiply_accumulate(sum, left, right, sum);
+    simdgroup_store(sum, out + 64 * simd, 8);
+}
+kernel void own(device TYPE *out [[buffer(0)]], const device TYPE *a [[buffer(1)]], const device TYPE *b [[buffer(2)]], uint lane [[thread_index_in_simdgroup]]) {
+    uint first = ((lane >> 1 & 3) | (lane >> 4) << 2) * 8 + ((lane & 1) | (lane >> 3 & 1) << 1) * 2;
+    Matrix left, right;
+    for (uint i = 0; i < 2; i++) left.thread_elements()[i] = a[first + i];
+    simdgroup_load(right, b, 8);
+    Matrix product = left * right;
+    for (uint i = 0; i < 2; i++) out[first + i] = product.thread_elements()[i];
+}
+struct Pair { Matrix first, second; TYPE after; };
+kernel void copy(device TYPE *out [[buffer(0)]], const device TYPE *a [[buffer(1)]], constant uint &mode [[buffer(3)]]) {
+    Matrix kept[4];
+    for (uint i = 0; i < 4; i++) simdgroup_load(kept[i], a + 64 * i, 8);
+    kept[mode & 3] = kept[mode >> 2 & 3];
+    Pair pairs[2] = {{kept[0], kept[1], 5}, {kept[2], kept[3], 7}}, moved = pairs[mode >> 4 & 1];
+    pairs[mode >> 5 & 1] = moved;
+    simdgroup_store(pairs[0].first, out, 8);
+    simdgroup_store(pairs[0].second, out + 64, 8);
+    simdgroup_store(pairs[1].first, out + 128, 8);
+    Matrix last;
+    simdgroup_multiply_accumulate(last, pairs[1].second, Matrix(1), Matrix(pairs[0].after + pairs[1].after));
+    simdgroup_store(last, out + 192, 8);
+}
+)metal";
+    // Small whole numbers, so that halves are exact as well.
+    auto a = [](size_t i) { return float(i * 37 % 7) - 3; };
+    auto b = [](size_t i) { return float(i * 29 % 5) - 2; };
+    auto product = [&](size_t i) {
+        float sum = 0;
+        for (size_t k = 0; k < 8; k++) sum += a(i / 8 * 8 + k) * b(k * 8 + i % 8);
+        return sum;
+    };
+    auto check = [&]<class Number>(NSString *type, Number) {
+        id<MTLLibrary> made = library([source stringByReplacingOccurrencesOfString:@"TYPE" withString:type]);
+        std::vector<Number> left(256), right(256);
+        for (size_t i = 0; i < 256; i++) left[i] = a(i), right[i] = b(i);
+        id<MTLBuffer> first = buffer(left), second = buffer(right);
+        auto run = [&](NSString *name, uint32_t mode, NSUInteger threads, float (^want)(size_t)) {
+            id<MTLComputePipelineState> state = kernel(made, name);
+            expect(state.threadExecutionWidth == 32, @"a simdgroup has %lu threads", state.threadExecutionWidth);
+            id<MTLBuffer> out = buffer(256 * sizeof(Number));
+            compute(^(id<MTLComputeCommandEncoder> encoder) {
+                [encoder setComputePipelineState:state];
+                [encoder setBuffer:out offset:0 atIndex:0];
+                [encoder setBuffer:first offset:0 atIndex:1];
+                [encoder setBuffer:second offset:0 atIndex:2];
+                [encoder setBytes:&mode length:4 atIndex:3];
+                [encoder setThreadgroupMemoryLength:256 atIndex:0];
+                [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+            });
+            const Number *got = contents<Number>(out);
+            for (size_t i = 0; i < 256; i++) require(float(got[i]) == want(i), @"%@ of %@, mode %u: place %zu has %g, not %g", name, type, mode, i, float(got[i]), want(i));
+        };
+        for (uint32_t mode = 0; mode < 8; mode++) {
+            const size_t column = mode & 1 ? 3 : 0, row = mode & 2 ? 5 : 0;
+            run(@"load", mode, 32, ^(size_t i) { return i >= 64 ? 0 : mode & 4 ? a((row + i % 8) * 16 + column + i / 8) : a((row + i / 8) * 16 + column + i % 8); });
+            run(@"store", mode, 32, ^(size_t i) {
+                const size_t y = i / 16 - row, x = i % 16 - column;
+                return y >= 8 || x >= 8 ? 0 : mode & 4 ? a(x * 8 + y) : a(y * 8 + x);
+            });
+        }
+        for (uint32_t mode = 0; mode < 2; mode++) run(@"multiply", mode, 128, ^(size_t i) { return 2 * product(i % 64) + (i % 64 % 9 == 0 ? 3 : 0); });
+        for (uint32_t mode = 0; mode < 64; mode++)
+            run(@"copy", mode, 32, ^(size_t i) {
+                const size_t half = i / 128 == (mode >> 5 & 1) ? mode >> 4 & 1 : i / 128, kept = half * 2 + i / 64 % 2;
+                auto after = [&](size_t pair) { return (pair == (mode >> 5 & 1) ? mode >> 4 & 1 : pair) ? 7 : 5; };
+                return a((kept == (mode & 3) ? mode >> 2 & 3 : kept) * 64 + i % 64) + (i >= 192 && i % 64 % 9 == 0 ? after(0) + after(1) : 0);
+            });
+        run(@"own", 0, 32, ^(size_t i) { return i < 64 ? product(i) : 0; });
+    };
+    check(@"float", 0.f);
+    check(@"half", __fp16(0));
+}

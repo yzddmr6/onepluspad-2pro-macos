@@ -65,8 +65,11 @@ public:
 
     // memory.cpp
     const glsl_type *type(llvm::Type *);
+    const glsl_type *stored(llvm::Type *);             // in memory, where a simdgroup matrix has room for all threads' numbers
     static bool inBuffers(unsigned space) { return space == Device || space == Constant || space == Resources; }
     static unsigned pointerBits(const llvm::Type *t) { return inBuffers(t->getPointerAddressSpace()) ? 64 : 32; }
+    static bool isMatrix(const llvm::Type *t) { auto *v = llvm::dyn_cast<llvm::FixedVectorType>(t); return v && v->getNumElements() == matrixNumbers; }
+    nir_deref_instr *numberAt(const llvm::Value *pointer, llvm::Type *, nir_def *index);
     nir_deref_instr *deref(const llvm::Value *pointer, llvm::Type *pointee, unsigned align = 0);
     unsigned access(const llvm::Value *pointer, uint64_t bytes);          // what is known of all memory it leads to
     Value load(nir_deref_instr *, llvm::Type *, unsigned access);

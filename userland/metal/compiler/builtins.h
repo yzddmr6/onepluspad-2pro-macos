@@ -25,6 +25,13 @@ Value emitBuiltin(Translator &, const llvm::CallInst &, llvm::StringRef name);
 nir_def *convertNumber(nir_builder *, nir_def *, char from, char to, unsigned bits);
 nir_def *convertFloat(nir_builder *, nir_def *, const llvm::Type *from, const llvm::Type *to);        // bfloat is 16 bits of integer
 
+// matrices.cpp
+Value loadMatrix(const Call &);
+Value storeMatrix(const Call &);
+Value diagonalMatrix(const Call &);
+Value filledMatrix(const Call &);
+Value multiplyMatrices(const Call &);
+
 // texture.cpp
 Value emitTexture(const Call &);
 

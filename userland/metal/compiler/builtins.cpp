@@ -581,6 +581,8 @@ const std::unordered_map<std::string_view, Emit> &table() {
         {"quad_max", A((reduce<nir_op_fmax, 4>(b, x)))}, {"quad_max.s", A((reduce<nir_op_imax, 4>(b, x)))}, {"quad_max.u", A((reduce<nir_op_umax, 4>(b, x)))},
         {"quad_and", A((reduce<nir_op_iand, 4>(b, x)))}, {"quad_or", A((reduce<nir_op_ior, 4>(b, x)))}, {"quad_xor", A((reduce<nir_op_ixor, 4>(b, x)))},
         {"simd_is_helper_thread", A(isHelper(b))}, {"quad_is_helper_thread", A(isHelper(b))},
+        {"simdgroup_matrix_8x8_load", loadMatrix}, {"simdgroup_matrix_8x8_store", storeMatrix}, {"simdgroup_matrix_8x8_init_diag", diagonalMatrix},
+        {"simdgroup_matrix_8x8_init_filled", filledMatrix}, {"simdgroup_matrix_8x8_multiply_accumulate", multiplyMatrices},
 
         // memory
         {"wg.barrier", barrier}, {"simdgroup.barrier", barrier}, {"atomic.fence", fence},
@@ -660,7 +662,7 @@ Value emitBuiltin(Translator &t, const llvm::CallInst &call, StringRef name) {
     if (!bare.consume_front("air.") && !bare.consume_front("llvm.")) throw Refusal("The function " + name.str() + " is not linked in");
     auto emit = find(bare);
     if (!emit) throw Refusal("The function " + name.str() + " is not supported");
-    if (bare.starts_with("simd_")) t.stage.threadExecutionWidth = simdgroupThreads;
+    if (bare.starts_with("simd_") || bare.starts_with("simdgroup_matrix")) t.stage.threadExecutionWidth = simdgroupThreads;
     return emit({t, call, bare});
 }
 
