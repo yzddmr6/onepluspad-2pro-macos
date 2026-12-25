@@ -1843,6 +1843,7 @@ IOReturn stageMetal(Adreno830Device *d,Adreno830Failure *f)
     A830ClockPair clocks{};
     IOReturn r=pairClocks(&clocks);
     if(r!=kIOReturnSuccess)return refuse(f,A830S8StepTimer,A830ReasonTimeout,A8XX_CP_ALWAYS_ON_COUNTER,r,0,r);
+    if((r=d->cp.waitIdle(A830_T_CP_IDLE_US,A830CpStepSwitching))!=kIOReturnSuccess)return cpFailure(f,r);
     if((r=GpuPublish(&d->gpu,config))!=kIOReturnSuccess)return refuse(f,A830S9StepPublish,A830ReasonPublish,0,r,0,r);
     d->gpu.setClock(clocks.gpu,clocks.cpu);
     d->published=true;   /* the service owns the address space and the rings from here on */
@@ -2138,6 +2139,10 @@ IOReturn opSecureResume(void *,uint16_t *step)
     }
     A830ClockPair clocks{};
     if((r=pairClocks(&clocks))!=kIOReturnSuccess) {if(step)*step=A830S8StepTimer;return scope.end(r);}
+    if((r=g830.cp.waitIdle(A830_T_CP_IDLE_US,A830CpStepSwitching))!=kIOReturnSuccess) {   /* before the OOB clear, as a8xx_preempt_start() */
+        if(step)*step=g830.cp.failure().step;
+        return scope.end(r);
+    }
     g830.gpu.setClock(clocks.gpu,clocks.cpu);
     g830.gmu.oobClear();
     return scope.end(kIOReturnSuccess);

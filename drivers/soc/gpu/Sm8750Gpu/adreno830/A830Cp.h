@@ -139,8 +139,7 @@ class A830Cp final {
     void unlock();
     uint64_t now() const;
     IOReturn initLocked(const A830HwInitConfig &);
-    IOReturn idleState(uint32_t target,bool *idle);
-    IOReturn idle(uint32_t timeout_us,uint16_t step);
+    IOReturn idleState(uint32_t target,uint16_t step,bool *idle);
     void dumpLocked();
 public:
     A830Cp()=default;
@@ -175,8 +174,8 @@ public:
     IOReturn startCp(uint64_t pwrup_iova,uint32_t *fence);
     /* The 4.9 criterion, 100 us sleeps up to timeout_us: CP_RB_RPTR and the memptrs RPTR shadow equal the ring's write
      * index, RBBM_STATUS has no bit but bit 0, RBBM_INT_0_STATUS has no HANG_DETECT (bit 23). GPU_CX_BUSY_STATUS is only
-     * recorded. kIOReturnTimeout leaves the reason in failure() (dumpStall gives the detail). */
-    IOReturn waitIdle(uint32_t timeout_us);
+     * recorded. kIOReturnTimeout or a failed read leaves the reason in failure(), under step (dumpStall gives the detail). */
+    IOReturn waitIdle(uint32_t timeout_us,uint16_t step);
     /* The 4.9 timeout dump into stall() (MMIO lock, aperture BR/BV, back to 0) and, when status is not null, the S6/S7 page:
      * aux[0] = CP_RB_RPTR | CP_RB_WPTR << 32, aux[1] = RBBM_STATUS | BR CP_HW_FAULT_STATUS_PIPE << 32,
      * aux[2] = BR SQE PC | BV SQE PC << 32, aux[3] = BR CP_PROTECT_STATUS_PIPE | RBBM_INT unmasked shadow << 32.

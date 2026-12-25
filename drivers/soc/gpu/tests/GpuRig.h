@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* The device under test on a modelled machine: the CP runs one submission per step(), so a test decides when the GPU gets how far. It has one
- * set of ring registers and goes from ring to ring as the driver asks it to: from Low also within the IBs, else only at a yield. */
+ * set of ring registers and goes from ring to ring as the driver asks it to: from Low also within the IBs, else only at a yield.
+ * That an idle ring, too, is left only after a yield is Linux's order (a8xx_preempt_start, a6xx_submit), not a documented rule. */
 #ifndef GPU_RIG_H
 #define GPU_RIG_H
 #include "GpuHost.h"
@@ -30,7 +31,7 @@ class Rig {
     std::map<uint64_t,uint64_t> tlb_;                  /* page -> physical */
     uint64_t root_=0;
     /* The CP: its registers, and what it knows of the ring it runs, or left. */
-    struct Ring {uint32_t at=0,wptr=0;uint64_t save=0;bool inside=false;uint32_t opcode=0;};
+    struct Ring {uint32_t at=0,wptr=0;uint64_t save=0;bool inside=false;uint32_t opcode=0,thread=0;};
     Ring rings_[2];
     unsigned loaded_=0;
     uint32_t cntl_=0,keepalive_=0,dropped_=0;
@@ -71,7 +72,7 @@ class Rig {
     /* Within the IBs BR leaves only while BV waits for it on the ring; BV may be ahead, and wait in the IB that begins the next command buffer. */
     bool mayLeave(const Ring &r,const uint32_t *words)
     {
-        if(r.at==r.wptr || !r.inside)return r.at==r.wptr;
+        if(r.at==r.wptr || !r.inside)return r.at==r.wptr && r.opcode==A8XX_PM4_CP_CONTEXT_SWITCH_YIELD;
         for(uint32_t at=r.at;;) {
             at=(at+1+(words[at]>>28==4?words[at]&0x7f:words[at]&0x3fff))%RingWords;
             const uint32_t opcode=words[at]>>28==7?words[at]>>16&0x7f:0;
@@ -267,6 +268,8 @@ public:
                 CHECK(loaded_==A830Rings::Low);
                 r.inside=payload[0]==0xd;
             }
+            if(opcode==A8XX_PM4_CP_THREAD_CONTROL)r.thread=payload[0]&A8XX_CP_THREAD_BOTH;
+            if(opcode==A8XX_PM4_CP_CONTEXT_SWITCH_YIELD)CHECK(r.thread!=A8XX_CP_THREAD_BR);
             if(opcode==A8XX_PM4_CP_CONTEXT_SWITCH_YIELD && leaving() && !slow_switch)change();
             if(opcode==A8XX_PM4_CP_REG_TO_MEM) {
                 CHECK(payload[0]==(A8XX_CP_ALWAYS_ON_COUNTER|2u<<18|1u<<30));

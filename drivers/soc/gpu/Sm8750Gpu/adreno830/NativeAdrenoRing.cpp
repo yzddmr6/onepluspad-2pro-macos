@@ -54,7 +54,7 @@ size_t packet(uint32_t *words,size_t at,uint32_t opcode,const uint32_t *payload,
     return at+1+count;
 }
 /* No address to write to and no interrupt of its own; the 1 is the value that address would get (a6xx_flush_yield). */
-size_t yield(uint32_t *words,size_t at)
+size_t yieldWords(uint32_t *words,size_t at)
 {
     static const uint32_t none[4]={0,0,1,0};
     return packet(words,at,A8XX_PM4_CP_CONTEXT_SWITCH_YIELD,none,4);
@@ -202,7 +202,7 @@ IOReturn NativeAdrenoRing::emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *
     if(n)n=packet(words,n,RingFenceOpcode,fence,4);
     if(n)n=packet(words,n,RingThreadControl,&both,1);
     if(n)n=packet(words,n,RingSetMarker,&marker,1);
-    if(n)n=yield(words,n);
+    if(n)n=yieldWords(words,n);
     if(n!=count)return poison();
     for(uint32_t i=0;i<count;++i)ring_[(at+i)&mask]=words[i];
     *end=(at+count)&mask;return kIOReturnSuccess;
@@ -285,7 +285,15 @@ IOReturn NativeAdrenoRing::begin()
     const uint32_t off=0;
     size_t n=packet(words,0,A8XX_PM4_CP_SET_PROTECTED_MODE,&off,1);
     if(n)n=switchWords(words,n);
-    if(n)n=yield(words,n);
+    if(n)n=yieldWords(words,n);
+    return n?submitRaw(words,n,&wptr):poison();
+}
+IOReturn NativeAdrenoRing::yield()
+{
+    uint32_t words[2+NativeAdrenoRingYieldWords],wptr;
+    const uint32_t both=RingThreadBoth;
+    size_t n=packet(words,0,RingThreadControl,&both,1);
+    if(n)n=yieldWords(words,n);
     return n?submitRaw(words,n,&wptr):poison();
 }
 IOReturn NativeAdrenoRing::recover()

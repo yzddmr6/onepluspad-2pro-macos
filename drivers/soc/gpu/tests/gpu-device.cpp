@@ -956,6 +956,11 @@ static void clocks()
         const int64_t off=int64_t(a.page->clock_zero+GpuTicksToNs(rig.counter(pair.cpu+later))-pair.cpu-later);
         CHECK(off<1000000 && off>-1000000);
     }
+    /* The first job after that is Low's: the CP, done with High's ring, goes there. */
+    CHECK(!rig.step() && !rig.changes);
+    a.submit(a.queue().handle,{{a.ib(1)}});
+    rig.run();
+    CHECK(rig.ran==Tags{1} && rig.changes==1 && !rig.onRing());
     CHECK(a830PairClocks(rig.rings[A830Rings::High],slot,iova,1000,now,&pair)==kIOReturnTimeout);   /* a CP that stands still */
 }
 

@@ -10,7 +10,8 @@
 struct A830ClockPair {uint64_t gpu,cpu;};              /* in ticks of 19.2 MHz; as now() */
 enum : unsigned {A830ClockTries=4};                    /* the one with the quickest answer counts */
 
-/* slot: 8 uncached bytes the CP writes at iova. now(): the CPU's clock, patience in its units. Nobody else uses the ring meanwhile. */
+/* slot: 8 uncached bytes the CP writes at iova. now(): the CPU's clock, patience in its units. Nobody else uses the ring meanwhile.
+ * It ends with a yield the CP may not have read yet. */
 template<class Now>
 IOReturn a830PairClocks(NativeAdrenoRing &ring,volatile uint64_t *slot,uint64_t iova,uint64_t patience,Now now,A830ClockPair *out)
 {
@@ -31,6 +32,6 @@ IOReturn a830PairClocks(NativeAdrenoRing &ring,volatile uint64_t *slot,uint64_t 
         if(!gpu)return kIOReturnTimeout;
         if(took<quickest) {quickest=took;*out={gpu,asked+took/2};}
     }
-    return kIOReturnSuccess;
+    return ring.yield();
 }
 #endif

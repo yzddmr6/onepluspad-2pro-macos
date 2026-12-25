@@ -328,13 +328,13 @@ IOReturn A830Cp::startRing(uint64_t ring_iova,uint64_t ring_bytes,uint64_t mempt
     if(!s)s=read(A830CpStepRing,regs.wptr,&record_.wptr_at_start);
     return s;
 }
-IOReturn A830Cp::idleState(uint32_t target,bool *idle)
+IOReturn A830Cp::idleState(uint32_t target,uint16_t step,bool *idle)
 {
     uint32_t rptr=0,status=0,irq=0;
     *idle=false;
-    IOReturn s=read(A830CpStepMeInit,A8XX_CP_RB_RPTR,&rptr);
-    if(!s)s=read(A830CpStepMeInit,A8XX_RBBM_STATUS,&status);
-    if(!s)s=read(A830CpStepMeInit,A8XX_RBBM_INT_0_STATUS,&irq);
+    IOReturn s=read(step,A8XX_CP_RB_RPTR,&rptr);
+    if(!s)s=read(step,A8XX_RBBM_STATUS,&status);
+    if(!s)s=read(step,A8XX_RBBM_INT_0_STATUS,&irq);
     if(s)return s;
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     const uint32_t shadow=__atomic_load_n(&ring_->memptrs()[A830_MEMPTRS_RPTR/4],__ATOMIC_RELAXED);
@@ -342,18 +342,14 @@ IOReturn A830Cp::idleState(uint32_t target,bool *idle)
     *idle=rptr==target && shadow==target && !(status&A8XX_RBBM_STATUS_BUSY_MASK) && !(irq&A8XX_RBBM_INT_0_HANG_DETECT);
     return kIOReturnSuccess;
 }
-IOReturn A830Cp::waitIdle(uint32_t timeout_us)
-{
-    return idle(timeout_us,A830CpStepMeInit);
-}
-IOReturn A830Cp::idle(uint32_t timeout_us,uint16_t step)
+IOReturn A830Cp::waitIdle(uint32_t timeout_us,uint16_t step)
 {
     if(!attached_ || !ring_->attached())return kIOReturnNotReady;
     const uint32_t target=ring_->writeIndex();
     const uint64_t start=now();
     for(;;) {
         bool idle=false;
-        const IOReturn s=idleState(target,&idle);
+        const IOReturn s=idleState(target,step,&idle);
         if(s)return s;
         const uint64_t spent=now()-start;
         if(idle) {
@@ -413,7 +409,7 @@ IOReturn A830Cp::startCp(uint64_t pwrup_iova,uint32_t *fence)
     if(s)return fail(A830CpStepMeInit,s==kIOReturnTimeout?A830ReasonTimeout:A830ReasonUnexpectedState,A8XX_CP_RB_WPTR,
                      ring_->writeIndex(),A830_CP_INIT_RING_DWORDS,s);
     *fence=wptr;
-    s=idle(A830_T_CP_IDLE_US,A830CpStepMeInit);
+    s=waitIdle(A830_T_CP_IDLE_US,A830CpStepMeInit);
     if(!s)++record_.cp_starts;
     return s;
 }
@@ -474,7 +470,7 @@ IOReturn A830Cp::exitSecure(uint32_t timeout_us)
     IOReturn s=ring_->submitRaw(words,2,&wptr);
     if(s)return fail(A830CpStepSecureMode,s==kIOReturnTimeout?A830ReasonTimeout:A830ReasonUnexpectedState,A8XX_CP_RB_WPTR,
                      ring_->writeIndex(),wptr,s);
-    s=idle(timeout_us,A830CpStepSecureMode);
+    s=waitIdle(timeout_us,A830CpStepSecureMode);
     if(s)return s;
     secure_=false;++record_.secure_exits;
     return kIOReturnSuccess;
@@ -570,7 +566,7 @@ IOReturn A830Cp::finishSecure(void *pwrup_page,uint32_t timeout_us)
     if(!s)s=enableHwcg();   /* step 11 */
     if(s)return s;
     if((s=ring_->begin()))return fail(A830CpStepSwitching,A830ReasonUnexpectedState,A8XX_CP_RB_WPTR,ring_->writeIndex(),0,s);
-    return idle(timeout_us,A830CpStepSwitching);
+    return waitIdle(timeout_us,A830CpStepSwitching);
 }
 IOReturn A830Cp::haltSqe()
 {

@@ -339,14 +339,17 @@ int main()
         CHECK(m.aperture==0 && m.locks==m.unlocks);
         m.consume=true;m.rptr=10;memptrs[0]=10;m.regs[A8XX_RBBM_STATUS]=1;   /* bit 0 alone is idle */
         m.regs[A8XX_RBBM_INT_0_STATUS]=A8XX_RBBM_INT_0_HANG_DETECT;
-        CHECK(cp.waitIdle(1000)==kIOReturnTimeout && cp.failure().reason==A830ReasonHang);
+        CHECK(cp.waitIdle(1000,A830CpStepSwitching)==kIOReturnTimeout && cp.failure().reason==A830ReasonHang);
         m.regs[A8XX_RBBM_INT_0_STATUS]=A8XX_RBBM_INT_0_CP_CACHE_FLUSH_TS;
-        CHECK(cp.waitIdle(1000)==kIOReturnSuccess);
+        CHECK(cp.waitIdle(1000,A830CpStepSwitching)==kIOReturnSuccess);
         /* GPU_CX_BUSY_STATUS and CP_INTERRUPT_STATUS_GLOBAL are only recorded */
         m.regs[A8XX_GMUAO_GPU_CX_BUSY_STATUS]=1u<<23;m.regs[A8XX_CP_INTERRUPT_STATUS_GLOBAL]=0x10000;
-        CHECK(cp.waitIdle(1000)==kIOReturnSuccess && cp.record().cx_busy_idle==(1u<<23));
+        CHECK(cp.waitIdle(1000,A830CpStepSwitching)==kIOReturnSuccess && cp.record().cx_busy_idle==(1u<<23));
         m.regs[A8XX_RBBM_STATUS]=0x4;
-        CHECK(cp.waitIdle(500)==kIOReturnTimeout && cp.failure().reg==A830_GPU_REG_PHYS(0x12));
+        CHECK(cp.waitIdle(500,A830CpStepSwitching)==kIOReturnTimeout && cp.failure().step==A830CpStepSwitching && cp.failure().reg==A830_GPU_REG_PHYS(0x12));
+        m.failRead=unsigned(m.reads.size())+1;
+        CHECK(cp.waitIdle(500,A830CpStepHaltSqe)==kIOReturnIOError && cp.failure().step==A830CpStepHaltSqe && cp.failure().reg==A830_GPU_REG_PHYS(0x806));
+        m.failRead=0;
         ++cases;
     }
     /* Clock gating: a P2S timeout is recorded, never fatal, and leaves the override on (Linux, KGSL); off disables it. */
