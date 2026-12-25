@@ -72,6 +72,31 @@ kernel void run(device uint *out [[buffer(0)]], uint2 at [[thread_position_in_gr
     expectWords(@"5x3 groups", out, 40 * 12, ^uint32_t(uint32_t i) { return i / 40 * 1000 + i % 40 + 3500000; });
 }
 
+// Metal has no limit to them, while Vulkan's is 65535: a compiler that knows a position to be short multiplies its low half only.
+CASE("compute.many-threadgroups") {
+    id<MTLComputePipelineState> state = kernel(@R"metal(
+kernel void run(device uint *out [[buffer(0)]], constant uint4 &stride [[buffer(1)]], uint3 group [[threadgroup_position_in_grid]],
+                uint3 at [[thread_position_in_grid]], uint3 groups [[threadgroups_per_grid]], uint index [[thread_index_in_threadgroup]]) {
+    uint3 far = group * stride.xyz;
+    if (index == 0) out[far.x + far.y + far.z] += (groups.x * stride.w + groups.y * stride.w + groups.z * stride.w) + at.x + at.y + at.z;
+}
+)metal");
+    constexpr uint32_t many = 65840, stride = 3;
+    for (int axis = 0; axis < 3; axis++) {
+        id<MTLBuffer> out = buffer(many * stride * 4);
+        compute(^(id<MTLComputeCommandEncoder> encoder) {
+            const simd_uint4 strides = {stride, stride, stride, 7};
+            [encoder setComputePipelineState:state];
+            [encoder setBuffer:out offset:0 atIndex:0];
+            [encoder setBytes:&strides length:sizeof strides atIndex:1];
+            [encoder dispatchThreadgroups:MTLSizeMake(axis == 0 ? many : 1, axis == 1 ? many : 1, axis == 2 ? many : 1)
+                    threadsPerThreadgroup:MTLSizeMake(2, 2, 1)];
+        });
+        expectWords([NSString stringWithFormat:@"%u threadgroups along %c", many, "xyz"[axis]], out, many * stride,
+                    ^uint32_t(uint32_t i) { return i % stride ? 0 : (many + 2) * 7 + i / stride * (axis == 2 ? 1 : 2); });
+    }
+}
+
 CASE("compute.threadgroup-memory") {
     // Memory the function declares and memory the encoder gives, at the size the device promises.
     id<MTLComputePipelineState> state = kernel(@R"metal(

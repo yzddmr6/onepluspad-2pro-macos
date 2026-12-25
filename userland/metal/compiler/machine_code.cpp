@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "machine_code.h"
 
+#include <algorithm>
 #include <mutex>
 #include <utility>
 
@@ -25,6 +26,8 @@ CodeGenerator::CodeGenerator() : state(std::make_unique<State>()) {
     if (tu_compiler_init(&state->compiler, &state->id, &state->info, &options, state->info.props.max_sets - 1, state->info.props.supports_double_threadsize, shader::ucheTrapBase,
                          vk_default_allocator()) != VK_SUCCESS)
         throw Refusal("The GPU's compiler does not start");
+    // Turnip's is Vulkan's limit, and numbers known to be that small are multiplied as 16 bits. Metal and the GPU go on beyond it.
+    std::ranges::fill(state->compiler.ir3->nir_options.max_workgroup_count, 0);
 }
 
 CodeGenerator::~CodeGenerator() { tu_compiler_finish(&state->compiler); }
