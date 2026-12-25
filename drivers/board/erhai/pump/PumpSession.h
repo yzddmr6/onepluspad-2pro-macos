@@ -169,6 +169,7 @@ public:
         if (!in.want.session) opening_ = false;
         wanted_ = in.want.session;
         wantedKind_ = in.want.kind;
+        bypass_ = wantedKind_ == PumpWant::Svooc && in.want.bypass;
         if (started_ && (!wanted_ || state_ == Off || kind_ != wantedKind_)) close();
         if (opening_ && !started_) {
             opening_ = false;
@@ -282,6 +283,25 @@ private:
     static constexpr int kBtbHotMc = 80000;
     static constexpr unsigned kBtbRunMs = 800, kBtbTripMs = 10000, kBtbEntryMs = 10;
     static constexpr int kTempRangeHyst = 10, kTempRangeHigh = 20, kColdTemp = 120, kWarmTemp = 440;
+    // SUPERVOOC bypass regulation at charge-limit hold: keeps the 2:1 pump running
+    // across 1000..3500 mA (OnePlusOSS cc463675855a oplus_ap_voocphy.c:106,7672
+    // SVOOC_MIN_CURR = 10 and oplus-chg-erhai-common.dtsi:366-367,1024
+    // cp_2t1_simple_strategy strategy_curr_ma = <1000 3500>). Upstream switches
+    // 1000/3500 mA on a 1 s cadence (oplus_chg_plc.c:1228-1279); as board policy
+    // for desktop workloads, we run a proportional servo on the existing
+    // kCurveSampleMs (500 ms) curve tick with 2:1 gain SVOOC_CURR_STEP (200 mA
+    // cell / 100 mA bus, oplus_ap_voocphy.c:104) and a board-policy fixed 5-code
+    // (500 mA bus) slew cap (matching the 500 mA max step of UFCS plc_ibus_table[]
+    // at oplus_chg_plc.c:88,924 with oplus,batt_num = <1> at erhai-common.dtsi:1074,
+    // without its piecewise slope). Never send a 7-bit code below SVOOC_MIN_CURR (10):
+    // real 80 W adapters (0x4b) interpret code 2 as max current (~7.6 A). Staying
+    // >= 1000 mA also keeps SC8547A hardware IBUS UCP (kUcpArmMa = 600 mA) armed.
+    static constexpr unsigned kPlcMinCode = 10;       // oplus_ap_voocphy.c:106 SVOOC_MIN_CURR & erhai-common.dtsi:1024 (1000 mA)
+    static constexpr unsigned kPlcMaxCode = 35;       // oplus-chg-erhai-common.dtsi:1024 cp_2t1_simple_strategy high (3500 mA)
+    static constexpr int kPlcStepGainMa = 200;        // oplus_ap_voocphy.c:104 SVOOC_CURR_STEP (200 mA cell / 100 mA bus)
+    static constexpr int kPlcMaxStep = 5;             // 500 mA bus/step board-policy cap (cf. UFCS plc_ibus_table[] oplus_chg_plc.c:88,924)
+    // Exact half-quantum of one 200 mA cell step: smallest deadband that cannot oscillate +/-1 code.
+    static constexpr int kPlcDeadbandMa = kPlcStepGainMa / 2;
 
     // The PPS profile: sc8547a.c (SC8547_PPS_WATCHDOG_REG, SC8547_PPS_WATCHDOG_MS), the start, ramp and hold of the
     // stock oplus_chg_pps.c, and the erhai_pps.c parameters.
@@ -440,6 +460,8 @@ private:
 
     // Monitor.
     State state_ = Off;
+    bool bypass_ = false, wasBypass_ = false, bypassCeiling_ = false;
+    uint64_t plcNextSample_ = 0, plcStepAt_ = 0;
     uint64_t identifyDeadline_ = 0;
     const erhaipower::envelope::Curve *curve_ = nullptr;
     int curveTemp_ = 0, curveSoc_ = 0;
@@ -1128,8 +1150,14 @@ private:
                 preAskCmd_ = kUnknownCmd;
             }
         } else if (requestPending_ && (flag_ & (kTxDataDone | kRxDataDone))) {
-            if (serialRequest_ != pendingRequest_) aboveRequestCount_ = 0;
-            if (pendingRequest_) ceilingAsked_ = true;
+            if (serialRequest_ != pendingRequest_) {
+                aboveRequestCount_ = 0;
+                plcStepAt_ = now_;
+            }
+            if (pendingRequest_) {
+                if (!ceilingAsked_) plcNextSample_ = now_ + kCurveSampleMs;
+                ceilingAsked_ = true;
+            }
             serialRequest_ = pendingRequest_;
             requestPending_ = retryCurrent_ = false;
             adjustFailures_ = changePolls_ = 0;
@@ -1232,6 +1260,36 @@ private:
         high = region < 6 ? bounds[region] - 1 : 509;
         return imin(imax(temp, low), high);
     }
+    unsigned plcCeiling(bool entering, int liveTemp, int mv) const {
+        unsigned cap = umin(kPlcMaxCode, adapterCap_);
+        if (!lowers_) cap = umin(cap, kPlcMinCode);
+        cap = umin(cap, capMa_ / 100);
+        if (curve_) cap = umin(cap, curve_->steps[curveIdx_].ma / 100);
+        if (const erhaipower::envelope::Curve *raw = erhaipower::envelope::select(curveSoc_, liveTemp))
+            cap = umin(cap, raw->steps[erhaipower::envelope::start(raw, mv)].ma / 100);
+        if (ceilingAsked_ && !entering) cap = umin(cap, ceilingCode_);
+        return cap;
+    }
+    void plcRegulate(int ibat, int liveTemp, int mv, uint32_t gaugeAgeMs) {
+        if (!bypass_ || !cpEnabled_ || !serialRequest_ || now_ < plcNextSample_) return;
+        const uint64_t sampleAt = now_ >= gaugeAgeMs ? now_ - gaugeAgeMs : 0;
+        if (gaugeAgeMs >= kGaugeMaxAgeMs || sampleAt <= plcStepAt_) return;   // fresh reading post-dating the last step
+        if (currCode_ != serialRequest_ && changePolls_ <= kChangeCurPolls) return;
+        plcNextSample_ = now_ + kCurveSampleMs;
+        // ibat > 0 charges cell (lower bus current); ibat < 0 discharges (raise bus current).
+        const int err = -ibat;
+        if (err <= kPlcDeadbandMa && err >= -kPlcDeadbandMa) return;
+        int step = err / kPlcStepGainMa;
+        if (step == 0) step = err > 0 ? 1 : -1;
+        step = clampi(step, -kPlcMaxStep, kPlcMaxStep);
+        const unsigned ceiling = plcCeiling(false, liveTemp, mv);
+        if (ceiling < kPlcMinCode) return;
+        const unsigned next = unsigned(clampi(int(currCode_) + step, int(kPlcMinCode), int(ceiling)));
+        if (next != currCode_) {
+            currCode_ = next;
+            plcStepAt_ = now_;
+        }
+    }
     // The temperature's table applies within the session, with no new handshake: the current itself moves the reading, by
     // up to 4 C, and a handshake takes it away. The SOC row is the handshake's, taken again as the cell turns cold or
     // warm. Rows descend after four 500 ms observations.
@@ -1261,22 +1319,50 @@ private:
         } else if (now_ >= curveNextSample_) {
             curveSampled_ = true;
             curveNextSample_ = now_ + kCurveSampleMs;
-            const Step &step = curve->steps[curveIdx_];
-            if (!step.last && mv > step.mv && ibus < step.ma + 1000) {
-                if (++stepCount_ >= kStepDebounce) {
-                    curveIdx_++;
+            if (!bypass_) {
+                const Step &step = curve->steps[curveIdx_];
+                if (!step.last && mv > step.mv && ibus < step.ma + 1000) {
+                    if (++stepCount_ >= kStepDebounce) {
+                        curveIdx_++;
+                        stepCount_ = 0;
+                    }
+                } else {
                     stepCount_ = 0;
                 }
-            } else {
-                stepCount_ = 0;
             }
         }
         // The reading itself holds at once, ahead of its range's hysteresis.
         tempMa_ = umin(curve->steps[0].ma, raw->steps[0].ma);
+        if (bypass_) {
+            curveIdx_ = start(curve, mv);
+            stepCount_ = 0;
+            const unsigned cap = plcCeiling(entering, temp, mv);
+            // Never emit a SUPERVOOC 7-bit code below SVOOC_MIN_CURR (10): exit bypass cleanly if
+            // a carried capMa_ or adapter/envelope ceiling drops below 1000 mA.
+            if (cap < kPlcMinCode) return false;
+            if (entering) {
+                // First ASK_CURRENT_LEVEL latches cap as the adapter's session ceiling;
+                // currCode_ starts at kPlcMinCode (1000 mA = strategy_curr_ma[0]) so delivery starts low.
+                ceilingCode_ = cap;
+                bypassCeiling_ = true;
+                currCode_ = kPlcMinCode;
+                plcNextSample_ = now_ + kCurveSampleMs;
+            } else {
+                const unsigned next = unsigned(clampi(int(currCode_), int(kPlcMinCode), int(cap)));
+                if (next != currCode_) {
+                    currCode_ = next;
+                    plcStepAt_ = now_;
+                }
+            }
+            return true;
+        }
         unsigned limit = umin(curve->steps[curveIdx_].ma, capMa_);
         if (raw->steps != curve->steps) limit = umin(limit, raw->steps[start(raw, mv)].ma);
         limit = umin(limit / 100, adapterCap_);
-        if (entering) ceilingCode_ = lowers_ ? umin(mostMa(curveSoc_, mv) / 100, adapterCap_) : limit;
+        if (entering) {
+            bypassCeiling_ = false;
+            ceilingCode_ = lowers_ ? umin(mostMa(curveSoc_, mv) / 100, adapterCap_) : limit;
+        }
         currCode_ = umin(limit, ceilingCode_);
         return true;
     }
@@ -1289,6 +1375,10 @@ private:
         masterEnabled_ = slaveEnabled_ = serialReg06_ = -1;
         serialRequest_ = pendingRequest_ = 0;
         ceilingAsked_ = false;
+        wasBypass_ = false;
+        bypassCeiling_ = false;
+        plcNextSample_ = 0;
+        plcStepAt_ = 0;
         requestPending_ = askedCurrent_ = retryCurrent_ = false;
         adjustFailures_ = aboveRequestCount_ = 0;
         nextCurrentSample_ = now_;
@@ -1465,7 +1555,9 @@ private:
     // copycat_vooc_support: half the charge current against the confirmed request, once a second. Also against the most
     // at this temperature, which a source that keeps its session's first current exceeds.
     bool currentInRange(int ibat) {
-        const int busMa = ibat / 2, limitMa = imin(serialRequest_ * 100, int(tempMa_)) + int(kRequestMarginMa);
+        const unsigned req = bypass_ && (changePolls_ > kChangeCurPolls || aboveRequestCount_ > 0)
+            ? umin(serialRequest_, currCode_) : serialRequest_;
+        const int busMa = ibat / 2, limitMa = imin(int(req) * 100, int(tempMa_)) + int(kRequestMarginMa);
         if (now_ < nextCurrentSample_) return true;
         nextCurrentSample_ = now_ + 1000;
         if (!cpEnabled_ || !serialRequest_ || busMa <= 1500 || busMa <= limitMa) {
@@ -1570,21 +1662,35 @@ private:
         if (gret || gvbat <= kCellMinValidMv || cpbat <= 0 || vbus <= 0 || cibus < 0 || slaveMa < 0 ||
             (!gret && gvbat >= kCellOvpMv) || !autoUpdateCurve(gsoc, gtemp, cpbat, cibusTotal, false)) {
             if (!gret && gtemp >= 0 && gtemp < 510 && gvbat >= kCellOvpMv) {
-                tail_ = true;   // erhai_charge_tail_complete
+                if (!bypass_) tail_ = true;   // erhai_charge_tail_complete; never latch tail_ during bypass hold
                 autoFinish("buck-tail");
             } else {
                 autoFinish("cell-envelope-or-adc");
             }
             return;
         }
-        // Six 500 ms observations of the pump's Vbat over CV, or the low-current full.
+        // Reset LCF state when leaving bypass so pre-bypass counts cannot fire immediately.
+        if (wasBypass_ && !bypass_) lcf_.start(gtemp, now_);
+        wasBypass_ = bypass_;
+        // Six 500 ms observations of the pump's Vbat over CV, or the low-current full (skipped in bypass).
         const int fullMv = imin(cellCv(gtemp), cellCv(curveTemp_));
         if (cpEnabled_ && curveSampled_) curveFullCount_ = cpbat > fullMv ? curveFullCount_ + 1 : 0;
-        const bool lowFull = cpEnabled_ && lcf_.update(gtemp, gvbat, ibat, now_);
+        const bool lowFull = !bypass_ && cpEnabled_ && lcf_.update(gtemp, gvbat, ibat, now_);
         if (curveFullCount_ > 5 || lowFull) {
-            tail_ = true;   // erhai_charge_tail_complete
+            if (!bypass_) tail_ = true;   // erhai_charge_tail_complete; never latch tail_ during bypass hold
             autoFinish(lowFull ? "low-current-full" : "cp-voltage-full");
             return;
+        }
+        // Leaving bypass when the live charge curve wants more than the bypass ceiling: re-handshake for full power.
+        if (!bypass_ && bypassCeiling_ && ceilingAsked_) {
+            unsigned want = umin(curve_->steps[curveIdx_].ma, capMa_);
+            const erhaipower::envelope::Curve *raw = erhaipower::envelope::select(curveSoc_, gtemp);
+            if (raw && raw->steps != curve_->steps)
+                want = umin(want, raw->steps[erhaipower::envelope::start(raw, cpbat)].ma);
+            if (umin(want / 100, adapterCap_) > ceilingCode_) {
+                autoReservo("bypass-exit-ceiling");
+                return;
+            }
         }
         // A pending interrupt may be a frame that arrived before the deadline.
         if (serialTimedOut(now_) && !(in.irqPendingSinceMs && !serialTimedOut(in.irqPendingSinceMs))) {
@@ -1592,8 +1698,15 @@ private:
             return;
         }
         if (adcOverCount_) {
-            currCode_ = unsigned(imax(1, int(currCode_) - 1));
+            if (bypass_ && currCode_ <= kPlcMinCode) {
+                autoFinish("adc-limit-or-io");
+                return;
+            }
+            const unsigned floor = bypass_ ? kPlcMinCode : 1u;
+            currCode_ = unsigned(imax(int(floor), int(currCode_) - 1));
             capMa_ = umin(capMa_, currCode_ * 100);
+        } else if (bypass_) {
+            plcRegulate(ibat, gtemp, cpbat, in.gauge.ageMs);
         }
         if (!currentInRange(ibat)) {
             lowers_ = false;

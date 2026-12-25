@@ -1438,6 +1438,290 @@ void temperature() {
     }
     printf("  temperature: one session across 21 C, cold and warm by their own SOC row, a source that ignores requests\n");
 }
+
+// 33. SUPERVOOC PLC_CHG_MODE_CP bypass: entry ceiling 35 -> floor 10 (SVOOC_MIN_CURR), closed-loop
+// IBAT ~ 0 servo, +/-100 mA half-step deadband, stale-gauge guard, live warm ceiling, UCP kept armed
+// throughout, low-current-full suppressed, HW OVP/OCP intact, and exit resume/re-handshake.
+void plcBypass() {
+    auto code = [](Sim &sim) { return msbFirst(sim.frame(svooc(AskCurrent))); };
+    {   // Entry latches ceiling 35 on first AskCurrent, then drops to kPlcMinCode (10 = 1000 mA);
+        // negative IBAT steps up, positive IBAT steps down and never drops below 10, +/-100 mA holds.
+        Sim sim;
+        sim.in.gauge.soc = 80;
+        sim.in.gauge.mv = 4400;
+        sim.in.gauge.ma = 0;
+        sim.in.want.bypass = true;
+        sim.deliver(0x4b, 35);
+        // After the ceiling AskCurrent, currCode_ starts at kPlcMinCode (10 = 1000 mA).
+        assert(code(sim) == 10);
+        // Negative IBAT (-2000 mA discharge) steps up by max 5 (10 -> 15).
+        sim.in.gauge.ma = -2000;
+        sim.flow(600);
+        const unsigned up = code(sim);
+        assert(up == 15 && sim.s.rehandshakes == 0);
+        // Stale gauge sample (ageMs >= kGaugeMaxAgeMs) or reading predating plcStepAt_ (ageMs < 500) must not step.
+        sim.in.gauge.ageMs = 1000;
+        sim.in.gauge.ma = -2000;
+        sim.flow(1000);
+        assert(code(sim) == up);
+        sim.in.gauge.ageMs = 0;
+        sim.in.gauge.ma = -2000;
+        sim.flow(600);
+        const unsigned up2 = code(sim);
+        assert(up2 == 20 && sim.s.rehandshakes == 0);
+        // ageMs = 600 (< 1000) after 550 ms elapsed -> sampleAt <= plcStepAt_ must NOT step.
+        sim.in.gauge.ageMs = 600;
+        sim.flow(550);
+        assert(code(sim) == up2);
+        sim.in.gauge.ageMs = 0;
+        // Within +/-100 mA deadband, currCode_ does not oscillate.
+        sim.in.gauge.ma = 95;
+        sim.flow(1000);
+        assert(code(sim) == up2);
+        sim.in.gauge.ma = -95;
+        sim.flow(1000);
+        assert(code(sim) == up2);
+        // Positive IBAT steps down cleanly and clamps at kPlcMinCode (10 = 1000 mA, SVOOC_MIN_CURR).
+        sim.in.gauge.ma = 2000;
+        sim.flow(600);
+        assert(code(sim) == 15);
+        sim.flow(600);
+        assert(code(sim) == 10);
+        sim.flow(600);
+        assert(code(sim) == 10);
+        // Hardware UCP stays armed throughout bypass (bit 7 = 0 on primary and secondary when sharing).
+        sim.pump[0].ibusMa = 1000;
+        sim.pump[1].ibusMa = 1000;
+        sim.in.gauge.ma = 0;
+        sim.flow(600);
+        assert(!(sim.pump[0].r[sc8547a::kIbusOcpUcp] & 0x80) && !(sim.pump[1].r[sc8547a::kIbusOcpUcp] & 0x80));
+        // Below kLowIbusMa (300 mA) for 4 ticks still triggers no-load recovery.
+        sim.pump[0].ibusMa = 150;
+        sim.pump[1].ibusMa = 0;
+        sim.flow(1500);
+        assert(sim.s.rehandshakes == 1 && !strcmp(sim.s.lastRetry, "no-load"));
+    }
+    {   // Seamless transition from normal charge into bypass steps down cleanly to floor 10 without re-handshake.
+        Sim sim;
+        sim.in.gauge.soc = 80;
+        sim.in.gauge.mv = 4300;
+        sim.in.gauge.ma = 5000;
+        sim.deliver(0x4b, 73);
+        const unsigned normalCode = code(sim);
+        assert(normalCode > 10);
+        sim.in.want.bypass = true;
+        sim.flow(600);
+        assert(sim.s.rehandshakes == 0 && code(sim) < normalCode);
+        sim.flow(6000);
+        assert(sim.s.rehandshakes == 0 && code(sim) == 10);
+    }
+    {   // Single-tick ADC excursion at floor kPlcMinCode (10) in bypass stops cleanly instead of stepping below 10.
+        Sim sim;
+        sim.in.gauge.soc = 80;
+        sim.in.gauge.mv = 4300;
+        sim.in.gauge.ma = 0;
+        sim.in.want.bypass = true;
+        sim.deliver(0x4b, 35);
+        assert(code(sim) == 10);
+        sim.pump[0].ibusMa = 8000;
+        sim.flow(300);
+        assert(!sim.pump[0].on() && !strcmp(sim.s.lastExit, "adc-limit-or-io"));
+    }
+    {   // Stubborn adapter ignoring bypass lowering triggers currentInRange -> above-request.
+        Sim sim;
+        sim.in.gauge.soc = 80;
+        sim.in.gauge.mv = 4300;
+        sim.in.gauge.ma = 0;
+        sim.in.want.bypass = true;
+        sim.deliver(0x4b, 35);
+        sim.in.gauge.ma = -3000;
+        sim.flow(600);
+        assert(code(sim) == 15);
+        // Now ask to lower to 10 (currCode_ = 11..10), but never send AskCurrent: adapter delivers
+        // 3400 mA cell = 1700 mA bus, which is <= serialRequest_(15)*100 + 400 (1900 mA) yet exceeds
+        // currCode_(10)*100 + 400 (1400 mA), specifically exercising the bypass umin(serialRequest_, currCode_) guard.
+        // Slow GetBattVol cadence (every 180 ms, < 6/s) verifies aboveRequestCount_ > 0 keeps req capped
+        // after the count-7 prompt resets changePolls_ = 0.
+        sim.in.gauge.ma = 3400;
+        for (int i = 0; i < 120 && sim.out.status.delivering; i++) {
+            sim.frame(svooc(GetBattVol));
+            sim.run(180);
+        }
+        assert(sim.s.rehandshakes == 1 && !strcmp(sim.s.lastRetry, "above-request"));
+    }
+    {   // Leaving bypass at warm live temperature (44.5 C while curveTemp_ lags in hysteresis):
+        // raw live table caps want at 3200 mA <= 3500 mA, so no spurious bypass-exit-ceiling re-handshake.
+        Sim sim;
+        sim.in.gauge.soc = 55;
+        sim.in.gauge.mv = 3900;
+        sim.in.gauge.ma = 0;
+        sim.in.want.bypass = true;
+        sim.deliver(0x4b, 35);
+        sim.in.gauge.temp = 445;
+        sim.in.want.bypass = false;
+        sim.flow(600);
+        assert(sim.s.rehandshakes == 0 && sim.out.status.delivering && code(sim) == 32);
+    }
+    {   // Normal-charge capMa_ lowered below 1000 mA via adcOverCount_ exits bypass cleanly instead of sending < 10.
+        Sim sim;
+        sim.in.gauge.soc = 80;
+        sim.in.gauge.mv = 4300;
+        sim.in.gauge.ma = 1000;
+        sim.deliver(0x4b, 73);
+        // Step capMa_ down in normal mode to 900 mA via alternating single-tick ADC excursions.
+        sim.pump[0].vbatMv = 4500;
+        sim.pump[0].vbusMv = 2 * 4500 + 150;
+        sim.flow(3000);
+        while (sim.out.status.delivering && code(sim) >= 10) {
+            sim.pump[0].ibusMa = 8000;
+            sim.flow(250);
+            sim.pump[0].ibusMa = 1000;
+            sim.flow(250);
+        }
+        assert(sim.out.status.delivering && code(sim) < 10);
+        sim.in.want.bypass = true;
+        sim.flow(300);
+        assert(!sim.pump[0].on() && !strcmp(sim.s.lastExit, "cell-envelope-or-adc"));
+    }
+    {   // Live temperature crossing 44 C immediately caps bypass using mv-indexed warm table (including SOC=55 at 4125 mV -> 1000 mA).
+        Sim sim;
+        sim.in.gauge.soc = 55;
+        sim.in.gauge.mv = 4125;
+        sim.in.gauge.ma = 0;
+        sim.in.want.bypass = true;
+        sim.deliver(0x4b, 35);
+        sim.pump[0].vbatMv = 4125;
+        sim.pump[0].vbusMv = 2 * 4125 + 150;
+        sim.in.gauge.ma = -4000;
+        sim.flow(600); code(sim);
+        sim.flow(600); code(sim);
+        sim.flow(600);
+        assert(code(sim) >= 20);
+        sim.in.gauge.temp = 445;
+        sim.flow(500);
+        assert(code(sim) == 10 && sim.s.rehandshakes == 0);
+    }
+    {   // Low-current-full (SvoocLcf, region 4 at 25 C requires mv >= 4505 mV and ma <= 1550 mA for > 6 s):
+        // accumulate 4 normal-charge hits, enter bypass for 8 s (must NOT trip), exit bypass (resets lcf_
+        // so 4.5 s does NOT trip, then 4 more s DOES trip — proving both !bypass_ and lcf_.start()).
+        Sim sim;
+        sim.in.gauge.soc = 80;
+        sim.in.gauge.temp = 250;
+        sim.in.gauge.mv = 4400;
+        sim.in.gauge.ma = 2000;
+        sim.deliver(0x4b, 73);
+        sim.pump[0].vbatMv = 4450;
+        sim.pump[0].vbusMv = 2 * 4450 + 150;
+        // 4.5 s of active LCF region 4 hits (mv=4520 >= 4505, ma=1000 <= 1550) accumulates fullCount = 4 (trips at > 6).
+        sim.in.gauge.mv = 4520;
+        sim.in.gauge.ma = 1000;
+        sim.flow(4500);
+        assert(sim.out.status.delivering && sim.out.status.end == PumpStatus::Running);
+        // Seamless into bypass for 8 s at mv=4520, ma=0: without !bypass_, lcf_ would trip in 3 s.
+        sim.in.want.bypass = true;
+        sim.in.gauge.ma = 0;
+        sim.flow(8000);
+        assert(sim.out.status.delivering && sim.out.status.end == PumpStatus::Running);
+        // Exit bypass back to normal at mv=4520, ma=1000: lcf_.start() cleared the prior 4 hits, so 4.5 s stays running.
+        sim.in.want.bypass = false;
+        sim.in.gauge.ma = 1000;
+        sim.flow(4500);
+        assert(sim.out.status.delivering && sim.out.status.end == PumpStatus::Running);
+        // 4 more seconds crosses the fresh > 6 (7 s) threshold, proving this (temp, mv, ma) really trips SvoocLcf.
+        sim.flow(4000);
+        assert(!sim.out.status.delivering && sim.out.status.end == PumpStatus::Tail &&
+               !strcmp(sim.s.lastExit, "low-current-full"));
+    }
+    {   // Leaving bypass at 4400 mV (normal curve wants 2900 mA <= 3500 mA ceiling): resumes in same session.
+        Sim sim;
+        sim.in.gauge.soc = 80;
+        sim.in.gauge.mv = 4400;
+        sim.in.gauge.ma = 0;
+        sim.in.want.bypass = true;
+        sim.deliver(0x4b, 35);
+        sim.pump[0].vbatMv = 4400;
+        sim.pump[0].vbusMv = 2 * 4400 + 150;
+        sim.flow(1000);
+        sim.in.want.bypass = false;
+        sim.flow(1000);
+        assert(sim.s.rehandshakes == 0 && sim.out.status.delivering && code(sim) == 29);
+    }
+    {   // Leaving bypass at 3900 mV (normal curve wants 7300 mA > 3500 mA ceiling): re-handshakes for full power.
+        Sim sim;
+        sim.in.gauge.soc = 55;
+        sim.in.gauge.mv = 3900;
+        sim.in.gauge.ma = 0;
+        sim.in.want.bypass = true;
+        sim.deliver(0x4b, 35);
+        sim.flow(1000);
+        sim.in.want.bypass = false;
+        sim.flow(600);
+        assert(sim.s.rehandshakes == 1 && !strcmp(sim.s.lastRetry, "bypass-exit-ceiling"));
+    }
+    {   // Voltage limits reached during bypass (both cp-voltage-full and buck-tail) must NOT latch tail_
+        // (End == Failed, not Tail), so ChargeModel can resume bypass later instead of locking out until unplug.
+        Sim sim;
+        sim.in.gauge.soc = 80;
+        sim.in.gauge.temp = 250;
+        sim.in.gauge.mv = 4300;
+        sim.in.gauge.ma = 0;
+        sim.in.want.bypass = true;
+        sim.deliver(0x4b, 35);
+        sim.pump[0].vbatMv = 4560;
+        sim.pump[0].vbusMv = 2 * 4560 + 150;
+        sim.flow(4000);
+        assert(!sim.out.status.delivering && sim.out.status.end == PumpStatus::Failed &&
+               !strcmp(sim.s.lastExit, "cp-voltage-full"));
+
+        Sim bt;
+        bt.in.gauge.soc = 80;
+        bt.in.gauge.temp = 250;
+        bt.in.gauge.mv = 4300;
+        bt.in.gauge.ma = 0;
+        bt.in.want.bypass = true;
+        bt.deliver(0x4b, 35);
+        bt.in.gauge.mv = 4600;
+        bt.flow(1000);
+        assert(!bt.out.status.delivering && bt.out.status.end == PumpStatus::Failed &&
+               !strcmp(bt.s.lastExit, "buck-tail"));
+    }
+    {   // Non-lowering adapter (lowers_ == false after above-request): re-entering bypass latches ceiling = 10
+        // (kPlcMinCode = 1000 mA), not 35 (3500 mA), so hold never turns into high-current charging.
+        Sim sim;
+        sim.in.gauge.soc = 80;
+        sim.in.gauge.mv = 4300;
+        sim.in.gauge.ma = 0;
+        sim.in.want.bypass = true;
+        sim.deliver(0x4b, 35);
+        sim.in.gauge.ma = -3000;
+        sim.flow(600);
+        assert(code(sim) == 15);
+        sim.in.gauge.ma = 3400;
+        for (int i = 0; i < 20 && sim.out.status.delivering; i++) {
+            sim.frame(svooc(GetBattVol));
+            sim.flow(1000);
+        }
+        assert(sim.s.rehandshakes == 1 && !strcmp(sim.s.lastRetry, "above-request"));
+        // After re-handshake (lowers_ == false), first AskCurrent in bypass must latch code 10 (not 35).
+        sim.in.gauge.ma = 0;
+        sim.flow(500);
+        sim.negotiate(0x4b, 10);
+        assert(code(sim) == 10);
+    }
+    {   // HW OVP/OCP fault during bypass still latches protection and stops immediately.
+        Sim sim;
+        sim.in.gauge.soc = 80;
+        sim.in.gauge.mv = 4300;
+        sim.in.gauge.ma = 0;
+        sim.in.want.bypass = true;
+        sim.deliver(0x4b, 35);
+        sim.pump[0].r[sc8547a::kFlags] = 0x80;
+        sim.flow(500);
+        assert(sim.out.status.faulted && sim.out.status.end == PumpStatus::Failed &&
+               !sim.pump[0].on() && !strcmp(sim.s.lastExit, "hw-ovp-ocp"));
+    }
+    printf("  plc bypass: servo, deadband, stale-gauge, warm-cap, UCP, LCF-suppress, cp-voltage-no-tail, non-lowering-floor, exit resume/re-handshake, HW OVP/OCP ok\n");
+}
 }  // namespace
 
 int main() {
@@ -1474,5 +1758,6 @@ int main() {
     suspendStatus();
     eightyWatts();
     temperature();
-    puts("pump session: 32 scenarios ok");
+    plcBypass();
+    puts("pump session: 33 scenarios ok");
 }

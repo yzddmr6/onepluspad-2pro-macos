@@ -36,6 +36,9 @@ struct ChargeModel {
     Levers levers;
     CellSample sample = {};           // the last good one
     bool online = false, portConnected = false, held = false, stallOff = false;
+    bool bypassCapped = false;        // paused bypass after trickle drift to limit + 1%; resumes at limit - 1%
+    bool bypassWarm = false;          // paused bypass at warm cell (>= warmTemp); resumes below cooledTemp (40 C)
+    bool bypassDelivering = false;    // telemetry: SUPERVOOC bypass session is actively delivering
     bool releasing = false, releaseEnable = false;
     bool fccTouched = false, pendingOffline = false;
     Plan planned;                     // the last decision's plan
@@ -78,8 +81,14 @@ struct ChargeModel {
     // CHARGE_CTRL_DELTA_SOC, qcom_battmgr_charge_limited): 55..100 % end threshold
     // with 5 % hysteresis; 0 or 100 means unlimited (charge to full).
     static constexpr unsigned kLimitMin = 55, kLimitMax = 100, kLimitDelta = 5;
+    // Light idle (< 1000 mA SVOOC floor) can trickle-drift SOC above limit; pause bypass at
+    // limit + 1% back to 5 V buck hold (CHG_EN=0) and resume at limit - 1% so integer-percent
+    // gauges (e.g. bq27z561) have a 2-count hysteresis band (cf. oplus_chg_plc.c:1254-1262;
+    // unlike UFCS PLC_IBUS_MIN = 200 mA at oplus_chg_plc.h:11, SUPERVOOC cannot go below 1000 mA).
+    static constexpr unsigned kBypassOverSoc = 100;
     static bool validLimit(unsigned n) { return n == 0 || (n >= kLimitMin && n <= kLimitMax); }
     bool full() const { return online && cell.charged(sample.soc); }
+    bool bypassActive() const { return bypassDelivering; }
     bool raised(const Facts &f) const { return online && supply.raisedPath() && supply.risen(f); }
     // The input is changing: a 9 V request taken while VBUS is not there
     // yet, a pump session open or closing, a retry waiting for 5 V, a PPS
@@ -183,10 +192,24 @@ struct ChargeModel {
             else if (!holdSince) detaching = false;    // back, with its tail
         }
         ppsCaps(f, s);
-        if (hold) { publish(now); return {}; }
+        if (hold) { bypassDelivering = false; publish(now); return {}; }
         if (f.battery.known)
             held = validLimit(f.limit) && f.limit && f.limit < kLimitMax &&
                 (f.battery.capacity >= f.limit * 100 || (held && f.battery.capacity >= (f.limit - kLimitDelta) * 100));
+        if (!online || !held || !f.battery.known || !validLimit(f.limit) || !f.limit || f.limit >= kLimitMax) {
+            bypassCapped = false;
+            bypassWarm = false;
+        } else {
+            if (f.battery.capacity >= f.limit * 100 + kBypassOverSoc)
+                bypassCapped = true;
+            else if (f.battery.capacity <= f.limit * 100 - kBypassOverSoc)
+                bypassCapped = false;
+            if (f.battery.temp >= PumpRoute::warmTemp &&
+                !BatteryLimit::ppsCell(int(f.battery.capacity / 100), f.battery.temp, f.battery.mv))
+                bypassWarm = true;
+            else if (bypassWarm && f.battery.temp < PumpRoute::cooledTemp)
+                bypassWarm = false;
+        }
         // The pump path decides on the cell state before this sample, and
         // the cell supervisor stands aside while a pump session runs or
         // closes (pd_update, then buck_tick; serial_stop keeps serial_probe
@@ -222,7 +245,8 @@ struct ChargeModel {
                 (online && (r.open || (r.closing && !svooc)) && f.pump.needsBuckOff) ||
                 (supply.suspended && ((svooc && (r.open || r.closing)) ||
                                       (r.tail && !r.tailOff && r.tailKind == PumpWant::Svooc)));
-            supply.update(f, s, allowed, maxInputUA, now, r.reserved || r.pps.reserved || pumpFirst);
+            supply.update(f, s, allowed, maxInputUA, now,
+                          r.reserved || r.pps.reserved || pumpFirst || f.pump.suspended);
             supply.settle(f, s, levers, fixedMv, now);
             // Suspended from the moment it is asked: a lost answer may have taken it.
             if (buckOff) supply.suspended = true;
@@ -236,6 +260,8 @@ struct ChargeModel {
         if (releasing && levers.cellDone(p)) { cell = {}; releasing = false; }
         ppsWrites(f, p, now);
         publish(now);
+        bypassDelivering = online && r.open && r.kind == PumpWant::Svooc && pumpWant.bypass &&
+            f.pump.delivering && f.pump.seen == pumpWant.sequence;
         // The pump session takes a buck sample once the firmware acknowledged
         // the suspension; this snapshot was read after that answer.
         pumpWant.buckSampled = pumpWant.session && f.pump.needsBuckOff && !f.pump.buckReady &&
@@ -286,7 +312,7 @@ private:
     }
 
     // What the pump session gets from this decision. Each change of the
-    // session, its kind, online or the attachment is a new want; a report
+    // session, its kind, bypass mode, online or the attachment is a new want; a report
     // answers it once the session stepped with it (PumpStatus::seen). The
     // source's PPS capabilities go with every want; the entry and request
     // state only with an open PPS session.
@@ -294,7 +320,9 @@ private:
         PumpRoute &r = supply.pump;
         const bool want = online && r.open;
         const PumpWant::Kind kind = want ? r.kind : pumpWant.kind;
-        if (want != pumpWant.session || online != pumpWant.online || kind != pumpWant.kind) pumpWant.sequence++;
+        const bool bypass = want && kind == PumpWant::Svooc && held;
+        if (want != pumpWant.session || online != pumpWant.online || kind != pumpWant.kind ||
+            bypass != pumpWant.bypass) pumpWant.sequence++;
         if (want && (!pumpWant.session || kind != pumpWant.kind)) r.openSeq = pumpWant.sequence;
         if (online && !pumpWant.online) { gateSeq = pumpWant.sequence; gateAt = now; }
         pumpWant.session = want;
@@ -307,6 +335,7 @@ private:
         pumpWant.ppsMv = pumpWant.ppsEntered && mv.known ? uint16_t(mv.value) : 0;
         pumpWant.ppsMa = pumpWant.ppsEntered && ma.known ? uint16_t(ma.value) : 0;
         pumpWant.ppsRefused = pps && r.pps.refused;
+        pumpWant.bypass = bypass;
         pumpWant.buckSampled = false;
         pumpWant.buckUA = 0;
     }
@@ -359,8 +388,11 @@ private:
         if (!online || !(r.open || r.closing)) return;
         const PumpStatus &st = f.pump;
         const bool svooc = r.kind == PumpWant::Svooc;
-        if (st.seen == r.openSeq) r.acked = true;
-        const bool mine = st.seen == r.openSeq || (r.acked && st.seen == pumpWant.sequence);
+        // An in-place bypass toggle bumps pumpWant.sequence while r.open stays true, so any report
+        // in [r.openSeq, pumpWant.sequence] belongs to this open session.
+        const bool inOpen = r.open && int32_t(st.seen - r.openSeq) >= 0 && int32_t(pumpWant.sequence - st.seen) >= 0;
+        if (inOpen) r.acked = true;
+        const bool mine = inOpen || (r.acked && st.seen == pumpWant.sequence);
         if (mine && (st.ready || st.ppsReady) && st.faulted) r.blocked = true;
         if (mine && !r.resulted && st.end != PumpStatus::Running && (r.open || st.end != PumpStatus::Idle)) {
             r.resulted = true;
@@ -368,14 +400,19 @@ private:
             // A failure that the source's own reset caused is no failure of
             // the pump path; one the session had before is kept through it.
             // PPS has no backoff: the fixed contract takes over.
+            const bool cleanSuspend = st.suspended && st.end != PumpStatus::Failed;
             if (st.end == PumpStatus::Tail) startTail(f, now);
-            else if (!svooc) r.pps.fellBack = true;
-            else if (!st.sourceLost) r.fail(now);
+            else if (!svooc && !cleanSuspend) r.pps.fellBack = true;
+            else if (svooc && !st.sourceLost && !cleanSuspend) {
+                r.fail(now);
+                if (pumpWant.bypass && f.battery.known && f.battery.temp >= PumpRoute::warmTemp)
+                    bypassWarm = true;
+            }
             // The far end of the cable can move to another port within the hold: one that stays silent is not the brick.
             if (svooc && st.end == PumpStatus::Declined && !st.responded) r.evidence = false;
         }
         if (r.open) {
-            if (st.seen == r.openSeq && st.end != PumpStatus::Running) withdraw(now);
+            if (inOpen && st.end != PumpStatus::Running) withdraw(now);
             // A session that never answered its open counts as failed; the
             // next path takes over at once.
             else if (!r.acked && now >= r.openedAt + PumpRoute::openMs) {
@@ -388,7 +425,7 @@ private:
             }
             return;
         }
-        if (st.seen == pumpWant.sequence && st.end != PumpStatus::Running) closed();
+        if ((st.seen == pumpWant.sequence || (st.suspended && !st.needsBuckOff)) && st.end != PumpStatus::Running) closed();
         else if (now >= r.closingAt + PumpRoute::closeMs(r.kind)) { pumpCloseTimeouts++; closed(); }
     }
     // A normal pump end hands the cell to the buck tail (qcom_battmgr_tail_owned).
@@ -454,7 +491,19 @@ private:
 
     // The cell side lets the pump start or keep running (can_probe).
     bool pumpCellOk(const Facts &f) const {
-        return cell.phase != Cell::Full && !cell.disable && !cell.timeLimited && !held && !f.stop && !f.inputSuspend;
+        return cell.phase != Cell::Full && !cell.disable && !cell.timeLimited && !held &&
+            !f.stop && !f.inputSuspend;
+    }
+    // SUPERVOOC PLC_CHG_MODE_CP bypass (OnePlusOSS cc463675855a oplus_chg_plc.c,
+    // oplus_chg_vooc.c oplus_vooc_plc_enable): at a user charge-limit hold, keep
+    // the 2:1 pump running so the adapter powers system load directly with IBAT ~ 0.
+    // Warm exits (>= warmTemp) stay paused until temp < cooledTemp (40 C), matching normal charge.
+    bool bypassCellOk(const Facts &f) const {
+        return held && !bypassCapped && !bypassWarm &&
+            validLimit(f.limit) && f.limit && f.limit < kLimitMax &&
+            cell.phase != Cell::Full && !cell.disable && !cell.timeLimited && !cell.overVoltage &&
+            !f.stop && !f.inputSuspend && f.battery.known &&
+            BatteryLimit::ppsCell(int(f.battery.capacity / 100), f.battery.temp, f.battery.mv);
     }
     // The driver and the cell supervisor permit a raised input.
     bool raiseAllowed(const Facts &f) const {
@@ -509,20 +558,20 @@ private:
         const bool reported = pumpWant.online && int32_t(st.seen - gateSeq) >= 0;
         const bool unmeasured = (st.ready || st.ppsReady) && !reported &&
             (!pumpWant.online || now < gateAt + PumpRoute::openMs);
-        const bool canProbe = dedicated && pumpCellOk(f) && !st.blocked;
+        const bool canProbe = dedicated && (pumpCellOk(f) || bypassCellOk(f)) && !st.blocked && !st.suspended;
         if (fresh && st.delivering) {
             if (svooc) { r.svooc.deliveredNow(now); r.failures = 0; r.backoff = false; r.svooc.restore = false; }
             else { r.pps.slots.deliveredNow(now); r.pps.slots.restore = false; }
         }
         // A pump that was not ready (or a hot connector) at a charger earns one retry.
-        if (dedicated && ((st.blocked && !unmeasured) || !st.ready)) r.missing = true;
-        if (!st.blocked && st.ready && r.missing) { r.missing = false; r.once = true; }
+        if (dedicated && !st.suspended && ((st.blocked && !unmeasured) || !st.ready)) r.missing = true;
+        if (!st.blocked && !st.suspended && st.ready && r.missing) { r.missing = false; r.once = true; }
         // From working raised power, retry the pump in its slots when there
         // is reason to (qcom_battmgr_retry_routes); PPS from a working fixed
         // contract, where a live APDO is the reason.
         const bool stable = (supply.raisedPath() && supply.risen(f)) || (fresh && st.delivering);
         if (stable && !r.stableSeen) { r.stableSeen = true; r.stableSince = now; }
-        const bool ppsOk = ppsApdo && st.ppsReady && !st.blocked && !r.blocked && !st.exhausted && !r.tail &&
+        const bool ppsOk = ppsApdo && st.ppsReady && !st.blocked && !st.suspended && !r.blocked && !st.exhausted && !r.tail &&
             pumpCellOk(f) && raiseAllowed(f) && ppsCellOk(f);
         if (!canProbe || r.tail) r.reserved = false;
         else if (stable && !r.reserved && !r.closing && !(r.open && svooc) && st.ready && !r.blocked &&
@@ -548,7 +597,7 @@ private:
         // reports closed it keeps the pump path (a charger service restart
         // may have reset it, and a PPS session then lost its entry).
         if (r.open && (svooc ? !st.ready || !canProbe || r.tail || r.blocked || (fresh && st.faulted)
-                             : !st.ppsReady || !pumpCellOk(f) || st.blocked || r.tail || r.blocked ||
+                             : !st.ppsReady || !pumpCellOk(f) || st.blocked || st.suspended || r.tail || r.blocked ||
                                (fresh && st.faulted) || r.reserved || !ppsApdo || ppsRestart))
             withdraw(now);
         ppsRestart = false;
@@ -743,7 +792,7 @@ private:
         else if (r.tail) why = Supply::PumpDone;
         else if (r.blocked) why = Supply::PumpFaulted;
         else if (f.pump.blocked) why = Supply::PumpBlocked;
-        else if (!pumpCellOk(f)) why = Supply::CellGate;
+        else if (!pumpCellOk(f) && !bypassCellOk(f)) why = Supply::CellGate;
         else if (r.backoff && !r.evidence) why = Supply::PumpDeclined;
         else if (r.backoff || r.reserved) why = Supply::PumpBackoff;
     }

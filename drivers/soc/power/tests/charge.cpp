@@ -861,6 +861,143 @@ int main() {
         assert(s.find(Icl, Supply::releaseUA, at) >= 0 && !s.m.supply.suspended);
         assert(s.find(Pdo, 9000, at) > s.find(Icl, Supply::releaseUA, at));
     }
+    { // SUPERVOOC bypass at charge-limit hold: stays open in bypass on reaching limit,
+      // pauses at limit + 1% and resumes at limit - 1%, stops before sleep via ErhaiPump
+      // with zero backoff, enforces warm hysteresis (< 40 C), and leaves PD/QC 9 V untouched.
+        Sim s; s.brick(); s.f.limit = 80; s.f.battery.capacity = 7900; s.f.battery.mv = 4200;
+        s.tick(1000);
+        assert(s.m.pumpWant.session && s.m.pumpWant.kind == PumpWant::Svooc && !s.m.pumpWant.bypass);
+        s.f.pump.responded = s.f.pump.delivering = s.f.pump.needsBuckOff = true; s.f.usb.ibusUA = 0; s.tick(1000);
+        s.f.pump.buckReady = true; s.tick(1000);
+        const uint32_t openSeq = s.m.supply.pump.openSeq;
+        // Reaching 80% enters held and flips the open SUPERVOOC session into bypass with no teardown, bumping sequence.
+        const uint32_t prevSeq = s.m.pumpWant.sequence;
+        s.f.battery.capacity = 8000; s.tick(1000);
+        assert(s.m.held && !s.m.bypassActive() && s.m.pumpWant.session && s.m.pumpWant.bypass &&
+               s.m.pumpWant.sequence > prevSeq && s.m.supply.pump.openSeq == openSeq);
+        // BypassMode telemetry turns true only after ErhaiPump echoes the bumped sequence.
+        s.tick(1000);
+        assert(s.m.bypassActive());
+        // Trickle drift to limit + 1% pauses bypass and releases the buck input; integer-percent hysteresis
+        // stays paused at 80.5% and 80.0% (limit), resuming at 79.0% (limit - 1%).
+        size_t at = s.mark();
+        s.f.battery.capacity = 8100; s.tick(1000); s.tick(1000);
+        assert(s.m.bypassCapped && !s.m.pumpWant.session && !s.m.bypassActive() && !s.m.supply.suspended &&
+               s.find(Icl, Supply::releaseUA, at) >= 0 && s.lastEnable() == 0);
+        s.f.battery.capacity = 8050; s.tick(1000);
+        assert(s.m.bypassCapped && !s.m.pumpWant.session);
+        s.f.battery.capacity = 8000; s.tick(1000);
+        assert(s.m.bypassCapped && !s.m.pumpWant.session);
+        s.f.battery.capacity = 7900; s.tick(1000);
+        // Before delivery is reported, bypassActive() telemetry stays false.
+        assert(!s.m.bypassCapped && !s.m.bypassActive() && s.m.pumpWant.session && s.m.pumpWant.bypass);
+        s.f.pump.delivering = s.f.pump.needsBuckOff = true; s.f.usb.ibusUA = 0; s.tick(1000);
+        s.f.pump.buckReady = true; s.tick(1000);
+        assert(s.m.bypassActive());
+        // System sleep via ErhaiPump (power-tree owner): pump parks with suspended=true, end=Idle, and frozen seen;
+        // ErhaiPower closes immediately with zero close-timeout or backoff, releases ICL, and holds ChgEn=0.
+        at = s.mark();
+        const unsigned closeTimeoutsBefore = s.m.pumpCloseTimeouts;
+        const uint32_t frozenSeen = s.f.pump.seen;
+        s.stuck = true;
+        s.f.pump.suspended = true; s.f.pump.end = PumpStatus::Idle;
+        s.f.pump.delivering = s.f.pump.needsBuckOff = s.f.pump.buckReady = false;
+        s.tick(1000); s.tick(1000);
+        assert(s.f.pump.seen == frozenSeen &&
+               !s.m.pumpWant.session && !s.m.supply.pump.open && !s.m.supply.pump.closing &&
+               s.m.pumpCloseTimeouts == closeTimeoutsBefore &&
+               !s.m.supply.pump.backoff && s.m.supply.pump.failures == 0 &&
+               !s.m.supply.pump.missing && !s.m.supply.suspended &&
+               s.find(Icl, Supply::releaseUA, at) >= 0 && s.lastEnable() == 0);
+        s.run(10000); assert(!s.m.pumpWant.session);
+        // Pump resumes on wake: re-enters bypass cleanly without backoff.
+        s.stuck = false; s.f.pump.suspended = false; s.m.wake(60000); s.tick(1000);
+        assert(s.m.pumpWant.session && s.m.pumpWant.bypass && !s.m.supply.pump.backoff);
+        // ErhaiPump suspend failure (suspended=true with end=Failed) must NOT swallow failure backoff.
+        s.f.pump.delivering = s.f.pump.needsBuckOff = true; s.f.usb.ibusUA = 0; s.tick(1000);
+        s.f.pump.buckReady = true; s.tick(1000);
+        s.stuck = true; s.f.pump.suspended = true; s.f.pump.end = PumpStatus::Failed;
+        s.f.pump.delivering = s.f.pump.needsBuckOff = s.f.pump.buckReady = false;
+        s.tick(1000); s.tick(1000);
+        assert(s.m.supply.pump.failures > 0 && s.m.supply.pump.backoff);
+        // Warm temperature hysteresis: warm cell CV exit at 44.5 C latches bypassWarm so 43.5 C / 40.0 C
+        // do not flap; resumes only once temp drops below cooledTemp (40.0 C).
+        Sim tw; tw.brick(); tw.f.limit = 80; tw.f.battery.capacity = 8000; tw.f.battery.mv = 4200;
+        tw.tick(1000);
+        tw.f.pump.responded = tw.f.pump.delivering = tw.f.pump.needsBuckOff = true; tw.f.usb.ibusUA = 0; tw.tick(1000);
+        tw.f.pump.buckReady = true; tw.tick(1000);
+        assert(tw.m.bypassActive());
+        tw.f.battery.temp = 445; tw.f.battery.mv = 4130; tw.tick(1000); tw.tick(1000);
+        assert(tw.m.bypassWarm && !tw.m.pumpWant.session && tw.m.supply.reason == Supply::CellGate);
+        tw.f.battery.temp = 435; tw.f.battery.mv = 4100; tw.run(3000, 1000);
+        assert(tw.m.bypassWarm && !tw.m.pumpWant.session);
+        tw.f.battery.temp = PumpRoute::cooledTemp; tw.run(3000, 1000);
+        assert(tw.m.bypassWarm && !tw.m.pumpWant.session);
+        tw.f.battery.temp = PumpRoute::cooledTemp - 1; tw.run(5000, 1000);
+        assert(!tw.m.bypassWarm && tw.m.pumpWant.session && tw.m.pumpWant.bypass);
+        // Pump-reported warm failure path (mv = 4120 still passes ppsCell, but pump exits Failed at temp = 44.5 C)
+        // must also latch bypassWarm until < cooledTemp (40.0 C).
+        Sim twp; twp.brick(); twp.f.limit = 80; twp.f.battery.capacity = 8000; twp.f.battery.mv = 4120;
+        twp.tick(1000);
+        twp.f.pump.responded = twp.f.pump.delivering = twp.f.pump.needsBuckOff = true; twp.f.usb.ibusUA = 0; twp.tick(1000);
+        twp.f.pump.buckReady = true; twp.tick(1000);
+        twp.f.battery.temp = 445; twp.f.pump.end = PumpStatus::Failed;
+        twp.f.pump.delivering = twp.f.pump.needsBuckOff = twp.f.pump.buckReady = false;
+        twp.tick(1000); twp.tick(1000);
+        assert(twp.m.bypassWarm && !twp.m.pumpWant.session);
+        twp.f.battery.temp = PumpRoute::cooledTemp; twp.run(35000, 1000);
+        assert(twp.m.bypassWarm && !twp.m.pumpWant.session);
+        twp.f.battery.temp = PumpRoute::cooledTemp - 1; twp.run(5000, 1000);
+        assert(!twp.m.bypassWarm && twp.m.pumpWant.session && twp.m.pumpWant.bypass);
+        // PPS never enters bypass at a charge-limit hold, and ErhaiPump clean suspend closes PPS without
+        // fellBack and holds off starting Fixed9 while ErhaiPump is parked waiting for 5 V.
+        Sim p; p.pps(3000); p.f.limit = 80; p.f.battery.capacity = 8000; p.f.battery.mv = 4200;
+        p.run(10000, 1000);
+        assert(p.m.held && !p.m.pumpWant.session && !p.m.bypassActive());
+        Sim ps; ps.pps(3000); ps.f.battery.capacity = 5000; ps.f.battery.mv = 4000;
+        ps.run(10000, 1000);
+        assert(ps.m.supply.pump.open && ps.m.supply.pump.kind == PumpWant::Pps);
+        ps.stuck = true; ps.f.pump.suspended = true; ps.f.pump.end = PumpStatus::Idle;
+        ps.f.pump.delivering = ps.f.pump.needsBuckOff = ps.f.pump.buckReady = false;
+        ps.tick(1000); ps.tick(1000);
+        assert(!ps.m.supply.pump.pps.fellBack && !ps.m.supply.pump.open && !ps.m.supply.pump.closing);
+        ps.f.usb.vbusUV = 5000000; ps.run(10000, 1000);
+        assert(!ps.m.supply.ppsDirty && ps.m.supply.path == Supply::Base);
+        // Already-running Fixed9 (PD) and Qc9 (QC) are NOT dropped when ErhaiPump suspends for sleep.
+        Sim fx; fx.run(2000, 1000); fx.f.usb.vbusUV = 9000000; fx.tick(1000);
+        assert(fx.m.supply.path == Supply::Fixed9);
+        fx.f.pump.suspended = true; fx.run(5000, 1000);
+        assert(fx.m.supply.path == Supply::Fixed9);
+        Sim qc; qc.dcp(); qc.f.usb.adapterType = 0x80; qc.f.usb.maxKnown = true; qc.f.usb.maxUA = 3500000;
+        qc.tick(1000); qc.f.usb.vbusUV = 8900000; qc.tick(1000);
+        assert(qc.m.supply.path == Supply::Qc9);
+        qc.f.pump.suspended = true; qc.run(5000, 1000);
+        assert(qc.m.supply.path == Supply::Qc9);
+        // Defect regressions: (a) non-faulted autoFinish (end=Failed, faulted=false) AFTER seamless bypass toggle
+        // (st.seen > r.openSeq) must still withdraw, close, and release buck ICL (never wedge r.open=true);
+        // (b) bypass toggle before ErhaiPump answers r.openSeq must still ack on the bumped sequence (no open timeout).
+        Sim ab; ab.brick(); ab.f.limit = 80; ab.f.battery.capacity = 7900; ab.f.battery.mv = 4200;
+        ab.tick(1000);
+        ab.f.pump.responded = ab.f.pump.delivering = ab.f.pump.needsBuckOff = true; ab.f.usb.ibusUA = 0; ab.tick(1000);
+        ab.f.pump.buckReady = true; ab.tick(1000);
+        const uint32_t abOpenSeq = ab.m.supply.pump.openSeq;
+        ab.f.battery.capacity = 8000; ab.tick(1000); ab.tick(1000);
+        assert(ab.m.pumpWant.bypass && ab.m.pumpWant.sequence > abOpenSeq && ab.f.pump.seen == ab.m.pumpWant.sequence);
+        ab.f.pump.end = PumpStatus::Failed; ab.f.pump.faulted = false;
+        ab.f.pump.delivering = ab.f.pump.needsBuckOff = ab.f.pump.buckReady = false;
+        ab.tick(1000); ab.tick(1000); ab.tick(1000);
+        assert(!ab.m.supply.pump.open && !ab.m.supply.pump.closing && !ab.m.supply.suspended && ab.m.supply.pump.failures > 0);
+        Sim ea; ea.brick(); ea.f.limit = 80; ea.f.battery.capacity = 7900; ea.f.battery.mv = 4200;
+        ea.stuckOnOpen = true; ea.tick(1000);
+        assert(ea.m.supply.pump.open && !ea.m.supply.pump.acked && !ea.m.pumpWant.bypass);
+        const uint32_t eaOpenSeq = ea.m.supply.pump.openSeq;
+        ea.f.battery.capacity = 8000; ea.tick(500);
+        assert(ea.m.pumpWant.bypass && ea.m.pumpWant.sequence > eaOpenSeq);
+        ea.stuck = ea.stuckOnOpen = false; ea.f.pump.end = PumpStatus::Running; ea.f.pump.responded = ea.f.pump.delivering = true;
+        ea.f.pump.seen = ea.m.pumpWant.sequence;
+        ea.run(5000, 1000);
+        assert(ea.m.supply.pump.open && ea.m.supply.pump.acked && ea.m.pumpOpenTimeouts == 0);
+    }
     {   // The port's notifications: enabled, and every one acknowledged, also one that comes while a request is out or its answer is lost.
         UsbcPan pan; uint8_t out[UsbcPan::kRequestBytes], note[32] = {}, answer[16] = {};
         for (uint8_t *m : {note, answer}) pbat_put32(m, USBC_PAN_OWNER);

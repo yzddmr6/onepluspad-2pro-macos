@@ -14,6 +14,7 @@ struct PumpFeed {
     int32_t temp;               // 0.1 C
     int32_t mv, ma;             // cell voltage; current, charging positive
     uint32_t gaugeAgeMs;        // how long ago the oldest of the four was read
+    bool inputAt5V;             // true once pumps closed, buck released, CHG_EN=0 if held, and post-close VBUS is 4.0..5.5 V (or offline)
 };
 // What the pump delivers, for the adapter details while it holds the input (zero otherwise).
 struct PumpPower {

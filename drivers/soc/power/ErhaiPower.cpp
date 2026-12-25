@@ -607,6 +607,7 @@ static void telemetry(uint64_t clock) {
     put("CellPhase", m.cell.phase);
     put("ChargeLimit", chargeLimitNow());
     d->setObject("Held", m.held ? kOSBooleanTrue : kOSBooleanFalse);
+    d->setObject("BypassMode", m.bypassActive() ? kOSBooleanTrue : kOSBooleanFalse);
     applied(d, "ChargeEnable", ChgEn); applied(d, "FloatMV", Fv); applied(d, "ChargeUA", Fcc);
     applied(d, "FullPara", FullPara); applied(d, "SetFull", SetFull);
     applied(d, "InputLimitUA", Icl); applied(d, "PDOMV", Pdo); applied(d, "QCMV", Qc);
@@ -710,7 +711,8 @@ static void pump(uint64_t now) {
     uint8_t bytes[SM8750_CONTRACT_REQUEST_MAX];
     IOLockLock(runtime.lock);
     const bool recheck = pumpLink.recheck || refreshNow;
-    const bool pumping = s.model.pumpWant.session || pumpLink.status.end == PumpStatus::Running;
+    const bool sleepDrain = pumpLink.status.suspended && !pumpLink.feed.inputAt5V;
+    const bool pumping = s.model.pumpWant.session || pumpLink.status.end == PumpStatus::Running || sleepDrain;
     pumpLink.recheck = false;
     refreshNow = false;
     IOLockUnlock(runtime.lock);
@@ -821,8 +823,25 @@ static void feedPump(uint64_t now) {
         const int gauge[] = {PbmCapacity, PbmVoltage, PbmCurrent, PbmTemperature};
         for (int g : gauge) if (session.readAt[g] < at) at = session.readAt[g];
     }
+    const ChargeModel &m = session.model;
+    const bool pumpBusy = m.supply.pump.open || m.supply.pump.closing || m.holdSince != 0 || m.supply.ppsDirty;
+    static uint64_t pumpActiveAt;
+    if (!session.ready || !m.online) pumpActiveAt = 0;
+    else if (pumpBusy) pumpActiveAt = now ? now : 1;
+    else if (m.supply.raisedPath()) pumpActiveAt = 0;
+    const bool buckSuspendedForPump = m.supply.suspended && !__atomic_load_n(&inputSuspend, __ATOMIC_RELAXED);
+    const bool vbusKnown = has(PbmUsbVoltage) && v[PbmUsbVoltage] >= 0;
+    const uint32_t vbusUV = vbusKnown ? uint32_t(v[PbmUsbVoltage]) : 0;
+    const bool chgOffDone = !m.online || !m.held || m.levers.same(ChgEn, 0);
+    const bool vbusReady = !m.online || !pumpActiveAt ||
+        (vbusKnown && session.readAt[PbmUsbVoltage] > pumpActiveAt &&
+         vbusUV >= PumpRoute::idleMinUV && vbusUV <= PumpRoute::idleMaxUV);
+    feed.inputAt5V = !session.ready ||
+        (!pumpBusy && !buckSuspendedForPump && !m.levers.inFlight && !b.set_in_flight && chgOffDone && vbusReady);
+    if (feed.inputAt5V && !pumpBusy) pumpActiveAt = 0;
     IOLockLock(runtime.lock);
-    const bool changed = feed.want != pumpLink.feed.want;
+    const bool changed = feed.want != pumpLink.feed.want ||
+        (pumpLink.status.suspended && feed.inputAt5V != pumpLink.feed.inputAt5V);
     pumpLink.feed = feed;
     pumpLink.gaugeAt = at;
     IOLockUnlock(runtime.lock);
@@ -934,7 +953,8 @@ static void worker(void *, wait_result_t) {
             unsigned delay = !ready ? 1000 : session.contract.stage != Sm8750ContractIdle ? 100 : 1000;
             const uint32_t penWait = penLink.bridge.remainingTimeoutMs(now);
             if (penWait && penWait < delay) delay = penWait;
-            const bool pumping = ready && (session.model.pumpWant.session || pumpLink.status.end == PumpStatus::Running);
+            const bool sleepDrain = pumpLink.status.suspended && !pumpLink.feed.inputAt5V;
+            const bool pumping = ready && (session.model.pumpWant.session || pumpLink.status.end == PumpStatus::Running || sleepDrain);
             // A refresh comes on time, a pump session's without DarkWake timer coalescing (timer_call.c).
             if (session.refresh > now && session.refresh - now < delay)
                 delay = unsigned(session.refresh - now);
