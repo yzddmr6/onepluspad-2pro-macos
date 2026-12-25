@@ -19,15 +19,15 @@ constexpr uint32_t kIoOutHigh = 1u << 1;
 constexpr uint32_t kStretchNs = 1000000;   // a clock held low this long ends the transfer
 
 // Each UM10204 minimum gets two ticks more: one for the truncation of the conversion, one for a counter read that
-// lags its edge.
-inline sm8750i2c::I2cTiming i2cTiming(const uint32_t (&ns)[8])
+// lags its edge. A device that documents longer clock stretches passes its own bound.
+inline sm8750i2c::I2cTiming i2cTiming(const uint32_t (&ns)[8], uint32_t stretchNs = kStretchNs)
 {
     uint64_t t[9];
     for (unsigned i = 0; i < 8; ++i) {
         nanoseconds_to_absolutetime(ns[i], &t[i]);
         t[i] += 2;
     }
-    nanoseconds_to_absolutetime(kStretchNs, &t[8]);
+    nanoseconds_to_absolutetime(stretchNs, &t[8]);
     return {t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8]};
 }
 

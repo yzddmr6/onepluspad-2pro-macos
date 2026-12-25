@@ -28,6 +28,9 @@ def write_board_header(board_toml, output):
     board = tomllib.loads(board_toml.read_text())['power']
     if board['battery_layout'] != 'oplus' or not 1 <= board['ucsi_connector'] <= 127:
         raise ValueError('Unsupported battery layout or UCSI connector')
+    gauge = board.get('gauge')
+    if gauge and len(gauge['pins']) != 2:
+        raise ValueError('[power.gauge] pins must be SDA and SCL')
     output.write_text('\n'.join([
         '// SPDX-License-Identifier: BSD-2-Clause-Patent',
         '// Generated from board.toml [power].',
@@ -39,6 +42,9 @@ def write_board_header(board_toml, output):
         f'#define ERHAI_PD_INPUT_MAX_UA {board["fixed_pd_max_input_ua"]}',
         f'#define ERHAI_PUMP_SOURCE_5V_UA {board["pump_source_5v_input_ua"]}',
         f'#define ERHAI_OTG_BOOST_MA {board["otg_boost_ma"]}',
+        # ErhaiPower needs them; the charge model's host tests build from board files without them.
+        *([f'#define ERHAI_GAUGE_TLMM {gauge["tlmm"]:#x}ULL',
+           f'#define ERHAI_GAUGE_PINS {{{gauge["pins"][0]}, {gauge["pins"][1]}}}'] if gauge else []),
         'namespace erhaipower {',
         *constant('CellData', 'kCell', board['cell'], CELL),
         *(constant('WiredData', 'kWired', board['wired'], WIRED) if 'wired' in board else []),
@@ -60,7 +66,7 @@ def main():
     drivers['compile_driver'](
         'ErhaiPower',
         [here / 'ErhaiPower.cpp', here / 'AppleSMCBridge.cpp', here / 'PowerSource.cpp', here / 'protocol/BatteryBattmgr.c'],
-        [here, here / 'protocol', work, here / 'Sm8750Power', limit],
+        [here, here / 'protocol', work, here / 'Sm8750Power', limit, here.parents[1] / 'common/tlmm'],
         descriptor=here / 'ErhaiPower.json')
 
 

@@ -384,6 +384,13 @@ input_overcurrent_ua = 4500000
 # The primary pump's io-channel-names, in that order (battery, then USB): [thermal] connector names.
 connectors = ["battery-connector", "usb-connector"]
 
+[power.gauge]
+# The bq27z561 fuel gauge of the boards whose stock dtbo carries it (oplus,gauge-id 2 overlays: erhai_GDPR, erhai-O_EU):
+# qupv3_hub_i2c1 at 100 kHz (qcom,clk-freq-out), SDA gpio66 and SCL gpio67 (i2chub0_se1, bias-pull-up). DarwinLoader
+# publishes its address from the live device tree; boards without it have no such node.
+tlmm = 0x0f100000
+pins = [66, 67]
+
 [stylus.charger]
 # Linux sm8750-erhai.dts &i2c_hub_3 / pen-charger@41 (CPS8601), sm8750.dtsi hub_i2c3_data_clk,
 # and stock OPD2413 DTBO fragment@76/77 (project 24926): 100 kHz I2C at 0x41 on gpio70/71,
