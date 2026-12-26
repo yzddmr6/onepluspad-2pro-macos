@@ -41,7 +41,9 @@ struct Session {
   uint8_t uuid[16] = {};
   uint32_t native = 0, selectedCodec = 0;
   IOLock *lock = nullptr;
-  bool started=false, stopping=false, invalidating=false, workerRunning=false;
+  bool started=false, stopping=false, workerRunning=false;
+  uint64_t invalidateRequest=0;
+  unsigned unanswered=0;   // requests to the guest it has not answered
   sm8750video::codec::Config config;
   sm8750video::hevc::Entry entry;
   bool nativeInputSubmitted = false;
@@ -204,17 +206,22 @@ void releaseSurfaces(Session *s){
 }
 // The message a frame's or tile's original request and completion use.
 uint32_t replyType(const Session *s){return s->tiles?cc("dtil"):cc("dfrm");}
+// Caller holds the session lock.
+bool sendRequest(Session *s,const Writer &w,const uint8_t *b){
+  if(!send(s->client,w,b))return false;
+  ++s->unanswered;return true;
+}
 bool request(Session *s,Writer &w,const uint8_t *b,uint64_t id,uint32_t type){
   // Queue transport while holding the cancellation fence. The send callback
   // only appends to the receive queue; selector3/guest ACK runs independently.
-  IOLockLock(s->lock);const bool admitted=!s->stopping&&!s->invalidating&&!s->firstError&&s->guest.begin(id,type,nowMs());
+  IOLockLock(s->lock);const bool live=!s->stopping&&!s->firstError;
   s->replyHasSurface=false;s->replyError=kDecodeError;
-  const bool ok=admitted&&send(s->client,w,b);IOLockUnlock(s->lock);
-  if(!ok)failure(s,30,kDecodeError);return ok;
+  const bool ok=live&&s->guest.begin(id,type,nowMs())&&sendRequest(s,w,b);IOLockUnlock(s->lock);
+  if(live&&!ok)failure(s,30,kDecodeError);return ok;
 }
 // Caller holds the session lock; exactly one original reply may be claimed.
 bool syncReply(Session *s,sm8750video::stream::Record &f,int error){
-  const bool success=!error&&!s->stopping&&!s->invalidating&&!s->firstError;
+  const bool success=!error&&!s->stopping&&!s->firstError;
   const uint64_t id=f.completion.claimReply(success,nowMs());
   if(!id)return false;
   uint8_t b[128];Writer w(b,sizeof b);w.header(replyType(s),FlagReply,s->uuid,id);
@@ -230,7 +237,7 @@ uint32_t completionMessage(const Session *s,Writer &w,uint64_t id,int64_t token,
 }
 void emitCompletion(Session *s,int error,bool image,const uint8_t *uuid){
   IOLockLock(s->lock);auto *record=s->currentAccepted?s->frames.find(s->currentToken):nullptr;
-  const bool allowed=!s->stopping&&!s->invalidating&&!s->firstError&&(!record||(!record->completion.expired(nowMs())&&record->completion.claimEmit()));
+  const bool allowed=!s->stopping&&!s->firstError&&(!record||(!record->completion.expired(nowMs())&&record->completion.claimEmit()));
   const uint32_t async=record?(record->flags&1):1;IOLockUnlock(s->lock);
   if(!allowed)return;
   uint8_t b[192];const uint64_t id=s->nextRequest++;Writer w(b,sizeof b);
@@ -286,7 +293,7 @@ bool deliverStageA(Session *s,uint32_t surfaceID,const uint8_t uuid[16],bool has
 bool answerAdmission(Session *s,sm8750video::stream::Record &f,uint64_t id,bool deferred=false){
   // Cancellation may have happened between the worker's loop check and this
   // lock acquisition. Test it atomically with success enqueue/publication.
-  if(s->stopping||s->invalidating||s->firstError||f.phase!=sm8750video::stream::Phase::Admitting)return false;
+  if(s->stopping||s->firstError||f.phase!=sm8750video::stream::Phase::Admitting)return false;
   uint8_t b[128];Writer w(b,sizeof b);w.header(replyType(s),FlagReply,s->uuid,id);
   w.s32(cc(",err"),0);w.u32(cc(",inf"),1);
   const bool sent=send(s->client,w,b);
@@ -298,6 +305,19 @@ bool answerAdmission(Session *s,sm8750video::stream::Record &f,uint64_t id,bool 
     s->stopping=true;
   }
   return sent;
+}
+// Caller holds the session lock. A frame that ends without a picture: Asynchronous=1, FrameDropped=2. Invalidation is no error.
+void emitDropped(Session *s,uint64_t token,const uint8_t *canvas){
+  uint8_t b[192];Writer w(b,sizeof b);
+  completionMessage(s,w,s->nextRequest++,int64_t(token),s->invalidateRequest&&!s->firstError?0:kDecodeError,3,canvas);
+  sendRequest(s,w,b);
+}
+// Caller holds the session lock. On this answer VideoToolbox drops the guest's session, which every Demt needs, and then waits
+// for the frames without a limit (VTDecompressionSessionInvalidate, macOS 27.3.1): the guest must have taken every Demt first.
+void answerInvalidate(Session *s){
+  if(!s->invalidateRequest||s->workerRunning||s->unanswered)return;
+  Header h;h.type=cc("dinv");h.request=s->invalidateRequest;memcpy(h.uuid,s->uuid,16);
+  status(s->client,h,s->closeError?kDecodeError:0);
 }
 void attributes(Session *s,uint32_t codedW,uint32_t codedH);
 void worker(void *arg,wait_result_t){
@@ -313,7 +333,7 @@ void worker(void *arg,wait_result_t){
     auto *admission=s->frames.nextAdmission();
     bool expired=false;
     for(const auto &f:s->frames.frames)if(f.phase!=sm8750video::stream::Phase::Free&&f.completion.expired(nowMs()))expired=true;
-    if(admission&&!s->stopping&&!s->invalidating&&!s->firstError){
+    if(admission&&!s->stopping&&!s->firstError){
       auto &in=s->inputs[unsigned(admission-s->frames.frames)];
       expired=expired||(in.reply&&nowMs()>=in.deadline);
       if(!expired&&in.reply&&s->frames.replyReady()){
@@ -321,7 +341,7 @@ void worker(void *arg,wait_result_t){
         if(answerAdmission(s,*admission,reply,true)){in.reply=in.deadline=0;progress=true;}
       }
     }
-    const bool admissionStopped=s->stopping||s->invalidating||s->firstError;
+    const bool admissionStopped=s->stopping||s->firstError;
     IOLockUnlock(s->lock);
     // QT's asynchronous PV request has a 1.1 s reply deadline. A held reply
     // must fail explicitly while there is still time to wake that caller.
@@ -592,7 +612,7 @@ void worker(void *arg,wait_result_t){
       // picture in flight).
       IOLockLock(s->lock);const bool done=s->frames.pending==0;
       Header h;h.type=s->finishType;h.request=s->finishRequest;memcpy(h.uuid,s->uuid,16);
-      const bool answered=done&&!s->stopping&&!s->invalidating&&!s->firstError;
+      const bool answered=done&&!s->stopping&&!s->firstError;
       if(answered){s->finishWanted=false;status(s->client,h,0);progress=true;}
       IOLockUnlock(s->lock);
     }
@@ -602,7 +622,7 @@ void worker(void *arg,wait_result_t){
     const uint64_t nativeDeadlineUs=sm8750_video_native_deadline_us(s->native);
     uint64_t deadlineUs=nativeDeadlineUs;
     IOLockLock(s->lock);
-    const bool stoppingNow=s->stopping||s->invalidating||s->firstError;
+    const bool stoppingNow=s->stopping||s->firstError;
     const bool guestWaiting=s->guest.type&&!s->guest.replied;
     if(guestWaiting){
       const uint64_t d=s->guest.deadline*1000ull;
@@ -638,49 +658,28 @@ void worker(void *arg,wait_result_t){
   }
   // Cancellation suppresses success before STOP/CLOSE. Old epoch replies cannot
   // enter a new session: teardown joins this worker before releasing the client.
-  IOLockLock(s->lock);const bool invalidated=s->invalidating;s->stopping=true;s->guest.cancel();
+  IOLockLock(s->lock);s->stopping=true;s->guest.cancel();
   const bool finish=s->finishWanted;const uint64_t finishID=s->finishRequest;s->finishWanted=false;
-  // Error dispositions are sent exactly once. Invalidation instead aborts the
-  // old epoch and joins; it never sends a successful late frame.
-  if(!invalidated && s->current && !s->currentAccepted && !s->currentEmitted){
-    uint8_t b[160];Writer w(b,sizeof b);w.header(cc("Demt"),FlagHostRequest,s->uuid,s->nextRequest++);
-    w.s64(cc(",frm"),int64_t(s->currentToken));w.s32(cc(",err"),kDecodeError);w.u32(cc(",inf"),3);
-    IOLockUnlock(s->lock);send(s->client,w,b);IOLockLock(s->lock);
-  }
-  if(s->tiles)for(unsigned i=0;i<sm8750video::stream::Credits;++i)if(sm8750video::stream::exitEmit(s->frames.frames[i],true,invalidated)){
-    uint8_t b[192];Writer w(b,sizeof b);
-    completionMessage(s,w,s->nextRequest++,int64_t(s->frames.frames[i].token),kDecodeError,3,s->tile[i].canvas);
-    IOLockUnlock(s->lock);send(s->client,w,b);IOLockLock(s->lock);
-  }
+  // Whatever ended the session, each accepted frame completes exactly once.
+  if(s->current && !s->currentAccepted && !s->currentEmitted)emitDropped(s,s->currentToken,nullptr);
+  if(s->tiles)for(unsigned i=0;i<sm8750video::stream::Credits;++i)
+    if(sm8750video::stream::exitEmit(s->frames.frames[i],true))emitDropped(s,s->frames.frames[i].token,s->tile[i].canvas);
   // A synchronous original has exactly one reply owner on every path; never emit a second frame after a
   // Demt attempt or allow a late successful reply.
   for(auto &f:s->frames.frames)if(f.phase!=sm8750video::stream::Phase::Free&&f.completion.synchronous){
     syncReply(s,f,kDecodeError);f.phase=sm8750video::stream::Phase::Emitted;
   }
-  // A held async dfrm still needs a deferred reply with ,inf to unblock VT's
-  // synchronous RPC. On invalidation reply with error + ,inf=0 and suppress
-  // Demt; on decoder failure admit (,err=0, ,inf=1) and let the cleanup Demt
-  // loop below retire the token so WaitForAsynchronousFrames cannot deadlock.
+  // A held async dfrm still blocks VT's RPC, and an error reply alone would not retire its frame (macOS 27.3): admit it, and
+  // its Demt below retires it. When the reply is lost, VT's own transport-error path does.
   for(unsigned i=0;i<sm8750video::stream::Credits;++i)if(s->inputs[i].reply){
-    const uint64_t req=s->inputs[i].reply;
+    uint8_t b[128];Writer w(b,sizeof b);w.header(replyType(s),FlagReply,s->uuid,s->inputs[i].reply);
+    w.s32(cc(",err"),0);w.u32(cc(",inf"),1);
     s->inputs[i].reply=s->inputs[i].deadline=0;
-    const auto plan=sm8750video::stream::heldCleanupPlan(invalidated,kDecodeError);
-    uint8_t b[128];Writer w(b,sizeof b);w.header(replyType(s),FlagReply,s->uuid,req);
-    w.s32(cc(",err"),plan.error);w.u32(cc(",inf"),plan.info);
-    IOLockUnlock(s->lock);const bool sent=send(s->client,w,b);IOLockLock(s->lock);
-    sm8750video::stream::completeHeldReply(s->frames.frames[i],plan,sent);
+    if(!send(s->client,w,b))s->frames.frames[i].phase=sm8750video::stream::Phase::Emitted;
   }
   contract::RejectedFrame rejection;
-  while(s->rejected.pop(rejection))if(!invalidated){
-    uint8_t b[160];Writer w(b,sizeof b);w.header(cc("Demt"),FlagHostRequest,s->uuid,s->nextRequest++);
-    w.s64(cc(",frm"),rejection.token);w.s32(cc(",err"),kDecodeError);w.u32(cc(",inf"),3);
-    IOLockUnlock(s->lock);send(s->client,w,b);IOLockLock(s->lock);
-  }
-  if(!s->tiles)for(auto &f:s->frames.frames)if(sm8750video::stream::exitEmit(f,false,invalidated)){
-    uint8_t b[160];Writer w(b,sizeof b);w.header(cc("Demt"),FlagHostRequest,s->uuid,s->nextRequest++);
-    w.s64(cc(",frm"),int64_t(f.token));w.s32(cc(",err"),kDecodeError);w.u32(cc(",inf"),3);
-    IOLockUnlock(s->lock);send(s->client,w,b);IOLockLock(s->lock);f.phase=sm8750video::stream::Phase::Emitted;
-  }
+  while(s->rejected.pop(rejection))emitDropped(s,uint64_t(rejection.token),nullptr);
+  if(!s->tiles)for(auto &f:s->frames.frames)if(sm8750video::stream::exitEmit(f,false))emitDropped(s,f.token,nullptr);
   s->frames.cancel();IOLockUnlock(s->lock);
   sm8750_video_native_cancel(s->native);
   if(s->frame.hasFrame())sm8750_video_native_frame_release(s->native,&s->frame);
@@ -697,11 +696,12 @@ void worker(void *arg,wait_result_t){
         s->native,(unsigned long long)s->copyFrames,(unsigned long long)s->copyTotalUs,(unsigned long long)s->copyMaxUs,
         (unsigned long long)sessionIrqs,(unsigned long long)s->workerWakeups,(unsigned long long)s->zcFrames,
         (unsigned long long)s->zcRefused,s->zcLastRefusal);
-  IOLockLock(s->lock);s->native=0;s->workerRunning=false;IOLockWakeup(s->lock,&s->workerRunning,false);IOLockUnlock(s->lock);
+  IOLockLock(s->lock);s->native=0;s->workerRunning=false;answerInvalidate(s);
+  IOLockWakeup(s->lock,&s->workerRunning,false);IOLockUnlock(s->lock);
   thread_terminate(current_thread());
 }
 void teardown(Session *s) {
-  IOLockLock(s->lock);s->invalidating=true;s->stopping=true;
+  IOLockLock(s->lock);s->stopping=true;
   sm8750_video_native_wake();
   while(s->workerRunning)IOLockSleep(s->lock,&s->workerRunning,THREAD_UNINT);
   IOLockUnlock(s->lock);
@@ -883,19 +883,19 @@ int droidvm_vthost_message(void *host,const uint8_t *m,uint32_t n,const uint32_t
   if(h.flags==FlagGuestReply){
     IOLockLock(c->lock);s=find(c,h.uuid);IOLockUnlock(c->lock);
     if(!s)return -1;
-    IOLockLock(s->lock);const bool expected=s->guest.matches(h.request,h.type)&&!s->guest.expired(nowMs())&&!s->stopping;IOLockUnlock(s->lock);
-    if(!expected)return -1;
     int32_t error=0;paramS32(m,n,cc(",err"),error);Param uuid;bool hasSurface=false;
     if(h.type==cc("Dbuf")&&!error){
       hasSurface=surfaces==1&&param(m,n,cc(",uui"),uuid)&&uuid.type==cc("=uui")&&uuid.size==16;
       if(!hasSurface)error=kDecodeError;
     }
-    bool woke=false;
     IOLockLock(s->lock);
-    if(s->guest.matches(h.request,h.type)&&!s->guest.expired(nowMs())&&!s->stopping){s->replyError=error;s->replyHasSurface=hasSurface;if(hasSurface){s->replySurfaceID=ids[0];memcpy(s->replyUuid,uuid.value,16);}s->guest.reply(h.request,h.type);woke=true;}
+    const bool owed=s->unanswered>0;
+    const bool awaited=!s->stopping&&!s->guest.expired(nowMs())&&s->guest.reply(h.request,h.type);
+    if(awaited){s->replyError=error;s->replyHasSurface=hasSurface;if(hasSurface){s->replySurfaceID=ids[0];memcpy(s->replyUuid,uuid.value,16);}}
+    if(owed){--s->unanswered;answerInvalidate(s);}
     IOLockUnlock(s->lock);
-    if(woke)sm8750_video_native_wake();
-    return 0;
+    if(awaited)sm8750_video_native_wake();
+    return owed?0:-1;
   }
   const bool sample=h.type==cc("dfrm")||h.type==cc("dtil");
   const bool fragment=(h.flags==FlagFragment&&sample);
@@ -1008,7 +1008,7 @@ int droidvm_vthost_message(void *host,const uint8_t *m,uint32_t n,const uint32_t
     case cc("dfin"):case cc("dtfi"):{
       s->frag.reset([](void *p,uint32_t sz){IOFree(p,sz);});
       IOLockLock(s->lock);
-      const auto decision=sm8750video::stream::finishDecision(s->started,s->invalidating,s->firstError!=0,
+      const auto decision=sm8750video::stream::finishDecision(s->started,s->invalidateRequest!=0,s->firstError!=0,
         s->workerRunning,s->stopping,s->finishWanted);
       const bool schedule=decision==sm8750video::stream::FinishDecision::Schedule;
       if(schedule){s->finishWanted=true;s->finishRequest=h.request;s->finishType=h.type;}
@@ -1016,7 +1016,9 @@ int droidvm_vthost_message(void *host,const uint8_t *m,uint32_t n,const uint32_t
       if(schedule)sm8750_video_native_wake();
       if(!schedule)status(c,h,decision==sm8750video::stream::FinishDecision::Failed?kDecodeError:kBadState);break;
     }
-    case cc("dinv"):teardown(s);status(c,h,s->closeError?kDecodeError:0);break;
+    case cc("dinv"):
+      IOLockLock(s->lock);s->stopping=true;s->invalidateRequest=h.request;answerInvalidate(s);IOLockUnlock(s->lock);
+      sm8750_video_native_wake();break;
     case cc("-dec"):for(Session *&e:c->sessions)if(e==s)e=nullptr;destroy(s);break;
     case cc("dsup"):properties(c,h,false);break;
     case cc("dcop"):{Param p;char key[96]="";if(param(m,n,cc(",key"),p)&&plistString(p.value,p.size,key,sizeof key)&&!strcmp(key,"UsingHardwareAcceleratedVideoDecoder"))properties(c,h,true);else status(c,h,-12900);break;}
