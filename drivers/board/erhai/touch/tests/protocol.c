@@ -125,12 +125,130 @@ static void test_report(void)
     }
 }
 
+static void test_host_command(void)
+{
+    struct touch_spi s = chip();
+    waiting = &s;
+    /* Zero command is rejected without writing the bus. */
+    assert(!nt36536_host_command(&s, 0) && !s.cmd_writes && !s.cmd_reads);
+
+    /* Immediate ACK on first poll. */
+    s = chip();
+    waiting = &s;
+    s.cmd_polls = 1;
+    assert(nt36536_host_command(&s, NT36536_CMD_WAKEUP_GESTURE));
+    assert(s.host_command == NT36536_CMD_WAKEUP_GESTURE && s.cmd_writes == 1 && s.cmd_reads == 1);
+
+    /* Delayed ACK on third poll does not re-write while register still holds cmd. */
+    s = chip();
+    waiting = &s;
+    s.cmd_polls = 3;
+    assert(nt36536_host_command(&s, NT36536_CMD_WAKEUP_GESTURE));
+    assert(s.cmd_writes == 1 && s.cmd_reads == 3);
+
+    /* Non-zero status distinct from cmd triggers re-write on subsequent polls. */
+    s = chip();
+    waiting = &s;
+    s.cmd_polls = 3;
+    s.cmd_busy_value = 0xff;
+    assert(nt36536_host_command(&s, NT36536_CMD_WAKEUP_GESTURE));
+    assert(s.cmd_writes == 3 && s.cmd_reads == 3);
+
+    /* Timeout after 5 attempts fails cleanly. */
+    s = chip();
+    waiting = &s;
+    s.cmd_polls = 6;
+    assert(!nt36536_host_command(&s, NT36536_CMD_WAKEUP_GESTURE));
+    assert(s.cmd_writes == 1 && s.cmd_reads == NT36536_CMD_RETRIES);
+}
+
+static void test_gesture(void)
+{
+    uint8_t frame[NT36536_REPORT_BYTES] = {0};
+    uint8_t id = 0xff;
+
+    /* Short length and NULL pointer rejected before touching frame. */
+    assert(nt36536_gesture_decode(NULL, sizeof(frame), &id) == NT36536_GESTURE_INVALID && id == 0);
+    assert(nt36536_gesture_decode(frame, NT36536_TOUCH_BYTES - 1, &id) == NT36536_GESTURE_INVALID && id == 0);
+
+    /* Standard double tap (id 15 -> frame[0] = 15 << 3 = 0x78). */
+    memset(frame, 0, sizeof(frame));
+    frame[0] = (uint8_t)(NT36536_GESTURE_DOUBLE_TAP << 3);
+    seal(frame);
+    assert(nt36536_gesture_decode(frame, sizeof(frame), &id) == NT36536_GESTURE_DTAP && id == 15);
+    assert(nt36536_gesture_decode(frame, sizeof(frame), NULL) == NT36536_GESTURE_DTAP);
+
+    /* Extended double tap (raw id 30, func_type 1, frame[2] = 15). */
+    memset(frame, 0, sizeof(frame));
+    frame[0] = (uint8_t)(NT36536_GESTURE_EXTENDED << 3);
+    frame[1] = 1;
+    frame[2] = NT36536_GESTURE_DOUBLE_TAP;
+    seal(frame);
+    assert(nt36536_gesture_decode(frame, sizeof(frame), &id) == NT36536_GESTURE_DTAP && id == 15);
+
+    /* Other standard and extended gesture IDs (including stock LEFT_VEE..DOUSWIP 31..34) are OTHER. */
+    memset(frame, 0, sizeof(frame));
+    frame[0] = (uint8_t)(21u << 3);
+    seal(frame);
+    assert(nt36536_gesture_decode(frame, sizeof(frame), &id) == NT36536_GESTURE_OTHER && id == 21);
+
+    static const uint8_t valid_ext[] = {17, 31, 32, 33, 34};
+    for (unsigned i = 0; i < sizeof(valid_ext); ++i) {
+        memset(frame, 0, sizeof(frame));
+        frame[0] = (uint8_t)(NT36536_GESTURE_EXTENDED << 3);
+        frame[1] = 1;
+        frame[2] = valid_ext[i];
+        seal(frame);
+        assert(nt36536_gesture_decode(frame, sizeof(frame), &id) == NT36536_GESTURE_OTHER && id == valid_ext[i]);
+    }
+
+    /* Invalid boundaries: raw id 0, raw id 31 (> 30), extended func_type != 1, extended payload 0 / 30. */
+    memset(frame, 0, sizeof(frame));
+    seal(frame);
+    assert(nt36536_gesture_decode(frame, sizeof(frame), &id) == NT36536_GESTURE_INVALID && id == 0);
+
+    memset(frame, 0, sizeof(frame));
+    frame[0] = (uint8_t)(31u << 3);
+    seal(frame);
+    assert(nt36536_gesture_decode(frame, sizeof(frame), &id) == NT36536_GESTURE_INVALID && id == 0);
+
+    memset(frame, 0, sizeof(frame));
+    frame[0] = (uint8_t)(NT36536_GESTURE_EXTENDED << 3);
+    frame[1] = 2;
+    frame[2] = NT36536_GESTURE_DOUBLE_TAP;
+    seal(frame);
+    assert(nt36536_gesture_decode(frame, sizeof(frame), &id) == NT36536_GESTURE_INVALID && id == 0);
+
+    static const uint8_t bad_ext[] = {0, 30};
+    for (unsigned i = 0; i < sizeof(bad_ext); ++i) {
+        memset(frame, 0, sizeof(frame));
+        frame[0] = (uint8_t)(NT36536_GESTURE_EXTENDED << 3);
+        frame[1] = 1;
+        frame[2] = bad_ext[i];
+        seal(frame);
+        assert(nt36536_gesture_decode(frame, sizeof(frame), &id) == NT36536_GESTURE_INVALID && id == 0);
+    }
+
+    /* Bad checksum rejected. */
+    memset(frame, 0, sizeof(frame));
+    frame[0] = (uint8_t)(NT36536_GESTURE_DOUBLE_TAP << 3);
+    seal(frame);
+    frame[64] ^= 1;
+    assert(nt36536_gesture_decode(frame, sizeof(frame), &id) == NT36536_GESTURE_BAD_CHECKSUM && id == 0);
+
+    /* Recovery frame (six 0x77 bytes) distinguished even if checksum fails. */
+    memset(frame, 0x77, 6);
+    assert(nt36536_gesture_decode(frame, sizeof(frame), &id) == NT36536_GESTURE_RECOVERY && id == 0);
+}
+
 int main(void)
 {
     test_download();
     test_failures();
     test_running();
     test_report();
+    test_host_command();
+    test_gesture();
     puts("touch protocol: passed");
     return 0;
 }

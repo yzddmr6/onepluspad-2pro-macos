@@ -21,7 +21,26 @@
 #define NT36536_INFO_BYTES      38u
 /* Ten contacts of six bytes, four more bytes and the checksum; the pen's tail follows. */
 #define NT36536_TOUCH_BYTES     65u
+/* Stock nvt_drivers_nt36536_noflash.h:35 POINT_DATA_LEN (touch, pen and gesture payload). */
+#define NT36536_REPORT_BYTES    120u
 #define NT36536_MAX_CONTACTS    10u
+/* Stock nvt_drivers_nt36536_noflash.h:125 CMD_OPEN_BLACK_GESTURE, .c:2589,2603. */
+#define NT36536_CMD_WAKEUP_GESTURE 0x13u
+#define NT36536_CMD_RETRIES     5u
+#define NT36536_CMD_POLL_MS     20u
+/* Stock nvt_drivers_nt36536_noflash.c:3109 msleep(50); linux-sm8750 nt36536.c:1980. */
+#define NT36536_GESTURE_SETTLE_MS 50u
+/* Stock nvt_drivers_nt36536_noflash.h:53 DTAP_DETECT, .c:2798-2807 extended prefix 30. */
+#define NT36536_GESTURE_DOUBLE_TAP 15u
+#define NT36536_GESTURE_EXTENDED 30u
+
+enum nt36536_gesture_result {
+    NT36536_GESTURE_INVALID = 0,
+    NT36536_GESTURE_BAD_CHECKSUM,
+    NT36536_GESTURE_RECOVERY,
+    NT36536_GESTURE_OTHER,
+    NT36536_GESTURE_DTAP,
+};
 
 struct nt36536_trim {
     uint8_t id[6];
@@ -226,6 +245,40 @@ static inline unsigned nt36536_contacts(const uint8_t *report, int wide, int32_t
         ++count;
     }
     return count;
+}
+
+/* Stock nvt_drivers_nt36536_noflash.c:2587-2624 nvt_cmd_store: 5 retries, 20 ms poll until 0x00 ACK. */
+static inline int nt36536_host_command(struct touch_spi *spi, uint8_t cmd)
+{
+    if (!cmd) return 0;
+    uint8_t state = 0;
+    for (unsigned n = 0; n < NT36536_CMD_RETRIES; ++n) {
+        if (state != cmd) nt36536_write_word(spi, NT36536_HOST_COMMAND, cmd, 1);
+        touch_sleep_ms(NT36536_CMD_POLL_MS);
+        nt36536_read(spi, NT36536_HOST_COMMAND, &state, 1);
+        if (!state) return 1;
+    }
+    return 0;
+}
+
+/* Stock nvt_drivers_nt36536_noflash.c:2798-2864, .h:51-66: after SPI prefix, raw id = frame[0] >> 3;
+ * raw id 30 with func_type 1 unpacks extended gesture ID from frame[2] (including stock IDs 31..34). */
+static inline enum nt36536_gesture_result nt36536_gesture_decode(const uint8_t *frame, unsigned len, uint8_t *out_id)
+{
+    if (out_id) *out_id = 0;
+    if (!frame || len < NT36536_TOUCH_BYTES) return NT36536_GESTURE_INVALID;
+    if (nt36536_recovery_report(frame)) return NT36536_GESTURE_RECOVERY;
+    if (!nt36536_touch_checksum_ok(frame)) return NT36536_GESTURE_BAD_CHECKSUM;
+    uint8_t id = (uint8_t)(frame[0] >> 3);
+    if (id == NT36536_GESTURE_EXTENDED) {
+        if (frame[1] != 1u) return NT36536_GESTURE_INVALID;
+        id = frame[2];
+        if (!id || id == NT36536_GESTURE_EXTENDED) return NT36536_GESTURE_INVALID;
+    } else if (!id || id > NT36536_GESTURE_EXTENDED) {
+        return NT36536_GESTURE_INVALID;
+    }
+    if (out_id) *out_id = id;
+    return id == NT36536_GESTURE_DOUBLE_TAP ? NT36536_GESTURE_DTAP : NT36536_GESTURE_OTHER;
 }
 
 #endif
