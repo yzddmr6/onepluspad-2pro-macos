@@ -36,6 +36,7 @@
 #include "AudioCapture.h"
 #include "AudioDataSource.h"
 #include "AudioLevelDictionary.h"
+#include "AudioInputTap.h"
 #include "AudioTiming.h"
 
 SYSCTL_DECL(_machdep);
@@ -101,8 +102,14 @@ enum : uint32_t {
     MuteClass = SM8750_AUDIO_CONTROL_CLASS_MUTE,
     OutputScope = SM8750_AUDIO_CONTROL_SCOPE_OUTPUT,
 };
-struct EngineStatus { volatile uint64_t sampleTime, hostTime, seed, reserved, writeEnd; };
+struct EngineStatus {
+    volatile uint64_t sampleTime, hostTime, seed, reserved, writeEnd;
+    volatile uint64_t inputWriteFrame, inputWriteHost;
+};
 static_assert(sizeof(EngineStatus) >= 0x28, "the HAL refuses a smaller engine status");
+static_assert(offsetof(EngineStatus, writeEnd) == 0x20, "IOAudio2EngineStatus layout");
+static_assert(offsetof(EngineStatus, inputWriteFrame) == SM8750_AUDIO_STATUS_INPUT_WRITE_FRAME_OFFSET, "input tap frame layout");
+static_assert(offsetof(EngineStatus, inputWriteHost) == SM8750_AUDIO_STATUS_INPUT_WRITE_HOST_OFFSET, "input tap host layout");
 static_assert(SM8750_AUDIO_RING_FRAMES % SM8750_AUDIO_PERIOD_FRAMES == 0, "both batching modes divide the ring");
 constexpr int64_t fixed64(uint32_t hz) { return int64_t(hz) << 32; }
 // Wired kernel memory a client maps: the engine status and the ring.
@@ -130,6 +137,7 @@ public:
     IOLock *lock;
     thread_t engine;
     bool running, stopping;
+    Sm8750AudioClientRefs clientRefs;
     bool pacedOutput = false, starting = false, startCancel = false, gone = false;
     int startResult = 0;
     uint64_t startTime;
@@ -155,8 +163,8 @@ public:
     uint32_t frameBytes() const { return channels() * (isDisplay ? 4 : 2); }
     void transportRun(bool on);
     IOMemoryDescriptor *memory(uint32_t type);
-    IOReturn startIO();
-    IOReturn stopIO();
+    IOReturn startIO(bool tap = false);
+    IOReturn stopIO(bool tap = false, bool force = false);
     void publish(IORegistryEntry *entry);
     OSArray *controls() const;
     IOReturn setProperties(OSObject *properties) override;
@@ -178,9 +186,11 @@ class Sm8750AudioUserClient : public IOUserClient {
     typedef IOUserClient super;
     Sm8750AudioDevice *device;
     bool startedIO;
+    bool isTap = false;
     mach_port_t notificationPort = MACH_PORT_NULL;
     io_user_reference_t notificationRefCon = 0;
 public:
+    bool initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties) override;
     bool start(IOService *provider) override;
     void free() override;
     IOReturn clientClose() override;
@@ -403,7 +413,7 @@ void Sm8750AudioDevice::stop(IOService *provider) {
     IOLockLock(lock);
     gone = true;
     IOLockUnlock(lock);
-    stopIO();
+    stopIO(false, true);
     transport->bind_output(transport->context, nullptr);
     super::stop(provider);
 }
@@ -420,6 +430,8 @@ IOReturn Sm8750AudioDevice::newUserClient(task_t owningTask, void *securityID, U
                   host.entitled, host.platform);
         return kIOReturnNotPrivileged;
     }
+    if (!sm8750_audio_client_type_allowed(type, isInput))
+        return kIOReturnUnsupported;
     return super::newUserClient(owningTask, securityID, type, properties, handler);
 }
 
@@ -470,9 +482,10 @@ IOMemoryDescriptor *Sm8750AudioDevice::memory(uint32_t type) {
     return nullptr;
 }
 
-IOReturn Sm8750AudioDevice::startIO() {
+IOReturn Sm8750AudioDevice::startIO(bool tap) {
     IOLockLock(lock);
     if (pacedOutput) {
+        if (tap) { IOLockUnlock(lock); return kIOReturnUnsupported; }
         while (starting || stopping) {
             void *ev = starting ? static_cast<void *>(&starting) : static_cast<void *>(&stopping);
             IOLockSleep(lock, ev, THREAD_UNINT);
@@ -506,8 +519,11 @@ IOReturn Sm8750AudioDevice::startIO() {
         IOLockUnlock(lock);
         return ok ? kIOReturnSuccess : (startCancel ? kIOReturnAborted : kIOReturnNotReady);
     }
+    while (stopping) IOLockSleep(lock, &stopping, THREAD_UNINT);
+    if (gone) { IOLockUnlock(lock); return kIOReturnNoDevice; }
+    const Sm8750AudioRefTransition tr = clientRefs.acquire(tap);
+    if (tr.halRunningChanged) setProperty("is running", tr.halRunning ? kOSBooleanTrue : kOSBooleanFalse);
     if (!running) {
-        while (stopping) IOLockSleep(lock, &stopping, THREAD_UNINT);
         /* The HAL cached the ring, safety offset and latency before this selector; only the batching changes here. */
         timingMode = selectedTimingMode();
         const TimingProfile &tp = timingProfile(timingMode);
@@ -515,21 +531,27 @@ IOReturn Sm8750AudioDevice::startIO() {
         EngineStatus *s = status();
         startTime = mach_absolute_time();
         s->sampleTime = 0; s->hostTime = startTime; s->seed = ++seed; s->writeEnd = 0;
+        s->inputWriteFrame = 0; s->inputWriteHost = startTime;
         IOLog("Sm8750Audio: HAL ring: %s mode %u ring %u io-ring %u period %u zero %u safety %u seed %u\n",
               isInput ? "input" : "output", timingMode, tp.ringFrames, tp.ioBufferFrames,
               tp.periodFrames, tp.zeroTimePeriod, tp.safetyOffset, seed);
         __asm__ volatile("dmb ish" ::: "memory");
         running = true;
-        setProperty("is running", kOSBooleanTrue);
         transportRun(true);
-        if (kernel_thread_start(engineMain, this, &engine) == KERN_SUCCESS) thread_deallocate(engine);
-        else {running = false; transportRun(false);}
+        if (kernel_thread_start(engineMain, this, &engine) == KERN_SUCCESS) {
+            thread_deallocate(engine);
+        } else {
+            running = false;
+            transportRun(false);
+            const Sm8750AudioRefTransition rb = clientRefs.release(tap);
+            if (rb.halRunningChanged) setProperty("is running", kOSBooleanFalse);
+        }
     }
     IOLockUnlock(lock);
     return running ? kIOReturnSuccess : kIOReturnNoResources;
 }
 
-IOReturn Sm8750AudioDevice::stopIO() {
+IOReturn Sm8750AudioDevice::stopIO(bool tap, bool force) {
     IOLockLock(lock);
     if (pacedOutput) {
         if (starting) {
@@ -552,10 +574,11 @@ IOReturn Sm8750AudioDevice::stopIO() {
         IOLockUnlock(lock);
         return kIOReturnSuccess;
     }
-    if (running) {
+    const Sm8750AudioRefTransition tr = force ? clientRefs.reset() : clientRefs.release(tap);
+    if (tr.halRunningChanged) setProperty("is running", tr.halRunning ? kOSBooleanTrue : kOSBooleanFalse);
+    if (running && !clientRefs.active()) {
         running = false; stopping = true;
         while (stopping) IOLockSleep(lock, &stopping, THREAD_UNINT);   // the engine thread clears it as it leaves
-        setProperty("is running", kOSBooleanFalse);
         transportRun(false);
     }
     IOLockUnlock(lock);
@@ -670,6 +693,11 @@ void Sm8750AudioDevice::run() {
             sm8750_audio_copy_to_ring(buffer, tp.ringFrames, uint32_t(done % tp.ringFrames), period, tp.periodFrames, ch);
             inputDelivered += captured;
             if (captured && !firstInput) firstInput = done + 1;
+            EngineStatus *s = status();
+            s->inputWriteHost = woke;
+            __asm__ volatile("dmb ish" ::: "memory");
+            s->inputWriteFrame = done + tp.periodFrames;
+            __asm__ volatile("dmb ish" ::: "memory");
         } else {
             sm8750_audio_copy_from_ring(period, buffer, tp.ringFrames, uint32_t(done % tp.ringFrames), tp.periodFrames, ch);
             int any = 0;
@@ -707,17 +735,24 @@ void Sm8750AudioDevice::run() {
     release();
 }
 
+bool Sm8750AudioUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties) {
+    if (!super::initWithTask(owningTask, securityID, type, properties)) return false;
+    isTap = (type == SM8750_AUDIO_CLIENT_TYPE_INPUT_TAP);
+    return true;
+}
+
 bool Sm8750AudioUserClient::start(IOService *provider) {
     auto *provided = OSDynamicCast(Sm8750AudioDevice, provider);
     if (!provided || !super::start(provider)) return false;
+    if (isTap && !provided->isInput) return false;
     provided->retain();   // a method can still run once the display's device is withdrawn
     device = provided;
-    device->publish(this);
+    if (!isTap) device->publish(this);
     return true;
 }
 
 IOReturn Sm8750AudioUserClient::clientClose() {
-    if (startedIO && device) device->stopIO();
+    if (startedIO && device) device->stopIO(isTap);
     startedIO = false;
     if (!isInactive()) terminate();
     return kIOReturnSuccess;
@@ -735,16 +770,22 @@ void Sm8750AudioUserClient::free() {
 
 IOReturn Sm8750AudioUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a, IOExternalMethodDispatch *,
                                               OSObject *, void *) {
+    if (isTap && !sm8750_audio_tap_selector_allowed(selector))
+        return kIOReturnNotPrivileged;
     switch (selector) {
     case 0: case 10: {                                     // StartIO, StartIOWithFlags
-        IOReturn r = device->startIO();
-        if (!r) startedIO = true;
+        IOReturn r = kIOReturnSuccess;
+        if (!startedIO) {
+            r = device->startIO(isTap);
+            if (!r) startedIO = true;
+        }
         if (selector == 10 && a->scalarOutputCount >= 1) { a->scalarOutput[0] = 0; a->scalarOutputCount = 1; }
         return r;
     }
     case 1: case 11:                                       // StopIO, StopIOWithFlags
+        if (!startedIO) return kIOReturnSuccess;
         startedIO = false;
-        return device->stopIO();
+        return device->stopIO(isTap);
     case 2: {                                              // SetControlValue: control UCID, integer raw value
         if (!device || device->isDisplay || a->scalarInputCount < 2 || a->scalarInput[0] > UINT32_MAX) return kIOReturnBadArgument;
         const uint32_t id = uint32_t(a->scalarInput[0]);
@@ -805,11 +846,12 @@ IOReturn Sm8750AudioUserClient::clientMemoryForType(UInt32 type, IOOptionBits *o
     if (!m) return kIOReturnBadArgument;
     m->retain();
     *memory = m;
-    *options = 0;
+    *options = isTap ? kIOMapReadOnly : 0;
     return kIOReturnSuccess;
 }
 
 IOReturn Sm8750AudioUserClient::setProperties(OSObject *properties) {
+    if (isTap) return kIOReturnNotPrivileged;
     return device ? device->apply(properties, this) : kIOReturnNotReady;
 }
 
@@ -822,6 +864,7 @@ mach_msg_return_t Sm8750AudioUserClient::sendControlNotification(uint32_t contro
 }
 
 IOReturn Sm8750AudioUserClient::registerNotificationPort(mach_port_t port, UInt32 type, io_user_reference_t refCon) {
+    if (isTap) return kIOReturnUnsupported;
     if (type != 0) return kIOReturnBadArgument;
     if (port != MACH_PORT_NULL) {
         if (notificationPort != MACH_PORT_NULL) IOUserClient::releaseNotificationPort(notificationPort);

@@ -371,6 +371,16 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 '''
 
 [[test]]
+name = "audio-input-tap"
+paths = ["drivers/soc/audio/Sm8750Audio/AudioInputTap.h", "drivers/soc/audio/Sm8750Audio/Sm8750AudioDevice.cpp", "drivers/soc/audio/tests/input_tap.cpp"]
+run = '''
+grep -q 'sm8750_audio_client_type_allowed(type, isInput)' drivers/soc/audio/Sm8750Audio/Sm8750AudioDevice.cpp
+grep -q 'kIOMapReadOnly' drivers/soc/audio/Sm8750Audio/Sm8750AudioDevice.cpp
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/audio drivers/soc/audio/tests/input_tap.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "audio-device-controls"
 paths = ["drivers/soc/audio/AudioDeviceControls.h", "drivers/soc/audio/tests/device_controls.cpp", "drivers/soc/audio/Sm8750Audio/Sm8750AudioDevice.cpp", "drivers/common/privilege/"]
 run = '''
