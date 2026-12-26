@@ -384,19 +384,19 @@ inline AuditPoints auditPoints(uint32_t &state, uint32_t panelWidth, uint32_t pa
 // --------------------------------------------------------------------------------------------------------------------- layers
 // One swap as the family hands it over (IOMFBSwapIORequest): bit i of the mask (+984) says layer i is part of it; its surface (+2944
 // + 8 * i) is what the layer shows from then on, nullptr turning it off (AppleParavirtDisplay: a null layer-1 surface hides its host
-// cursor); a layer whose bit is clear stays as it is. Layer 1's origin on the panel (+97, +101) is read when bit 1 is set. dirty: the
-// swap's dirty region (above), used for a new frame on layer 0.
+// cursor); a layer whose bit is clear stays as it is. A layer's rectangles are read when its bit is set. dirty: the swap's dirty region
+// (above), used for a new frame on layer 0.
 struct SwapLayers {
   BaseGeometry geometry;
   uint32_t mask = 0;
   const void *surface[kLayers] = {};
-  int32_t x1 = 0, y1 = 0;
+  BaseGeometry cursor;     // layer 1's
   DirtyRegion dirty;
 };
 struct LayerState {
   BaseGeometry geometry;   // what each layer shows
   const void *surface[kLayers] = {};
-  int32_t x1 = 0, y1 = 0;
+  BaseGeometry cursor;     // layer 1's
 };
 struct LayerChange {
   bool base = false;        // layer 0 has a new frame (a surface, possibly the same one again)
@@ -423,8 +423,7 @@ inline LayerChange applySwap(LayerState &state, const SwapLayers &swap)
     } else if (i == 1) {
       c.overlay = next || previous;   // hidden -> hidden changes nothing
       if (next) {
-        state.x1 = swap.x1;
-        state.y1 = swap.y1;
+        state.cursor = swap.cursor;
       }
     } else {
       c.other = true;
@@ -454,7 +453,7 @@ struct Job {
   bool ordered = false;
   const void *base = nullptr;      // layer 0 (nullptr: black)
   const void *overlay = nullptr;   // layer 1 (nullptr: hidden)
-  int32_t x1 = 0, y1 = 0;
+  BaseGeometry cursor;
   uint64_t serial = 0;    // the order of the jobs: they run in increasing serials
   uint64_t content = 0;   // unchanged by refresh/retry; one presentation per new swap state
   uint64_t cursorContent = 0;   // that of the cursor swaps takeCursor moved into the job (0: none); content stays the frame's
@@ -609,8 +608,7 @@ inline CursorTaken takeCursor(Slot &slot, Busy &busy, Job &job)
   if (slot.busy && slot.job.overlayChanged && !slot.job.ordered) {
     t.dropped.overlay = job.overlay;
     job.overlay = busy.overlay = slot.job.overlay;
-    job.x1 = slot.job.x1;
-    job.y1 = slot.job.y1;
+    job.cursor = slot.job.cursor;
     job.overlayChanged = true;
     busy.cursor = slot.job.serial;
     if (slot.job.kind == Job::kCursor) {   // nothing else in it: this job does it
@@ -854,8 +852,7 @@ struct Pipeline {
     job.geometry = layers.geometry;
     job.base = layers.surface[0];
     job.overlay = layers.surface[1];
-    job.x1 = layers.x1;
-    job.y1 = layers.y1;
+    job.cursor = layers.cursor;
     job.content = content;
   }
   // The job a swap needs (kind kNone: none; it then completes at once) and what it did to the layers. A new frame starts the refresh

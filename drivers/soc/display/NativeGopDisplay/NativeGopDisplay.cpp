@@ -170,8 +170,6 @@ static constexpr size_t kSwapAcceptedTime = 1080;
 static constexpr size_t kSwapInfoB = 1136;
 static constexpr size_t kSwapMainSurface = 3336;
 static constexpr unsigned kSwapLayerCount = gopcompose::kLayers;
-static constexpr size_t kSwapLayer1X = 97;
-static constexpr size_t kSwapLayer1Y = 101;
 static constexpr size_t kSwapDirtyRegion = 417;
 static constexpr size_t kSwapDirtyValid = 552;
 static constexpr size_t kSwapLayerSourceRect = 17;
@@ -215,20 +213,12 @@ static constexpr size_t kSwapInfoA = 912;          // swap info words 3 and 4
 static constexpr size_t kSwapInfoB = 976;
 static constexpr size_t kSwapMainSurface = 2944;   // layer i's surface at + 8 * i
 static constexpr unsigned kSwapLayerCount = gopcompose::kLayers;
-// Layer 1's origin on the panel, two unaligned s32 (added 2026-11-12, read the same way from AppleParavirtDisplay's code, in the
-// k27 collection kc27.bin with the k27 tree's scripts/kc-disasm.py): AppleParavirtDisplay::program_hardware_gated(bool)
-// (0xfffffe000869d4f8) tests bit 1 of +984, then loads ldur w2, [x8, #97] and ldur w3, [x8, #101] (+0x28, +0x2c) and calls
-// program_hardware_cursor_gated(IOSurface *, int, int) with layer 1's surface (+2952) and the two words; that function adds the
-// surface's hot spot (IOSurface::getImageOriginAndExtents, words 4 and 5, checked to lie inside the glyph rectangle of words 0-3) to
-// them and hands the sums to program_hardware_cursor_position_gated(bool, unsigned short, unsigned short), the host cursor's hot spot
-// position. So the words are where the surface's pixel (0, 0) goes on the panel. A null layer-1 surface there hides the cursor.
-static constexpr size_t kSwapLayer1X = 97;
-static constexpr size_t kSwapLayer1Y = 101;
-// The swap's dirty region (added 2026-11-12, read the same way from the family's own code in kc27.bin):
+// The swap's dirty region:
 // IOMobileFramebufferLegacy::swap_submit(IOMFBSwapRec *, ...) copies 16 bytes of the client's record (+664) to the request's +417
 // (str q0, [x9, #417]) and the low bit of rec +716 to +552; IOMobileFramebufferLegacy::getCurrentDirtyRegion_gated() (0xfffffe00094c8fec)
 // returns current swap + 417 when +552 bit 0 is set. The 16 bytes are an IOMFBRect (x, y, width, height; GopCompose.h dirtyRegion).
-// The layers' source and destination rectangles beside it: +17 + 16 i and +81 + 16 i (layer 1's destination is +97, the cursor's origin).
+// The layers' source and destination rectangles beside it: +17 + 16 i and +81 + 16 i. AppleParavirtDisplay::program_hardware_gated hands
+// layer 1's surface and destination corner to the host's cursor; a null surface hides it.
 static constexpr size_t kSwapDirtyRegion = 417;
 static constexpr size_t kSwapDirtyValid = 552;
 static constexpr size_t kSwapLayerSourceRect = 17;
@@ -433,8 +423,19 @@ private:
     bool ensureBuffers();
     uint64_t fHardwareScaleRefusals = 0, fHardwareScaledFrames = 0;
     void runJob(const Job &, bool finished, bool covered, uint32_t fence, bool *flipped);
-    bool overlayOf(IOSurface *, int32_t x, int32_t y, gopcompose::Overlay *);
-    bool compose(const gopcompose::Plan &, const Job &, IOSurface *base, IOSurface *cursor, const gopcompose::Overlay &, const Rect &onPanel, bool *copied);
+    struct Pointer {                             // layer 1 as one job shows it
+        gopcompose::Overlay overlay;
+        Rect onPanel;
+        IOSurface *surface = nullptr;
+        IOBufferMemoryDescriptor *scaled = nullptr;   // drawn from here instead, plain rows of kPointerMax pixels
+    };
+    static constexpr uint32_t kPointerMax = 512;      // the DPU's largest cursor
+    static constexpr unsigned kPointerBuffers = 3;    // one on the panel, one a late flip may still put there, one to write
+    IOBufferMemoryDescriptor *fPointers[kPointerBuffers] = {};   // copy thread
+    unsigned fPointerNext = 0;
+    Pointer pointerOf(const Job &);
+    void scalePointer(Pointer &, const gopcompose::BaseGeometry &);
+    bool compose(const gopcompose::Plan &, const Job &, IOSurface *base, const Pointer &, bool *copied);
     void auditDamage(const gopcompose::Plan &, const gopcompose::RowSource &base, bool cached, const Rect &cursorNow);
     void queueRefresh(const Job &);
     static void retainJob(const Job &);
@@ -466,7 +467,6 @@ private:
     gopcompose::Tables *fTables;   // the 'RGhA' and 'b3a8' conversions, made with the row buffers
     uint8_t *fRow;            // one source row ('RGhA': 8 bytes a pixel)
     uint32_t *fLine;          // one composed row, written to the scanout at once (it is write-combined)
-    uint32_t *fOverlayRow;    // the cursor's part of a row
     uint64_t fRowBytes;
     IOTimerEventSource *fVBL;
     DisplayColorRemapMode fColorRemapMode;
@@ -643,9 +643,7 @@ private:
     gopcompose::BaseGeometry fFlippedGeometry{};  // copy thread: geometry used when fFlippedSurface was flipped
     void setFlippedSurface(IOSurface *surface, const gopcompose::BaseGeometry &geometry);
     bool dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request, bool producerComplete = false,
-                 const gopcompose::BaseGeometry *geometry = nullptr, bool keepBase = false,
-                 IOSurface *cursorSurface = nullptr, const gopcompose::Overlay *cursorOverlay = nullptr,
-                 const Rect *cursorOnPanel = nullptr);
+                 const gopcompose::BaseGeometry *geometry = nullptr, bool keepBase = false, const Pointer *pointer = nullptr);
     // The Sm8750Dpu callouts (docs/drivers/dpu.md §4.3-4.5), each off without its boot argument (and then nothing of this runs):
     //   sm8750-dpu-pcc=1|2       swap_set_color_matrix / set_gamma_table: logged (their raw bytes, B1d-0) and handed to Sm8750Dpu's
     //                           PCC (Sm8750DpuColorMatrix / Sm8750DpuGammaTable); 2 also lets Sm8750Dpu read a whole 0xc0c-byte table
@@ -1164,12 +1162,11 @@ void NativeGopDisplay::stop(IOService *provider)
         IOFree(fRow, fRowBytes);
     if (fLine)
         IOFree(fLine, fVideo.v_width * 4);
-    if (fOverlayRow)
-        IOFree(fOverlayRow, fVideo.v_width * 4);
+    for (IOBufferMemoryDescriptor *&buffer : fPointers)
+        OSSafeReleaseNULL(buffer);
     fTables = nullptr;
     fRow = nullptr;
     fLine = nullptr;
-    fOverlayRow = nullptr;
     if (fThumbLuma)
         IOFree(fThumbLuma, kThumbCols * kThumbRows * sizeof(uint32_t));
     if (fThumbCount)
@@ -2262,6 +2259,15 @@ void NativeGopDisplay::setPanelPower(bool on, uintptr_t system, uintptr_t api)
 // them; none was seen with a surface). The swap completes at once, unless the copy thread is reading a surface it takes off the screen
 // (native-gop-display-defer=1), in flip mode until its own job is done, or swaps programmed before it still wait: then it waits in
 // fInFlight and jobDoneAction completes it.
+static gopcompose::BaseGeometry layerGeometry(IOMFBSwapIORequest *swap, unsigned layer)
+{
+    gopcompose::BaseGeometry g;   // unaligned words
+    static_assert(sizeof(g.source) == 16);
+    memcpy(&g.source, reinterpret_cast<const uint8_t *>(swap) + kSwapLayerSourceRect + 16 * layer, sizeof(g.source));
+    memcpy(&g.destination, reinterpret_cast<const uint8_t *>(swap) + kSwapLayerDestRect + 16 * layer, sizeof(g.destination));
+    return g;
+}
+
 void NativeGopDisplay::program_hardware_gated()
 {
     IOMFBSwapIORequest *swap = at<IOMFBSwapIORequest *>(this, kCurrentSwap);
@@ -2280,16 +2286,10 @@ void NativeGopDisplay::program_hardware_gated()
     layers.mask = at<uint8_t>(swap, kSwapLayers) & ((1u << kSwapLayerCount) - 1);
     for (unsigned layer = 0; layer < kSwapLayerCount; layer++)
         layers.surface[layer] = (layers.mask >> layer & 1) ? at<IOSurface *>(swap, kSwapMainSurface + 8 * layer) : nullptr;
-    if (layers.mask & 2) {   // unaligned words
-        memcpy(&layers.x1, reinterpret_cast<const uint8_t *>(swap) + kSwapLayer1X, sizeof(layers.x1));
-        memcpy(&layers.y1, reinterpret_cast<const uint8_t *>(swap) + kSwapLayer1Y, sizeof(layers.y1));
-    }
-    if ((layers.mask & 1) && layers.surface[0]) {
-        int32_t src[4], dst[4];
-        memcpy(src, reinterpret_cast<const uint8_t *>(swap) + kSwapLayerSourceRect, sizeof(src));
-        memcpy(dst, reinterpret_cast<const uint8_t *>(swap) + kSwapLayerDestRect, sizeof(dst));
-        layers.geometry = {{src[0], src[1], src[2], src[3]}, {dst[0], dst[1], dst[2], dst[3]}};
-    }
+    if (layers.mask & 2)
+        layers.cursor = layerGeometry(swap, 1);
+    if ((layers.mask & 1) && layers.surface[0])
+        layers.geometry = layerGeometry(swap, 0);
     fSequence.next(swapID);
     if ((layers.mask & 1) && layers.surface[0]) {   // a new frame: what of it changed, if the swap says (unaligned words)
         uint32_t dirty[4];
@@ -2322,14 +2322,12 @@ void NativeGopDisplay::program_hardware_gated()
         // The first regions, with the layer's own rectangles beside them (what WindowServer means by them is read from these lines).
         if (fDamageMode && (valid || fDirtyLogs < 2) && fDirtyLogs < 12) {
             fDirtyLogs++;
-            uint32_t source[4], dest[4];
-            memcpy(source, reinterpret_cast<const uint8_t *>(swap) + kSwapLayerSourceRect, sizeof(source));
-            memcpy(dest, reinterpret_cast<const uint8_t *>(swap) + kSwapLayerDestRect, sizeof(dest));
-            GOPLOG("dirty region of swap %u: valid %u words %u %u %u %u -> %s %d,%d %dx%d; layer 0 source %u,%u %ux%u dest %u,%u %ux%u\n",
+            const Rect &source = layers.geometry.source, &dest = layers.geometry.destination;
+            GOPLOG("dirty region of swap %u: valid %u words %u %u %u %u -> %s %d,%d %dx%d; layer 0 source %d,%d %dx%d dest %d,%d %dx%d\n",
                    swapID, valid ? 1u : 0u, dirty[0], dirty[1], dirty[2], dirty[3],
                    layers.dirty.known ? (layers.dirty.rect.empty() ? "nothing changed:" : "rect") : "none (the frame is composed whole):",
-                   layers.dirty.rect.x, layers.dirty.rect.y, layers.dirty.rect.w, layers.dirty.rect.h, source[0], source[1], source[2],
-                   source[3], dest[0], dest[1], dest[2], dest[3]);
+                   layers.dirty.rect.x, layers.dirty.rect.y, layers.dirty.rect.w, layers.dirty.rect.h, source.x, source.y, source.w,
+                   source.h, dest.x, dest.y, dest.w, dest.h);
         }
         if (fDamageMode && fFrames == 99 && !fDirtyFramesAll)
             GOPLOG("damage: none of WindowServer's first 100 frames named a dirty region: every frame is composed whole\n");
@@ -2416,9 +2414,7 @@ void NativeGopDisplay::setFlippedSurface(IOSurface *surface, const gopcompose::B
 // Sm8750Dpu's "Sm8750DpuFlip" (the copy thread only): surface on the panel, or with nullptr the boot framebuffer back. True once the
 // hardware latched it. Sm8750Dpu's service is looked up once a second until found (it registers only with sm8750-dpu=2).
 bool NativeGopDisplay::dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request, bool producerComplete,
-                               const gopcompose::BaseGeometry *geometry, bool keepBase,
-                               IOSurface *cursorSurface, const gopcompose::Overlay *cursorOverlay,
-                               const Rect *cursorOnPanel)
+                               const gopcompose::BaseGeometry *geometry, bool keepBase, const Pointer *pointer)
 {
     if (!fDpu) {
         const uint64_t now = mach_absolute_time();
@@ -2470,21 +2466,30 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request
     }
     if (!keepBase && !surface) {
         request->cursor.op = kSm8750DpuCursorHide;
-    } else if (fHwCursor && cursorSurface && cursorOverlay && cursorOverlay->visible && cursorOnPanel && !cursorOnPanel->empty()) {
-        request->cursor.op = kSm8750DpuCursorShow;
-        request->cursor.surface = cursorSurface;
-        request->cursor.memory = ioSurfaceMemory(cursorSurface);
-        request->cursor.offset = ioSurfaceBaseOffset(cursorSurface);
-        request->cursor.rowBytes = ioSurfaceBytesPerRow(cursorSurface);
-        request->cursor.width = ioSurfaceWidth(cursorSurface);
-        request->cursor.height = ioSurfaceHeight(cursorSurface);
-        request->cursor.format = ioSurfacePixelFormat(cursorSurface);
-        request->cursor.panelX = cursorOverlay->x;
-        request->cursor.panelY = cursorOverlay->y;
-        request->cursor.glyphX = cursorOverlay->glyph.x;
-        request->cursor.glyphY = cursorOverlay->glyph.y;
-        request->cursor.glyphW = cursorOverlay->glyph.w;
-        request->cursor.glyphH = cursorOverlay->glyph.h;
+    } else if (fHwCursor && pointer && !pointer->onPanel.empty()) {
+        auto &c = request->cursor;
+        const gopcompose::Overlay &o = pointer->overlay;
+        c.op = kSm8750DpuCursorShow;
+        if (pointer->scaled) {
+            c.surface = c.memory = pointer->scaled;
+            c.rowBytes = kPointerMax * 4;
+            c.width = uint32_t(o.glyph.w);
+            c.height = uint32_t(o.glyph.h);
+        } else {
+            c.surface = pointer->surface;
+            c.memory = ioSurfaceMemory(pointer->surface);
+            c.offset = ioSurfaceBaseOffset(pointer->surface);
+            c.rowBytes = ioSurfaceBytesPerRow(pointer->surface);
+            c.width = ioSurfaceWidth(pointer->surface);
+            c.height = ioSurfaceHeight(pointer->surface);
+        }
+        c.format = gopcompose::kFormatBGRA;
+        c.panelX = o.x;
+        c.panelY = o.y;
+        c.glyphX = o.glyph.x;
+        c.glyphY = o.glyph.y;
+        c.glyphW = o.glyph.w;
+        c.glyphH = o.glyph.h;
     } else if (fHwCursor) {
         request->cursor.op = kSm8750DpuCursorHide;
     }
@@ -2629,7 +2634,8 @@ void NativeGopDisplay::noteLayers(const gopcompose::SwapLayers &swap, uint32_t s
         else if (layer == 0)
             GOPLOG("layer 0: %ux%u '%s' (swap %u): the frame, composed at (0, 0)\n", kind.width, kind.height, code, swapID);
         else if (layer == 1)
-            GOPLOG("layer 1: %ux%u '%s' at (%d, %d) (swap %u): the cursor, %s\n", kind.width, kind.height, code, swap.x1, swap.y1, swapID,
+            GOPLOG("layer 1: %ux%u '%s' at (%d, %d) (swap %u): the cursor, %s\n", kind.width, kind.height, code, swap.cursor.destination.x,
+                   swap.cursor.destination.y, swapID,
                    !fCursorMode ? "not drawn (native-gop-display-cursor=0)"
                    : kind.format != gopcompose::kFormatBGRA ? "not drawn (only 'BGRA' is blended)"
                                                             : "blended over the frame at that origin (premultiplied alpha)");
@@ -2639,35 +2645,77 @@ void NativeGopDisplay::noteLayers(const gopcompose::SwapLayers &swap, uint32_t s
     }
 }
 
-// Layer 1's geometry for a job (the copy thread): its glyph rectangle (IOSurface's origin and extents; the whole surface with
-// native-gop-display-cursor=2 or when the words are not consistent) with the surface's pixel (0, 0) at the layer's origin. False: not
-// drawn (none, the cursor off, not 'BGRA').
-bool NativeGopDisplay::overlayOf(IOSurface *surface, int32_t x, int32_t y, gopcompose::Overlay *o)
+static void invalidateRows(const gopcompose::RowSource &source, int64_t x0, int64_t x1, int64_t y0, int64_t y1);
+
+// Layer 1 for a job (the copy thread): its glyph rectangle (IOSurface's origin and extents; the whole surface with
+// native-gop-display-cursor=2 or when the words are not consistent) where WindowServer puts it, at the size it gives it. Nothing on the
+// panel: no cursor, the cursor off, not 'BGRA'.
+NativeGopDisplay::Pointer NativeGopDisplay::pointerOf(const Job &job)
 {
-    *o = gopcompose::Overlay();
+    Pointer p;
+    IOSurface *surface = static_cast<IOSurface *>(const_cast<void *>(job.overlay));
     if (!surface || !fCursorMode)
-        return false;
+        return p;
     const uint64_t width = ioSurfaceWidth(surface), height = ioSurfaceHeight(surface);
     if (ioSurfacePixelFormat(surface) != gopcompose::kFormatBGRA || !width || !height || width > 16384 || height > 16384)
-        return false;
+        return p;
     IOSurfaceOriginAndExtents extents = {};
     if (fCursorMode == 1)
         extents = ioSurfaceOriginAndExtents(surface);
-    o->visible = true;
-    o->x = x;
-    o->y = y;
-    o->glyph = gopcompose::glyphRect(uint32_t(width), uint32_t(height), fCursorMode == 1 ? extents.words : nullptr);
-    gopcompose::hotSpot(extents.words, &o->hotX, &o->hotY);
-    if ((width != fGlyphW || height != fGlyphH || !(o->glyph == fGlyphLogged)) && fCursorLogs < 8) {   // the first few shapes
+    const auto geometry = gopscale::cursorGeometry(job.cursor, uint32_t(width), uint32_t(height));
+    gopcompose::Overlay &o = p.overlay;
+    p.surface = surface;
+    o.visible = true;
+    o.x = geometry.destination.x - geometry.source.x;
+    o.y = geometry.destination.y - geometry.source.y;
+    o.glyph = gopcompose::glyphRect(uint32_t(width), uint32_t(height), fCursorMode == 1 ? extents.words : nullptr);
+    gopcompose::hotSpot(extents.words, &o.hotX, &o.hotY);
+    const Rect glyph = o.glyph;
+    if (!gopscale::sameSize(geometry))
+        scalePointer(p, geometry);
+    p.onPanel = gopcompose::overlayOnPanel(o, uint32_t(fVideo.v_width), uint32_t(fVideo.v_height));
+    if ((width != fGlyphW || height != fGlyphH || !(glyph == fGlyphLogged)) && fCursorLogs < 8) {   // the first few shapes
         fCursorLogs++;
         fGlyphW = uint32_t(width);
         fGlyphH = uint32_t(height);
-        fGlyphLogged = o->glyph;
+        fGlyphLogged = glyph;
         GOPLOG("cursor: surface %llux%llu, glyph %d,%d %dx%d, hot spot (%d, %d) (origin-and-extents words %u %u %u %u %u %u); its "
-               "pixel (0, 0) at (%d, %d) on the panel\n", width, height, o->glyph.x, o->glyph.y, o->glyph.w, o->glyph.h, o->hotX, o->hotY,
-               extents.words[0], extents.words[1], extents.words[2], extents.words[3], extents.words[4], extents.words[5], x, y);
+               "%d,%d %dx%d at %d,%d %dx%d on the panel\n", width, height, glyph.x, glyph.y, glyph.w, glyph.h, o.hotX, o.hotY,
+               extents.words[0], extents.words[1], extents.words[2], extents.words[3], extents.words[4], extents.words[5],
+               geometry.source.x, geometry.source.y, geometry.source.w, geometry.source.h, geometry.destination.x,
+               geometry.destination.y, geometry.destination.w, geometry.destination.h);
     }
-    return true;
+    return p;
+}
+
+// The DPU's cursor pipes have no scaler, so WindowServer's glyph is drawn at its size on the panel into a buffer of this driver.
+void NativeGopDisplay::scalePointer(Pointer &p, const gopcompose::BaseGeometry &geometry)
+{
+    const Rect part = gopscale::scaledGlyph(p.overlay.glyph, geometry);
+    gopcompose::RowSource rows;
+    Mapped map = {};
+    if (part.empty() || uint32_t(part.w) > kPointerMax || uint32_t(part.h) > kPointerMax || !openSource(p.surface, &rows, &map, false))
+        return;
+    IOBufferMemoryDescriptor *&buffer = fPointers[fPointerNext];
+    if (!buffer)
+        buffer = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, kPointerMax * kPointerMax * 4, PAGE_SIZE);
+    const uint64_t scratchBytes = uint64_t(rows.width) * 8;
+    auto *scratch = buffer ? static_cast<uint32_t *>(IOMalloc(scratchBytes)) : nullptr;
+    if (!scratch)
+        return;
+    if (map.cached) {
+        const auto first = gopscale::axis(part.y, 0, geometry.destination.h, geometry.source.y, geometry.source.h);
+        const auto last = gopscale::axis(int32_t(part.bottom() - 1), 0, geometry.destination.h, geometry.source.y, geometry.source.h);
+        invalidateRows(rows, 0, rows.width, first.lo, int64_t(last.hi) + 1);
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    gopscale::scaleGlyph(static_cast<uint32_t *>(buffer->getBytesNoCopy()), kPointerMax, part, rows, geometry, scratch);
+    IOFree(scratch, scratchBytes);
+    fPointerNext = (fPointerNext + 1) % kPointerBuffers;
+    p.scaled = buffer;
+    p.overlay.x = geometry.destination.x + part.x;
+    p.overlay.y = geometry.destination.y + part.y;
+    p.overlay.glyph = {0, 0, part.w, part.h};
 }
 
 // One job on the copy thread, after its wait for the GPU: whether it is drawn at all (GopCompose.h verdict: never a frame the GPU has not
@@ -2697,7 +2745,7 @@ void NativeGopDisplay::runJob(const Job &job, bool finished, bool covered, uint3
             bootBack = fallback.bootBack;
             if (fallback.bootBack) {  // flip mode: the swap completes, so the surface the DPU scans must not stay on the panel
                 if (fallback.preserve)
-                    compose(fallback.plan, fallback.job, fFlippedSurface, nullptr, gopcompose::Overlay{}, Rect{}, &preserved);
+                    compose(fallback.plan, fallback.job, fFlippedSurface, Pointer{}, &preserved);
                 Sm8750DpuFlipRequest request;
                 dpuFlip(nullptr, &request);
                 setFlippedSurface(nullptr, {});
@@ -2721,11 +2769,10 @@ void NativeGopDisplay::runJob(const Job &job, bool finished, bool covered, uint3
         break;
     }
     IOSurface *base = static_cast<IOSurface *>(const_cast<void *>(job.base));
-    IOSurface *cursor = static_cast<IOSurface *>(const_cast<void *>(job.overlay));
-    gopcompose::Overlay o;
-    overlayOf(cursor, job.x1, job.y1, &o);
+    const Pointer pointer = pointerOf(job);
+    const Rect &onPanel = pointer.onPanel;
     const uint32_t width = static_cast<uint32_t>(fVideo.v_width), height = static_cast<uint32_t>(fVideo.v_height);
-    const Rect onPanel = gopcompose::overlayOnPanel(o, width, height), whole = gopcompose::panelRect(width, height);
+    const Rect whole = gopcompose::panelRect(width, height);
     const auto geometry = base ? gopscale::resolve(job.geometry, uint32_t(ioSurfaceWidth(base)), uint32_t(ioSurfaceHeight(base)), width, height)
                                : gopcompose::BaseGeometry{};
     const bool scaled = base && !gopscale::identity(geometry, uint32_t(ioSurfaceWidth(base)), uint32_t(ioSurfaceHeight(base)), width, height);
@@ -2749,7 +2796,7 @@ void NativeGopDisplay::runJob(const Job &job, bool finished, bool covered, uint3
         erhaiTrace(fTrace, kErhaiTraceFlipRequest, uint32_t(job.content));
         const bool flipOk = dpuFlip(plan.cursorOnlyFlip ? nullptr : base, &request, frameCovered,
                                     (!plan.cursorOnlyFlip && scaled) ? &geometry : nullptr,
-                                    plan.cursorOnlyFlip, cursor, &o, &onPanel);
+                                    plan.cursorOnlyFlip, &pointer);
         erhaiTrace(fTrace, kErhaiTraceFlipDone, uint32_t(job.content), request.result | (request.latched ? 1u << 16 : 0u),
                    request.latchUs);
         if (flipOk) {
@@ -2777,7 +2824,7 @@ void NativeGopDisplay::runJob(const Job &job, bool finished, bool covered, uint3
         __atomic_store_n(&fUnfinished, true, __ATOMIC_RELEASE);
         return;
     }
-    if (!*flipped && plan.count && compose(plan, job, base, cursor, o, onPanel, &copied)) {   // a refresh a swap cut short
+    if (!*flipped && plan.count && compose(plan, job, base, pointer, &copied)) {   // a refresh a swap cut short
         fRefreshAborts++;
         gopcompose::abortedJob(fPanel, plan, onPanel);
         return;
@@ -2790,7 +2837,7 @@ void NativeGopDisplay::runJob(const Job &job, bool finished, bool covered, uint3
                plan.frameRect.x, plan.frameRect.y, plan.frameRect.w, plan.frameRect.h, fAuditX, fAuditY, fAuditShown, fAuditWanted,
                fAuditBad, fAuditCount, onPanel.x, onPanel.y, onPanel.w, onPanel.h);
         plan = gopcompose::planJob(fPanel, job, onPanel, whole, false);
-        if (compose(plan, job, base, cursor, o, onPanel, &copied)) return;
+        if (compose(plan, job, base, pointer, &copied)) return;
     }
     if (!*flipped && plan.full && plan.count)
         fLastFullCompose = jobStart;
@@ -2807,8 +2854,8 @@ void NativeGopDisplay::runJob(const Job &job, bool finished, bool covered, uint3
         }
     }
     if (!onPanel.empty()) {
-        fCursorX = o.x;
-        fCursorY = o.y;
+        fCursorX = pointer.overlay.x;
+        fCursorY = pointer.overlay.y;
     }
     if (*flipped || (plan.count && plan.full))   // the panel shows the whole current state again
         __atomic_store_n(&fUnfinished, false, __ATOMIC_RELEASE);
@@ -2848,17 +2895,14 @@ void NativeGopDisplay::presented(uint64_t content, bool latched, uint32_t what, 
 void NativeGopDisplay::flipExternal(const Job &job, bool finished, bool covered, bool *settled)
 {
     IOSurface *base = static_cast<IOSurface *>(const_cast<void *>(job.base));
-    IOSurface *cursor = static_cast<IOSurface *>(const_cast<void *>(job.overlay));
     Sm8750DpuFlipRequest request{};
     request.result = kSm8750DpuFlipPaused;
     if (finished) {
         const uint32_t width = uint32_t(fVideo.v_width), height = uint32_t(fVideo.v_height);
-        gopcompose::Overlay o;
-        overlayOf(cursor, job.x1, job.y1, &o);
-        const Rect onPanel = gopcompose::overlayOnPanel(o, width, height);
+        const Pointer pointer = pointerOf(job);
         const auto geometry = base ? gopscale::resolve(job.geometry, uint32_t(ioSurfaceWidth(base)), uint32_t(ioSurfaceHeight(base)), width, height)
                                    : gopcompose::BaseGeometry{};
-        if (dpuFlip(base, &request, covered, &geometry, job.kind == Job::kCursor, cursor, &o, &onPanel)) {
+        if (dpuFlip(base, &request, covered, &geometry, job.kind == Job::kCursor, &pointer)) {
             fFlips++;
             if (request.latched)
                 countShown(job, true, request.latchTimeAbs);
@@ -2956,19 +3000,16 @@ void NativeGopDisplay::showCursor(Job &job)
     GpuFrame drawn = {{job.overlay, nullptr}, mach_absolute_time(), 0, 0, 0, 0};
     if (fGpu->callPlatformFunction(fGpuFrameSymbol, false, &drawn, nullptr, nullptr, nullptr) == kIOReturnTimeout)
         return;
-    IOSurface *cursor = static_cast<IOSurface *>(const_cast<void *>(job.overlay));
-    gopcompose::Overlay o;
-    overlayOf(cursor, job.x1, job.y1, &o);
-    const Rect onPanel = gopcompose::overlayOnPanel(o, uint32_t(fVideo.v_width), uint32_t(fVideo.v_height));
+    const Pointer pointer = pointerOf(job);
     Sm8750DpuFlipRequest request{};
-    if (!dpuFlip(nullptr, &request, true, nullptr, true, cursor, &o, &onPanel))
+    if (!dpuFlip(nullptr, &request, true, nullptr, true, &pointer))
         return;
     fFlips++;
     fCursorJobs++;
-    fPanel.cursor = onPanel;
-    if (!onPanel.empty()) {
-        fCursorX = o.x;
-        fCursorY = o.y;
+    fPanel.cursor = pointer.onPanel;
+    if (!pointer.onPanel.empty()) {
+        fCursorX = pointer.overlay.x;
+        fCursorY = pointer.overlay.y;
     }
     job.overlayChanged = false;
     if (request.latched)
@@ -3335,20 +3376,16 @@ bool NativeGopDisplay::ensureBuffers()
         return true;
     fRowBytes = fVideo.v_width * 8;
     fRow = static_cast<uint8_t *>(IOMalloc(fRowBytes));
-    fOverlayRow = static_cast<uint32_t *>(IOMalloc(fVideo.v_width * 4));
     fTables = static_cast<gopcompose::Tables *>(IOMalloc(sizeof(gopcompose::Tables)));
     uint32_t *line = static_cast<uint32_t *>(IOMalloc(fVideo.v_width * 4));
-    if (!fRow || !fOverlayRow || !fTables || !line) {
+    if (!fRow || !fTables || !line) {
         if (fRow)
             IOFree(fRow, fRowBytes);
-        if (fOverlayRow)
-            IOFree(fOverlayRow, fVideo.v_width * 4);
         if (fTables)
             IOFree(fTables, sizeof(gopcompose::Tables));
         if (line)
             IOFree(line, fVideo.v_width * 4);
         fRow = nullptr;
-        fOverlayRow = nullptr;
         fTables = nullptr;
         GOPLOG("no memory for the row buffers\n");
         return false;
@@ -3511,9 +3548,10 @@ void NativeGopDisplay::copyBandThreadMain(void *arg, wait_result_t)
 // it has no pixel), layer 1's glyph blended over it, the row written at once (the framebuffer is write-combined). A plan for the whole
 // panel is a frame: its time, statistics and thumbnail are the periodic line's; a cursor plan redraws the cursor's old and new
 // rectangles only (the cursor line's time). A refresh stops at the next row when a swap asks (fAbortSerial): true then.
-bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOSurface *base, IOSurface *cursor,
-                               const gopcompose::Overlay &o, const Rect &onPanel, bool *copied)
+bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOSurface *base, const Pointer &pointer, bool *copied)
 {
+    const gopcompose::Overlay &o = pointer.overlay;
+    const Rect &onPanel = pointer.onPanel;
     *copied = false;
     if (!fScanout || !plan.count || !ensureBuffers())
         return true;
@@ -3535,8 +3573,13 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
     gopcompose::RowSource baseRows, cursorRows;
     Mapped baseMap = {}, cursorMap = {};
     const bool haveBase = base && openSource(base, &baseRows, &baseMap, true);
-    const bool haveCursor = cursor && o.visible && !onPanel.empty() && openSource(cursor, &cursorRows, &cursorMap, false);
-    if ((base && !haveBase) || (cursor && o.visible && !onPanel.empty() && !haveCursor)) return true;
+    bool haveCursor = !onPanel.empty();
+    if (haveCursor && pointer.scaled)
+        cursorRows = {static_cast<const uint8_t *>(pointer.scaled->getBytesNoCopy()), kPointerMax * 4, uint32_t(o.glyph.w),
+                      uint32_t(o.glyph.h), gopcompose::kFormatBGRA};
+    else if (haveCursor && !openSource(pointer.surface, &cursorRows, &cursorMap, false))
+        return true;
+    if (base && !haveBase) return true;
     const auto geometry = gopscale::resolve(job.geometry, baseRows.width, baseRows.height,
                                             uint32_t(fVideo.v_width), uint32_t(fVideo.v_height));
     const bool scaled = haveBase && !gopscale::identity(geometry, baseRows.width, baseRows.height,

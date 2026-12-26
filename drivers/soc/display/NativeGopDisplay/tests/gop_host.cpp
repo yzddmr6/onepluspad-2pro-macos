@@ -462,33 +462,33 @@ static void testLayers()
   w = {};
   w.mask = 0x2;   // the cursor shows up at (100, 50)
   w.surface[1] = K;
-  w.x1 = 100;
-  w.y1 = 50;
+  w.cursor.destination.x = 100;
+  w.cursor.destination.y = 50;
   ch = applySwap(s, w);
-  CHECK(!ch.base && ch.overlay && ch.taken[1] == K && s.surface[0] == A && s.surface[1] == K && s.x1 == 100 && s.y1 == 50);
-  w.x1 = 110;   // it moves (same surface): a change, nothing taken or released
+  CHECK(!ch.base && ch.overlay && ch.taken[1] == K && s.surface[0] == A && s.surface[1] == K && s.cursor.destination.x == 100 && s.cursor.destination.y == 50);
+  w.cursor.destination.x = 110;   // it moves (same surface): a change, nothing taken or released
   ch = applySwap(s, w);
-  CHECK(ch.overlay && !ch.taken[1] && !ch.released[1] && s.x1 == 110);
+  CHECK(ch.overlay && !ch.taken[1] && !ch.released[1] && s.cursor.destination.x == 110);
   w = {};
   w.mask = 0x1;   // a new frame; the cursor stays where it is
   w.surface[0] = B;
   ch = applySwap(s, w);
-  CHECK(ch.base && !ch.overlay && ch.released[0] == A && ch.taken[0] == B && s.surface[1] == K && s.x1 == 110);
+  CHECK(ch.base && !ch.overlay && ch.released[0] == A && ch.taken[0] == B && s.surface[1] == K && s.cursor.destination.x == 110);
   w = {};
   w.mask = 0x3;   // a frame and the cursor hidden (typing): the position is not read
   w.surface[0] = C;
-  w.x1 = 9999;
+  w.cursor.destination.x = 9999;
   ch = applySwap(s, w);
-  CHECK(ch.base && ch.overlay && ch.released[0] == B && ch.released[1] == K && !s.surface[1] && s.x1 == 110);
+  CHECK(ch.base && ch.overlay && ch.released[0] == B && ch.released[1] == K && !s.surface[1] && s.cursor.destination.x == 110);
   w = {};
   w.mask = 0x2;   // hidden again: nothing changes
   ch = applySwap(s, w);
   CHECK(!ch.overlay && !ch.base && !ch.released[1]);
   w.surface[1] = K2;   // another cursor image
-  w.x1 = -30;
-  w.y1 = -40;
+  w.cursor.destination.x = -30;
+  w.cursor.destination.y = -40;
   ch = applySwap(s, w);
-  CHECK(ch.overlay && ch.taken[1] == K2 && s.x1 == -30 && s.y1 == -40);
+  CHECK(ch.overlay && ch.taken[1] == K2 && s.cursor.destination.x == -30 && s.cursor.destination.y == -40);
   w = {};
   w.mask = 0x5;   // the display goes to sleep: layers 0 and 2 off
   ch = applySwap(s, w);
@@ -612,7 +612,7 @@ static void testCursorOvertakes()
     SwapLayers s;
     s.mask = 2;
     s.surface[1] = image;
-    s.x1 = x;
+    s.cursor.destination.x = x;
     return pipe.swapJob(s, true, &change);
   };
   const auto both = [&](const void *base, const void *image) {
@@ -650,7 +650,7 @@ static void testCursorOvertakes()
   hold(job, 1);
   hold(slot.job, 1);
   CursorTaken t = takeCursor(slot, busy, job);
-  CHECK(t.show && !t.shared && !slot.busy && job.overlay == &k2 && job.x1 == 4 && job.kind == Job::kFull);
+  CHECK(t.show && !t.shared && !slot.busy && job.overlay == &k2 && job.cursor.destination.x == 4 && job.kind == Job::kFull);
   CHECK(job.content != move.content && job.newestContent() == move.content);   // the frame is still to be counted
   CHECK(job.serial == move.serial && busy.serial == move.serial && busy.cursor == move.serial && busy.overlay == &k2);
   hold(job, -1);
@@ -874,9 +874,9 @@ static void testRefresh()
   w = {};
   w.mask = 2;
   w.surface[1] = &k;
-  w.x1 = 5;
+  w.cursor.destination.x = 5;
   job = pipe.swapJob(w, false, &ch);
-  CHECK(job.kind == Job::kCursor && job.overlay == &k && job.base == &a && job.x1 == 5 && pipe.refreshLeft == kRefreshTicks - 1);
+  CHECK(job.kind == Job::kCursor && job.overlay == &k && job.base == &a && job.cursor.destination.x == 5 && pipe.refreshLeft == kRefreshTicks - 1);
   w = {};
   w.mask = 4;   // layer 2 only: no job
   job = pipe.swapJob(w, false, &ch);
@@ -1381,13 +1381,13 @@ private:
         SwapLayers c;
         c.mask = 2;
         c.surface[1] = pointerDrawn ? nullptr : &surfaces[cfg.buffers + cursorImage];
-        c.x1 = cursorX;
-        c.y1 = cursorY;
+        c.cursor.destination.x = cursorX;
+        c.cursor.destination.y = cursorY;
         if (change && cfg.handover == 1) {
           l.mask = 3;
           l.surface[1] = c.surface[1];
-          l.x1 = c.x1;
-          l.y1 = c.y1;
+          l.cursor.destination.x = c.cursor.destination.x;
+          l.cursor.destination.y = c.cursor.destination.y;
         }
         if (change && cfg.handover == 2 && pointerDrawn) submit(c);
         submit(l);
@@ -1422,8 +1422,8 @@ private:
     if (cursorX < -20 || cursorX > int(kW) + 4) cursorDx = -cursorDx;
     if (cursorY < -20 || cursorY > int(kH) + 4) cursorDy = -cursorDy;
     l.surface[1] = cursorVisible ? &surfaces[cfg.buffers + cursorImage] : nullptr;
-    l.x1 = cursorX;
-    l.y1 = cursorY;
+    l.cursor.destination.x = cursorX;
+    l.cursor.destination.y = cursorY;
     submit(l);
     at(now + 8000, [this] {wsCursor();});
   }
@@ -1461,8 +1461,8 @@ private:
     for (unsigned i = 0; i < kLayers; i++)
       if (swap.layers.mask >> i & 1) shown.surface[i] = swap.layers.surface[i];
     if (swap.layers.mask & 2 && swap.layers.surface[1]) {
-      shown.x1 = swap.layers.x1;
-      shown.y1 = swap.layers.y1;
+      shown.cursor.destination.x = swap.layers.cursor.destination.x;
+      shown.cursor.destination.y = swap.layers.cursor.destination.y;
     }
   }
   bool completedAny = false;
@@ -1604,8 +1604,8 @@ private:
   void flipCursor(const Job &j)
   {
     flippedCursor = j.overlay;
-    flippedX = j.x1;
-    flippedY = j.y1;
+    flippedX = j.cursor.destination.x;
+    flippedY = j.cursor.destination.y;
     if (flippedCursor && !inUse(&surf(flippedCursor))) result.staleCursors++;
     Surface *cursor = nullptr;
     panelState.cursor = overlayOnPanel(overlayFor(j, &cursor), kW, kH);
@@ -1629,8 +1629,8 @@ private:
     *cursor = j.overlay ? &surf(j.overlay) : nullptr;
     if (*cursor) {
       o.visible = true;
-      o.x = j.x1;
-      o.y = j.y1;
+      o.x = j.cursor.destination.x;
+      o.y = j.cursor.destination.y;
       const uint32_t words[6] = {2, 1, 12, 14, 3, 2};
       o.glyph = glyphRect(16, 16, words);
     }
@@ -1802,8 +1802,8 @@ private:
     Overlay o;
     if (cursor) {
       o.visible = true;
-      o.x = shown.x1;
-      o.y = shown.y1;
+      o.x = shown.cursor.destination.x;
+      o.y = shown.cursor.destination.y;
       const uint32_t words[6] = {2, 1, 12, 14, 3, 2};
       o.glyph = glyphRect(16, 16, words);
     }
@@ -1811,7 +1811,7 @@ private:
       const bool cursorOn = !overlayOnPanel(o, kW, kH).empty();
       if (cfg.hwCursor)
         return flippedSurface == shown.surface[0] && panelState.cursor == overlayOnPanel(o, kW, kH) &&
-               (!cursorOn || (flippedCursor == shown.surface[1] && flippedX == shown.x1 && flippedY == shown.y1));
+               (!cursorOn || (flippedCursor == shown.surface[1] && flippedX == shown.cursor.destination.x && flippedY == shown.cursor.destination.y));
       if (cursorOn) result.flippedWithCursor++;
       return flippedSurface == shown.surface[0] && !cursorOn;
     }
