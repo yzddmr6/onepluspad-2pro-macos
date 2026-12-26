@@ -1196,6 +1196,29 @@ static void testDeterministicPeerLifecycle()
   assert(!t.onPeerDeleteResp(1, macA));
   assert(t.onPeerUnmap(3, macA));
   assert(t.vdevCount(1) == 0u && t.usedCount() == 1u);
+
+  // Late HTT_PEER_MAP arriving while Flushing must keep TX blocked and still wait for HTT_PEER_UNMAP.
+  const uint8_t macB[6] = {0x02, 0xaa, 0x05, 0x06, 0x07, 0x08};
+  const int idx3 = t.beginCreate(1, macB);
+  assert(idx3 >= 0 && t.beginFlush(1, macB));
+  assert(t.onPeerMap(1, macB, 4, 0x22, 0x5, true));
+  assert(!t.canSubmitTx(idx3));
+  assert(t.beginDelete(idx3));
+  assert(!t.onPeerDeleteResp(1, macB));
+  assert(t.vdevCount(1) == 1u);
+  assert(t.onPeerUnmap(4, macB));
+  assert(t.vdevCount(1) == 0u && t.usedCount() == 1u);
+
+  // Late HTT_PEER_MAP arriving after beginDelete() clears premature unmapSeen=true and waits for HTT_PEER_UNMAP.
+  const uint8_t macC[6] = {0x02, 0xaa, 0x09, 0x0a, 0x0b, 0x0c};
+  const int idx4 = t.beginCreate(1, macC);
+  assert(idx4 >= 0 && t.beginFlush(1, macC) && t.beginDelete(idx4));
+  assert(t.onPeerMap(1, macC, 5, 0x23, 0x6, true));
+  assert(!t.canSubmitTx(idx4));
+  assert(!t.onPeerDeleteResp(1, macC));
+  assert(t.vdevCount(1) == 1u);
+  assert(t.onPeerUnmap(5, macC));
+  assert(t.vdevCount(1) == 0u && t.usedCount() == 1u);
 }
 
 }  // namespace
