@@ -330,8 +330,10 @@ def download(source, member, directory, jobs, progress=None, stop=None):
                 first = index * CHUNK
                 length = min(CHUNK, total - first)
                 high = 0
-                os.pwrite(fd, get_range(source['url'], start + first, start + first + length - 1, source['bytes'],
-                                        advance if progress else None, stop), first)
+                written = os.pwrite(fd, get_range(source['url'], start + first, start + first + length - 1,
+                                                  source['bytes'], advance if progress else None, stop), first)
+                if written != length:
+                    raise OSError(f'short write at {first}: {written} of {length} bytes')
                 with lock:
                     done.add(index)
                     received[0] += length

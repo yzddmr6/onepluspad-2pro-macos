@@ -331,6 +331,23 @@ class MemberDownload(unittest.TestCase):
             self.download()
         self.assertEqual(len(self.failed), len(set(self.failed)))
 
+    def test_a_short_write_leaves_only_that_chunk_to_download(self):
+        write = os.pwrite
+        last = self.CHUNKS - 1
+
+        def short_write(fd, data, offset):
+            if offset == last * self.CHUNK:
+                data = data[:len(data) // 2]
+            return write(fd, data, offset)
+
+        with mock.patch.object(os, 'pwrite', short_write), self.assertRaisesRegex(FETCH['Failed'], 'short write'):
+            self.download()
+        self.assertFalse((self.directory / 'm.bin').exists())
+        self.assertEqual(json.loads((self.directory / 'm.bin.part.json').read_text())['done'], list(range(last)))
+        self.requested.clear()
+        self.assertEqual(self.download().read_bytes(), self.content)
+        self.assertEqual(self.requested, [last])
+
     def test_a_full_disk_is_reported_as_such(self):
         full = OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
         with mock.patch.object(os, 'pwrite', side_effect=full), self.assertRaisesRegex(FETCH['Failed'], 'No space left'):
