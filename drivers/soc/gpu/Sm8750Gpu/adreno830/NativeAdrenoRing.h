@@ -129,7 +129,7 @@ public:
      * memptrs fences set to the last fence issued, the poison lifted, and the next framed submission carries the context entry. The
      * fence numbering continues. Call before A830Cp::startRing/startCp. */
     IOReturn recover();
-    bool attached() const {return attached_;}
+    bool attached() const {return __atomic_load_n(&attached_,__ATOMIC_ACQUIRE);}
     bool poisoned() const {return __atomic_load_n(&poisoned_,__ATOMIC_ACQUIRE);}
     uint32_t lastSubmitted() const {return __atomic_load_n(&issued_,__ATOMIC_ACQUIRE);}
     uint32_t completed() const {return __atomic_load_n(&fence_[1],__ATOMIC_ACQUIRE);}
