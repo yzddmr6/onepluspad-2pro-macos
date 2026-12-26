@@ -165,6 +165,7 @@ class TabletInstaller(main.Installer):
         self.outputs = {}
         self.env_bytes = 0
         self.resumed = False
+        self.esp_checked = False
         self.beside = None   # the system disk assembled beside the installed one: its layout and its place on the partition
         work = Path(work or tempfile.mkdtemp(prefix='erhai-installer-', dir='/run'))
         args = argparse.Namespace(
@@ -229,17 +230,53 @@ class TabletInstaller(main.Installer):
         table = table or self.table
         return any(p.name == 'macos_esp' and p.kind == TYPES['macos_esp'] for p in table.parts)
 
+    def open_esp(self):
+        """Let this transaction write to the ESP, whose FAT is repaired before the first time: one that a power cut left
+        inconsistent mounts, and Linux makes it read-only at the file that shows the damage."""
+        self.channel.run('blockdev --setrw ' + CFG['disk'])
+        if self.esp_checked:
+            return
+        device = self.fb.device('macos_esp')
+        # An exclusive open is refused while the file system is mounted, and keeps it from being mounted meanwhile.
+        claim = os.open(self.path(device), os.O_RDONLY | os.O_EXCL)
+        try:
+            # Exit status 1: it found errors and repaired them.
+            print(self.channel.run(f'fsck.fat -a {device} || [ $? -eq 1 ]'), flush=True)
+        finally:
+            os.close(claim)
+        self.esp_checked = True
+
+    def need_writable(self, root):
+        if os.statvfs(root).f_flag & os.ST_RDONLY:
+            raise RuntimeError('macos_esp is read-only. The kernel logged: ' +
+                               self.channel.run("dmesg | grep -E 'FAT-fs|I/O error' | tail -n 3"))
+
     @contextmanager
     def esp(self, write=False, table=None):
         """The ESP mounted at ESP_MOUNT for the duration."""
         if write:
-            self.channel.run('blockdev --setrw ' + CFG['disk'])
-        self.channel.run(f'mkdir -p {ESP_MOUNT}; mount -t vfat -o {"rw" if write else "ro"} '
+            self.open_esp()
+        # BusyBox's mount falls back to read-only without a word, also with -o rw; not with -w.
+        self.channel.run(f'mkdir -p {ESP_MOUNT}; mount -t vfat {"-w" if write else "-o ro"} '
                          f'{self.esp_device(table)} {ESP_MOUNT}')
+        root = self.path(ESP_MOUNT)
         try:
-            yield self.path(ESP_MOUNT)
+            if write:
+                self.need_writable(root)
+                for lost in root.glob('FSCK*.REC'):   # what fsck.fat found of files without a name
+                    lost.unlink()
+            try:
+                yield root
+            finally:
+                if write:
+                    self.need_writable(root)   # says why, where the write that failed only says that it did
         finally:
             self.channel.run(f'sync; umount {ESP_MOUNT}')
+
+    def mounted_esp(self, esp, write=False):
+        if write:
+            self.open_esp()
+        return super().mounted_esp(esp, write)
 
     def read_esp(self):
         """The installer's state and backup record, the installed VERSION and identity, and whether the boot menu turns

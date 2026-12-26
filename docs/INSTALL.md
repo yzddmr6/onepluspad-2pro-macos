@@ -257,7 +257,7 @@ sudo boot-switch next linux
 - 去哪里提 Issue，ESP 已经建好时还写明日志文件 `EFI/erhai-installer/install.log`；
 - “重试”回到确认屏，再按住开始就从停下的地方接着做（需要联网而网络断了时回到 Wi‑Fi 屏）；“关机”关掉平板。
 
-网络和电量这类原因，处理后点“重试”即可。“检查设备”一步报 `Only active slot A is supported`、`Unlock the tablet before installation` 时，按[平板](#平板)的要求处理；报分区表认不出来时，什么都没写，不要自己改分区表，提 Issue。
+网络和电量这类原因，处理后点“重试”即可。报 `macos_esp is read-only` 时也点“重试”：安装器第一次写 ESP 之前会修复它损坏的文件系统。“检查设备”一步报 `Only active slot A is supported`、`Unlock the tablet before installation` 时，按[平板](#平板)的要求处理；报分区表认不出来时，什么都没写，不要自己改分区表，提 Issue。
 
 ### 提 Issue
 

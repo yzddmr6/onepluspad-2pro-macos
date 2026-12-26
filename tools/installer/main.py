@@ -821,7 +821,7 @@ class Installer:
         for local, target in files:
             staged = '/run/' + PurePosixPath(target).name
             self.preview(f'upload {local} -> {staged}; sha256sum {staged}')
-        self.preview(f'blockdev --setrw {CFG["disk"]}; mount -t vfat -o rw {esp} /run/esp')
+        self.preview(f'blockdev --setrw {CFG["disk"]}; mount -t vfat -w {esp} /run/esp')
         for _, target in files:
             path = '/run/esp/' + target
             self.preview(f'cp /run/{PurePosixPath(target).name} {path}.NEW && sync && mv {path}.NEW {path} && sync; '
@@ -845,7 +845,8 @@ class Installer:
         """The ESP on the block device ESP mounted at /run/esp on the tablet."""
         if write:
             self.channel.run('blockdev --setrw ' + CFG['disk'])
-        self.channel.run(f'mkdir -p /run/esp; mount -t vfat -o {"rw" if write else "ro"} {esp} /run/esp')
+        # BusyBox's mount falls back to read-only without a word, also with -o rw; not with -w.
+        self.channel.run(f'mkdir -p /run/esp; mount -t vfat {"-w" if write else "-o ro"} {esp} /run/esp')
         try:
             yield
         finally:
@@ -1306,7 +1307,7 @@ class Installer:
             self.install_files([(backup / 'unixnu.toml', 'EFI/UniXNU/unixnu.toml')], esp_device)
         else:
             self.channel.run('blockdev --setrw ' + CFG['disk'])
-            self.channel.run(f'mkdir -p /run/esp && mount -t vfat -o rw {esp_device} /run/esp && '
+            self.channel.run(f'mkdir -p /run/esp && mount -t vfat -w {esp_device} /run/esp && '
                              'rm -f /run/esp/EFI/UniXNU/unixnu.toml && sync; '
                              'if grep -q " /run/esp " /proc/mounts; then umount /run/esp; fi')
         if not healthy:

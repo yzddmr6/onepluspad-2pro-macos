@@ -84,6 +84,8 @@ class Tablet:
         self.free = [48]       # the free runs of the macOS container, GiB
         self.lacks_volume = False   # the iBoot system container is an earlier version's
         self.at_commit = None  # the ESP as another macOS is committed
+        self.checked = []      # the partitions fsck.fat ran on
+        self.kernel_log = ''
         self.cut = None        # what the power goes at: a step of the system's, or how many ESP files have their names
         for path in ('run', 'proc', 'sys/firmware', 'dev/disk/by-partlabel', 'espfs'):
             (self.root / path).mkdir(parents=True, exist_ok=True)
@@ -131,7 +133,7 @@ class Tablet:
                                          f'PARTN={p.number}\nPARTNAME={p.name}\n')
             (node / 'size').write_text(f'{p.size // 512}\n')
             device = self.root / f'dev/sda{p.number}'
-            if p.name in ('macos_nvram', MACOS_NAME, 'linux_rootfs', 'linux_data'):
+            if p.name in ('macos_esp', 'macos_nvram', MACOS_NAME, 'linux_rootfs', 'linux_data'):
                 with device.open('ab') as stream:
                     stream.truncate(min(p.size, 64 << 20))
         for name in main.TRIPLET:
@@ -221,6 +223,13 @@ class FakeShell(LocalSerial):
         if words[0] == 'blkdiscard':
             t.events.append(('erase', t.name(words[1])))
             return ''
+        if words[0] == 'fsck.fat':
+            if self.path(tablet.ESP_MOUNT).is_symlink():
+                raise AssertionError('fsck.fat on a mounted file system')
+            t.checked.append(t.name(words[2]))
+            return ''
+        if words[0] == 'dmesg':
+            return t.kernel_log
         if words[0] == 'mount':
             store = self.esp_store(words[-2])
             if not store.is_dir():
@@ -562,7 +571,7 @@ class TabletFlows(unittest.TestCase):
             def on_channel(command, **kwargs):
                 if command.startswith('sgdisk --set-alignment'):
                     timeline.append('gpt')
-                elif 'mount -t vfat -o rw' in command:
+                elif 'mount -t vfat -w' in command:
                     timeline.append('macos_esp')
                 return channel_run(command, **kwargs)
 
@@ -973,6 +982,33 @@ class TabletFlows(unittest.TestCase):
         self.assertEqual(self.boot_a(t), boot)
         self.assertEqual([e for e in t.events if e[0] in ('flash', 'erase', 'assemble', 'format', 'table')], [])
         self.assertIn(('mark-boot', 'macos_esp'), t.events)
+
+    def test_the_fat_is_repaired_once_before_the_first_write(self):
+        t, _ = self.install('android-macos')
+        lost = t.root / 'espfs' / f'sda{t.table.part("macos_esp").number}' / 'FSCK0000.REC'
+        lost.write_bytes(b'')
+        t.checked.clear()
+        app = self.installer(t, 'update')
+        self.run_installer(app)
+        self.assertEqual(t.checked, ['macos_esp'])
+        commands = app.channel.commands
+        check = next(i for i, c in enumerate(commands) if c.startswith('fsck.fat -a '))
+        self.assertFalse([c for c in commands[:check] if 'mount -t vfat -w' in c])
+        self.assertTrue([c for c in commands[check:] if 'mount -t vfat -w' in c])
+        self.assertFalse(lost.exists())
+
+    def test_an_esp_that_turns_read_only_says_why(self):
+        t, _ = self.install('android-macos')
+        t.kernel_log = 'FAT-fs (sda18): error, invalid access to FAT (entry 0x00000000)'
+        app = self.installer(t, 'update')
+        with contextlib.redirect_stdout(self.log):
+            app.connect()
+            flags = iter((0, os.ST_RDONLY, os.ST_RDONLY))   # turned so by the time of a write, and so from the mount on
+            with mock.patch.object(tablet.os, 'statvfs', lambda path: types.SimpleNamespace(f_flag=next(flags))):
+                for _ in range(2):
+                    with self.assertRaisesRegex(RuntimeError, 'invalid access to FAT'), app.esp(write=True):
+                        raise OSError('Read-only file system')
+        self.assertFalse((t.root / tablet.ESP_MOUNT.lstrip('/')).is_symlink())
 
     def test_update_from_computer_without_esp_installer_dir_creates_it(self):
         t, _ = self.install('android-macos')
@@ -1903,6 +1939,7 @@ class SelfUpdate(unittest.TestCase):
             before = t.esp()
             free = iter([1 << 20] * enough + [1])
             with self.subTest(enough=enough), self.assertRaisesRegex(ValueError, 'which has 0 MiB free; the one there stays'), \
+                    mock.patch.object(tablet.TabletInstaller, 'need_writable'), \
                     mock.patch.object(tablet.os, 'statvfs', lambda path: types.SimpleNamespace(f_frsize=4096, f_bavail=next(free))):
                 self.update(t, release)
             self.assertEqual(t.esp(), before)
