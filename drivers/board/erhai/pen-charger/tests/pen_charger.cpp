@@ -385,48 +385,48 @@ void bringUpToRunning(MockRig &rig, Session &s, PenHboostState &hb, uint64_t &no
     assert(d == kHboostTimeoutMs);
     assert(rig.lastHboostCode == kBoardConfig.hboostDefaultCode);
 
-    // Ack 7V hboost -> WakeLead (20 ms, sleep=1, sw_en=0, off_state=1 to prevent 7V transfer pre-IRQ).
+    // Ack 7V hboost -> HboostSettle (1500 ms), then WakeLead (20 ms, off_state=1, scan=1, sleep=0, sw_en=0).
     now += 5;
     hb.doneSeq = rig.nextSeq;
     hb.doneCode = rig.lastHboostCode;
     hb.status = PenHboostStatus::Ok;
     d = s.step(now, hb, false);
+    assert(s.status().phase == Phase::HboostSettle);
+    assert(d == kHboostSettleMs);
+
+    now += kHboostSettleMs;
+    d = s.step(now, hb, false);
     assert(s.status().phase == Phase::WakeLead);
     assert(d == kWakeLeadMs);
-    assert(rig.sleep && !rig.swEn && rig.offState);
+    assert(!rig.sleep && rig.scan && !rig.swEn && rig.offState);
 
     // Advance 20 ms -> sw_en rises -> WakeWait (2500 ms).
     now += kWakeLeadMs;
     d = s.step(now, hb, false);
     assert(s.status().phase == Phase::WakeWait);
     assert(d == kWakeWaitMs);
-    assert(rig.sleep && rig.swEn && rig.offState);
+    assert(!rig.sleep && rig.scan && rig.swEn && rig.offState);
 
-    // Advance 2500 ms -> ProbeId -> ResetLow (50 ms); off_state stays high and IRQ stays masked until Running.
+    // Advance 2500 ms -> ProbeId -> drops sleep=0, off_state=0 BEFORE arming IRQ, enters Running!
     now += kWakeWaitMs;
     d = s.step(now, hb, false);
-    assert(s.status().phase == Phase::ResetLow);
-    assert(d == kHwResetPulseMs);
-    assert(rig.scan && !rig.sleep && !rig.swEn && rig.offState && !rig.irqArmed);
-    assert(rig.lastIrqClear == kIrqClearAll);
-
-    // Advance 50 ms -> ResetHigh (50 ms), sw_en rises while off_state stays high.
-    now += kHwResetPulseMs;
-    const unsigned clearsBefore = rig.irqClearCount;
-    d = s.step(now, hb, false);
-    assert(s.status().phase == Phase::ResetHigh);
-    assert(d == kHwResetPulseMs);
-    assert(rig.swEn && rig.offState && !rig.irqArmed);
-
-    // Advance 50 ms -> Running arms IRQ, clears reset latch, releases off_state, and returns 0.
-    now += kHwResetPulseMs;
-    d = s.step(now, hb, false);
     assert(s.status().phase == Phase::Running);
-    assert(s.status().ready);
-    assert(rig.irqArmed && !rig.offState && rig.irqClearCount == clearsBefore + 1);
+    assert(s.status().ready && !s.status().scanArmed);
+    assert(!rig.sleep && !rig.offState && rig.scan && rig.swEn && rig.irqArmed);
+    assert(rig.lastIrqClear == kIrqClearAll);
     assert(d == 0u);
+
+    // Drain immediately -> schedules post-ready scan 0 -> 50 ms -> 1 arm pulse 1250 ms later.
     d = s.step(now, hb, false);
-    assert(d == Session::kIdle);
+    assert(d == kScanArmDelayMs);
+    now += kScanArmDelayMs;
+    d = s.step(now, hb, false);
+    assert(!rig.scan && !s.status().scanArmed);
+    assert(d == kHwResetPulseMs);
+    now += kHwResetPulseMs;
+    d = s.step(now, hb, false);
+    assert(rig.scan && s.status().scanArmed && rig.irqArmed && !rig.offState);
+    assert(!rig.sleep && d == Session::kIdle);
 }
 
 void testColdBootRetriesAndOrder()
@@ -469,9 +469,12 @@ void testColdBootRetriesAndOrder()
     now += 5;
     hb.doneSeq = rig.nextSeq;
     hb.status = PenHboostStatus::Ok;
+    assert(s.step(now, hb, false) == kHboostSettleMs);
+    assert(s.status().phase == Phase::HboostSettle);
+    now += kHboostSettleMs;
     assert(s.step(now, hb, false) == kWakeLeadMs);
     assert(s.status().phase == Phase::WakeLead);
-    assert(rig.sleep && !rig.swEn && rig.offState);
+    assert(!rig.sleep && !rig.swEn && rig.offState);
 
     // 19 ms is still too early for sw_en.
     now += kWakeLeadMs - 1;
@@ -481,16 +484,16 @@ void testColdBootRetriesAndOrder()
     assert(s.step(now, hb, false) == kWakeWaitMs);
     assert(rig.swEn);
 
-    // After 2500 ms: first 2 CHIP_ID reads NACK (100 ms apart), 3rd succeeds.
+    // After 2500 ms: first CHIP_ID read NACK -> asserts sleep=1 (300 ms I2C wake), 2nd NACK (100 ms), 3rd succeeds.
     now += kWakeWaitMs;
+    assert(s.step(now, hb, false) == kI2cWakeMs);
+    assert(s.status().phase == Phase::ProbeId && rig.sleep);
+    now += kI2cWakeMs;
     assert(s.step(now, hb, false) == kIdRetryMs);
     assert(s.status().phase == Phase::ProbeId);
     now += kIdRetryMs;
-    assert(s.step(now, hb, false) == kIdRetryMs);
-    assert(s.status().phase == Phase::ProbeId);
-    now += kIdRetryMs;
-    assert(s.step(now, hb, false) == kHwResetPulseMs);
-    assert(s.status().phase == Phase::ResetLow);
+    assert(s.step(now, hb, false) == 0u);
+    assert(s.status().phase == Phase::Running && s.status().ready && !rig.sleep && !rig.offState && rig.irqArmed);
 
     // Verify FW version, cali times, and all 4 protection thresholds were written.
     assert(s.status().fwVersion == 0x011eu);
@@ -500,12 +503,13 @@ void testColdBootRetriesAndOrder()
     assert(rig.get16(kRegOvpTh) == 12000u);
     assert(rig.get16(kRegFodTh) == 400u);
 
-    now += kHwResetPulseMs;
+    assert(s.step(now, hb, false) == kScanArmDelayMs);
+    now += kScanArmDelayMs;
     assert(s.step(now, hb, false) == kHwResetPulseMs);
+    assert(!rig.scan && !s.status().scanArmed);
     now += kHwResetPulseMs;
-    assert(s.step(now, hb, false) == 0u);
-    assert(s.status().phase == Phase::Running && s.status().ready && rig.irqArmed && !rig.offState);
     assert(s.step(now, hb, false) == Session::kIdle);
+    assert(rig.scan && s.status().scanArmed && !rig.sleep);
 }
 
 void testInitBackoffFailedAndPdRecovery()
@@ -524,13 +528,16 @@ void testInitBackoffFailedAndPdRecovery()
         hb.doneSeq = rig.nextSeq;
         hb.doneCode = 100u;
         hb.status = PenHboostStatus::Ok;
+        assert(s.step(now, hb, false) == kHboostSettleMs);
+        now += kHboostSettleMs;
         assert(s.step(now, hb, false) == kWakeLeadMs);
         now += kWakeLeadMs;
         assert(s.step(now, hb, false) == kWakeWaitMs);
         now += kWakeWaitMs;
         for (unsigned t = 0; t < kIdRetries - 1; ++t) {
-            assert(s.step(now, hb, false) == kIdRetryMs);
-            now += kIdRetryMs;
+            const uint32_t expectWait = (t == 0) ? kI2cWakeMs : kIdRetryMs;
+            assert(s.step(now, hb, false) == expectWait);
+            now += expectWait;
         }
         // Final ID failure -> quiesceChip (sw_en drops low first) + hboost(0) drop.
         rig.events.clear();
@@ -883,6 +890,8 @@ void testSuspendResumeAndPdRestartMidInit()
     hb.doneCode = 100u;
     hb.status = PenHboostStatus::Ok;
     (void)s.step(now, hb, false);
+    now += kHboostSettleMs;
+    (void)s.step(now, hb, false);
     now += kWakeLeadMs;
     (void)s.step(now, hb, false);
     assert(s.status().phase == Phase::WakeWait && rig.swEn);
@@ -908,30 +917,34 @@ void testResetHighLatchedIrqNotLost()
     hb.pd = 1;
     uint64_t now = 7000;
 
-    // Advance up to ResetHigh.
+    // Advance up to Running (before post-ready scan pulse has fired).
     assert(s.step(now, hb, false) == kHboostTimeoutMs);
     now += 5;
     hb.doneSeq = rig.nextSeq;
     hb.doneCode = 100u;
     hb.status = PenHboostStatus::Ok;
+    assert(s.step(now, hb, false) == kHboostSettleMs);
+    now += kHboostSettleMs;
     assert(s.step(now, hb, false) == kWakeLeadMs);
     now += kWakeLeadMs;
     assert(s.step(now, hb, false) == kWakeWaitMs);
     now += kWakeWaitMs;
-    assert(s.step(now, hb, false) == kHwResetPulseMs);
-    now += kHwResetPulseMs;
-    assert(s.step(now, hb, false) == kHwResetPulseMs);
-    assert(s.status().phase == Phase::ResetHigh);
-
-    // Suppose GPIO 172 latched RX_ATTACH during the 50 ms ResetHigh window (so run() passed irqPending=false).
-    // ResetHigh -> Running MUST return 0 (not kIdle) so run() immediately drains the latch in Running!
-    now += kHwResetPulseMs;
     assert(s.step(now, hb, false) == 0u);
     assert(s.status().phase == Phase::Running);
 
+    // Suppose GPIO 172 latched RX_ATTACH right as ProbeId armed IRQ (before scanArmDelay finishes).
+    // Attach IRQ MUST be processed immediately, and post-ready scan pulse still fires cleanly!
     rig.set16(kRegIrqStatus, kIrqRxAttach);
     assert(s.step(now, hb, true) == kHboostTimeoutMs);
     assert(s.status().attached && s.status().charging && rig.lastHboostCode == 160u);
+
+    // Post-ready scan pulse fires cleanly 1250 ms after Running: scan low -> 50 ms -> high.
+    now += kScanArmDelayMs;
+    assert(s.step(now, hb, false) == kHwResetPulseMs);
+    assert(!rig.scan && !s.status().scanArmed);
+    now += kHwResetPulseMs;
+    (void)s.step(now, hb, false);
+    assert(rig.scan && s.status().scanArmed);
 }
 
 void testCoalescedDetachWithEptAndSoc()
@@ -1105,15 +1118,17 @@ void testAttachThenSuspendWithBridgeAndBackoffReuse()
     assert(act.send && act.code == 100u);
     now += 3;
     assert(bridge.onReply(0));
+    assert(s.step(now, bridge.snapshot(), false) == kHboostSettleMs);
+    now += kHboostSettleMs;
     assert(s.step(now, bridge.snapshot(), false) == kWakeLeadMs);
     now += kWakeLeadMs;
     assert(s.step(now, bridge.snapshot(), false) == kWakeWaitMs);
     now += kWakeWaitMs;
-    assert(s.step(now, bridge.snapshot(), false) == kHwResetPulseMs);
-    now += kHwResetPulseMs;
-    assert(s.step(now, bridge.snapshot(), false) == kHwResetPulseMs);
-    now += kHwResetPulseMs;
     assert(s.step(now, bridge.snapshot(), false) == 0u);
+    assert(s.step(now, bridge.snapshot(), false) == kScanArmDelayMs);
+    now += kScanArmDelayMs;
+    assert(s.step(now, bridge.snapshot(), false) == kHwResetPulseMs);
+    now += kHwResetPulseMs;
     assert(s.step(now, bridge.snapshot(), false) == Session::kIdle);
 
     // Pen attaches -> bridge sends code=160 (seq1).
@@ -1157,12 +1172,14 @@ void testAttachThenSuspendWithBridgeAndBackoffReuse()
     hb2.doneCode = 100u;
     hb2.status = PenHboostStatus::Ok;
     (void)s2.step(t2, hb2, false);
+    t2 += kHboostSettleMs;
+    (void)s2.step(t2, hb2, false);
     t2 += kWakeLeadMs;
     (void)s2.step(t2, hb2, false);
     t2 += kWakeWaitMs;
     for (unsigned i = 0; i < kIdRetries; ++i) {
         (void)s2.step(t2, hb2, false);
-        t2 += kIdRetryMs;
+        t2 += (i == 0 ? kI2cWakeMs : kIdRetryMs);
     }
     assert(s2.status().phase == Phase::InitBackoff && rig2.lastHboostCode == 0u);
     const size_t dropsBefore = rig2.hboostCodes.size();

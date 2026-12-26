@@ -14,16 +14,22 @@ namespace erhaipencharger {
 enum class Phase : uint8_t {
     WaitReady,
     HboostInit,
+    HboostSettle,
     WakeLead,
     WakeWait,
     ProbeId,
-    ResetLow,
-    ResetHigh,
     Running,
     InitBackoff,
     Suspending,
     Suspended,
     Failed,
+};
+
+enum class ScanArmStage : uint8_t {
+    None,
+    WaitDelay,
+    PulseLow,
+    Armed,
 };
 
 enum class StopReason : uint8_t {
@@ -37,11 +43,10 @@ inline const char *phaseName(Phase p)
     switch (p) {
     case Phase::WaitReady: return "wait-ready";
     case Phase::HboostInit: return "hboost-init";
+    case Phase::HboostSettle: return "hboost-settle";
     case Phase::WakeLead: return "wake-lead";
     case Phase::WakeWait: return "wake-wait";
     case Phase::ProbeId: return "probe-id";
-    case Phase::ResetLow: return "reset-low";
-    case Phase::ResetHigh: return "reset-high";
     case Phase::Running: return "running";
     case Phase::InitBackoff: return "init-backoff";
     case Phase::Suspending: return "suspending";
@@ -86,6 +91,7 @@ struct Hardware {
 struct Status {
     Phase phase = Phase::WaitReady;
     bool ready = false;
+    bool scanArmed = false;
     bool attached = false;
     bool charging = false;
     bool full = false;
@@ -109,7 +115,8 @@ struct Status {
 
     bool operator==(const Status &o) const
     {
-        return phase == o.phase && ready == o.ready && attached == o.attached && charging == o.charging &&
+        return phase == o.phase && ready == o.ready && scanArmed == o.scanArmed && attached == o.attached &&
+               charging == o.charging &&
                full == o.full && mislocated == o.mislocated && stopReason == o.stopReason &&
                fwVersion == o.fwVersion && caliTimes == o.caliTimes && penSoc == o.penSoc && bleMac == o.bleMac &&
                hboostCode == o.hboostCode && txVoltageMv == o.txVoltageMv && txCurrentMa == o.txCurrentMa &&
@@ -182,11 +189,10 @@ public:
             return stepHboostInit(nowMs, hb);
 
         case Phase::HboostInit:
+        case Phase::HboostSettle:
         case Phase::WakeLead:
         case Phase::WakeWait:
         case Phase::ProbeId:
-        case Phase::ResetLow:
-        case Phase::ResetHigh:
         case Phase::Running:
             if (!hb.ready || hb.pd != activePd_) {
                 quiesceChip();
@@ -198,6 +204,16 @@ public:
                 return hb.ready ? 0u : kIdle;
             }
             if (st_.phase == Phase::HboostInit) return stepHboostInit(nowMs, hb);
+            if (st_.phase == Phase::HboostSettle) {
+                if (nowMs < deadlineMs_) return remainingMs(nowMs, deadlineMs_);
+                // Linux cps8601_power_on (cps8601.c:331-335): off_state=1, scan=1, sleep=0, then sw_en=1.
+                hw_.setOffState(hw_.ctx, true);
+                hw_.setScan(hw_.ctx, true);
+                hw_.setSleep(hw_.ctx, false);
+                st_.phase = Phase::WakeLead;
+                deadlineMs_ = nowMs + kWakeLeadMs;
+                return remainingMs(nowMs, deadlineMs_);
+            }
             if (st_.phase == Phase::WakeLead) {
                 if (nowMs < deadlineMs_) return remainingMs(nowMs, deadlineMs_);
                 hw_.setSwEn(hw_.ctx, true);
@@ -208,6 +224,7 @@ public:
             if (st_.phase == Phase::WakeWait) {
                 if (nowMs < deadlineMs_) return remainingMs(nowMs, deadlineMs_);
                 idTries_ = 0;
+                sleepWoken_ = false;
                 deadlineMs_ = nowMs;
                 st_.phase = Phase::ProbeId;
                 return stepProbeId(nowMs, hb);
@@ -215,26 +232,6 @@ public:
             if (st_.phase == Phase::ProbeId) {
                 if (nowMs < deadlineMs_) return remainingMs(nowMs, deadlineMs_);
                 return stepProbeId(nowMs, hb);
-            }
-            if (st_.phase == Phase::ResetLow) {
-                if (nowMs < deadlineMs_) return remainingMs(nowMs, deadlineMs_);
-                hw_.setSwEn(hw_.ctx, true);
-                st_.phase = Phase::ResetHigh;
-                deadlineMs_ = nowMs + kHwResetPulseMs;
-                return remainingMs(nowMs, deadlineMs_);
-            }
-            if (st_.phase == Phase::ResetHigh) {
-                if (nowMs < deadlineMs_) return remainingMs(nowMs, deadlineMs_);
-                st_.ready = true;
-                st_.initRetries = 0;
-                wantHboostCode_ = cfg_.hboostDefaultCode;
-                resetTransientHboost();
-                // Arm IRQ and clear any sw_en reset glitch before releasing off_state so a pen already
-                // seated on the coil delivers a clean RX_ATTACH edge while hboost can raise to 10 V.
-                hw_.armIrq(hw_.ctx, true);
-                hw_.setOffState(hw_.ctx, false);
-                st_.phase = Phase::Running;
-                return irqPending ? stepRunning(nowMs, hb, true) : 0u;
             }
             return stepRunning(nowMs, hb, irqPending);
 
@@ -318,6 +315,9 @@ private:
         hw_.maskIrq(hw_.ctx);
         powerOff();
         clearDockState();
+        scanArmStage_ = ScanArmStage::None;
+        scanArmAtMs_ = 0;
+        st_.scanArmed = false;
         st_.ready = false;
     }
 
@@ -372,12 +372,9 @@ private:
                 if (hb.status == erhaipower::PenHboostStatus::Ok) {
                     hboostActive_ = (cfg_.hboostDefaultCode != 0);
                     st_.hboostCode = cfg_.hboostDefaultCode;
-                    // Hold off_state high across WakeLead/WakeWait/ProbeId/hw_reset so an already-seated
-                    // pen cannot start a 7 V transfer before IRQ is armed in Running (cps8601.c:311-317).
-                    hw_.setOffState(hw_.ctx, true);
-                    hw_.setSleep(hw_.ctx, true);
-                    st_.phase = Phase::WakeLead;
-                    deadlineMs_ = nowMs + kWakeLeadMs;
+                    // Match Linux cps8601.c:976: settle 1500 ms after 7V rail ACK before power_on lines.
+                    st_.phase = Phase::HboostSettle;
+                    deadlineMs_ = nowMs + kHboostSettleMs;
                     return remainingMs(nowMs, deadlineMs_);
                 }
                 if (hb.status == erhaipower::PenHboostStatus::TimedOut) {
@@ -415,7 +412,13 @@ private:
         if (ret || id != kChipId) {
             ++idTries_;
             if (idTries_ < kIdRetries) {
-                deadlineMs_ = nowMs + kIdRetryMs;
+                if (!sleepWoken_) {
+                    sleepWoken_ = true;
+                    hw_.setSleep(hw_.ctx, true);
+                    deadlineMs_ = nowMs + kI2cWakeMs;
+                } else {
+                    deadlineMs_ = nowMs + kIdRetryMs;
+                }
                 return remainingMs(nowMs, deadlineMs_);
             }
             return failInit(nowMs, hb, 4u);
@@ -426,25 +429,29 @@ private:
         uint8_t cali = 0;
         if (!hw_.read8(hw_.ctx, kRegCaliTimes, &cali)) st_.caliTimes = cali;
 
-        // Write protection thresholds in stock/Linux order (cps8601.c:992-995).
+        // Write protection thresholds in stock/Linux order (cps8601.c:1007-1010).
         if (write16(kRegOcpTh, cfg_.ocpThreshold) || write16(kRegLvpTh, cfg_.lvpThreshold) ||
             write16(kRegOvpTh, cfg_.ovpThreshold) || write16(kRegFodTh, cfg_.fodThreshold)) {
             return failInit(nowMs, hb, 6u);
         }
 
-        // Clear any stale pre-init IRQ bits while the MCU is awake (sleep=1) before entering scan mode.
+        // Clear all latched IRQ flags, drop sleep=0 and off_state=0 BEFORE arming IRQ, then schedule
+        // the post-ready scan 0 -> 50 ms -> 1 pulse 1250 ms later (cps8601.c:1017-1070).
         (void)write16(kRegIrqClear, kIrqClearAll);
-        uint16_t staleIrq = 0;
-        if (!read16(kRegIrqStatus, &staleIrq) && staleIrq != 0) (void)write16(kRegIrqAck, staleIrq);
+        (void)write16(kRegIrqAck, kIrqClearAll);
 
-        // Enable ping scan, release sleep, and pulse sw_en while keeping off_state high until Running.
-        hw_.setScan(hw_.ctx, true);
-        hw_.setOffState(hw_.ctx, true);
         hw_.setSleep(hw_.ctx, false);
-        hw_.setSwEn(hw_.ctx, false);
-        st_.phase = Phase::ResetLow;
-        deadlineMs_ = nowMs + kHwResetPulseMs;
-        return remainingMs(nowMs, deadlineMs_);
+        hw_.setOffState(hw_.ctx, false);
+        hw_.armIrq(hw_.ctx, true);
+        st_.ready = true;
+        st_.initRetries = 0;
+        wantHboostCode_ = cfg_.hboostDefaultCode;
+        resetTransientHboost();
+        scanArmStage_ = ScanArmStage::WaitDelay;
+        scanArmAtMs_ = nowMs + kScanArmDelayMs;
+        st_.scanArmed = false;
+        st_.phase = Phase::Running;
+        return 0u;
     }
 
     uint32_t stepInitBackoff(uint64_t nowMs, const erhaipower::PenHboostState &hb)
@@ -560,10 +567,10 @@ private:
     {
         ++st_.irqCount;
         // Stock & cps8601.c:907-913 order: clear pending first, read 16-bit status, ack by writing status back.
-        if (write16(kRegIrqClear, kIrqClearAll)) return;
+        (void)write16(kRegIrqClear, kIrqClearAll);
         uint16_t status = 0;
         if (read16(kRegIrqStatus, &status)) return;
-        (void)write16(kRegIrqAck, status);
+        (void)write16(kRegIrqAck, status ? status : kIrqClearAll);
 
         if (status & kIrqRxAttach) {
             clearDockState();
@@ -614,6 +621,18 @@ private:
     uint32_t stepRunning(uint64_t nowMs, const erhaipower::PenHboostState &hb, bool irqPending)
     {
         if (irqPending) handleIrq();
+
+        // Linux cps8601_ready_work (cps8601.c:1038,1067-1070): 1250 ms after off_state=0 + IRQ arm,
+        // pulse scan 0 -> 50 ms -> 1 to arm inductive pen scanning.
+        if (scanArmStage_ == ScanArmStage::WaitDelay && nowMs >= scanArmAtMs_) {
+            hw_.setScan(hw_.ctx, false);
+            scanArmStage_ = ScanArmStage::PulseLow;
+            scanArmAtMs_ = nowMs + kHwResetPulseMs;
+        } else if (scanArmStage_ == ScanArmStage::PulseLow && nowMs >= scanArmAtMs_) {
+            hw_.setScan(hw_.ctx, true);
+            scanArmStage_ = ScanArmStage::Armed;
+            st_.scanArmed = true;
+        }
 
         // Complete or time out any in-flight hboost transition.
         if (hboostReqSeq_ != 0) {
@@ -673,6 +692,7 @@ private:
             const uint32_t d = remainingMs(nowMs, atMs);
             if (d < next) next = d;
         };
+        if (scanArmStage_ == ScanArmStage::WaitDelay || scanArmStage_ == ScanArmStage::PulseLow) soonest(scanArmAtMs_);
         if (hboostReqSeq_ != 0) soonest(deadlineMs_);
         else if ((st_.hboostCode != wantHboostCode_ || hboostForceRetry_) && hboostRound_ < kHboostMaxRounds &&
                  hboostRetryAtMs_ > nowMs)
@@ -690,6 +710,8 @@ private:
     bool haveCheck_ = false;
     bool lvpRetried_ = false;
     bool hboostForceRetry_ = false;
+    bool sleepWoken_ = false;
+    ScanArmStage scanArmStage_ = ScanArmStage::None;
     uint8_t wantHboostCode_ = 0;
     uint8_t hboostReqCode_ = 0;
     unsigned idTries_ = 0;
@@ -699,6 +721,7 @@ private:
     uint64_t frameAddr_ = 0;
     uint64_t deadlineMs_ = 0;
     uint64_t hboostRetryAtMs_ = 0;
+    uint64_t scanArmAtMs_ = 0;
 };
 
 }  // namespace erhaipencharger

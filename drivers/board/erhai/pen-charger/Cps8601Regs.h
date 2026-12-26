@@ -54,11 +54,17 @@ constexpr uint16_t kEptFaultMask = 0x0ec0u;  // OCP/OVP/FOD/OTP fault bits -> in
 constexpr uint16_t kEptLvpBit = 0x0100u;     // LVP under-voltage bit -> retry hboost
 
 // Hardware timings and retry budgets (every value from linux-sm8750 cps8601.c and stock oplus_wireless_pen.ko).
-// cps8601.c:131,304-314: sleep asserted 20 ms ahead of sw_en (20/20 I2C ACK vs 14/20 behind).
+// cps8601.c:976: settle after hboost rail ACK before driving power-on lines ("first I2C lands ~3.2 s after rail ACK").
+constexpr uint32_t kHboostSettleMs = 1500u;
+// Guard lead time before sw_en rises with off_state=1, scan=1, sleep=0.
 constexpr uint32_t kWakeLeadMs = 20u;
-// cps8601.c:132,316: stock TX_WAKEUP_WAIT_MS after sw_en rises.
+// cps8601.c:335: TX_WAKEUP_WAIT_MS after sw_en rises.
 constexpr uint32_t kWakeWaitMs = 2500u;
-// cps8601.c:321-327: stock cps_wls_hardware_reset() sw_en low/high pulse duration.
+// cps8601.c:313: I2C wake settle when asserting sleep=1 before a polled read/write.
+constexpr uint32_t kI2cWakeMs = 300u;
+// cps8601.c:1038: delay after ready/off_state=0/IRQ-arm before pulsing scan 0 -> 1.
+constexpr uint32_t kScanArmDelayMs = 1250u;
+// cps8601.c:357,1068: scan low pulse duration.
 constexpr uint32_t kHwResetPulseMs = 50u;
 // cps8601.c:130,980-985: stock cps_wls_chipid_check() 5 attempts, 100 ms apart.
 constexpr unsigned kIdRetries = 5u;
