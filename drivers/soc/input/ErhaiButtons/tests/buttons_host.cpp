@@ -217,14 +217,21 @@ struct KeyRun {
   uint8_t sent = 0;
   bool policyThere = true, policyTakes = true;
   uint8_t mask = kKeysAll;
+  VolumeKeys volume;
+  uint64_t angle = UINT64_MAX;
+  uint8_t previous = 0;
+  unsigned reads = 0;
+  unsigned failReleases = 0;
   void sample(uint8_t raw, uint64_t t)
   {
     const uint8_t down = d.update(true, raw, t);
+    const uint8_t mapped = volume.map(down, previous, sent, [&] { ++reads; return angle; });
+    previous = down;
     const bool power = down & kKeyPower;
     const bool hold = k.starts(power) && (mask & kKeyPower) && policyThere;
     uint32_t held = 0;
     const PowerStep step = k.update(power, hold, t, &held);
-    const uint8_t report = k.report(down, mask);
+    const uint8_t report = k.report(mapped, mask);
     if (step == PowerStep::ask) {
       asks.push_back({t, held});
       if (!policyTakes) {
@@ -234,6 +241,7 @@ struct KeyRun {
       }
     }
     if (report != sent) {
+      if (failReleases && (sent & ~report)) { --failReleases; return; }
       reports.push_back({t, report});
       sent = report;
     }
@@ -244,6 +252,91 @@ struct KeyRun {
     for (uint64_t t = start; t < until; t += kPollMs) sample(uint8_t(other | (t >= from && t < from + length ? kKeyPower : 0)), t);
   }
 };
+
+static void testVolumeRotation()
+{
+  // With the keyboard below the panel the RESIN key is left of GPIO6. Clockwise it moves to the top, right, then bottom.
+  const uint8_t near = decodeKeys(0x40, 0x01), far = decodeKeys(0, 0);
+  struct Position { unsigned angle; uint8_t nearUsage, farUsage; };
+  const Position positions[] = {
+    {0, kKeyVolumeDown, kKeyVolumeUp}, {90, kKeyVolumeUp, kKeyVolumeDown},
+    {180, kKeyVolumeUp, kKeyVolumeDown}, {270, kKeyVolumeDown, kKeyVolumeUp},
+  };
+  for (const auto &pos : positions) {
+    for (uint8_t key : {near, far}) {
+      KeyRun r;
+      r.angle = pos.angle;
+      const uint8_t expected = key == near ? pos.nearUsage : pos.farUsage;
+      for (uint64_t t = 0; t < 500; t += kPollMs) r.sample(t >= 100 && t < 300 ? key : 0, t);
+      CHECK(r.asks.empty() && r.reads == 1);
+      CHECK(r.reports.size() == 2 && r.reports[0].second == expected && r.reports[1].second == 0);
+    }
+  }
+  KeyRun r;
+  uint64_t now = 0;
+  auto hold = [&](uint8_t keys, uint64_t angle) {
+    r.angle = angle;
+    const uint64_t end = now + 100;
+    for (; now < end; now += kPollMs) r.sample(keys, now);
+    return r.sent;
+  };
+  CHECK(hold(0, 0) == 0 && r.reads == 0);
+  CHECK(hold(near, 0) == kKeyVolumeDown);
+  CHECK(hold(near, 180) == kKeyVolumeDown && r.reports.size() == 1);
+  CHECK(hold(near | far, 180) == (kKeyVolumeUp | kKeyVolumeDown));
+  CHECK(hold(far, 180) == kKeyVolumeUp && r.reads == 1);
+  CHECK(hold(0, 180) == 0);
+  CHECK(hold(far, 180) == kKeyVolumeDown && r.reads == 2);
+  const auto before = r.reports.size();
+  CHECK(hold(near, 0) == kKeyVolumeDown && r.reads == 3);
+  CHECK(r.reports.size() == before + 2 && r.reports[before].second == 0);
+  CHECK(hold(0, 0) == 0);
+  CHECK(hold(kKeyPower, 180) == 0 && r.reads == 3);
+  CHECK(hold(kKeyPower | near, UINT64_MAX) == kKeyVolumeDown);
+  CHECK(hold(near, 180) == kKeyVolumeDown && r.asks.size() == 1);
+  CHECK(hold(0, 180) == 0 && r.reads == 4);
+  r.policyThere = false;
+  CHECK(hold(near | kKeyPower, 0) == (kKeyVolumeDown | kKeyPower));
+  const auto held = r.reports.size();
+  CHECK(hold(far | kKeyPower, 180) == (kKeyVolumeDown | kKeyPower));
+  CHECK(r.reports.size() == held + 2 && r.reports[held].second == kKeyPower);
+  r.d = Debounce();
+  r.k.reset();
+  CHECK(hold(far | kKeyPower, 180) == 0);
+  CHECK(hold(0, 180) == 0);
+  CHECK(hold(near, 0) == kKeyVolumeDown && r.reads == 7);
+  CHECK(hold(0, 0) == 0);
+  CHECK(hold(near, 90) == kKeyVolumeUp);
+  CHECK(hold(far, 90) == kKeyVolumeDown);
+  CHECK(hold(0, 90) == 0 && r.reads == 9);
+  CHECK(hold(near, 90) == kKeyVolumeUp);
+  r.failReleases = 1;
+  const auto retry = r.reports.size();
+  CHECK(hold(far, 0) == kKeyVolumeUp && r.failReleases == 0);
+  CHECK(r.reports.size() == retry + 2 && r.reports[retry].second == 0 && r.reports[retry + 1].first > r.reports[retry].first);
+  CHECK(hold(0, 0) == 0);
+
+  // A physical release may already have settled when the next key arrives, with its HID release still undelivered.
+  CHECK(hold(near, 90) == kKeyVolumeUp);
+  const auto dropped = r.reports.size();
+  r.failReleases = 100 / kPollMs;
+  CHECK(hold(0, 90) == kKeyVolumeUp && r.previous == 0);
+  CHECK(hold(far, 0) == kKeyVolumeUp);
+  CHECK(r.reports.size() == dropped + 2 && r.reports[dropped].second == 0 && r.reports[dropped + 1].second == kKeyVolumeUp);
+  CHECK(hold(0, 0) == 0);
+
+  // A lost release of one volume key must not hide its next press or lift the other key.
+  for (uint8_t kept : {near, far}) {
+    const uint8_t both = near | far;
+    CHECK(hold(both, 0) == both);
+    const auto overlap = r.reports.size();
+    r.failReleases = 100 / kPollMs;
+    CHECK(hold(kept, 180) == both && r.previous == kept);
+    CHECK(hold(both, 180) == both);
+    CHECK(r.reports.size() == overlap + 2 && r.reports[overlap].second == (both ^ kept) && r.reports[overlap + 1].second == both);
+    CHECK(hold(0, 0) == 0);
+  }
+}
 
 static void testPowerKey()
 {
@@ -388,6 +481,7 @@ int main()
   testDecode();
   testDebounce();
   testWaits();
+  testVolumeRotation();
   testPowerKey();
   testDescriptor();
   if (failures) {
