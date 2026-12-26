@@ -12,6 +12,7 @@
 The radio keeps the firmware's own regulatory domain, as Ubuntu leaves it: on this WCN7860, setting CN cut 5 GHz
 traffic on channel 149 after the join, while the firmware's domain carried it at 80 MHz HE."""
 import argparse
+import collections
 import email.utils
 import http.client
 import ipaddress
@@ -56,16 +57,21 @@ class Supplicant:
         self.sock.bind(f'\0erhai-net-{os.getpid()}')
         self.sock.connect(str(CTRL / ifname))
         self.sock.settimeout(10)
+        self._events = collections.deque()
 
     def request(self, command):
         self.sock.send(command.encode())
         while True:
             reply = self.sock.recv(65536).decode(errors='replace')
-            if not reply.startswith('<'):
+            if reply.startswith('<'):
+                self._events.append(reply.split('>', 1)[1])
+            else:
                 return reply.strip()
 
     def event(self):
         """The next unsolicited message after ATTACH, or None when none arrives within the socket timeout."""
+        if self._events:
+            return self._events.popleft()
         try:
             while True:
                 reply = self.sock.recv(65536).decode(errors='replace')
@@ -91,8 +97,13 @@ def bars(dbm):
 
 def scan(wpa):
     wpa.request('ATTACH')
-    if wpa.request('SCAN') not in ('OK', 'FAIL-BUSY'):
+    wpa._events = collections.deque(e for e in wpa._events if not e.startswith('CTRL-EVENT-SCAN-RESULTS'))
+    reply = wpa.request('SCAN')
+    if reply not in ('OK', 'FAIL-BUSY'):
         sys.exit('timeout: scan refused')
+    if reply == 'OK':
+        # Discard stale completions from an earlier scan that arrived ahead of OK.
+        wpa._events = collections.deque(e for e in wpa._events if not e.startswith('CTRL-EVENT-SCAN-RESULTS'))
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
         event = wpa.event()

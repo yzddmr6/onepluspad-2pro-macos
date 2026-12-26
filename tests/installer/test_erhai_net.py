@@ -43,6 +43,109 @@ class ControlSocket(unittest.TestCase):
             thread.join(5)
             server.close()
 
+    def test_events_arriving_during_request_are_buffered(self):
+        net = load()
+        with tempfile.TemporaryDirectory() as tmp:
+            net.CTRL = Path(tmp)
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            server.bind(str(net.CTRL / 'wlan0'))
+
+            def answer():
+                # 1) STATUS receives an unsolicited WRONG_KEY event ahead of its reply.
+                req, sender = server.recvfrom(4096)
+                self.assertEqual(req, b'STATUS')
+                server.sendto(b'<3>CTRL-EVENT-SSID-TEMP-DISABLED id=0 ssid="home" auth_failures=1 reason=WRONG_KEY', sender)
+                server.sendto(b'wpa_state=SCANNING\n', sender)
+                # 2) SCAN receives CTRL-EVENT-SCAN-RESULTS ahead of OK.
+                req, sender = server.recvfrom(4096)
+                self.assertEqual(req, b'SCAN')
+                server.sendto(b'<3>CTRL-EVENT-SCAN-RESULTS', sender)
+                server.sendto(b'OK\n', sender)
+
+            thread = threading.Thread(target=answer, daemon=True)
+            thread.start()
+            wpa = net.Supplicant('wlan0')
+            self.assertEqual(wpa.status(), {'wpa_state': 'SCANNING'})
+            self.assertIn('reason=WRONG_KEY', wpa.event())
+            self.assertEqual(wpa.request('SCAN'), 'OK')
+            self.assertEqual(wpa.event(), 'CTRL-EVENT-SCAN-RESULTS')
+            thread.join(5)
+            server.close()
+
+    def test_scan_discards_stale_results_on_ok_and_keeps_on_busy(self):
+        import contextlib
+        import io
+        import time
+        net = load()
+        # 1) SCAN -> OK discards a stale CTRL-EVENT-SCAN-RESULTS arriving ahead of OK and waits for the fresh event.
+        with tempfile.TemporaryDirectory() as tmp:
+            net.CTRL = Path(tmp)
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            server.bind(str(net.CTRL / 'wlan0'))
+            fresh_sent = threading.Event()
+            saw_fresh_before_results = {'ok': False}
+
+            def answer_ok():
+                req, sender = server.recvfrom(4096)
+                self.assertEqual(req, b'ATTACH')
+                server.sendto(b'OK\n', sender)
+                req, sender = server.recvfrom(4096)
+                self.assertEqual(req, b'SCAN')
+                server.sendto(b'<3>CTRL-EVENT-SCAN-RESULTS', sender)
+                server.sendto(b'OK\n', sender)
+
+                def send_fresh():
+                    fresh_sent.set()
+                    server.sendto(b'<3>CTRL-EVENT-SCAN-RESULTS', sender)
+
+                timer = threading.Timer(0.1, send_fresh)
+                timer.start()
+                req, sender = server.recvfrom(4096)
+                self.assertEqual(req, b'SCAN_RESULTS')
+                saw_fresh_before_results['ok'] = fresh_sent.is_set()
+                timer.cancel()
+                server.sendto(b'bssid / freq / signal level / flags / ssid\n00:11:22:33:44:55\t5180\t-50\t[WPA2]\tFreshNet\n', sender)
+
+            thread = threading.Thread(target=answer_ok, daemon=True)
+            thread.start()
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                net.scan(net.Supplicant('wlan0'))
+            thread.join(5)
+            server.close()
+            self.assertTrue(saw_fresh_before_results['ok'])
+            self.assertIn('"FreshNet"', buf.getvalue())
+
+        # 2) SCAN -> FAIL-BUSY keeps an in-flight CTRL-EVENT-SCAN-RESULTS so scan() finishes without waiting for a second event.
+        with tempfile.TemporaryDirectory() as tmp:
+            net.CTRL = Path(tmp)
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            server.bind(str(net.CTRL / 'wlan0'))
+
+            def answer_busy():
+                req, sender = server.recvfrom(4096)
+                self.assertEqual(req, b'ATTACH')
+                server.sendto(b'OK\n', sender)
+                req, sender = server.recvfrom(4096)
+                self.assertEqual(req, b'SCAN')
+                server.sendto(b'<3>CTRL-EVENT-SCAN-RESULTS', sender)
+                server.sendto(b'FAIL-BUSY\n', sender)
+                req, sender = server.recvfrom(4096)
+                self.assertEqual(req, b'SCAN_RESULTS')
+                server.sendto(b'bssid / freq / signal level / flags / ssid\n00:11:22:33:44:66\t2412\t-60\t[WPA2]\tBusyNet\n', sender)
+
+            thread = threading.Thread(target=answer_busy, daemon=True)
+            thread.start()
+            buf = io.StringIO()
+            t0 = time.monotonic()
+            with contextlib.redirect_stdout(buf):
+                net.scan(net.Supplicant('wlan0'))
+            elapsed = time.monotonic() - t0
+            thread.join(5)
+            server.close()
+            self.assertLess(elapsed, 5.0)
+            self.assertIn('"BusyNet"', buf.getvalue())
+
 
 class Names(unittest.TestCase):
     def test_a_lease_without_dns_needs_a_proxy_given_by_address(self):
