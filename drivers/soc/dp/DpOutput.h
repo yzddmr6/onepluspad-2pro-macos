@@ -39,6 +39,10 @@ class DpOutput {
   DpLink link() const { return test ? kTestLink : hotplug_.link(); }
   const DpSource<Host> &source() const { return source_; }
   const Sm8750DpDisplay &display() const { return shown_; }
+  const DpExternalTiming *activeTiming() const
+  {
+    return test ? test : (status_ == DpHotplugStatus::Active ? &hotplug_.activeTiming() : nullptr);
+  }
   Sm8750DpSound sound() const { return sound_; }
   const uint8_t (&sinkStatus() const)[kDpSinkStatusBytes] { return hotplug_.sinkStatus(); }
   // A new client knows no display.
@@ -111,7 +115,8 @@ class DpOutput {
   bool startStream(DpLink link, const DpExternalTiming &timing)
   {
     const Sm8750DpuTiming scanned = dpuTiming(timing);
-    return black_ = scanning_ = source_.videoOn(link, timing) && host_.scanout(kSm8750DpuOutputStart, &scanned);
+    return black_ = scanning_ = source_.videoOn(link, timing) &&
+                                host_.scanout(kSm8750DpuOutputStart, &scanned, timing.dsc ? &timing.dscCfg : nullptr);
   }
   // msm's order: the sound stopped while the link still takes it, the sink told, the DPU stopped at a frame's end, then the clocks it ran on.
   void teardown()
@@ -198,7 +203,7 @@ class DpOutput {
   void announce()
   {
     Sm8750DpDisplay d{};
-    auto add = [&d](const DpExternalTiming &t, uint32_t id) { d.modes[d.count++] = {dpuTiming(t), id, t.refresh16_16}; };
+    auto add = [&d](const DpExternalTiming &t, uint32_t id) { d.modes[d.count++] = {dpuTiming(t), id, t.refresh16_16, t.dsc}; };
     if (test) {
       d = {.vendor = "TST", .name = "DisplayPort", .audio = true};
       add(*test, DpExternalModes::kFirstTimingId);

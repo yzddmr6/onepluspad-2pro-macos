@@ -121,6 +121,7 @@ struct Model {
   Sm8750PortDisplay port{};   // what the port's owner made of the pins, AUX on the SBU pair with it
   bool holdFails = false, startFails = false;
   Sm8750DpuTiming scanned{};
+  Sm8750DpuDscConfig scannedDsc{};
   Sm8750DpDisplay shown{};
   bool soundAskedFor = false;
   Sm8750DpSound heard = kSm8750DpSoundNone;
@@ -301,6 +302,12 @@ struct Model {
       const uint8_t lanes = !ok ? 0 : (sinkPattern & 0xf) == 1 ? 0x11 : 0x77;
       trained = ok && lanes == 0x77;
       reply = {lanes, lanes, uint8_t(ok), 0, 0, 0};
+    } else if (address == 0x090 && size == 1) {
+      reply = {0};
+    } else if (address == 0x060 && size == 16) {
+      reply.assign(16, 0);
+    } else if (address == 0x280 && size == 1) {
+      reply = {0};
     } else {
       CHECK(address == 0x200 && (size == 1 || size == 8));
       const uint8_t lanes = lock() ? 0x77 : 0;
@@ -317,7 +324,7 @@ struct Model {
       if (sinkPattern) slipped = false;
       if (pullAt && (sinkPattern & 0xf) == pullAt) stale = true, pullAt = 0;
     }
-    else CHECK(address == 0x103 || address == 0x107);
+    else CHECK(address == 0x103 || address == 0x107 || address == 0x120 || address == 0x160);
   }
 
   // ---- the port owner's PHY, and the USB driver across a system sleep (UsbSleep.h)
@@ -409,12 +416,13 @@ struct Model {
     powered = want;
     return true;
   }
-  bool scanout(Sm8750DpuOutputOp op, const Sm8750DpuTiming *timing)
+  bool scanout(Sm8750DpuOutputOp op, const Sm8750DpuTiming *timing, const Sm8750DpuDscConfig *dsc = nullptr)
   {
     if (op == kSm8750DpuOutputStart) {
       log.push_back("start " + std::to_string(timing->width));
       CHECK(!scanning && on(DpBlock::DispCc, kCcDpPixel0) && (reg(DpBlock::Dp, kLink + kLinkStateCtrl) & kStateSendVideo));
       scanned = *timing;
+      scannedDsc = dsc ? *dsc : Sm8750DpuDscConfig{};
       return scanning = !startFails;
     }
     if (op == kSm8750DpuOutputStop) {

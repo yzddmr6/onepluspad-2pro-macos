@@ -1538,12 +1538,12 @@ class Flipper {
 
   // The external output up at a timing: its path connected and black, the flips served. The bank translates (the panel's ladder) and the
   // pixel clock runs.
-  bool start(const Sm8750DpuTiming &t, unsigned firstMixer)
+  bool start(const Sm8750DpuTiming &t, unsigned firstMixer, const Sm8750DpuDscConfig &dsc = {})
     requires(!Out::kPanel)
   {
-    const unsigned mixers = sm8750DpuMixers(t);
+    const unsigned mixers = sm8750DpuMixers(t, dsc.enabled, dsc.widebus);
     if (state == State::ready || !shared.smmuOn || !shared.tables.external || !pages || !mixers) return false;
-    layout = {t, firstMixer, mixers};
+    layout = {t, firstMixer, mixers, dsc};
     width = t.width;
     height = t.height;
     plane = layout.plane();

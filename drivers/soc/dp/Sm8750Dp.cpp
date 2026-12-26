@@ -66,7 +66,10 @@ struct DpHost {
     bool wanted() { return !sm8750_port_stale(); }
     bool phy(bool on, uint8_t lanes, bool reverse) { return sm8750_port_phy(on, lanes, reverse); }
 
-    bool scanout(Sm8750DpuOutputOp op, const Sm8750DpuTiming *timing) { return request(op, timing) == kIOReturnSuccess; }
+    bool scanout(Sm8750DpuOutputOp op, const Sm8750DpuTiming *timing, const Sm8750DpuDscConfig *dsc = nullptr)
+    {
+        return request(op, timing, dsc) == kIOReturnSuccess;
+    }
     // One wait, of a second at most: the panel may stay dark for long, and the port has a USB session to look after.
     bool hold()
     {
@@ -74,7 +77,7 @@ struct DpHost {
         if (r == kIOReturnNotReady) sm8750_port_kick();
         return r == kIOReturnSuccess;
     }
-    IOReturn request(Sm8750DpuOutputOp op, const Sm8750DpuTiming *timing)
+    IOReturn request(Sm8750DpuOutputOp op, const Sm8750DpuTiming *timing, const Sm8750DpuDscConfig *dsc = nullptr)
     {
         IOService *service = __atomic_load_n(&dpu, __ATOMIC_ACQUIRE);
         if (!service) return kIOReturnNoDevice;
@@ -83,6 +86,7 @@ struct DpHost {
         r.version = kSm8750DpuOutputVersion;
         r.op = op;
         if (timing) r.timing = *timing;
+        if (dsc) r.dsc = *dsc;
         return service->callPlatformFunction(kSm8750DpuOutputFunction, false, &r, nullptr, nullptr, nullptr);
     }
     bool power(bool on);
@@ -246,8 +250,16 @@ void Sm8750Dp::publish()
     char text[200];
     if (active) {
         const Sm8750DpuTiming &t = d.modes[d.current].timing;
-        snprintf(text, sizeof text, "%s: %s %ux%u, %u kHz, %u lanes at %u Mbit/s, sink %02x %02x %02x %02x %02x", name(status), d.name,
-                 t.width, t.height, t.pixelKhz, link.lanes, link.rateKhz / 100, s[0], s[1], s[2], s[3], s[4]);
+        const DpExternalTiming *ext = output->activeTiming();
+        if (ext && ext->dsc && ext->dscCfg.enabled) {
+            snprintf(text, sizeof text, "%s: %s %ux%u, %u kHz, %u lanes at %u Mbit/s, fec=%02x dsc %ubpp %u-slice, sink %02x %02x %02x %02x %02x",
+                     name(status), d.name, t.width, t.height, t.pixelKhz, link.lanes, link.rateKhz / 100,
+                     unsigned(output->source().fecStatus()), unsigned(ext->dscCfg.bitsPerPixel >> 4),
+                     unsigned(ext->dscCfg.sliceCount), s[0], s[1], s[2], s[3], s[4]);
+        } else {
+            snprintf(text, sizeof text, "%s: %s %ux%u, %u kHz, %u lanes at %u Mbit/s, sink %02x %02x %02x %02x %02x", name(status), d.name,
+                     t.width, t.height, t.pixelKhz, link.lanes, link.rateKhz / 100, s[0], s[1], s[2], s[3], s[4]);
+        }
     } else if (status == DpHotplugStatus::Disconnected && !failure && !fault.address) {
         snprintf(text, sizeof text, "%s", name(status));
     } else {

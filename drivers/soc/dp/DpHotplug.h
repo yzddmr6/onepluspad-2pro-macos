@@ -38,6 +38,7 @@ class DpHotplug {
   DpLink link() const { return link_; }
   const DpExternalModes &modes() const { return modes_; }
   size_t mode() const { return mode_; }   // the one streaming, an index of modes()
+  const DpExternalTiming &activeTiming() const { return modes_.modes[mode_]; }
   const EdidInfo &edid() const { return edid_; }
   // What the sink said after the last pulse, DPCD 0x200 on.
   const uint8_t (&sinkStatus() const)[kDpSinkStatusBytes] { return sinkStatus_; }
@@ -166,10 +167,39 @@ class DpHotplug {
     EdidInfo edid;
     const DpHotplugStatus read = readDisplay(io, edid);
     if (read != DpHotplugStatus::Active) return read;
+
+    if (caps.revision >= 0x14) {
+      const DpLink maxLink{caps.maxRateKhz, pinLanes_ < caps.maxLanes ? pinLanes_ : caps.maxLanes};
+      bool needsDsc = false;
+      for (size_t i = 0; i < edid.modeCount; ++i) {
+        const EdidMode &em = edid.modes[i];
+        if (!em.rgb) continue;
+        const DpTiming &dt = em.timing;
+        const Sm8750DpuTiming st{dt.hActive, dt.hSyncOffset, dt.hSyncWidth,
+                                 uint32_t(dt.hBlank - dt.hSyncOffset - dt.hSyncWidth),
+                                 dt.vActive, dt.vSyncOffset, dt.vSyncWidth,
+                                 uint32_t(dt.vBlank - dt.vSyncOffset - dt.vSyncWidth),
+                                 dt.pixelKhz, !dt.hSyncPositive, !dt.vSyncPositive};
+        if (dt.pixelKhz > kDpMaxPixelKhz || !sm8750DpuMixers(st, false, false) || !dpStreamFits(dt, maxLink)) {
+          needsDsc = true;
+          break;
+        }
+      }
+      if (needsDsc) {
+        dp_train_detail::readDscCaps(io, caps);
+        // VESA DP 1.4 / Qualcomm dp_ctrl_setup_main_link: FEC_READY (DPCD 0x120 = 0x01) MUST be written BEFORE link training.
+        if (caps.dscCaps.supported()) {
+          const uint8_t fecReady = 0x01;
+          io.auxWrite(0x120, &fecReady, 1);
+        }
+      }
+    }
+
     const DpTrainResult training = dp_train_detail::trainWithCaps(io, pinLanes_, caps);
     if (training.status != DpTrainStatus::Trained) return DpHotplugStatus::TrainFailed;
 
-    const DpExternalModes modes = buildDpExternalModes(edid, training.link, DpPixelFormat::Rgb8);
+    const DpExternalModes modes =
+        buildDpExternalModes(edid, training.link, DpPixelFormat::Rgb8, caps.dscCaps.supported() ? &caps.dscCaps : nullptr);
     if (!modes.count) return DpHotplugStatus::NoMode;
     const size_t mode = pick(modes);
     if (!io.startStream(training.link, modes.modes[mode])) return DpHotplugStatus::StreamFailed;

@@ -474,6 +474,8 @@ struct Sink {
   std::vector<Script> script;
   std::array<uint8_t, 16> caps{0x14, 0x14, 0xc4, 0x01, 0, 0, 1};
   std::array<uint8_t, 16> extendedCaps{};
+  uint8_t fecCap = 0;
+  std::array<uint8_t, 16> dscCaps{};
   std::vector<Fault> faults;
   std::vector<Pattern> patterns;
   std::vector<DpDrive> drives;
@@ -516,6 +518,14 @@ struct Sink {
         std::copy(response.begin(), response.end(), data);
         return Aux::Ack;
       }
+    }
+    if (addr == 0x090 && size == 1) {
+      data[0] = fecCap;
+      return Aux::Ack;
+    }
+    if (addr == 0x060 && size == dscCaps.size()) {
+      std::copy(dscCaps.begin(), dscCaps.end(), data);
+      return Aux::Ack;
     }
     CHECK(false && "unexpected AUX read or excessive polls");
     return Aux::IoError;
@@ -1231,6 +1241,88 @@ static void testQmpTables()
   CHECK((clampDpDrive(UINT32_MAX, UINT32_MAX) == DpDrive{3, 0}));
 }
 
+static void testDsc4k120()
+{
+  // DP 1.4 sink with FEC + DSC 1.2, 8 bpc, 4 slices, line buffer depth 9, block prediction.
+  uint8_t dscBuf[kDpDscCapBytes]{};
+  dscBuf[0x00] = 0x01;       // DSC_SUPPORT
+  dscBuf[0x01] = 0x21;       // DSC 1.2 (major 1 in bits 3:0, minor 2 in bits 7:4)
+  dscBuf[0x02] = 0x01;       // RC buffer block size
+  dscBuf[0x03] = 0x07;       // RC buffer size
+  dscBuf[0x04] = 0x08;       // SLICE_CAP_1: bit 3 = 4 slices per line
+  dscBuf[0x05] = 0x01;       // LINE_BUF_BIT_DEPTH: 8 + 1 = 9
+  dscBuf[0x06] = 0x01;       // BLK_PREDICTION_SUPPORT
+  dscBuf[0x07] = 0x00;
+  dscBuf[0x08] = 0x00;
+  dscBuf[0x09] = 0x01;       // RGB 4:4:4
+  dscBuf[0x0a] = 0x02;       // 8 bpc (bit 1)
+  dscBuf[0x0c] = 0x08;       // max slice width = 8 * 320 = 2560
+  DpDscSinkCaps sinkCaps{};
+  CHECK(parseDpDscSinkCaps(dscBuf, sizeof dscBuf, 0x01, sinkCaps));
+  CHECK(sinkCaps.supported() && sinkCaps.versionMajor == 1 && sinkCaps.versionMinor == 2);
+  CHECK(sinkCaps.fecCapable && sinkCaps.blockPredSupport && sinkCaps.lineBufDepth == 9);
+  CHECK(sinkCaps.supportsSlices(4));
+
+  // 3840x2160 @ 120Hz (CTA-861: 4400 * 2250 * 120 = 1188000 kHz) on 4-lane HBR3.
+  const DpLink hbr3_4{kDpHbr3Khz, 4};
+  const DpTiming t4k120{1188000, 3840, 560, 176, 88, 2160, 90, 8, 10, true, true};
+  CHECK(!dpStreamFits(t4k120, hbr3_4));                // exceeds uncompressed HBR3 4-lane (28.51 > 25.92 Gbps)
+  CHECK(dpDscStreamFits(t4k120, hbr3_4, 8));           // fits comfortably with 8 bpp DSC + FEC
+
+  const uint8_t slices = dpDscChooseSlices(t4k120.hActive, t4k120.pixelKhz, sinkCaps);
+  CHECK(slices == 4);
+
+  DpDscConfig cfg{};
+  CHECK(dpDscInit8bpc8bpp(cfg, 3840, 2160, slices, sinkCaps.versionMinor, sinkCaps.lineBufDepth, sinkCaps.blockPredSupport));
+  CHECK(cfg.enabled && cfg.widebus && cfg.bitsPerComponent == 8 && cfg.bitsPerPixel == 128);
+  CHECK(cfg.picWidth == 3840 && cfg.picHeight == 2160 && cfg.sliceWidth == 960 && cfg.sliceCount == 4);
+  CHECK(cfg.sliceChunkSize == 960 && cfg.initialXmitDelay == 512 && cfg.rcModelSize == 8192);
+  CHECK(cfg.pclkPerLine == 639);
+
+  // Verify 128-byte PPS payload matches VESA DSC 1.2 / Linux drm_dsc_pps_payload_pack().
+  uint8_t pps[kDpDscPpsBytes]{};
+  dpDscPackPps(cfg, pps);
+  CHECK(pps[0] == 0x12);                               // major 1, minor 2
+  CHECK(pps[3] == 0x89);                               // 8 bpc, lineBufDepth 9
+  CHECK(pps[4] == 0x30 && pps[5] == 0x80);             // blockPred + convertRgb, bpp = 128 (8.0)
+  CHECK((uint16_t(pps[6]) << 8 | pps[7]) == 2160);
+  CHECK((uint16_t(pps[8]) << 8 | pps[9]) == 3840);
+  CHECK((uint16_t(pps[10]) << 8 | pps[11]) == cfg.sliceHeight);
+  CHECK((uint16_t(pps[12]) << 8 | pps[13]) == 960);
+  CHECK((uint16_t(pps[14]) << 8 | pps[15]) == 960);
+  CHECK(((uint16_t(pps[16]) << 8 | pps[17]) & 0x3ffu) == 512);
+  CHECK((uint16_t(pps[38]) << 8 | pps[39]) == 8192);
+  for (size_t i = 88; i < kDpDscPpsBytes; ++i) CHECK(pps[i] == 0);
+
+  // Verify Qualcomm DP DSC stream layout & parity.
+  const DpDscStreamLayout layout = dpDscComputeStreamLayout(t4k120, cfg, true);
+  CHECK(layout.dscByteCount == 960 && layout.bytesPerPkt == 3840 && layout.slicePerPkt == 4);
+  CHECK(layout.eolByteNum == 0 && layout.pclkPerLine == 639 && layout.dtoN == 1 && layout.dtoD == 3 && layout.beInLane == 10);
+  CHECK(dpDscWordParity(0x7f1000u) != 0);
+
+  // Verify TU calculation with DSC + FEC vs uncompressed.
+  const DpTransferUnit tuDsc = dpTransferUnit(t4k120.pixelKhz, t4k120.hActive, t4k120.hBlank, hbr3_4.rateKhz, hbr3_4.lanes, true, true, 4, 300);
+  CHECK(tuDsc.tu >= 32 && tuDsc.tu <= 64);
+  CHECK((tuDsc.validBoundary & 0xffffu) > 0 && (tuDsc.validBoundary & 0xffffu) <= tuDsc.tu);
+
+  // Verify two-stage mode selection: 4K@60Hz / 2K@120Hz / 1080p@240Hz stay uncompressed, 4K@120Hz uses DSC.
+  EdidInfo edid{};
+  edid.modes[edid.modeCount++] = {t4k120, 0, true};
+  edid.modes[edid.modeCount++] = {{533250, 3840, 160, 48, 32, 2160, 62, 3, 5, true, false}, 0, true};   // 4K@60Hz
+  edid.modes[edid.modeCount++] = {{497750, 2560, 160, 48, 32, 1440, 85, 3, 5, true, false}, 0, true};   // 2K@120Hz
+  edid.modes[edid.modeCount++] = {{586000, 1920, 160, 48, 32, 1080, 100, 3, 5, true, false}, 0, true};  // 1080p@240Hz
+
+  const DpExternalModes noDsc = buildDpExternalModes(edid, hbr3_4, DpPixelFormat::Rgb8, nullptr);
+  CHECK(noDsc.count == 3);
+  for (size_t i = 0; i < noDsc.count; ++i) CHECK(!noDsc.modes[i].dsc);
+
+  const DpExternalModes withDsc = buildDpExternalModes(edid, hbr3_4, DpPixelFormat::Rgb8, &sinkCaps);
+  CHECK(withDsc.count == 4);
+  CHECK(withDsc.modes[0].horizontal.active == 3840 && withDsc.modes[0].vertical.active == 2160 && withDsc.modes[0].dsc);
+  CHECK(withDsc.modes[0].dscCfg.enabled && withDsc.modes[0].dscCfg.sliceCount == 4 && withDsc.modes[0].dscCfg.bitsPerPixel == 128);
+  CHECK(!withDsc.modes[1].dsc && !withDsc.modes[2].dsc && !withDsc.modes[3].dsc);
+}
+
 int main()
 {
   testEdidTimings();
@@ -1245,6 +1337,7 @@ int main()
   testStreamMath();
   testBandwidthMatrix();
   testExternalModes();
+  testDsc4k120();
   testHotplug();
   testHotplugErrors();
   testBranchHotplug();

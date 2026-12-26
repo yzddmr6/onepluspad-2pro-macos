@@ -31,6 +31,7 @@ struct Sm8750DpDisplay {
   struct Mode {
     Sm8750DpuTiming timing;
     uint32_t id, refresh;   // refresh: 16.16 Hz
+    bool dsc = false;
     constexpr bool operator==(const Mode &) const = default;
   };
   char vendor[4] = {}, name[14] = {};   // EDID's, NUL terminated
