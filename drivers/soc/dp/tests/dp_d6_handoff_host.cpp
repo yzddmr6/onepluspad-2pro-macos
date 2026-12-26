@@ -278,6 +278,18 @@ void testModeAdmission()
   CHECK(r.m.shown.modes[2].refresh == 24u << 16);
   CHECK(r.m.shown.modes[3].timing.pixelKhz == 297000 && r.m.shown.modes[3].refresh == 30u << 16);
 
+  // Changing timing on the same dock needs no EDID transaction. A new plug does.
+  r.d.mode = r.m.shown.modes[3].timing;
+  r.m.lostEdid = kIntTimeout;
+  r.m.edid[127] ^= 1;
+  CHECK((r.run() == Log{"stop", "start 3840", "plugged"}));
+  streams(kDpHbr3Khz, 2, 3840, 297000, 4);
+  CHECK(r.m.lostEdid == kIntTimeout);
+  replug(4);
+  CHECK(!r.m.lostEdid && r.out.status() == Hotplug::BadEdid && !r.m.announced);
+  r.m.edid[127] ^= 1;
+  r.d.mode = {};
+
   r.m.goodLanes = 2;
   r.m.goodRate = kDpHbrKhz;
   unsigned plls = r.m.plls;
