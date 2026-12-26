@@ -166,6 +166,8 @@ macOS 上的文件和设置都保留。怎么更新，看平板现在的版本�
 2. 有新版本时显示“更新安装环境到 N”，按住开始。平板下载新版本的 `installer.img`（96 MiB），核对后写进 ESP，换掉原来的安装环境。这一步不碰 macOS、Android、Ubuntu 和 `boot_a`；中途断网或断电，原来的安装环境照常能用，再做一次就从断开处接着下载。ESP 上放不下时不写，屏幕写明要多少、还剩多少。
 3. 点“重启”，平板停在启动菜单，再选“安装与更新”，这时启动的是新版本的安装环境。选“更新到 N”，按住开始。没有选时，平板过一会儿照常启动默认系统，以后随时可以从启动菜单进去做这一步。
 
+如果安装器判定更新时保留现有 macOS，联网界面最初显示的约 2.0 GiB 是预估值。请在确认屏查看是否需要更换 macOS 版本。
+
 macOS 版本不变时，“更新到 N”只下载内核集合要用的那一个 Apple 文件和本版的预构建包，在内存里重新生成启动载荷：
 
 | 内容 | 更新时 |
@@ -250,16 +252,16 @@ sudo boot-switch next linux
 
 安装器出错就停下，显示“安装没有完成”：
 
-- **停在**：出错的那一步（检查设备、分区、下载、组装系统盘或写入启动）；
+- **停在** 一栏显示出错时的步骤。下载时也要写入本地文件。如果原因里有 `Read-only file system` 和 `/run/setup-esp/`，说明安装器无法写入 ESP。请拍下包含完整路径的出错屏。
 - 一行原因，例如电量不够时的 `Battery at 20% and not charging: connect a charger (at least 30% without one)`，下载失败时的 `HTTP 404 …`；
-- 去哪里提 Issue，ESP 已经建好时还写明日志文件 `EFI/erhai-installer/install.log`；
+- 提交 Issue 的位置。日志文件在 ESP 上，路径为 `EFI/erhai-installer/install.log`。
 - “重试”回到确认屏，再按住开始就从停下的地方接着做（需要联网而网络断了时回到 Wi‑Fi 屏）；“关机”关掉平板。
 
 网络和电量这类原因，处理后点“重试”即可。“检查设备”一步报 `Only active slot A is supported`、`Unlock the tablet before installation` 时，按[平板](#平板)的要求处理；报分区表认不出来时，什么都没写，不要自己改分区表，提 Issue。
 
 ### 提 Issue
 
-在 [GitHub Issues](https://github.com/yzddmr6/onepluspad-2pro-macos/issues) 提 Issue，写上出错屏的“停在”和原因（拍下出错屏最方便），并附上日志 `EFI/erhai-installer/install.log`。它在 `macos_esp` 分区里，每一步开始、出错和完成时都会更新。含 Ubuntu 的布局可以在 Ubuntu 里读到：
+在 [GitHub Issues](https://github.com/yzddmr6/onepluspad-2pro-macos/issues) 提 Issue，写上“停在”和原因，或附上出错屏照片。如果出错屏列出了日志路径，且日志末尾包含本次错误，请附上 `macos_esp` 分区里的 `EFI/erhai-installer/install.log`。含 Ubuntu 的布局可以在 Ubuntu 里读到。
 
 ```sh
 sudo mount -o ro /dev/disk/by-partlabel/macos_esp /mnt
@@ -267,4 +269,4 @@ cp /mnt/EFI/erhai-installer/install.log ~/
 sudo umount /mnt
 ```
 
-出错屏没有写日志文件时，ESP 还没建好，只能把屏幕上的原因写进 Issue。更多日志的取法见[怎么取日志](FAQ.md#怎么取日志)。
+ESP 还没建好或无法写入时，本次错误可能只显示在屏幕上。0.17.0 即使列出路径，磁盘上也可能只有旧日志。这时附上照片即可。更多日志的取法见[怎么取日志](FAQ.md#怎么取日志)。

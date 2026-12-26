@@ -166,6 +166,8 @@ On the tablet:
 2. When there is a new version, "Update installer to N" is shown; hold to start. The tablet downloads the new version's `installer.img` (96 MiB), checks it and writes it to the ESP in the place of the installation environment there. This step does not touch macOS, Android, Ubuntu or `boot_a`; if the network or the power goes, the environment there still works, and doing it again takes the download up where it stopped. When it does not fit on the ESP, nothing is written and the screen says how much it takes and how much is free.
 3. Tap "Restart". The tablet stops at the boot menu; choose "Install and update" again, which now starts the new version's environment, then "Update to N", and hold to start. Without a choice the tablet starts the default system after a while as usual, and this step can be done from the boot menu at any later time.
 
+When the installer determines that the update will keep the installed macOS, the initial 2.0 GiB shown on the Wi-Fi screen is an estimate. Check the confirmation screen for a change of macOS version.
+
 With the same macOS version, "Update to N" downloads only the one Apple file the kernel collection needs and this version's prebuilt archives, and builds the new boot payload in memory:
 
 | Item | On update |
@@ -250,16 +252,16 @@ This option appears only when the ESP holds the installer's backup. A tablet ins
 
 The installer stops at an error and shows "Installation did not finish":
 
-- **Stopped at**: the step that failed (Check the tablet, Partition storage, Download, Assemble the system disk or Install the boot files);
+- **Stopped at** shows the step in progress. Downloads also write local files. If the reason includes `Read-only file system` and `/run/setup-esp/`, the installer could not write to the ESP. Photograph the error screen with the full path.
 - a line with the reason, such as `Battery at 20% and not charging: connect a charger (at least 30% without one)` for a low battery or `HTTP 404 …` for a failed download;
-- where to open an issue and, once the ESP exists, the log file `EFI/erhai-installer/install.log`;
+- Where to open an issue. The log path on the ESP is `EFI/erhai-installer/install.log`.
 - "Try again" returns to the confirmation, and holding to start again carries on from where it stopped (to the Wi‑Fi screen when the network is needed and gone); "Power off" turns the tablet off.
 
 For network and battery reasons, fix the cause and tap "Try again". When the "Check the tablet" step reports `Only active slot A is supported` or `Unlock the tablet before installation`, meet the [tablet](#tablet) requirements; when it does not recognise the partition table, nothing has been written: do not change the partition table yourself, open an issue.
 
 ### Opening an issue
 
-Open an issue on [GitHub Issues](https://github.com/yzddmr6/onepluspad-2pro-macos/issues) with the error screen's "Stopped at" and reason (a photo of the screen is easiest), and attach the log `EFI/erhai-installer/install.log`. It is on the `macos_esp` partition and is updated as each step starts, fails and finishes. On layouts with Ubuntu, read it from Ubuntu:
+Open an issue on [GitHub Issues](https://github.com/yzddmr6/onepluspad-2pro-macos/issues) with the "Stopped at" step and reason or a photo of the error screen. If the screen lists a log path and the end of the log contains this error, attach `EFI/erhai-installer/install.log` from `macos_esp`. On layouts with Ubuntu, you can read it from Ubuntu.
 
 ```sh
 sudo mount -o ro /dev/disk/by-partlabel/macos_esp /mnt
@@ -267,4 +269,4 @@ cp /mnt/EFI/erhai-installer/install.log ~/
 sudo umount /mnt
 ```
 
-When the error screen names no log file, the ESP does not exist yet; put the reason on the screen into the issue. More ways to collect logs are in [How to collect logs](FAQ.en.md#how-to-collect-logs).
+If the ESP is missing or unwritable, the screen may be the only record of this error. Version 0.17.0 may show the path even if only an older log exists. A photo is enough in this case. See [How to collect logs](FAQ.en.md#how-to-collect-logs).
