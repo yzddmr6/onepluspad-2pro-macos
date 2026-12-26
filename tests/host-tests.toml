@@ -1275,6 +1275,7 @@ paths = [
   "kernel/patches/xnu-12377.121.6/local/arm64-hold-the-SoCCP-s-bus-path-asleep-until-it-parks-in-D3.patch",
   "kernel/patches/xnu-12377.121.6/local/arm64-keep-the-SoCCP-gate-open-once-its-image-has-parked.patch",
   "kernel/patches/xnu-12377.121.6/local/arm64-vote-xo.lvl-on-at-every-wake-as-Linux-s-clk-rpmh-does.patch",
+  "kernel/patches/xnu-12377.121.6/local/arm64-keep-a-rail-s-proxy-votes-when-the-HLOS-votes-again.patch",
   "tests/kernel/test_rpmh_cache.c",
 ]
 run = '''
@@ -1297,6 +1298,8 @@ git -C "$OUT/xnu" apply --include=osfmk/arm64/sm8750_rpmh.h \
   "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-keep-the-SoCCP-gate-open-once-its-image-has-parked.patch"
 git -C "$OUT/xnu" apply --include=osfmk/arm64/sm8750_rpmh.h \
   "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-vote-xo.lvl-on-at-every-wake-as-Linux-s-clk-rpmh-does.patch"
+git -C "$OUT/xnu" apply --include=osfmk/arm64/sm8750_rpmh.h \
+  "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-keep-a-rail-s-proxy-votes-when-the-HLOS-votes-again.patch"
 ! grep -qE '^\+.*(SM8750_RSC_TCS_CMD_WAIT|0x20u.*wr32|"mxa\.lvl")' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-add-unified-SM8750-RPMh-transport-sleep-cache-and-TCS-.patch" || exit 1
 ! grep -qE '^\+.*(SM8750_RSC_TCS_CMD_WAIT|0x20u.*wr32|SM8750_RSC_CMD_STATUS_COMPL)' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-wait-for-fresh-IRQ-and-order-cleanup-in-RPMh-active-TC.patch" || exit 1
 ! grep -q '__builtin_memcpy' "$OUT/xnu/osfmk/arm64/sm8750_rpmh.h" || exit 1

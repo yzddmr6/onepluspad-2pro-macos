@@ -173,3 +173,4 @@ local/arm64-suspend-CPUs-only-once-every-CPU-is-up.patch
 local/arm64-activate-the-GPU-s-slices-of-the-system-cache.patch
 local/config-take-the-rest-of-the-options-a-Mac-s-kernel-has.patch
 local/config-build-without-the-assertions-and-boot-self-tests.patch
+local/arm64-keep-a-rail-s-proxy-votes-when-the-HLOS-votes-again.patch
