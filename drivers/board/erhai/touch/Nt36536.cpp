@@ -2,6 +2,7 @@
 // HID integration derived from ErhaiTouch, copyright 2026 Leo Zhang and macOS-DroidVM contributors.
 // Origin: lenzhang/UniXNU-xiaomipad8pro@ba3f4c833e93e47a319d8a6668f6b2baf06d4311 (native touch screen and injection).
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMessage.h>
@@ -10,6 +11,7 @@
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 // Shared IRQ dispatcher: lenzhang/UniXNU-xiaomipad8pro@3365412ecd7bfe63fd7a7c83e309a25c8bec6119.
 // IRQ and recovery facts: linux-sm8750@91cf63eb6f80c6dec942f7bdc95cb6b031677387,
 // arch/arm64/boot/dts/qcom/sm8750-erhai.dts and drivers/input/touchscreen/nt36536.
@@ -41,6 +43,7 @@
 #include "TouchSpi.h"
 #include "Nt36536Protocol.h"
 #include "PenEvents.h"
+#include "TouchSetting.h"
 
 using namespace erhai;
 using namespace erhaitouch;
@@ -106,6 +109,153 @@ IOBufferMemoryDescriptor *loadImage() {
     return buf;
 }
 }
+
+constexpr char kDoubleTapNvramKey[] = "erhai-touch-d2w";
+constexpr char kDoubleTapPropKey[] = "ErhaiTouchDoubleTapWake";
+
+// Persists kDoubleTapNvramKey in /options (IODTNVRAM), saved across restarts by erhai-persist.sh.
+// Written only on user changes so the boot NVRAM baseline stays untouched; IODTNVRAM requires kernel_task.
+// fLock stays allocated until ErhaiTouchHID::free() so concurrent setProperties() cannot race stop().
+class NvramBoolStore {
+    IOLock *fLock = nullptr;
+    thread_call_t fCall = nullptr;
+    uint32_t fGen = 0;
+    bool fBusy = false, fDone = false, fClosed = false, fValue = true, fOk = false, fPublished = false;
+
+    static void run(thread_call_param_t owner, thread_call_param_t)
+    {
+        auto *self = static_cast<NvramBoolStore *>(owner);
+        IOLockLock(self->fLock);
+        const bool value = self->fValue;
+        IOLockUnlock(self->fLock);
+        bool ok = false;
+        if (IORegistryEntry *options = IORegistryEntry::fromPath("/options", gIODTPlane)) {
+            const char byte = value ? '1' : '0';
+            if (OSData *data = OSData::withBytes(&byte, 1)) {
+                ok = options->setProperty(kDoubleTapNvramKey, data);
+                data->release();
+            }
+            options->release();
+        }
+        IOLockLock(self->fLock);
+        self->fOk = ok;
+        self->fDone = true;
+        IOLockWakeup(self->fLock, &self->fDone, false);
+        IOLockUnlock(self->fLock);
+    }
+
+    static bool readDirect(bool &out)
+    {
+        IORegistryEntry *options = IORegistryEntry::fromPath("/options", gIODTPlane);
+        if (!options) return false;
+        OSObject *obj = options->copyProperty(kDoubleTapNvramKey);
+        options->release();
+        bool ok = false;
+        if (auto *data = OSDynamicCast(OSData, obj)) {
+            ok = erhaitouch::parseNvramBool(static_cast<const uint8_t *>(data->getBytesNoCopy()), data->getLength(), out);
+        } else if (auto *str = OSDynamicCast(OSString, obj)) {
+            ok = erhaitouch::parseNvramBool(reinterpret_cast<const uint8_t *>(str->getCStringNoCopy()), str->getLength(), out);
+        }
+        OSSafeReleaseNULL(obj);
+        return ok;
+    }
+
+public:
+    bool init()
+    {
+        fLock = IOLockAlloc();
+        fCall = fLock ? thread_call_allocate(run, this) : nullptr;
+        if (!fCall && fLock) {
+            IOLockFree(fLock);
+            fLock = nullptr;
+        }
+        return fCall != nullptr;
+    }
+
+    // Called from releaseBus() during stop(): rejects new writes and drains any in-flight thread_call.
+    void close()
+    {
+        if (fLock) {
+            IOLockLock(fLock);
+            fClosed = true;
+            IOLockWakeup(fLock, &fBusy, false);
+            while (fBusy) IOLockSleep(fLock, &fBusy, THREAD_UNINT);
+            IOLockUnlock(fLock);
+        }
+        if (fCall) thread_call_cancel_wait(fCall);
+    }
+
+    // Called only from ErhaiTouchHID::free() after refcount reaches zero (no concurrent setProperties()).
+    void destroy()
+    {
+        if (fCall) {
+            thread_call_free(fCall);
+            fCall = nullptr;
+        }
+        if (fLock) {
+            IOLockFree(fLock);
+            fLock = nullptr;
+        }
+    }
+
+    // Kernel-thread read (start() / irqThread); commits under fLock only if no write overlapped.
+    void refresh(IOService *owner, volatile uint32_t *enabledState)
+    {
+        if (!fLock) return;
+        IOLockLock(fLock);
+        if (fBusy || fClosed) {
+            IOLockUnlock(fLock);
+            return;
+        }
+        const uint32_t gen = fGen;
+        IOLockUnlock(fLock);
+
+        bool stored = true;
+        const bool enabled = readDirect(stored) ? stored : true;
+
+        IOLockLock(fLock);
+        if (!fBusy && !fClosed && fGen == gen) {
+            const uint32_t v = enabled ? 1u : 0u;
+            if (__atomic_exchange_n(enabledState, v, __ATOMIC_ACQ_REL) != v || !fPublished) {
+                fPublished = true;
+                owner->setProperty(kDoubleTapPropKey, enabled);
+            }
+        }
+        IOLockUnlock(fLock);
+    }
+
+    // Serializes NVRAM write, state update and IORegistry property publication under fLock.
+    bool write(IOService *owner, bool value, volatile uint32_t *enabledState)
+    {
+        if (!fLock || !fCall) return false;
+        IOLockLock(fLock);
+        while (fBusy && !fClosed) IOLockSleep(fLock, &fBusy, THREAD_UNINT);
+        if (fClosed) {
+            IOLockUnlock(fLock);
+            return false;
+        }
+        fBusy = true;
+        fDone = false;
+        fValue = value;
+        fOk = false;
+        IOLockUnlock(fLock);
+        thread_call_enter(fCall);
+        IOLockLock(fLock);
+        while (!fDone) IOLockSleep(fLock, &fDone, THREAD_UNINT);
+        const bool ok = fOk;
+        if (ok) {
+            ++fGen;
+            __atomic_store_n(enabledState, value ? 1u : 0u, __ATOMIC_RELEASE);
+            fPublished = true;
+            owner->setProperty(kDoubleTapPropKey, value);
+        }
+        fBusy = false;
+        IOLockWakeup(fLock, &fBusy, false);
+        IOLockUnlock(fLock);
+        return ok;
+    }
+};
+
 
 // The pen as the driver of a graphics tablet presents one. IOHIDEventDriver's digitizer events lose the pressure and the tilt in
 // WindowServer (SkyLight, EventTranslator::hidevent_to_nxevent_translation reads the pressure as an integer of 0 or 1), but an
@@ -238,12 +388,36 @@ class ErhaiTouchHID : public IOService {
     uint8_t bootFwVer = 0;
     TouchWakeMachine wakeState{};
     uint32_t publishedWakes = ~0u, publishedReloads = ~0u, publishedSkips = ~0u;
-    bool publishedAsleep = false;
+    bool publishedAsleep = false, publishedGesture = false;
     sm8750display::Follow displayFollow{};
+    enum : uint32_t { kLidUnknown = 0, kLidClosed = 1, kLidOpen = 2 };
+    volatile uint32_t lidState = kLidUnknown;
+    IONotifier *keyboardPublish = nullptr, *keyboardInterest = nullptr;
+    IOService *keyboardService = nullptr;
+    IOService *policyService = nullptr;
+    NvramBoolStore d2wStore{};
+    volatile uint32_t d2wEnabled = 1;
+    bool d2wSynced = false, dpuPanelSleep = false;
+    uint32_t gestureBadChecksums = 0;
+    // Worst-case enterGesture(): pen-off (5*20 ms, PenFrame.h:120-131 scanModeCommand) + 0x13 (5*20 ms) + 50 ms settle.
+    static constexpr uint32_t kPreparePanelSleepTimeoutMs =
+        (5u + NT36536_CMD_RETRIES) * NT36536_CMD_POLL_MS + NT36536_GESTURE_SETTLE_MS;
+    IOLock *panelSyncLock = nullptr;
+    IOLock *pollLock = nullptr;
+    uint32_t displayOffSeq = 0, panelSyncEpoch = 0;
+    bool panelSyncGesture = false, panelSleepRefused = false;
     static void irqThread(void *context, wait_result_t);
     static void displayPowerChanged(void *context, int state);
     static void displayPublished(void *context, IOService *display);
+    static bool keyboardPublished(void *target, void *, IOService *service, IONotifier *);
+    static IOReturn keyboardInterestEntry(void *target, void *, UInt32 type, IOService *provider, void *argument, vm_size_t);
     static IOReturn sleepWakeEntry(void *target, void *, UInt32 type, IOService *, void *argument, vm_size_t);
+    void updateLid(IOService *kb);
+    bool enterGesture();
+    GestureFrame readGestureFrame();
+    bool callPolicyFunction(const char *fn);
+    bool requestDisplayWake();
+    IOReturn handlePanelSleep(bool prepare);
     IOWorkLoop *pollLoop = nullptr;
     IOTimerEventSource *pollTimer = nullptr;
     bool pollAdded = false;
@@ -324,9 +498,15 @@ class ErhaiTouchHID : public IOService {
     void cancelAllTouches();
     void playInject();
     void kickWorker() {
-        if (irqPin.ok) sm8750irq::kick(&irqPin.s->gen[irqPin.slot]);
-        else if (pollAdded && pollTimer && !__atomic_load_n(&stopping, __ATOMIC_ACQUIRE))
+        if (irqPin.ok) {
+            sm8750irq::kick(&irqPin.s->gen[irqPin.slot]);
+            return;
+        }
+        if (!pollLock) return;
+        IOLockLock(pollLock);
+        if (pollAdded && pollTimer && !__atomic_load_n(&stopping, __ATOMIC_ACQUIRE))
             pollTimer->setTimeoutMS(1);
+        IOLockUnlock(pollLock);
     }
     IOReturn requestRotation(uint64_t degrees);
     static bool readFailed(const char *stage, const uint8_t *data, size_t length) {
@@ -359,6 +539,7 @@ public:
                                   void *p3, void *p4) override;
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
+    void free() override;
 };
 OSDefineMetaClassAndStructors(ErhaiTouchHID, IOService)
 
@@ -488,7 +669,8 @@ void ErhaiTouchHID::nativeStatus(char *out, size_t size) {
              "downs=%u ups=%u cancels=%u palms=%u full=%u maxfingers=%u "
              "phase=%u wakes=%u reloads=%u skips=%u drained=%u "
              "irqlive=%u irqarmed=%u irqlatched=%u gpiolvl=%u intrcfg=%#x edges=%llu badcsum=%u "
-             "pentype=%u penframes=%llu penrel=%u penf0=%u penbad=%u pengap=%u penlost=%u",
+             "pentype=%u penframes=%llu penrel=%u penf0=%u penbad=%u pengap=%u penlost=%u "
+             "d2w=%u lid=%u garm=%u gfail=%u gframes=%u gdtap=%u gbad=%u",
              published ? 1u : 0u, screen.eventDriver, screen.displayIntegrated, screen.builtIn, screen.collection,
              screen.usagePage, screen.usage, uuid[0] ? uuid : "none", screen.uuidOnService,
              screen.router.reports,
@@ -506,7 +688,10 @@ void ErhaiTouchHID::nativeStatus(char *out, size_t size) {
              (unsigned long long)__atomic_load_n(&penFrames, __ATOMIC_RELAXED),
              __atomic_load_n(&penReleases, __ATOMIC_RELAXED),
              __atomic_load_n(&penIdFrames, __ATOMIC_RELAXED),
-             __atomic_load_n(&penBadChecksums, __ATOMIC_RELAXED), penRange.longestGapMs, penRange.lost);
+             __atomic_load_n(&penBadChecksums, __ATOMIC_RELAXED), penRange.longestGapMs, penRange.lost,
+             __atomic_load_n(&d2wEnabled, __ATOMIC_ACQUIRE), __atomic_load_n(&lidState, __ATOMIC_ACQUIRE),
+             wakeState.gestureArms, wakeState.gestureArmFailures, wakeState.gestureFrames,
+             wakeState.gestureDoubleTaps, gestureBadChecksums);
 }
 
 void ErhaiTouchHID::injectStatusLine(char *out, size_t size) {
@@ -641,6 +826,15 @@ IOReturn ErhaiTouchHID::requestRotation(uint64_t degrees) {
 
 IOReturn ErhaiTouchHID::setProperties(OSObject *properties) {
     auto *dict = OSDynamicCast(OSDictionary, properties);
+    if (dict && dict->getObject(kDoubleTapPropKey)) {
+        auto *flag = OSDynamicCast(OSBoolean, dict->getObject(kDoubleTapPropKey));
+        if (!flag || dict->getCount() != 1) return kIOReturnBadArgument;
+        if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE)) return kIOReturnNotReady;
+        if (callerPrivilege(current_task()) == CallerPrivilege::None) return kIOReturnNotPrivileged;
+        if (!d2wStore.write(this, flag->isTrue(), &d2wEnabled)) return kIOReturnError;
+        kickWorker();
+        return kIOReturnSuccess;
+    }
     if(dict && dict->getObject("ErhaiPenType")){
         auto *type=OSDynamicCast(OSNumber,dict->getObject("ErhaiPenType"));
         if(!type || dict->getCount()!=1)return kIOReturnBadArgument;
@@ -676,6 +870,7 @@ IOReturn ErhaiTouchHID::setProperties(OSObject *properties) {
 IOReturn ErhaiTouchHID::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2,
                                              void *p3, void *p4) {
     if (name && name->isEqualTo(PAT_FUNCTION)) return requestRotation(reinterpret_cast<uintptr_t>(p1));
+    if (name && name->isEqualTo(SM8750_TOUCH_PANEL_SLEEP)) return handlePanelSleep(p1 != nullptr);
     return IOService::callPlatformFunction(name, wait, p1, p2, p3, p4);
 }
 
@@ -708,7 +903,7 @@ bool ErhaiTouchHID::download(const uint8_t *image) {
 }
 
 bool ErhaiTouchHID::report() {
-    uint8_t frame[120];
+    uint8_t frame[NT36536_REPORT_BYTES];
     // Touch contacts + checksum occupy bytes 0..64; read the 120-byte tail only while pen scan is active.
     const bool penActive = __atomic_load_n(&penApplied, __ATOMIC_RELAXED) != 0;
     const unsigned frameBytes = penActive ? sizeof(frame) : NT36536_TOUCH_BYTES;
@@ -764,6 +959,16 @@ void ErhaiTouchHID::displayPowerChanged(void *context, int state) {
     auto *t = static_cast<ErhaiTouchHID *>(context);
     const uint32_t dark = state == sm8750display::kOff ? 1u : 0u;
     if (!t || __atomic_load_n(&t->stopping, __ATOMIC_ACQUIRE)) return;
+    if (t->panelSyncLock) {
+        IOLockLock(t->panelSyncLock);
+        t->panelSleepRefused = false;
+        if (dark) ++t->displayOffSeq;
+        const uint32_t prev = __atomic_exchange_n(&t->displayDark, dark, __ATOMIC_ACQ_REL);
+        if (!dark) IOLockWakeup(t->panelSyncLock, &t->panelSyncEpoch, false);
+        IOLockUnlock(t->panelSyncLock);
+        if (prev != dark) t->kickWorker();
+        return;
+    }
     if (__atomic_exchange_n(&t->displayDark, dark, __ATOMIC_ACQ_REL) != dark)
         t->kickWorker();
 }
@@ -775,6 +980,11 @@ IOReturn ErhaiTouchHID::sleepWakeEntry(void *target, void *, UInt32 type, IOServ
     switch (type) {
     case kIOMessageSystemWillSleep:
         __atomic_store_n(&self->systemAsleep, 1u, __ATOMIC_RELEASE);
+        if (self->panelSyncLock) {
+            IOLockLock(self->panelSyncLock);
+            IOLockWakeup(self->panelSyncLock, &self->panelSyncEpoch, false);
+            IOLockUnlock(self->panelSyncLock);
+        }
         if ((self->irqPin.ok || self->pollAdded) && self->screen.lock && note && note->powerRef) {
             IOLockLock(self->screen.lock);
             void *stale = self->pendingSleepRef;
@@ -827,9 +1037,144 @@ bool ErhaiTouchHID::reloadCascadeFirmware() {
     return ok;
 }
 
+void ErhaiTouchHID::updateLid(IOService *kb) {
+    if (!kb) return;
+    OSObject *obj = kb->copyProperty("erhai-keyboard-hall");
+    const OSNumber *num = OSDynamicCast(OSNumber, obj);
+    const uint32_t next = !num ? kLidUnknown : num->unsigned32BitValue() ? kLidOpen : kLidClosed;
+    OSSafeReleaseNULL(obj);
+    if (__atomic_exchange_n(&lidState, next, __ATOMIC_ACQ_REL) != next) kickWorker();
+}
+
+bool ErhaiTouchHID::keyboardPublished(void *target, void *, IOService *service, IONotifier *) {
+    auto *self = static_cast<ErhaiTouchHID *>(target);
+    if (!self || !service || __atomic_load_n(&self->stopping, __ATOMIC_ACQUIRE)) return true;
+    service->retain();
+    IOService *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&self->keyboardService, &expected, service, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        service->release();
+        return true;
+    }
+    IONotifier *interest = service->registerInterest(gIOGeneralInterest, &ErhaiTouchHID::keyboardInterestEntry, self, nullptr);
+    __atomic_store_n(&self->keyboardInterest, interest, __ATOMIC_RELEASE);
+    self->updateLid(service);
+    return true;
+}
+
+IOReturn ErhaiTouchHID::keyboardInterestEntry(void *target, void *, UInt32 type, IOService *provider, void *argument, vm_size_t) {
+    auto *self = static_cast<ErhaiTouchHID *>(target);
+    if (!self || __atomic_load_n(&self->stopping, __ATOMIC_ACQUIRE)) return kIOReturnSuccess;
+    if (type == kIOMessageServicePropertyChange) {
+        const char *name = static_cast<const char *>(argument);
+        if (!name || !strcmp(name, "erhai-keyboard-hall")) self->updateLid(provider);
+    }
+    return kIOReturnSuccess;
+}
+
+bool ErhaiTouchHID::enterGesture() {
+    if (irqPin.ok) irqPin.mask();
+    releasePen();
+    cancelAllTouches();
+    // Stock nvt_enable_black_gesture disables pen scan before 0x13; bypass applyPenScan() so ErhaiPenType stays intact.
+    if (__atomic_load_n(&penApplied, __ATOMIC_RELAXED) != erhaitouch::stylus::kPenTypeOff) {
+        const bool penOff = erhaitouch::stylus::scanModeCommand(erhaitouch::stylus::kPenTypeOff,
+            [&](uint16_t command) { nt36536_write_word(&spi, NT36536_HOST_COMMAND, command, 2); },
+            [&]() { uint8_t value; nt36536_read(&spi, NT36536_HOST_COMMAND, &value, 1); return value; },
+            [](unsigned ms) { IOSleep(ms); });
+        if (!penOff) {
+            IOLog("ErhaiTouch: pen scan disable before wakeup gesture failed\n");
+            return false;
+        }
+    }
+    if (!nt36536_host_command(&spi, NT36536_CMD_WAKEUP_GESTURE)) {
+        IOLog("ErhaiTouch: wakeup gesture command 0x13 timed out\n");
+        return false;
+    }
+    IOSleep(NT36536_GESTURE_SETTLE_MS);
+    if (irqPin.ok) {
+        irqPin.clear();
+        irqPin.arm();
+    }
+    return true;
+}
+
+GestureFrame ErhaiTouchHID::readGestureFrame() {
+    uint8_t frame[NT36536_REPORT_BYTES];
+    nt36536_read(&spi, NT36536_REPORT, frame, sizeof(frame));
+    const auto res = nt36536_gesture_decode(frame, sizeof(frame), nullptr);
+    if (res == NT36536_GESTURE_RECOVERY) {
+        recoveryPending = true;
+        return GestureFrame::Recovery;
+    }
+    if (res == NT36536_GESTURE_BAD_CHECKSUM) {
+        ++gestureBadChecksums;
+        return GestureFrame::Other;
+    }
+    return res == NT36536_GESTURE_DTAP ? GestureFrame::DoubleTap : GestureFrame::Other;
+}
+
+bool ErhaiTouchHID::callPolicyFunction(const char *fn) {
+    if (!policyService) {
+        if (OSDictionary *match = IOService::serviceMatching("Sm8750Policy")) {
+            policyService = IOService::copyMatchingService(match);
+            match->release();
+        }
+    }
+    return policyService &&
+           policyService->callPlatformFunction(fn, false, nullptr, nullptr, nullptr, nullptr) == kIOReturnSuccess;
+}
+
+bool ErhaiTouchHID::requestDisplayWake() {
+    return callPolicyFunction("sm8750-policy-touch-wake");
+}
+
+IOReturn ErhaiTouchHID::handlePanelSleep(bool prepare) {
+    if (!panelSyncLock) return kIOReturnUnsupported;
+    if (!prepare) {
+        IOLockLock(panelSyncLock);
+        panelSleepRefused = true;
+        IOLockWakeup(panelSyncLock, &panelSyncEpoch, false);
+        IOLockUnlock(panelSyncLock);
+        kickWorker();
+        return kIOReturnSuccess;
+    }
+    if (dpuPanelSleep || __atomic_load_n(&stopping, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&systemAsleep, __ATOMIC_ACQUIRE) || !__atomic_load_n(&displayDark, __ATOMIC_ACQUIRE))
+        return kIOReturnUnsupported;
+    IOLockLock(panelSyncLock);
+    const uint32_t target = displayOffSeq;
+    uint64_t deadline;
+    clock_interval_to_deadline(kPreparePanelSleepTimeoutMs, kMillisecondScale, &deadline);
+    while (int32_t(panelSyncEpoch - target) < 0 && !panelSleepRefused && !__atomic_load_n(&stopping, __ATOMIC_ACQUIRE) &&
+           __atomic_load_n(&displayDark, __ATOMIC_ACQUIRE) && !__atomic_load_n(&systemAsleep, __ATOMIC_ACQUIRE)) {
+        IOLockUnlock(panelSyncLock);
+        kickWorker();
+        IOLockLock(panelSyncLock);
+        if (int32_t(panelSyncEpoch - target) >= 0 || panelSleepRefused || __atomic_load_n(&stopping, __ATOMIC_ACQUIRE) ||
+            !__atomic_load_n(&displayDark, __ATOMIC_ACQUIRE) || __atomic_load_n(&systemAsleep, __ATOMIC_ACQUIRE))
+            break;
+        if (IOLockSleepDeadline(panelSyncLock, &panelSyncEpoch, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
+            panelSleepRefused = true;
+            break;
+        }
+    }
+    const bool armed = !panelSleepRefused && !__atomic_load_n(&stopping, __ATOMIC_ACQUIRE) &&
+                       __atomic_load_n(&displayDark, __ATOMIC_ACQUIRE) && !__atomic_load_n(&systemAsleep, __ATOMIC_ACQUIRE) &&
+                       int32_t(panelSyncEpoch - target) >= 0 && panelSyncGesture;
+    IOLockUnlock(panelSyncLock);
+    if (!armed) kickWorker();
+    return armed ? kIOReturnSuccess : kIOReturnUnsupported;
+}
+
 // Both execution paths serialize SPI transfers on their sole worker through TouchWakeMachine.
 uint32_t ErhaiTouchHID::serviceStep() {
-    if (screen.sync(this)) publishNativeProps();
+    if (screen.sync(this)) {
+        publishNativeProps();
+        if (!d2wSynced) {
+            d2wSynced = true;
+            d2wStore.refresh(this, &d2wEnabled);
+        }
+    }
     if (penRange.expire(nowMs())) releasePen();
     struct Ops {
         ErhaiTouchHID *self;
@@ -839,6 +1184,12 @@ uint32_t ErhaiTouchHID::serviceStep() {
             self->cancelAllTouches();
             self->ackPendingSleep();
         }
+        bool enterGesture() { return self->enterGesture(); }
+        GestureFrame readGestureFrame() {
+            ++self->edges;
+            return self->readGestureFrame();
+        }
+        bool onDoubleTap() { return self->requestDisplayWake(); }
         void syncPen() {
             uint32_t want = __atomic_load_n(&self->penWanted, __ATOMIC_ACQUIRE);
             const uint8_t applied = __atomic_load_n(&self->penApplied, __ATOMIC_RELAXED);
@@ -867,16 +1218,45 @@ uint32_t ErhaiTouchHID::serviceStep() {
     } ops{this};
 
     if (recoveryPending) wakeState.requestRecovery();
-    const uint32_t waitMs = wakeState.step(ops, shouldSleep(), irqPin.live());
+    uint32_t offSeq = 0;
+    bool dark = false, refused = false;
+    if (panelSyncLock) {
+        IOLockLock(panelSyncLock);
+        offSeq = displayOffSeq;
+        dark = __atomic_load_n(&displayDark, __ATOMIC_ACQUIRE) != 0;
+        refused = panelSleepRefused;
+        IOLockUnlock(panelSyncLock);
+    } else {
+        dark = __atomic_load_n(&displayDark, __ATOMIC_ACQUIRE) != 0;
+    }
+    const bool sysSleep = __atomic_load_n(&systemAsleep, __ATOMIC_ACQUIRE) != 0;
+    const bool wantSleep = dark || sysSleep;
+    if (dark && !sysSleep && !dpuPanelSleep && !refused && wakeState.phase == WakePhase::Active && !wakeState.forceReload)
+        d2wStore.refresh(this, &d2wEnabled);
+    const bool wantGesture = dark && !sysSleep && !dpuPanelSleep && !refused &&
+                             __atomic_load_n(&d2wEnabled, __ATOMIC_ACQUIRE) != 0 &&
+                             __atomic_load_n(&lidState, __ATOMIC_ACQUIRE) == kLidOpen &&
+                             irqPin.live();
+    const uint32_t waitMs = wakeState.step(ops, wantSleep, wantGesture, irqPin.live());
+    if (dark && !sysSleep && panelSyncLock) {
+        IOLockLock(panelSyncLock);
+        panelSyncGesture = wakeState.phase == WakePhase::Gesture;
+        panelSyncEpoch = offSeq;
+        IOLockWakeup(panelSyncLock, &panelSyncEpoch, false);
+        IOLockUnlock(panelSyncLock);
+    }
     recoveryPending = wakeState.forceReload;
     const bool asleepNow = wakeState.asleep();
-    if (asleepNow != publishedAsleep || wakeState.wakes != publishedWakes ||
+    const bool gestureNow = wakeState.gestureArmed();
+    if (asleepNow != publishedAsleep || gestureNow != publishedGesture || wakeState.wakes != publishedWakes ||
         wakeState.reloads != publishedReloads || wakeState.aliveSkips != publishedSkips) {
         publishedAsleep = asleepNow;
+        publishedGesture = gestureNow;
         publishedWakes = wakeState.wakes;
         publishedReloads = wakeState.reloads;
         publishedSkips = wakeState.aliveSkips;
         setProperty("TouchDisplayAsleep", asleepNow);
+        setProperty("TouchGestureArmed", gestureNow);
         setProperty("TouchWakeCount", uint64_t(wakeState.wakes), 32);
         setProperty("TouchWakeReloads", uint64_t(wakeState.reloads), 32);
         setProperty("TouchWakeAliveSkips", uint64_t(wakeState.aliveSkips), 32);
@@ -900,7 +1280,7 @@ void ErhaiTouchHID::waitWorker(volatile uint32_t *event, uint32_t seen, uint32_t
     if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE) ||
         sm8750irq::generation(event) != seen ||
         screen.uuid.hasPending() ||
-        (!shouldSleep() && irqHwArmed() && irqPin.latched()) ||
+        ((!shouldSleep() || wakeState.gestureArmed()) && irqHwArmed() && irqPin.latched()) ||
         (injectEnabled && __atomic_load_n(&injectPending, __ATOMIC_ACQUIRE)))
         return;
     const uint32_t clampedMs = waitMs ? waitMs : 1u;
@@ -916,7 +1296,7 @@ void ErhaiTouchHID::waitWorker(volatile uint32_t *event, uint32_t seen, uint32_t
     if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE) ||
         sm8750irq::generation(event) != seen ||
         screen.uuid.hasPending() ||
-        (!shouldSleep() && irqHwArmed() && irqPin.latched()) ||
+        ((!shouldSleep() || wakeState.gestureArmed()) && irqHwArmed() && irqPin.latched()) ||
         (injectEnabled && __atomic_load_n(&injectPending, __ATOMIC_ACQUIRE))) {
         clear_wait(current_thread(), THREAD_AWAKENED);
         return;
@@ -946,18 +1326,38 @@ void ErhaiTouchHID::irqThread(void *context, wait_result_t) {
 void ErhaiTouchHID::releaseBus() {
     unregisterTouchSysctls();
     __atomic_store_n(&stopping, 1u, __ATOMIC_RELEASE);
+    d2wStore.close();
+    if (panelSyncLock) {
+        IOLockLock(panelSyncLock);
+        IOLockWakeup(panelSyncLock, &panelSyncEpoch, false);
+        IOLockUnlock(panelSyncLock);
+    }
     displayFollow.stop();
+    if (keyboardPublish) {
+        keyboardPublish->remove();
+        keyboardPublish = nullptr;
+    }
+    if (IONotifier *ki = __atomic_exchange_n(&keyboardInterest, nullptr, __ATOMIC_ACQ_REL)) ki->remove();
+    if (IOService *kb = __atomic_exchange_n(&keyboardService, nullptr, __ATOMIC_ACQ_REL)) kb->release();
     if (sleepNotifier) {
         sleepNotifier->remove();
         sleepNotifier = nullptr;
     }
-    if (pollAdded) {
+    IOTimerEventSource *oldTimer = nullptr;
+    IOWorkLoop *oldLoop = nullptr;
+    if (pollLock) IOLockLock(pollLock);
+    if (pollAdded && pollTimer && pollLoop) {
         pollTimer->cancelTimeout();
         pollLoop->removeEventSource(pollTimer);
         pollAdded = false;
     }
-    OSSafeReleaseNULL(pollTimer);
-    OSSafeReleaseNULL(pollLoop);
+    oldTimer = pollTimer;
+    pollTimer = nullptr;
+    oldLoop = pollLoop;
+    pollLoop = nullptr;
+    if (pollLock) IOLockUnlock(pollLock);
+    OSSafeReleaseNULL(oldTimer);
+    OSSafeReleaseNULL(oldLoop);
     if (irqPin.ok) {
         sm8750irq::kick(&irqPin.s->gen[irqPin.slot]);
         while (__atomic_load_n(&running, __ATOMIC_ACQUIRE)) IOSleep(1);
@@ -968,6 +1368,7 @@ void ErhaiTouchHID::releaseBus() {
         irqPin.ok = false;
     }
     ackPendingSleep();
+    OSSafeReleaseNULL(policyService);
     OSSafeReleaseNULL(firmware);
     cancelAllTouches();
     screen.close();
@@ -987,6 +1388,13 @@ void ErhaiTouchHID::releaseBus() {
 
 bool ErhaiTouchHID::start(IOService *provider) {
     injectEnabled = bootArgU32("erhai-touch-inject", 0) != 0;
+    // Under sm8750-dpu-panel=1 NativeGopDisplay sends DCS 0x28/0x10 asynchronously after display off,
+    // which would race 0x13 without DPU coordination; stay on the existing sleep path there.
+    dpuPanelSleep = bootArgU32("sm8750-dpu-panel", 0) == 1;
+    panelSyncLock = IOLockAlloc();
+    pollLock = IOLockAlloc();
+    if (d2wStore.init()) d2wStore.refresh(this, &d2wEnabled);
+    else setProperty(kDoubleTapPropKey, true);
     spi.setRate(spiMaxHz);
 
     char why[160]{};
@@ -1058,6 +1466,12 @@ bool ErhaiTouchHID::start(IOService *provider) {
             IOLog("ErhaiTouch: waiting for NativeGopDisplay IOMFBUUID before publishing native touch screen\n");
         }
     }
+    if (OSDictionary *kbMatch = IOService::nameMatching(SM8750_KEYBOARD_SERVICE)) {
+        keyboardPublish = IOService::addMatchingNotification(
+            gIOFirstPublishNotification, kbMatch, &ErhaiTouchHID::keyboardPublished, this, nullptr);
+        kbMatch->release();
+    }
+    setProperty("TouchGestureArmed", false);
     sleepNotifier = registerSleepWakeInterest(&ErhaiTouchHID::sleepWakeEntry, this);
     if (!irqOk) {
         IOLog("ErhaiTouch: IRQ setup failed: %s; falling back to 2 ms polling\n", why);
@@ -1086,4 +1500,16 @@ bool ErhaiTouchHID::start(IOService *provider) {
 void ErhaiTouchHID::stop(IOService *provider) {
     releaseBus();
     IOService::stop(provider);
+}
+void ErhaiTouchHID::free() {
+    d2wStore.destroy();
+    if (panelSyncLock) {
+        IOLockFree(panelSyncLock);
+        panelSyncLock = nullptr;
+    }
+    if (pollLock) {
+        IOLockFree(pollLock);
+        pollLock = nullptr;
+    }
+    IOService::free();
 }
