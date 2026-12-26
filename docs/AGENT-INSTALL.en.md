@@ -73,7 +73,7 @@ fastboot -s SERIAL getvar unlocked 2>&1
 | Output | Meaning | Next |
 | --- | --- | --- |
 | `is-userspace: no`, `current-slot: a`, `unlocked: yes` | Ready | Step 2 |
-| `is-userspace: yes` | In fastbootd | `fastboot -s SERIAL reboot bootloader`, then check again |
+| `is-userspace: yes` | In fastbootd | Repeat the checks in [Entering fastboot](INSTALL.en.md#entering-fastboot). Stop if Android starts. Check the slot only after confirming `is-userspace: no` |
 | `current-slot: b` | Slot B is active | Without this project installed, return to slot A as described under [Tablet](INSTALL.en.md#tablet) and do not use `--set-active`; with it installed, recover as the [FAQ](FAQ.en.md#the-tablet-stops-in-fastboot-or-starts-android-without-the-boot-menu) describes, and do not install a ColorOS package |
 | `unlocked: no` | Locked | Have the user unlock the bootloader first |
 | `fastboot devices` prints nothing | The tablet is not in fastboot, or the cable or USB port is at fault | Have the user enter fastboot again |

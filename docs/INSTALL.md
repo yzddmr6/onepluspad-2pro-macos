@@ -55,7 +55,9 @@ fastboot -s SERIAL getvar current-slot 2>&1
 fastboot -s SERIAL getvar unlocked 2>&1
 ```
 
-`SERIAL` 是 `fastboot devices` 第一列的序列号，下文的命令都把它换成你的序列号。三项应分别是 `is-userspace: no`（bootloader fastboot）、`current-slot: a`、`unlocked: yes`。显示 `is-userspace: yes` 时平板在 fastbootd，运行 `fastboot -s SERIAL reboot bootloader`。
+`SERIAL` 是 `fastboot devices` 第一列的序列号，下文的命令都把它换成你的序列号。三项应分别是 `is-userspace: no`（bootloader fastboot）、`current-slot: a`、`unlocked: yes`。显示 `is-userspace: yes` 时平板在 fastbootd，先运行 `fastboot -s SERIAL reboot bootloader`，再重新核对上面三项。
+
+**如果 fastboot 界面一闪就回到 Android，请停止安装。** 即使电脑显示 `OKAY`，也只表示平板接受了重启请求。只有在 bootloader fastboot 里核对通过才能继续。不要在 fastbootd 里把 `installer.img` 刷入任何分区。
 
 ## 安装
 
@@ -227,7 +229,7 @@ sudo boot-switch next linux
 
 ## 恢复
 
-原厂引导程序不会被改动，平板总能[进入 fastboot](#进入-fastboot)，总能再运行一次 `fastboot boot installer.img`。
+本项目不改动原厂引导程序。用电脑恢复时，先按[进入 fastboot](#进入-fastboot)一节核对平板状态，确认在 bootloader fastboot 下再运行 `fastboot -s SERIAL boot installer.img`。
 
 ### 平板开不了机
 

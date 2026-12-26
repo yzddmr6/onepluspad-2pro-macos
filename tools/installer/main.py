@@ -178,8 +178,9 @@ class Installer:
                 self.verified.add(role)
 
     def connect(self, timeout=120):
+        need(self.fb.variable('is-userspace') == 'no',
+             'Use bootloader fastboot, not fastbootd. If the tablet returns to Android, stop. Do not flash installer.img.')
         need(self.fb.variable('current-slot') == 'a', 'Only active slot A is supported')
-        need(self.fb.variable('is-userspace') == 'no', 'Use bootloader fastboot, not fastbootd')
         need(self.fb.variable('unlocked').lower() in ('yes', 'true'), 'Unlock the tablet before installation')
         if not self.args.installer_image:
             self.verify_files(['installer'])

@@ -73,7 +73,7 @@ fastboot -s SERIAL getvar unlocked 2>&1
 | 看到 | 判断 | 下一步 |
 | --- | --- | --- |
 | `is-userspace: no`、`current-slot: a`、`unlocked: yes` | 可以继续 | 第 2 步 |
-| `is-userspace: yes` | 在 fastbootd | `fastboot -s SERIAL reboot bootloader` 后重新检查 |
+| `is-userspace: yes` | 在 fastbootd | 按[进入 fastboot](INSTALL.md#进入-fastboot)重新检查。若回到 Android 就停止，确认 `is-userspace: no` 后再判断槽位 |
 | `current-slot: b` | 活动槽是 B | 没装过本项目的，按[平板](INSTALL.md#平板)里的办法回到 A 槽，不要用 `--set-active`；已经装好的，按[常见问题](FAQ.md#开机停在-fastboot或者没有启动菜单直接进了-android)恢复，不要安装 ColorOS 系统包 |
 | `unlocked: no` | 没解锁 | 让用户先解锁 Bootloader |
 | `fastboot devices` 没有输出 | 平板不在 fastboot，或数据线、USB 口有问题 | 让用户重新进入 fastboot |

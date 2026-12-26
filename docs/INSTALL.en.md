@@ -55,7 +55,9 @@ fastboot -s SERIAL getvar current-slot 2>&1
 fastboot -s SERIAL getvar unlocked 2>&1
 ```
 
-`SERIAL` is the serial number in the first column of `fastboot devices`; replace it with yours in the commands below. The three values must be `is-userspace: no` (bootloader fastboot), `current-slot: a` and `unlocked: yes`. If it shows `is-userspace: yes`, the tablet is in fastbootd: run `fastboot -s SERIAL reboot bootloader`.
+`SERIAL` is the serial number in the first column of `fastboot devices`; replace it with yours in the commands below. The three values must be `is-userspace: no` (bootloader fastboot), `current-slot: a` and `unlocked: yes`. If `is-userspace: yes` appears, the tablet is in fastbootd. Run `fastboot -s SERIAL reboot bootloader` and check all three values again.
+
+**Stop if the fastboot screen flashes briefly and the tablet returns to Android.** An `OKAY` response only confirms that the tablet accepted the reboot request. Continue only after all three checks pass in bootloader fastboot. Never flash `installer.img` to any partition from fastbootd.
 
 ## Installation
 
@@ -227,7 +229,7 @@ Do not move to ColorOS 17 either. The community reports that its bootloader cann
 
 ## Recovery
 
-The stock bootloaders are never changed, so the tablet can always [enter fastboot](#entering-fastboot) and can always run `fastboot boot installer.img` again.
+This project leaves the stock bootloaders unchanged. For recovery from a computer, follow [Entering fastboot](#entering-fastboot) and confirm that the tablet is in bootloader fastboot before running `fastboot -s SERIAL boot installer.img`.
 
 ### The tablet does not boot
 

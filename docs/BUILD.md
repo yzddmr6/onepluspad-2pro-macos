@@ -601,7 +601,7 @@ python3 tools/install restore-android --serial SERIAL \
 
 下表按工具打印的信息开头查找。安装器出错时终端最后是 Python 的错误信息，看最后一行；构建检查的问题以 `  - ` 开头逐条列出。没有列出的信息，保留完整输出提 Issue，见[怎么取日志](FAQ.md#怎么取日志)。
 
-安装器启动 RAM 安装环境之后出错时（预览也一样），平板留在 RAM 安装环境，900 秒内没有新命令就自动回到 fastboot。在那之前再运行安装器会停在 `HOST fastboot … getvar current-slot`，120 秒后报 `TimeoutExpired`；可以等它回到 fastboot，或长按电源键强制重启后再[进入 fastboot](INSTALL.md#进入-fastboot)。
+安装器启动 RAM 安装环境之后出错时（预览也一样），平板留在 RAM 安装环境，900 秒内没有新命令就自动回到 fastboot。在那之前再运行安装器会停在 `HOST fastboot … getvar is-userspace`，120 秒后报 `TimeoutExpired`；可以等它回到 fastboot，或长按电源键强制重启后再[进入 fastboot](INSTALL.md#进入-fastboot)。
 
 ### 构建时
 
@@ -639,7 +639,7 @@ python3 tools/install restore-android --serial SERIAL \
 | `--android-gib and --linux-gib apply to install`、`--linux-gib requires a Linux layout` | 容量参数用错了地方 | 只在安装（不含 `update`）时给，`--linux-gib` 只用于含 Linux 的布局 |
 | `--next-boot … is not in layout …` | 这个布局里没有该系统 | 换一个布局里有的系统 |
 | `Only active slot A is supported` | 活动槽是 B | 没装过本项目的，按[平板](INSTALL.md#平板)里的办法回到 A 槽；已经装好的，运行 `fastboot --set-active=a` |
-| `Use bootloader fastboot, not fastbootd` | 平板在 fastbootd | `fastboot -s SERIAL reboot bootloader` |
+| `Use bootloader fastboot, not fastbootd` | 平板在 fastbootd | [进入 fastboot](INSTALL.md#进入-fastboot) |
 | `Unlock the tablet before installation` | Bootloader 没解锁 | 先解锁 |
 | `TimeoutExpired`（停在 `HOST fastboot … getvar`） | 平板不在 fastboot，或序列号写错 | 核对 `fastboot devices` |
 | `… digest differs`、`… file size differs`、`Missing …` | 安装包损坏或不完整 | 重新构建，或重新复制安装包目录 |
