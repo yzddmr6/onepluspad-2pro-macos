@@ -141,7 +141,8 @@ public:
             st_.phase = Phase::Suspending;
             return;
         }
-        if (hboostActive_ && hb.ready && hb.pd == activePd_) {
+        const bool pendingNonZero = hadOtherInFlight && hboostReqCode_ != 0;
+        if ((hboostActive_ || pendingNonZero) && hb.ready && hb.pd == activePd_) {
             st_.phase = Phase::Suspending;
             hboostReqCode_ = 0;
             hboostReqSeq_ = hw_.requestHboost(hw_.ctx, 0);
