@@ -30,6 +30,7 @@
 #include "HidReports.h"
 #include "PowerKey.h"
 #include "Sm8750PmicIrq.h"
+#include <Sm8750BoardServices.h>
 #include <Sm8750PowerContract.h>
 
 using namespace erhaibuttons;
@@ -199,6 +200,7 @@ class ErhaiButtons : public IOService {
   volatile uint32_t fTaken = 0;   // the peripherals whose interrupt came since the thread last cleared their latches
   bool fInterrupt = false;        // both peripherals' interrupts arrive
   Debounce fFilter;
+  VolumeKeys fVolume;
   uint8_t fDown = 0, fSent = 0, fPon = 0, fGpio = 0;
   uint64_t fSamples = 0, fStartMs = 0;
   uint32_t fReadErrors = 0, fEdges = 0, fReports = 0, fSendErrors = 0;
@@ -483,6 +485,20 @@ void ErhaiButtons::keyThread(void *self, wait_result_t)
   }
 }
 
+// sm8750-rotated gives touch the panel angle read back from CoreGraphics, including rotation lock.
+static uint64_t panelRotation()
+{
+  OSDictionary *match = IOService::nameMatching(SM8750_TOUCH_SERVICE);
+  IOService *touch = match ? IOService::copyMatchingService(match) : nullptr;
+  OSSafeReleaseNULL(match);
+  OSObject *value = touch ? touch->copyProperty(PAT_PROPERTY) : nullptr;
+  OSSafeReleaseNULL(touch);
+  OSNumber *angle = OSDynamicCast(OSNumber, value);
+  const uint64_t degrees = angle ? angle->unsigned64BitValue() : UINT64_MAX;
+  OSSafeReleaseNULL(value);
+  return degrees;
+}
+
 // One look at the keys. False: they could not be read, or a report did not get through.
 bool ErhaiButtons::sample()
 {
@@ -503,6 +519,7 @@ bool ErhaiButtons::sample()
     note("read error %u: %s %s (status %08x); counted as all keys up", fReadErrors, which, resultName(result), status);
   }
   const uint8_t down = fFilter.update(valid, valid ? decodeKeys(pon, gpio) : 0, nowMs());
+  const uint8_t mapped = fVolume.map(down, fDown, fSent, panelRotation);
   if (const uint8_t changed = down ^ fDown) {
     fDown = down;
     for (uint8_t bit = 1; bit & kKeysAll; bit = uint8_t(bit << 1)) {
@@ -519,7 +536,7 @@ bool ErhaiButtons::sample()
   const uint64_t at = nowMs();
   const uint32_t longs = fPower.longPresses();
   const PowerStep step = fPower.update(power, hold, at, &heldMs);
-  const uint8_t report = fPower.report(down, kKeysAll);
+  const uint8_t report = fPower.report(mapped, kKeysAll);
   if (step == PowerStep::ask) askPolicy(heldMs, report);
   else if (fPower.longPresses() != longs)
     note("power key: held %u ms: a long press, macOS's (HID Power usage down now, up at the release)", kLongPressMs);
