@@ -1672,16 +1672,19 @@ extern "C" int sm8750_video_native_enc_close(uint32_t sid)
   auto &core = gBringup;
   int rc = 0;
   if (owner) {
+    const int sessionRc = owner->error ? owner->error : owner->tx.stats.error;
     rc = coreError();
     if (owner->gone || (!rc && owner->residentCleanReject && !owner->attempted)) {
       rc = 0;
-    } else {
-      if (!rc) rc = owner->error ? owner->error : owner->tx.stats.error;
-      if (!rc && owner->attempted) rc = owner->tx.shutdown();
-      if (rc && restartCore(rc)) rc = 0;
+    } else if (!rc && owner->attempted && (!sessionRc || owner->tx.sessionRecoverable())) {
+      // A stream that the firmware refuses ends only its session: STOP and CLOSE fence the arena (Linux iris_common.c).
+      rc = owner->tx.shutdown(sessionRc != 0);
+    } else if (!rc) {
+      rc = sessionRc;
     }
+    if (rc && restartCore(rc)) rc = 0;
     note("V11 native enc close session %08x result %d error %d gone %u raw %u/%u bs %u/%u stop %u/%u close %u",
-         sid, rc, owner->error ? owner->error : owner->tx.stats.error, unsigned(owner->gone), owner->tx.stats.rawQueued, owner->tx.stats.rawDone,
+         sid, rc, sessionRc, unsigned(owner->gone), owner->tx.stats.rawQueued, owner->tx.stats.rawDone,
          owner->tx.stats.bsQueued, owner->tx.stats.bsDone,
          unsigned(owner->tx.stats.stopRawAck), unsigned(owner->tx.stats.stopBsAck),
          unsigned(owner->tx.stats.closeAck));
