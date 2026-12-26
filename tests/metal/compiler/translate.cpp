@@ -12,8 +12,13 @@
 #include "compiler/nir/nir_serialize.h"
 #include "util/blob.h"
 
-// Returns the NIR's size, or -1 with a sentence in error.
-extern "C" __attribute__((visibility("default"))) int64_t translate(const void *bitcode, size_t size, const shader::CompileKey *key, shader::CompiledStage *stage, void *nir, size_t capacity, char error[512]) try {
+namespace {
+
+struct Barrier {
+    uint32_t memory, execution;
+};
+
+compiler::Translation translateStages(const void *bitcode, size_t size, const shader::CompileKey *key, shader::CompiledStage *stage) {
     static compiler::CodeGenerator generator;
     static std::string problem;
     static auto whole = compiler::Compiler::create(problem);
@@ -24,7 +29,15 @@ extern "C" __attribute__((visibility("default"))) int64_t translate(const void *
     if (!module) throw compiler::Refusal(llvm::toString(module.takeError()));
     const auto entry = compiler::readEntryPoint(**module);
     auto result = compiler::Translator(entry, **module, *key, generator.options()).run();
-    memcpy(stage, std::get<0>(code).data(), sizeof *stage);
+    if (stage) memcpy(stage, std::get<0>(code).data(), sizeof *stage);
+    return result;
+}
+
+}  // namespace
+
+// Returns the NIR's size, or -1 with a sentence in error.
+extern "C" __attribute__((visibility("default"))) int64_t translate(const void *bitcode, size_t size, const shader::CompileKey *key, shader::CompiledStage *stage, void *nir, size_t capacity, char error[512]) try {
+    auto result = translateStages(bitcode, size, key, stage);
     auto *to = static_cast<uint8_t *>(nir);
     size_t written = 0;
     for (auto *s : result.stages) {
@@ -40,6 +53,39 @@ extern "C" __attribute__((visibility("default"))) int64_t translate(const void *
         blob_finish(&bytes);
     }
     return written;
+} catch (const std::exception &e) {
+    snprintf(error, 512, "%s", e.what());
+    return -1;
+}
+
+// Returns the count of NIR barriers with their mesa_scope fields, or -1 on error.
+extern "C" __attribute__((visibility("default"))) int64_t barriers(const void *bitcode, size_t size, const shader::CompileKey *key, Barrier *out, size_t capacity, char error[512]) try {
+    auto result = translateStages(bitcode, size, key, nullptr);
+    size_t count = 0;
+    bool overflow = false;
+    for (auto *s : result.stages) {
+        if (!overflow) {
+            nir_foreach_function_impl (impl, s) {
+                nir_foreach_block (block, impl) {
+                    nir_foreach_instr (instr, block) {
+                        if (instr->type != nir_instr_type_intrinsic) continue;
+                        auto *b = nir_instr_as_intrinsic(instr);
+                        if (b->intrinsic != nir_intrinsic_barrier) continue;
+                        if (count == capacity) {
+                            overflow = true;
+                            break;
+                        }
+                        out[count++] = {uint32_t(nir_intrinsic_memory_scope(b)), uint32_t(nir_intrinsic_execution_scope(b))};
+                    }
+                    if (overflow) break;
+                }
+                if (overflow) break;
+            }
+        }
+        ralloc_free(s);
+    }
+    if (overflow) throw compiler::Refusal("Too many NIR barriers");
+    return count;
 } catch (const std::exception &e) {
     snprintf(error, 512, "%s", e.what());
     return -1;

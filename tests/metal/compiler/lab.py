@@ -49,6 +49,12 @@ BUILD = Path(os.environ['METAL_COMPILER_LAB'])
 _compiler = c.CDLL(str(BUILD / 'compiler.so'), os.RTLD_LOCAL | os.RTLD_NOW)
 _compiler.translate.argtypes = [c.c_char_p, c.c_size_t, c.POINTER(CompileKey), c.POINTER(CompiledStage), c.c_void_p, c.c_size_t, c.c_char_p]
 _compiler.translate.restype = c.c_int64
+class Barrier(c.Structure):
+    _fields_ = [('memory', c.c_uint32), ('execution', c.c_uint32)]
+
+
+_compiler.barriers.argtypes = [c.c_char_p, c.c_size_t, c.POINTER(CompileKey), c.POINTER(Barrier), c.c_size_t, c.c_char_p]
+_compiler.barriers.restype = c.c_int64
 _nir = c.create_string_buffer(64 << 20)
 _gpu = None
 
@@ -62,6 +68,16 @@ def compile(bitcode, stage, samples=1, amplification=1, threads=(0, 0, 0), tesse
     if size < 0:
         raise Refused(error.value.decode())
     return _nir.raw[:size], header
+
+
+def barriers(bitcode, stage=COMPUTE):
+    """The (memory_scope, execution_scope) mesa_scope pairs of every NIR barrier in a compiled function."""
+    key = CompileKey(stage=stage, samples=1, amplification=1)
+    out, error = (Barrier * 64)(), c.create_string_buffer(512)
+    count = _compiler.barriers(bitcode, len(bitcode), key, out, len(out), error)
+    if count < 0:
+        raise Refused(error.value.decode())
+    return [(b.memory, b.execution) for b in out[:count]]
 
 
 def gpu():

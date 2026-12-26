@@ -358,6 +358,43 @@ call void @air.atomic.fence(i32 %r0, i32 4, i32 1)""", [I], [I], [[1, 2, 3, 4]],
                              'declare void @air.wg.barrier(i32, i32)\ndeclare i2 @llvm.bitreverse.i2(i2)\ndeclare void @air.atomic.fence(i32, i32, i32)')
         self.assertEqual([2, 1, 3, 0], got)
 
+    def test_barrier_memory_scopes(self):
+        """AIR/OpenCL scopes 0..4 map to exact Mesa memory scopes in both barriers and fences."""
+        # Mesa mesa_scope (shader_enums.h): NONE=0, INVOCATION=1, SUBGROUP=2, WORKGROUP=4, DEVICE=6.
+        mesa = {0: 1, 1: 4, 2: 6, 3: 6, 4: 2}
+        inspect = lambda calls, decls: lab.barriers(air.assemble(air.kernel('\n'.join(calls + ['%r0 = add i32 %x0, 0']), [I], [I], decls)))
+
+        with self.subTest('wg.barrier-2arg'):
+            got = inspect([f'call void @air.wg.barrier(i32 1, i32 {s})' for s in range(5)], 'declare void @air.wg.barrier(i32, i32)')
+            self.assertEqual([(mesa[s], 2 if s == 4 else 4) for s in range(5)], got)
+
+        with self.subTest('wg.barrier-3arg'):
+            got = inspect([f'call void @air.wg.barrier(i32 1, i32 1, i32 {s})' for s in range(5)] + ['call void @air.wg.barrier(i32 0, i32 1, i32 2)'],
+                          'declare void @air.wg.barrier(i32, i32, i32)')
+            self.assertEqual([(mesa[s], 4) for s in range(5)] + [(0, 4)], got)
+
+        with self.subTest('simdgroup.barrier-3arg'):
+            got = inspect([f'call void @air.simdgroup.barrier(i32 1, i32 1, i32 {s})' for s in range(5)],
+                          'declare void @air.simdgroup.barrier(i32, i32, i32)')
+            self.assertEqual([(mesa[s], 2) for s in range(5)], got)
+
+        with self.subTest('atomic.fence'):
+            got = inspect([f'call void @air.atomic.fence(i32 1, i32 1, i32 {s})' for s in range(5)],
+                          'declare void @air.atomic.fence(i32, i32, i32)')
+            self.assertEqual([(mesa[s], 0) for s in range(5)], got)
+
+        with self.subTest('wg.barrier-no-memory-scope-ignored'):
+            self.assertEqual([(0, 4)], inspect(['call void @air.wg.barrier(i32 0, i32 1, i32 5)'], 'declare void @air.wg.barrier(i32, i32, i32)'))
+
+        with self.subTest('atomic.fence-noop'):
+            self.assertEqual([], inspect(['call void @air.atomic.fence(i32 0, i32 0, i32 5)'], 'declare void @air.atomic.fence(i32, i32, i32)'))
+
+        for call, decl in (('call void @air.wg.barrier(i32 1, i32 5)', 'declare void @air.wg.barrier(i32, i32)'),
+                           ('call void @air.wg.barrier(i32 1, i32 1, i32 5)', 'declare void @air.wg.barrier(i32, i32, i32)'),
+                           ('call void @air.atomic.fence(i32 1, i32 1, i32 5)', 'declare void @air.atomic.fence(i32, i32, i32)')):
+            with self.subTest(call), self.assertRaisesRegex(lab.Refused, 'unknown memory scope'):
+                inspect([call], decl)
+
     def test_inline_assembly(self):
         """Chromium has an empty statement in each of its loops."""
         loop = """br label %start
