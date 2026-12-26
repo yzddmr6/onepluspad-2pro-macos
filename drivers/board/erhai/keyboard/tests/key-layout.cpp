@@ -162,6 +162,8 @@ int main() {
         assert(!erhaiwire::parseInjectReport("",0,cmd,data));
         assert(!erhaiwire::parseInjectReport("01 04 00",8,cmd,data));
         assert(!erhaiwire::parseInjectReport("03 00 00 00 00",14,cmd,data));
+        const char *t="03 03 34 02 78 01 01 00";
+        assert(erhaiwire::parseInjectReport(t,strlen(t),cmd,data) && cmd==3 && data[1]==0x34 && data[4]==1 && data[6]==0);
         assert(!erhaiwire::parseInjectReport("02 zz 00 00 00",14,cmd,data));
         assert(!erhaiwire::parseInjectReport("02 700 00 00 00",15,cmd,data));
     }

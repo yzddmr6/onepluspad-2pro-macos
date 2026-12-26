@@ -616,6 +616,9 @@ void sendKeys() {
         IOLockUnlock(gInjectLock);
     }
 }
+bool touchPacket(const uint8_t *d,unsigned n) {
+    return devices[1]->pad.raw.update(d,n,[](const erhaiwire::Contacts &next){devices[1]->pad.publish(next,deliverTouch);});
+}
 void drainInject() {
     if(!gInjectLock) return;
     for(;;) {
@@ -627,6 +630,7 @@ void drainInject() {
         if(!session.online) continue;
         if(item.cmd==1){++session.keyPackets;session.keys.keyboard(item.data);sendKeys();}
         else if(item.cmd==2){++session.keyPackets;session.keys.consumer(item.data);sendKeys();}
+        else if(item.cmd==3 && touchEnabled())touchPacket(item.data,7);
         IOLockLock(gInjectLock);
         ++gInjected;
         IOLockUnlock(gInjectLock);
@@ -848,10 +852,7 @@ void frame(const uint8_t *f) {
         sendKeys();
     } else if(cmd==3) {
         if (!touchEnabled()) {++session.touchOffline; return;}
-        auto publish = [](const erhaiwire::Contacts &next) {
-            devices[1]->pad.publish(next, deliverTouch);
-        };
-        if (devices[1]->pad.raw.update(d, n, publish)) {
+        if (touchPacket(d, n)) {
             ++session.touchPackets;
             session.lastTouchRx = session.lastRx;
             session.touchRxErr = false;

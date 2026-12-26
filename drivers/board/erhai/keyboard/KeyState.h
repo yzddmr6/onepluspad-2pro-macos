@@ -81,7 +81,7 @@ struct KeyState {
     }
 };
 // Parse a hex byte sequence "<cmd> <payload...>" for dev-only cover report injection:
-// cmd 1 (8-byte boot keyboard report) or cmd 2 (4-byte consumer report).
+// cmd 1 (8-byte boot keyboard report), cmd 2 (4-byte consumer report) or cmd 3 (7 bytes: one contact, its count, the buttons).
 inline bool parseInjectReport(const char *s, size_t n, uint8_t &cmd, uint8_t (&data)[8]) {
     uint8_t raw[9]={}; unsigned count=0; size_t i=0;
     auto hex=[](char c)->int {
@@ -100,7 +100,7 @@ inline bool parseInjectReport(const char *s, size_t n, uint8_t &cmd, uint8_t (&d
         i+=2;
         if(i<n && s[i]!=' ' && s[i]!='\t' && s[i]!='\n' && s[i]!='\r') return false;
     }
-    if((raw[0]==1 && count==9) || (raw[0]==2 && count==5)) {
+    if((raw[0]==1 && count==9) || (raw[0]==2 && count==5) || (raw[0]==3 && count==8)) {
         cmd=raw[0];
         for(unsigned j=0;j<8;++j) data[j]=j+1<count?raw[j+1]:0;
         return true;
