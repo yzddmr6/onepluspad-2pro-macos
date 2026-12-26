@@ -136,12 +136,18 @@ nir_def *arcsine(nir_builder *b, nir_def *x) {
 }
 // The angle of (x, y), from the series of Abramowitz and Stegun 4.4.49 for the smaller coordinate over the larger.
 nir_def *angle(nir_builder *b, nir_def *y, nir_def *x) {
-    nir_def *rise = nir_fabs(b, y), *run = nir_fabs(b, x), *greater = nir_fmax(b, rise, run);
-    nir_def *slope = nir_bcsel(b, nir_feq_imm(b, greater, 0), like(b, x, 0), nir_fdiv(b, nir_fmin(b, rise, run), greater));
+    x = nir_f2f32(b, x);
+    y = nir_f2f32(b, y);
+    nir_def *rise = nir_fabs(b, y), *run = nir_fabs(b, x), *steep = nir_flt(b, run, rise);
+    // Keep both coordinates even if one is NaN. Above 2^126 the reciprocal can flush to zero, so put the denominator below 2^126.
+    nir_def *n = nir_bcsel(b, steep, run, rise), *d = nir_bcsel(b, steep, rise, run);
+    nir_def *scale = nir_bcsel(b, nir_fgt_imm(b, d, 0x1p126), nir_imm_float(b, 0.25), nir_imm_float(b, 1));
+    nir_def *slope = nir_bcsel(b, nir_feq_imm(b, d, 0), n, nir_fdiv(b, nir_fmul(b, n, scale), nir_fmul(b, d, scale)));
     nir_def *p = polynomial(b, nir_fmul(b, slope, slope), {0.0028662257, -0.0161657367, 0.0429096138, -0.0752896400, 0.1065626393, -0.1420889944, 0.1999355085, -0.3333314528, 1});
-    p = nir_fmul(b, p, slope);
-    p = nir_bcsel(b, nir_flt(b, run, rise), nir_fsub_imm(b, M_PI_2, p), p);
-    p = nir_bcsel(b, nir_flt_imm(b, x, 0), nir_fsub_imm(b, M_PI, p), p);
+    nir_def *diagonal = nir_iand(b, nir_feq_imm(b, rise, INFINITY), nir_feq_imm(b, run, INFINITY));
+    p = nir_bcsel(b, diagonal, nir_imm_float(b, M_PI_4), nir_fmul(b, p, slope));
+    p = nir_bcsel(b, steep, nir_fsub_imm(b, M_PI_2, p), p);
+    p = nir_bcsel(b, nir_ilt_imm(b, x, 0), nir_fsub_imm(b, M_PI, p), p);   // the sign bit includes -0
     return nir_copysign(b, p, y);
 }
 nir_def *roundAway(nir_builder *b, nir_def *x) {
@@ -172,9 +178,17 @@ nir_def *root(nir_builder *b, nir_def *x, nir_def *n) {
     nir_def *negative = nir_bcsel(b, nir_i2b(b, nir_iand_imm(b, n, 1)), nir_fneg(b, magnitude), like(b, x, NAN));
     return nir_bcsel(b, nir_flt_imm(b, x, 0), negative, magnitude);
 }
-nir_def *hypotenuse(nir_builder *b, nir_def *x, nir_def *y) {              // scaled, so that no square overflows
-    nir_def *greater = nir_fmax(b, nir_fabs(b, x), nir_fabs(b, y)), *slope = nir_fdiv(b, nir_fmin(b, nir_fabs(b, x), nir_fabs(b, y)), greater);
-    return nir_bcsel(b, nir_feq_imm(b, greater, 0), greater, nir_fmul(b, greater, nir_fsqrt(b, nir_fadd_imm(b, nir_fmul(b, slope, slope), 1))));
+nir_def *hypotenuse(nir_builder *b, nir_def *x, nir_def *y) {
+    x = nir_f2f32(b, x);
+    y = nir_f2f32(b, y);
+    nir_def *greater = nir_fmax(b, nir_fabs(b, x), nir_fabs(b, y));
+    // Put binary32 exponents [-126,128) in [-51,63]. The sum fits through 2^127 and a flushed square contributes less than 2^-24.
+    nir_def *scale = nir_bcsel(b, nir_flt_imm(b, greater, 0x1p-51), nir_imm_float(b, 0x1p75),
+                               nir_bcsel(b, nir_fgt_imm(b, greater, 0x1p63), nir_imm_float(b, 0x1p-65), nir_imm_float(b, 1)));
+    x = nir_fmul(b, x, scale);
+    y = nir_fmul(b, y, scale);
+    nir_def *length = nir_fsqrt(b, nir_fadd(b, nir_fmul(b, x, x), nir_fmul(b, y, y)));
+    return nir_bcsel(b, nir_feq_imm(b, greater, INFINITY), greater, nir_fdiv(b, length, scale));
 }
 nir_def *logarithmOfOneAnd(nir_builder *b, nir_def *x) {
     nir_def *near = nir_fmul_imm(b, inverseHyperbolicTangent(b, nir_fdiv(b, x, nir_fadd_imm(b, x, 2))), 2);
