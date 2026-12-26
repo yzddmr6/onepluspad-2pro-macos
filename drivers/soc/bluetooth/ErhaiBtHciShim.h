@@ -617,7 +617,8 @@ struct ErhaiBtHciShim {
     out[2] = 0x20u;
     out[3] = 0x06u;
     out[4] = enable ? 0x01u : 0x00u;
-    out[5] = enable ? (filterDup > 2u ? 1u : filterDup) : 0x00u;
+    // This scan is continuous. Filter_Duplicates 2 requires nonzero Duration and Period (Core Vol 4 Part E 7.8.65).
+    out[5] = enable && filterDup ? 0x01u : 0x00u;
     out[6] = 0x00u;
     out[7] = 0x00u;
     out[8] = 0x00u;
@@ -694,7 +695,6 @@ struct ErhaiBtHciShim {
                                uint8_t oat, uint8_t filterPolicy, uint16_t interval, uint16_t window)
   {
     enable = enable ? 1u : 0u;
-    filterDup = filterDup > 2u ? 1u : filterDup;
     scanType = scanType ? 1u : 0u;
     stripRandomOwnAddr(oat, hasRandomAddress);
     filterPolicy = uint8_t(filterPolicy & 0x03u);

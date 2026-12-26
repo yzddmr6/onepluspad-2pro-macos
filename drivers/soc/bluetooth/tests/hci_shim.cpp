@@ -998,7 +998,7 @@ static void testSrsAtomicScanTranslation()
   assert(shim.forwardRealRx(cc2041Ok, sizeof(cc2041Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
   drainAllTx(shim, txIn, toCtrl, toHost);
   assert(toCtrl.size() == 1u);
-  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x01, 0x02, 0x00, 0x00, 0x00, 0x00}));
+  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00}));
   toCtrl.clear();
   assert(shim.forwardRealRx(cc2042Ok, sizeof(cc2042Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
   rxOut.clear();
@@ -1027,12 +1027,14 @@ static void testSrsAtomicScanTranslation()
   assert(!shim.leScanActive && !shim.txPending());
 
   // 6. _BCM_OlympicLESetScanEnable (0xfe29) -> one 0x2042, which leaves the parameters as 0x2041 set them -> its own reply.
-  for (const bool on : {true, false}) {
+  struct Scan { bool on; uint8_t requested, expected; };
+  const Scan scans[] = {{true, 1, 1}, {true, 2, 1}, {true, 0, 0}, {false, 1, 0}};
+  for (const auto &[on, requested, expected] : scans) {
     toCtrl.clear();
-    txIn.push({0x01, 0x29, 0xfe, 0x09, uint8_t(on ? 0x43 : 0x00), 0x02, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00});
+    txIn.push({0x01, 0x29, 0xfe, 0x09, uint8_t(on ? 0x43 : 0x00), 0x02, requested, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00});
     drainAllTx(shim, txIn, toCtrl, toHost);
     assert(toCtrl.size() == 1u);
-    assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, on, on, 0x00, 0x00, 0x00, 0x00}));
+    assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, on, expected, 0x00, 0x00, 0x00, 0x00}));
     assert(shim.forwardRealRx(cc2042Ok, sizeof(cc2042Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
     rxOut.clear();
     shim.drainRx([&](const uint8_t *p, size_t n) {
