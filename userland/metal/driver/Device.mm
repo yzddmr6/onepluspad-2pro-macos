@@ -219,19 +219,19 @@ void startThread(const char *name, std::function<void()> run) {
     if (slice) logRefusal(@"a slice of an IOSurface");
     return slice ? nil : [self newTextureWithDescriptor:descriptor iosurface:surface plane:plane];
 }
-// The surface behind a texture that another process can open; Metal adds what the texture is.
-- (NSDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescriptor *)descriptor {
+// The surface behind a texture that another process can open; Metal mutates the dictionary to add what the texture is.
+- (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescriptor *)descriptor {
     const format::Info &info = format::info(descriptor.pixelFormat);
     if (descriptor.textureType != MTLTextureType2D || descriptor.mipmapLevelCount != 1 || info.blockWidth != 1 || !info.blockBytes) return nil;
     const NSUInteger alignment = _gpu->limits.linearTextureAlignment;
     const NSUInteger bytesPerRow = (descriptor.width * info.blockBytes + alignment - 1) / alignment * alignment;
-    return @{
+    return [@{
         (__bridge NSString *)kIOSurfaceWidth: @(descriptor.width),
         (__bridge NSString *)kIOSurfaceHeight: @(descriptor.height),
         (__bridge NSString *)kIOSurfaceBytesPerElement: @(info.blockBytes),
         (__bridge NSString *)kIOSurfaceBytesPerRow: @(bytesPerRow),
         (__bridge NSString *)kIOSurfaceAllocSize: @(bytesPerRow * descriptor.height),
-    };
+    } mutableCopy];
 }
 
 - (MTLSize)sparseTileSizeWithTextureType:(MTLTextureType)type pixelFormat:(MTLPixelFormat)format sampleCount:(NSUInteger)samples { return {}; }
