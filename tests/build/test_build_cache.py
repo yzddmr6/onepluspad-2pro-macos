@@ -508,9 +508,8 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         base_digests = recipe_digests()
         modes = plistlib.loads((self.root / 'display-override.plist').read_bytes())['scale-resolutions']
         self.assertEqual([struct.unpack('>II', m) for m in modes],
-                         [(4522, 3200), (3876, 2742), (3392, 2400), (3016, 2134), (2714, 1920)])
-        board_path.write_text(original.replace('scales_percent = [150, 175, 200, 225, 250]',
-                                               'scales_percent = [150, 200, 250]'))
+                         [(3816, 2700), (3392, 2400), (2968, 2100), (2544, 1800), (2120, 1500)])
+        board_path.write_text(original.replace('[1908, 1350], ', ''))
         s = snap()
         digests = recipe_digests()
         self.assertNotEqual(s['display'], base['display'])
