@@ -48,11 +48,15 @@ constexpr bool validDpTiming(const DpTiming &timing)
 
 constexpr unsigned kDpRgb8BitsPerPixel = 24;
 
+// 8b/10b: a lane carries rate x 8 / 10 of payload. The blanking is in the pixel clock.
+constexpr bool dpCarries(DpLink link, uint32_t pixelKhz)
+{
+  return uint64_t(pixelKhz) * kDpRgb8BitsPerPixel <= uint64_t(link.lanes) * link.rateKhz * 8;
+}
+
 constexpr bool edidModeFits(const DpTiming &timing, DpLink link)
 {
-  // 8b/10b: a lane carries rate x 8 / 10 of payload. The blanking is in the pixel clock.
-  return validDpTiming(timing) && validDpLink(link) &&
-         uint64_t(timing.pixelKhz) * kDpRgb8BitsPerPixel <= uint64_t(link.lanes) * link.rateKhz * 8;
+  return validDpTiming(timing) && validDpLink(link) && dpCarries(link, timing.pixelKhz);
 }
 
 constexpr bool dpStreamFits(const DpTiming &timing, DpLink link)

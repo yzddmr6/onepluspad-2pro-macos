@@ -611,6 +611,15 @@ static void testTrainSuccess()
     CHECK(sink.reads == 3 && sink.writes == 5 && sink.disableWrites == 1);
   }
   {
+    // UHD60 is HBR2's on four lanes and HBR3's on two; what carries less comes after what carries it.
+    const std::vector<StatusBytes> noLock(4, kCrPending);
+    Sink sink{{{kDpHbr2Khz, 4}, noLock}, {{kDpHbr3Khz, 4}, noLock}, {{kDpHbrKhz, 4}, noLock}, {{kDpRbrKhz, 4}, noLock},
+              {{kDpHbr3Khz, 2}, noLock}, {{kDpHbr2Khz, 2}}};
+    sink.caps[1] = 0x1e;
+    const auto result = trainDpLink(sink, 4, 533250);
+    CHECK(result.status == Train::Trained && result.attempts == 6 && result.link.rateKhz == kDpHbr2Khz && result.link.lanes == 2);
+  }
+  {
     StatusBytes requestSwing3{0x11, 0x01, 0, 0, 0x0e, 0x03}; // lane 3 lacks CR, lane 0 asks (2,3), lane 2 swing 3
     StatusBytes requestEq{0x77, 0x77, 0, 0, 0x0d};     // EQ bits set but alignment pending
     Sink sink{{{kDpHbr2Khz, 4},
@@ -1102,7 +1111,7 @@ static void testHotplug()
   DpHotplug port;
   const std::vector<StatusBytes> noLock(4, kCrPending);
   HotplugSink sink{{{kDpHbr2Khz, 4}, noLock}, {{kDpHbrKhz, 4}, noLock}, {{kDpRbrKhz, 4}, noLock},
-                   {{kDpHbr2Khz, 2}}, {{kDpHbr2Khz, 4}}, {{kDpHbr2Khz, 2}}};
+                   {{kDpHbr2Khz, 2}}, {{kDpRbrKhz, 4}}, {{kDpHbr2Khz, 2}}};
   checkParked(port, sink);
   CHECK(port.hpd(sink, false, true, 4) == Hotplug::Disconnected);
   CHECK(port.hpd(sink, true, false, 3) == Hotplug::InvalidPinLanes);
@@ -1140,7 +1149,7 @@ static void testHotplug()
   for (unsigned cycle = 0; cycle < 6; ++cycle) {
     const DpTiming &mode = cycle & 1 ? k1440p60 : k1080p60;
     sink.edid = wireEdid({baseBlock(mode)});
-    sink.script.push_back({{kDpHbr2Khz, 2}});
+    sink.script.push_back({{cycle & 1 ? kDpHbr2Khz : kDpHbrKhz, 2}});   // no faster than the mode needs
     CHECK(port.hpd(sink, true, false, 2) == Hotplug::Active);
     CHECK(port.modes().count == 1 && port.modes().modes[0].pixelHz == mode.pixelKhz * 1000);
     CHECK(port.hpd(sink, false, false, 0) == Hotplug::Disconnected);
@@ -1163,14 +1172,14 @@ static void testHotplugErrors()
     CHECK(port.hpd(sink, false, false, 0) == Hotplug::Disconnected && sink.teardowns == 1);
   }
 
-  HotplugSink sink{{{kDpHbr2Khz, 2}}, {{kDpHbr2Khz, 2}}, {{kDpHbr2Khz, 2}}};
+  HotplugSink sink{{{kDpHbrKhz, 2}}, {{kDpHbrKhz, 2}}};
   sink.edid = wireEdid({baseBlock(k1080p60)});
   sink.edid[126] = 1; // corrupt the checksum and make the extension count plausible
   CHECK(port.hpd(sink, true, false, 2) == Hotplug::BadEdid && sink.edidReads == 8 && sink.reads == 1);
   checkParked(port, sink);
 
   sink.edid = wireEdid({baseBlock(k4k60Cta)});
-  CHECK(port.hpd(sink, true, true, 2) == Hotplug::NoMode && !sink.starts && sink.attempt == 1);
+  CHECK(port.hpd(sink, true, true, 2) == Hotplug::NoMode && !sink.starts && !sink.attempt);
   checkParked(port, sink);
   sink.edid = wireEdid({baseBlock(k1080p60)});
   sink.failStream = true;
@@ -1190,7 +1199,7 @@ static void testHotplugErrors()
 static void testBranchHotplug()
 {
   DpHotplug port;
-  HotplugSink sink{{{kDpHbr2Khz, 2}}, {{kDpHbr2Khz, 2}}, {{kDpHbr2Khz, 2}}, {{kDpHbr2Khz, 2}}, {{kDpHbr2Khz, 2}}};
+  HotplugSink sink{{{kDpHbrKhz, 2}}, {{kDpHbrKhz, 2}}, {{kDpHbr2Khz, 2}}, {{kDpHbr2Khz, 2}}, {{kDpHbr2Khz, 2}}};
   sink.caps[5] = 0x15; // TMDS branch, detailed port caps
   sink.caps[7] = 2;
   sink.sinkCount = 0x40; // CP_READY alone means zero sinks

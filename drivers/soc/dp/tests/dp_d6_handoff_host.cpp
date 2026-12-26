@@ -148,8 +148,10 @@ void testSidesAndLanes()
   both.insert(both.end(), kUp.begin(), kUp.end());
   CHECK(r.run() == both && r.out.link().lanes == 2 && r.m.port.orientation == 0);
   // A cable that carries less: the next rate down, and the modes that fit it.
+  CHECK(r.m.turbo);
   r.port(false);
   r.run();
+  CHECK(!r.m.turbo);
   r.m.goodRate = kDpHbr2Khz;
   r.port(true);
   CHECK((r.run() == Log{"hold", "power", "start 2560", "plugged"}) && r.out.link().rateKhz == kDpHbr2Khz && r.m.shown.count == 2);
@@ -162,7 +164,9 @@ void testModes()
   r.run();
   r.d.mode = r.m.shown.modes[1].timing;
   CHECK((r.run() == Log{"stop", "start 2560", "plugged"}) && r.link(kLinkActiveHorVer) == (1440u << 16 | 2560));
-  CHECK(r.link(kLinkTu) == 0x23 && r.link(kLinkValidBoundary) == 0x260011 && r.link(kLinkValidBoundary2) == 0x910021);
+  CHECK(r.out.link().rateKhz == kDpHbr2Khz);
+  const DpTransferUnit unit = dpTransferUnit(241500, 2560, 160, kDpHbr2Khz, 2);
+  CHECK(r.link(kLinkTu) == unit.tu && r.link(kLinkValidBoundary) == unit.validBoundary && r.link(kLinkValidBoundary2) == unit.validBoundary2);
   CHECK(r.run().empty());
   // It outlives the display's sleep, which is no unplugging.
   r.d.on = false;
@@ -363,10 +367,10 @@ void testModeAdmission()
   };
   r.m.edid = makeEdid(kUhd60, {kCta, displayId()});
   replug(3);
-  streams(kDpHbr3Khz, 4, 3840, 594000, 5);   // the DTD and the VIC of UHD60 are one mode
+  streams(kDpHbr2Khz, 4, 3840, 594000, 5);   // the DTD and the VIC of UHD60 are one mode
 
   replug(4);   // 594 MHz is past two lanes: the first of the display's modes that fits
-  streams(kDpHbr3Khz, 2, 2560, 241500, 4);
+  streams(kDpHbr2Khz, 2, 2560, 241500, 4);
   CHECK(r.m.shown.modes[1].timing.pixelKhz == 148500);
   CHECK(r.m.shown.modes[2].refresh == 24u << 16);
   CHECK(r.m.shown.modes[3].timing.pixelKhz == 297000 && r.m.shown.modes[3].refresh == 30u << 16);
@@ -376,11 +380,12 @@ void testModeAdmission()
   r.m.lostEdid = kIntTimeout;
   r.m.edid[127] ^= 1;
   CHECK((r.run() == Log{"stop", "start 3840", "plugged"}));
-  streams(kDpHbr3Khz, 2, 3840, 297000, 4);
+  streams(kDpHbr2Khz, 2, 3840, 297000, 4);
   r.d.mode = r.m.shown.modes[1].timing;
   r.port(true, true);
   CHECK((r.run() == Log{"stop", "start 1920", "plugged"}));
-  streams(kDpHbr3Khz, 2, 1920, 148500, 4);
+  streams(kDpHbrKhz, 2, 1920, 148500, 4);
+  CHECK(!r.m.turbo);
   CHECK(r.m.lostEdid == kIntTimeout);
   replug(4);
   CHECK(!r.m.lostEdid && r.out.status() == Hotplug::BadEdid && !r.m.announced);
@@ -631,7 +636,7 @@ void testSound()
   r.port(true);
   CHECK(r.run() == up && r.m.shown.audio);
 
-  // msm_dp_audio_prepare's writes for two channels on two HBR3 lanes, over what the registers hold.
+  // msm_dp_audio_prepare's writes for two channels on two HBR2 lanes, over what the registers hold.
   r.m.reg(DpBlock::Dp, kLink + kLinkSdpConfig2) = 7;
   r.m.reg(DpBlock::Dp, kLink + kLinkLevels) = 0x1ff3;
   r.m.linkWrites.clear();
@@ -640,7 +645,7 @@ void testSound()
   CHECK(r.run() == Log{"sound on"});
   const std::vector<std::pair<uint32_t, uint32_t>> linux{
     {0x228, 0x100066}, {0x22c, 4}, {0x240, 0xce020000}, {0x244, 0x67010000}, {0x230, 0x67010000}, {0x234, 0x33443517}, {0x2a8, 0x84840000},
-    {0x2ac, 0x3344d71b}, {0x278, 0xd8050000}, {0x27c, 0x4b0f}, {0x290, 0x71060000}, {0x294, 0x4b0f}, {0x210, 0x80004130}, {0x44, 0xfe8}, {0x200, 1}};
+    {0x2ac, 0x3344d71b}, {0x278, 0xd8050000}, {0x27c, 0x4b0f}, {0x290, 0x71060000}, {0x294, 0x4b0f}, {0x210, 0x80004120}, {0x44, 0xfe8}, {0x200, 1}};
   CHECK(r.m.linkWrites == linux && r.run().empty());
   r.m.soundAskedFor = false;
   CHECK(r.run() == Log{"sound ready"} && r.m.linkWrites.back() == (std::pair<uint32_t, uint32_t>{0x200, 0}));
@@ -671,12 +676,12 @@ void testSound()
   r.m.off();
   r.d.mode = {};
 
-  // Four lanes of HBR2; another display found after a sleep; a driver of the sound that comes late.
+  // Four lanes of HBR; another display found after a sleep; a driver of the sound that comes late.
   r.m.goodRate = kDpHbr2Khz;
   r.port(true, false, 3);
   CHECK(r.run() == up);
   play();
-  CHECK(r.link(kLinkAudioAcr) == 0x80004120 && (r.link(kLinkLevels) & 0x1f) == 5);
+  CHECK(r.link(kLinkAudioAcr) == 0x80004110 && (r.link(kLinkLevels) & 0x1f) == 5);
   r.d.on = false;
   r.run();
   r.m.edid = makeEdid(kQhd60, {kNoAudio});

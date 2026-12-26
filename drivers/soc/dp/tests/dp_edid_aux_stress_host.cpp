@@ -212,6 +212,13 @@ constexpr std::array<DpLink, 12> kFallback{{
     {kDpHbr3Khz, 1}, {kDpHbr2Khz, 1}, {kDpHbrKhz, 1}, {kDpRbrKhz, 1},
 }};
 
+// For 241.5 MHz: what carries it, the slowest first, then the rest.
+constexpr std::array<DpLink, 12> kQhd60Order{{
+    {kDpHbrKhz, 4}, {kDpHbr2Khz, 4}, {kDpHbr3Khz, 4}, {kDpRbrKhz, 4},
+    {kDpHbr2Khz, 2}, {kDpHbr3Khz, 2}, {kDpHbrKhz, 2}, {kDpRbrKhz, 2},
+    {kDpHbr3Khz, 1}, {kDpHbr2Khz, 1}, {kDpHbrKhz, 1}, {kDpRbrKhz, 1},
+}};
+
 struct TrainingAttempt {
   DpLink link;
   DpDrive drive{};
@@ -417,13 +424,14 @@ void testNativeAuxErrors()
   }
 }
 
-void checkFallback(const StressSink &sink)
+void checkFallback(const StressSink &sink, const std::array<DpLink, 12> &order = kFallback)
 {
   CHECK(sink.attempts.size() == kFallback.size());
   CHECK(sink.probeReads == 1 && sink.pattern == Pattern::Disabled);
   for (size_t i = 0; i < kFallback.size(); ++i) {
     const auto &attempt = sink.attempts[i];
-    CHECK(attempt.link.rateKhz == kFallback[i].rateKhz && attempt.link.lanes == kFallback[i].lanes);
+    const DpLink &want = order[i];
+    CHECK(attempt.link.rateKhz == want.rateKhz && attempt.link.lanes == want.lanes);
     CHECK(attempt.stops == 1);
   }
 }
@@ -441,7 +449,7 @@ void testFallbackAndQmp()
       CHECK(port.hpd(sink, true, false, 4) == Hotplug::Active);
       CHECK(port.link().rateKhz == kDpRbrKhz && port.link().lanes == 1 && port.modes().count == 1);
       CHECK(sink.edidReads == 32 && sink.edidOffset == edid.size());
-      checkFallback(sink);
+      checkFallback(sink, kQhd60Order);
       for (const auto &attempt : sink.attempts) {
         CHECK(attempt.crPolls == 1 && attempt.eqPolls == 6 && attempt.drive == sink.request);
         CHECK(attempt.driveChanges == unsigned(swing || preemphasis));
@@ -503,7 +511,7 @@ void testHpdStorm()
     CHECK(r.out.status() == Hotplug::Active);
     CHECK(r.out.link().rateKhz == kDpHbrKhz);
     CHECK(r.out.link().lanes == 2);
-    CHECK(r.m.plls == plls + 1 + (pin == 3 ? 7u : 3u));
+    CHECK(r.m.plls == plls + 1 + (pin == 3 ? 5u : 3u));   // 1080p fits HBR; the other display needs HBR2 at first
     CHECK(r.m.scanned.pixelKhz == 148500);
     CHECK(r.m.shown.modes[r.m.shown.current].timing == r.m.scanned);
     CHECK(r.link(kLinkActiveHorVer) == (1080u << 16 | 1920));

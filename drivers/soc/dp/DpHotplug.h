@@ -168,12 +168,17 @@ class DpHotplug {
       const DpHotplugStatus read = readDisplay(io, edid);
       if (read != DpHotplugStatus::Active) return read;
     }
-    const DpTrainResult training = dp_train_detail::trainWithCaps(io, pinLanes_, caps);
-    if (training.status != DpTrainStatus::Trained) return DpHotplugStatus::TrainFailed;
-
-    const DpExternalModes modes = buildDpExternalModes(edid, training.link, DpPixelFormat::Rgb8);
+    // Offered is what the best link carries; the link runs as fast as the mode needs.
+    DpExternalModes modes = buildDpExternalModes(edid, dp_train_detail::bestDpLink(pinLanes_, caps), DpPixelFormat::Rgb8);
     if (!modes.count) return DpHotplugStatus::NoMode;
-    const size_t mode = pick(modes);
+    size_t mode = pick(modes);
+    const DpTrainResult training = dp_train_detail::trainWithCaps(io, pinLanes_, caps, modes.modes[mode].pixelHz / 1000);
+    if (training.status != DpTrainStatus::Trained) return DpHotplugStatus::TrainFailed;
+    if (!dpCarries(training.link, modes.modes[mode].pixelHz / 1000)) {
+      modes = buildDpExternalModes(edid, training.link, DpPixelFormat::Rgb8);
+      if (!modes.count) return DpHotplugStatus::NoMode;
+      mode = pick(modes);
+    }
     if (!io.startStream(training.link, modes.modes[mode])) return DpHotplugStatus::StreamFailed;
     link_ = training.link;
     modes_ = modes;
