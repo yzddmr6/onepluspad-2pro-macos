@@ -457,10 +457,10 @@ class FakeAssembly:
 class ShownSteps(setup.Server):
     """The setup server's side of one transaction: the progress it computes and the messages it sends."""
 
-    def __init__(self, mode, change=None):
+    def __init__(self, app, change=None):
         self.sent = []
         super().__init__(lambda line: self.sent.append(json.loads(line)), mark=lambda: None)
-        self.mode, self.change = mode, change
+        self.probe, self.esp, self.mode, self.change = app, {}, app.mode, change
         self.progress = self.new_progress()
 
     def check(self, case):
@@ -521,8 +521,7 @@ class TabletFlows(unittest.TestCase):
         return app
 
     def run_installer(self, app, change=None):
-        shown = app.events = ShownSteps(app.mode, change)
-        shown.probe = app
+        shown = app.events = ShownSteps(app, change)
         with contextlib.redirect_stdout(self.log):
             app.run()
         shown.check(self)
@@ -1127,7 +1126,7 @@ class TabletFlows(unittest.TestCase):
                 self.assertEqual(sent[-1]['screen'], 'error')
                 server.handle(dict(action='retry'))
                 self.assertEqual((sent[-1]['screen'], sent[-1]['change']), ('confirm', left))
-                self.assertEqual(server.download_bytes(), setup.NOMINAL_BYTES['download'] if left else setup.UPDATE_DOWNLOAD_BYTES)
+                self.assertEqual(server.download_bytes(), setup.NOMINAL_BYTES['download'] if left else ASSEMBLY['update_bytes']())
 
     def test_a_stop_before_the_mark_resumes_with_it(self):
         t = self.tablet()
@@ -1230,8 +1229,7 @@ class TabletFlows(unittest.TestCase):
 
     def test_progress_refreshes_the_battery_and_external_power(self):
         t = self.tablet()
-        shown = ShownSteps('reinstall-macos')
-        shown.probe = self.installer(t, 'reinstall-macos', 'macos')
+        shown = ShownSteps(self.installer(t, 'reinstall-macos', 'macos'))
         for capacity, online in [(74, False), (75, True), (None, True), (0, False)]:
             t.power(capacity or 0, online)
             if capacity is None:
@@ -1298,7 +1296,7 @@ class Protocol(unittest.TestCase):
         'layouts': {'disk_gb': int, 'options': list, 'selected': str, 'region': str, 'regions': list},
         'account': {'error': (str, type(None))},
         'wifi': {'networks': list, 'connecting': (str, type(None)), 'error': (str, type(None)),
-                 'download_gib': (int, float)},
+                 'download_mib': int},
         'confirm': {'mode': str, 'erase': list, 'keep': list, 'sizes': list, 'minutes': int, 'reserved': list,
                     'change': (dict, type(None)), 'target_version': (str, type(None))},
         'progress': {'mode': str, 'percent': int, 'eta_s': (int, type(None)), 'steps': list,
@@ -1963,8 +1961,8 @@ class SelfUpdate(unittest.TestCase):
 
     # The interface.
 
-    def server(self, latest, online=True):
-        t = self.tablet()
+    def server(self, latest, online=True, directory=OWN_DIR):
+        t = self.tablet(directory)
         self.sent = []
         self.state = self.dir / 'net-state'
         self.state.write_text('{"state":"COMPLETED","ip":"10.0.0.2"}' if online else '{"state":"DISCONNECTED"}')
@@ -2005,6 +2003,14 @@ class SelfUpdate(unittest.TestCase):
         self.press(server, action='mode', value='restore-android')
         self.assertIsNone(self.sent[-1]['target_version'])
 
+    def test_an_update_shows_what_it_downloads(self):
+        # The kernel collection's member and the prebuilt archives; the environment where the ESP has another.
+        for directory, mib in ((OWN_DIR, 45), (tablet.DIR + '/0.15.0-b2b2b2b2', 141)):
+            server = self.server(lambda: None, online=False, directory=directory)
+            server.probe.new_macos = lambda: None
+            shown = self.press(server, action='mode', value='update')
+            self.assertEqual((shown['screen'], shown['download_mib']), ('wifi', mib))
+
     def test_an_old_log_does_not_describe_a_new_failure(self):
         server = self.server(lambda: None)
         server.installer = server.probe
@@ -2043,7 +2049,7 @@ class SelfUpdate(unittest.TestCase):
         server = self.server(lambda: None, online=False)
         shown = self.press(server, action='check_update')
         self.assertEqual(shown['screen'], 'wifi')
-        self.assertEqual(shown['download_gib'], 0.1)
+        self.assertEqual(shown['download_mib'], 96)
         self.state.write_text('{"state":"COMPLETED","ip":"10.0.0.2"}')
         shown = self.press(server, action='wifi_connect', ssid='home', psk='right', proxy='')
         self.assertEqual((shown['screen'], shown['update_check']['state']), ('welcome', 'up_to_date'))

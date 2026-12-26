@@ -76,8 +76,8 @@ static const char *const STR[S_COUNT][2] = {
     [S_CONTINUE] = { "继续", "Continue" },
     [S_BACK] = { "返回", "Back" },
     [S_WIFI_TITLE] = { "连接 Wi‑Fi", "Connect to Wi‑Fi" },
-    [S_WIFI_NEED] = { "安装需要下载约 %.1f GiB，请连接可以上网的网络。",
-                      "The installer downloads about %.1f GiB. Join a network with internet access." },
+    [S_WIFI_NEED] = { "安装需要下载约 %s，请连接可以上网的网络。",
+                      "The installer downloads about %s. Join a network with internet access." },
     [S_SCAN] = { "刷新", "Refresh" },
     [S_NO_NETWORKS] = { "没有找到网络", "No networks found" },
     [S_OPEN] = { "开放", "Open" },
@@ -1002,7 +1002,7 @@ static void keyboard(void);
 
 static void build_wifi(const cJSON *m)
 {
-    char a[256];
+    char a[256], size[32];
     const char *connecting = jstr(m, "connecting");
     const char *error = jstr(m, "error");
     if (connecting)
@@ -1010,7 +1010,9 @@ static void build_wifi(const cJSON *m)
 
     lv_obj_t *l = text(root, T(S_WIFI_TITLE), F96, C_FG, 0);
     lv_obj_set_pos(l, M, 190);
-    snprintf(a, sizeof a, T(S_WIFI_NEED), jnum(m, "download_gib", 0));
+    double mib = jnum(m, "download_mib", 0);
+    snprintf(size, sizeof size, mib < 1024 ? "%.0f MiB" : "%.1f GiB", mib < 1024 ? mib : mib / 1024);
+    snprintf(a, sizeof a, T(S_WIFI_NEED), size);
     l = text(root, a, F44, C_MUTED, 0);
     lv_obj_set_pos(l, M, 330);
     lv_obj_t *scan = button(root, 300, 120, T(S_SCAN), 0, on_action, "wifi_scan");

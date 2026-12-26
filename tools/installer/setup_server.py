@@ -38,7 +38,6 @@ STEPS = {
 }
 # Nominal sizes and rates until the steps report their own: the progress bar weighs each step by its bytes.
 NOMINAL_BYTES = dict(check=64 << 20, partition=1 << 30, download=13 * GIB, assemble=24 * GIB, boot=256 << 20)
-UPDATE_DOWNLOAD_BYTES = 2 * GIB
 INSTALLER_DOWNLOAD_BYTES = 96 << 20   # installer.img, sealed to boot_a's size
 WRITE_RATE = 300e6
 DOWNLOAD_RATE = 20e6
@@ -334,12 +333,14 @@ class Server(tablet.Events):
     def download_bytes(self):
         if self.mode in ('check-update', 'update-installer'):
             return INSTALLER_DOWNLOAD_BYTES
-        return UPDATE_DOWNLOAD_BYTES if self.mode == 'update' and not self.change else NOMINAL_BYTES['download']
+        if self.mode == 'update' and not self.change:
+            return self.probe.assembly()['update_bytes']() + (0 if self.esp.get('environment') else INSTALLER_DOWNLOAD_BYTES)
+        return NOMINAL_BYTES['download']
 
     def wifi(self, networks=None, connecting=None, error=None):
         previous = self.current() if self.current() and self.current()['screen'] == 'wifi' else {}
         return dict(screen='wifi', networks=networks if networks is not None else previous.get('networks', []),
-                    connecting=connecting, error=error, download_gib=round(self.download_bytes() / GIB, 1))
+                    connecting=connecting, error=error, download_mib=self.download_bytes() >> 20)
 
     def online(self):
         try:
@@ -630,6 +631,7 @@ class Server(tablet.Events):
             self.progress = None
             if self.mode == 'update':
                 self.change = self.probe.new_macos()   # none is left once the new system was committed
+                self.esp = self.probe.read_esp()
             if self.needs_network() and not self.online():
                 self.send(self.wifi(networks=self.scan()))
             else:

@@ -279,8 +279,8 @@ class TabletInstaller(main.Installer):
         return super().mounted_esp(esp, write)
 
     def read_esp(self):
-        """The installer's state and backup record, the installed VERSION and identity, and whether the boot menu turns
-        the USB debug channel on, from the ESP: {} without an ESP or one that does not mount."""
+        """The installer's state and backup record, the installed VERSION and identity, whether the boot menu turns the USB
+        debug channel on, and whether this environment is there, from the ESP: {} without an ESP or one that does not mount."""
         if not self.has_esp():
             return {}
         try:
@@ -293,6 +293,7 @@ class TabletInstaller(main.Installer):
                         except json.JSONDecodeError:
                             found[key] = None
                 found['identity'] = (root / main.identity.FILE).is_file()
+                found['environment'] = all((root / self.own_env()[1] / name).is_file() for name in ENV)
                 try:
                     menu = (root / main.MENU).read_text()
                     found['debug'] = main.menu_config.debug_channel(menu)
@@ -413,11 +414,15 @@ class TabletInstaller(main.Installer):
                 shutil.copyfile(target / 'android' / (name + '.img'), current)
         return target, record
 
+    def own_env(self):
+        """The version and installer.img URL of the environment that runs, and its directory on the ESP."""
+        own = json.loads(self.path('/etc/erhai-installer.json').read_text())
+        return own, env_directory(own['version'], self.path('/proc/cmdline').read_text())
+
     def fetch_env(self, table):
         """This release's installer environment on the ESP, started by the boot menu. It is fetched before the assembly, so that
         nothing after 13 GiB of downloads needs the network, and not when the ESP holds it."""
-        own = json.loads(self.path('/etc/erhai-installer.json').read_text())
-        directory = env_directory(own['version'], self.path('/proc/cmdline').read_text())
+        own, directory = self.own_env()
         with self.esp(write=True, table=table) as root:
             if self.channel.run(f'if erhai-self-image {quote(root / directory)}; then echo present; fi') == 'present':
                 self.start_env(root, directory)

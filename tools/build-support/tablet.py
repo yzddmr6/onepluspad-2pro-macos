@@ -65,6 +65,7 @@ SCAN = 'EFI/DARWIN/scan'   # on the ESP: what an update needs of the installed s
 MARKER = 'scratch.json'   # in the scratch filesystem: the geometry and macOS build it was made for
 READ = 256 << 10
 CONNECTIONS, PIECE = 8, 4 * MIB   # of a release's file: in some networks each connection to GitHub is slow, and only that (#681)
+PREBUILT_BYTES = 14 * MIB   # v0.17.0's four archives: 14.6 MB. The environment has their digests, not their sizes
 BLKZEROOUT = 0x127f
 PUNCH_HOLE = 0x01 | 0x02   # FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE
 
@@ -555,7 +556,7 @@ def make_system(disk, size, grown, logical, layout, recipe, downloads, progress,
     source = prebuilt_source or f'{runpy.run_path(str(SUPPORT / "prebuilt.py"))["DEFAULT_RELEASE_BASE"]}/v{version}'
     ipsw, members = apple_members(build['PIN']['desktop_collection']['build'])
     prebuilt_bytes = sum((Path(source) / n).stat().st_size for n in runpy.run_path(str(SUPPORT / 'prebuilt.py'))
-                         ['ARCHIVE_NAMES'].values()) if Path(str(source)).is_dir() else 50 * MIB
+                         ['ARCHIVE_NAMES'].values()) if Path(str(source)).is_dir() else PREBUILT_BYTES
     fetched = Progress(progress, 'download', prebuilt_bytes + sum(m['compressed'] for m in members.values()))
     prebuilt(source, sums, downloads / 'prebuilt', output, fetched)
     runpy.run_path(str(SUPPORT / 'wifi.py'))['place_firmware'](output / 'wifi/install', model)
@@ -725,6 +726,12 @@ def assemble_beside(device, place, layout, recipe, downloads, progress=None, *, 
     return dict(esp=esp, files=files, version=record, stats=stats, layout=made)
 
 
+def update_bytes():
+    """What update() downloads."""
+    _, members = apple_members(_build()['PIN']['desktop_collection']['build'])
+    return PREBUILT_BYTES + members['KernelCache']['compressed']
+
+
 def update(esp, layout, downloads, progress=None, *, out=None, model=None, prebuilt_source=None, sums=SUMS,
            apple_mirror=None, module=MODULE, programs=PROGRAMS):
     """An update that keeps macOS: only the kernel collection member and the prebuilt archives are downloaded, into DOWNLOADS
@@ -742,7 +749,7 @@ def update(esp, layout, downloads, progress=None, *, out=None, model=None, prebu
     source = prebuilt_source or f'{runpy.run_path(str(SUPPORT / "prebuilt.py"))["DEFAULT_RELEASE_BASE"]}/v{version}'
     ipsw, members = apple_members(build['PIN']['desktop_collection']['build'])
     kernelcache = members['KernelCache']
-    fetched = Progress(progress, 'download', 50 * MIB + kernelcache['compressed'])
+    fetched = Progress(progress, 'download', update_bytes())
     prebuilt(source, sums, downloads / 'prebuilt', output, fetched)
     runpy.run_path(str(SUPPORT / 'wifi.py'))['place_firmware'](output / 'wifi/install', model)
     archive = download_member(ipsw, kernelcache, downloads, fetched, apple_mirror)
