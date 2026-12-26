@@ -697,7 +697,13 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
 - (NSUInteger)sampleCount { return _shape.samples; }
 - (NSUInteger)arrayLength { return _shape.layers; }
 - (NSUInteger)numFaces { return _shape.faces(); }
-- (MTLTextureUsage)usage { return _shape.usage; }
+- (MTLTextureUsage)usage {
+    // A non-framebuffer-only drawable can arrive with Unknown. Core Image checks for the ShaderWrite bit even then.
+    if (_shape.usage == MTLTextureUsageUnknown && !_parent && !_buffer && !_codes && _shadersWrite &&
+        self.iosurface && (self.imageUsage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
+        return MTLTextureUsageShaderRead | written;
+    return _shape.usage;
+}
 - (MTLTextureSwizzleChannels)swizzle { return _shape.swizzle; }
 - (BOOL)allowGPUOptimizedContents { return _shape.optimizedContents; }
 - (MTLTextureCompressionType)compressionType { return MTLTextureCompressionTypeLossless; }
