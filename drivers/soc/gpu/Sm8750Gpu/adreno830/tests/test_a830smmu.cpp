@@ -153,7 +153,7 @@ static void faultAndReleaseCases()
 {
     Adreno830Status status{};
     A830SmmuHostPlatform host;
-    host.fenced=true;host.completed=7;host.issued=9;
+    host.fenced=true;host.ring=2;host.completed=7;host.issued=9;
     model.boot(31);
     A830Smmu smmu;
     CHECK(smmu.init(A830SmmuBoardConfig(model,host,&status))==0 && smmu.survey(nullptr)==0);
@@ -172,14 +172,41 @@ static void faultAndReleaseCases()
     CHECK((status.aux[3]>>A830StatusApertureShift)==(A830StatusAperture(1)>>A830StatusApertureShift));
 
     model.fault(0,0x2,0x123456000,1);
+    model.at(A830SmmuModel::cb(0)+A830_SMMU_CB_FSYNR1)=0x103;
     CHECK(host.fire(710)==1 && status.smmu_faults==1 && host.notifies==1);
+    host.ring=3;host.completed=9;host.issued=10;host.switching=true;   /* moved on before drain */
     std::vector<A830SmmuFault> seen;
     CHECK(smmu.drainFaults(fault,&seen)==1 && seen.size()==1 && smmu.drainFaults(fault,&seen)==0);
     CHECK(seen[0].far==0x123456000 && (seen[0].fsr&2) && seen[0].cb==0 && seen[0].sid==1 && !seen[0].polled);
     CHECK(seen[0].sampled && seen[0].completed==7 && seen[0].issued==9);
     char line[A830SmmuFaultLineBytes];
-    A830SmmuFaultLine(line,{0x123456000,0x40000402,0x11,0,1,0,0,0,0,0});
-    CHECK(!std::strcmp(line,"gpu fault cb0 far 0x123456000 fsr 0x40000402 syn 0x11 0x0 sid 0x1"));
+    A830SmmuFaultLine(line,seen[0]);
+    CHECK(std::strstr(line," ring 0x2 done 0x7 issued 0x9"));
+    CHECK(seen[0].traceInfo()==0x21030102);
+    model.fault(0,0x2,1ull<<48,0);
+    CHECK(host.fire(710)==1 && smmu.drainFaults(fault,&seen)==1);
+    A830SmmuFaultLine(line,seen.back());
+    CHECK(std::strstr(line," ring 0x3 done 0x9 issued 0xa switching") && seen.back().traceInfo()==0x31030303);
+
+    model.fault(2,0x2,0,5);
+    CHECK(host.fire(712)==1 && smmu.drainFaults(fault,&seen)==1 && host.fence_reads==2);
+    CHECK(!seen.back().sampled && !seen.back().polled && !seen.back().completed && !seen.back().issued);
+    A830SmmuFaultLine(line,seen.back());
+    CHECK(std::strstr(line," irq unsampled") && !std::strstr(line," ring"));
+
+    A830SmmuFault wide{};
+    wide.far=UINT64_MAX;wide.cb=wide.ring=UINT8_MAX;wide.sid=UINT16_MAX;
+    wide.completed=wide.issued=wide.fsr=wide.fsynr0=wide.fsynr1=UINT32_MAX;
+    wide.sampled=wide.switching=1;
+    A830SmmuFaultLine(line,wide);
+    CHECK(!std::strcmp(line,"gpu fault cb255 far 0xffffffffffffffff fsr 0xffffffff syn 0xffffffff 0xffffffff sid 0xffff"
+        " ring 0xff done 0xffffffff issued 0xffffffff switching"));
+    CHECK(wide.traceInfo()==0x40ff03ff);
+    A830SmmuFault zero{};
+    CHECK(!zero.traceInfo());
+    zero.far=0x123456000;zero.fsr=0x40000402;zero.fsynr0=0x11;zero.sid=1;
+    A830SmmuFaultLine(line,zero);
+    CHECK(!std::strcmp(line,"gpu fault cb0 far 0x123456000 fsr 0x40000402 syn 0x11 0x0 sid 0x1 irq unsampled"));
 
     /* The VM's transactions clear EPD1: still the same context. */
     const uint32_t cb0=A830SmmuModel::cb(0);
@@ -211,6 +238,15 @@ static void stormAndPollCases()
     A830SmmuReadback rb;
     CHECK(smmu.programContext(0,image,0x303,0,&rb)==kIOReturnSuccess && !rb.mismatch && rb.sctlr==kSctlrRead && rb.tcr2==0x38071);
     CHECK(smmu.routeStream({0,0,0})==kIOReturnSuccess);
+    /* An enabled GPU bank can also lack the optional sampler. */
+    model.fault(0,0x2,0x123456000,1);
+    model.at(A830SmmuModel::cb(0)+A830_SMMU_CB_FSYNR1)=0;
+    CHECK(host.fire(710)==1);
+    std::vector<A830SmmuFault> seen;
+    CHECK(smmu.drainFaults(fault,&seen)==1 && !seen.back().sampled);
+    char line[A830SmmuFaultLineBytes];
+    A830SmmuFaultLine(line,seen.back());
+    CHECK(std::strstr(line," irq unsampled") && !std::strstr(line," ring"));
     /* A level line nobody clears (the status stays the same fault): 64 times and it is off. */
     CHECK(host.fire(710,63)==63 && !(status.irq_off&A830SmmuIrqOffGpu));
     for(unsigned i=0;i<63;++i)model.fault(0,0x2,0x1000,0);
@@ -223,9 +259,10 @@ static void stormAndPollCases()
     const uint32_t before=status.smmu_faults;
     smmu.poll();
     CHECK(status.smmu_faults==before+1 && !(model.at(A830SmmuModel::cb(0)+0x58)&0xC00001FE));
-    std::vector<A830SmmuFault> seen;
-    smmu.drainFaults(fault,&seen);
-    CHECK(!seen.empty() && seen.back().polled && seen.back().far==0x2000);
+    CHECK(smmu.drainFaults(fault,&seen)==1 && seen.back().polled && seen.back().far==0x2000);
+    A830SmmuFaultLine(line,seen.back());
+    CHECK(std::strstr(line," polled") && !std::strstr(line," ring") && !seen.back().sampled);
+    CHECK((seen.back().traceInfo()&0xffff)==0x400);
     CHECK(smmu.restoreIrqs()==1 && host.lines[0].enabled && !(status.irq_off&A830SmmuIrqOffGpu) && host.enables==1);
     CHECK(model.at(A830SmmuModel::cb(0))&A830_SMMU_SCTLR_CFIE);
     /* No SPI interface: nothing wired, both banks polled. */

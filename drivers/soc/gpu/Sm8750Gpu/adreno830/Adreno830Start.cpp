@@ -784,13 +784,18 @@ int smmuAperture(void *,uint32_t bank,int64_t *x0)
     if(x0)*x0=result.x0;
     return status==Sm8750ScmOk?0:int(status);
 }
-/* The jobs in flight at a context fault, for its top half (M14 P0): the completed and the last fence of the ring the CP runs (0 and 0
- * before S4 bound them: nothing in flight). */
-void smmuFences(void *,uint32_t *completed,uint32_t *issued)
+/* The CP can change rings before software observes its arrival. Flag switches seen around the reads. */
+void smmuFences(void *,A830SmmuFault &fault)
 {
-    const NativeAdrenoRing &ring=g830.rings[g830.rings.current()];
-    *completed=ring.attached()?ring.completed():0;
-    *issued=ring.lastSubmitted();
+    const bool switching=g830.rings.switching();
+    const unsigned current=g830.rings.current();
+    const NativeAdrenoRing &ring=g830.rings[current];
+    if(!ring.attached())return;
+    fault.completed=ring.completed();
+    fault.issued=ring.lastSubmitted();
+    fault.ring=uint8_t(current);
+    fault.switching=switching || g830.rings.switching() || current!=g830.rings.current();
+    fault.sampled=1;
 }
 /* The SMMU fault bottom half (ARCHITECTURE 4.12.3). The first faults of a boot get a line with the syndrome: FSYNR0/1 say read or write and
  * which GPU client, the SID which stream. */

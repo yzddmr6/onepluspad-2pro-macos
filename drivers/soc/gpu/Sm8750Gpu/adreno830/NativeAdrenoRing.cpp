@@ -218,7 +218,8 @@ IOReturn NativeAdrenoRing::attach(const NativeAdrenoRingIo *io,void *ring,size_t
     ring_=static_cast<volatile uint32_t *>(ring);ring_bytes_=ring_bytes;ring_iova_=ring_iova;
     fence_=static_cast<volatile uint32_t *>(fence);fence_bytes_=fence_bytes;fence_iova_=fence_iova;
     for(size_t i=0;i<fence_bytes_/4;++i)fence_[i]=0;
-    attached_=true;
+    /* The SMMU IRQ is already wired. Publish the memptrs page before it can take a fence sample. */
+    __atomic_store_n(&attached_,true,__ATOMIC_RELEASE);
     return recover();
 }
 IOReturn NativeAdrenoRing::submit(const uint32_t *words,size_t word_count,uint32_t *fence)

@@ -4,6 +4,10 @@
 #include <string.h>
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
+#ifndef ADRENO830_HOST_TEST
+#include "FrameTrace.h"
+extern "C" ErhaiTraceRing erhai_trace_gpu;
+#endif
 
 /* ARCHITECTURE 4.5 (survey, take-over, LPAC, aperture, release), 4.6.4 (TLB maintenance budget), 4.12 (context-fault
  * interrupts, storm guard, polling), 4.17 (restore after a CX collapse). Every register access goes through io_; nothing here
@@ -637,16 +641,17 @@ bool A830Smmu::pushFault(const A830SmmuFault &fault)
         }
     }
 }
-void A830Smmu::recordFault(Bank &b,uint32_t fsr,bool polled,bool sampled,uint32_t completed,uint32_t issued)
+void A830Smmu::recordFault(Bank &b,uint32_t fsr,A830SmmuFault &fault)
 {
     const uint32_t off=cbOffset(b.cb);
-    A830SmmuFault fault{};
     uint32_t far_lo=0,far_hi=0,frsynra=0;
     (void)read32(off+A830_SMMU_CB_FAR,&far_lo);(void)read32(off+A830_SMMU_CB_FAR_HI,&far_hi);
     (void)read32(off+A830_SMMU_CB_FSYNR0,&fault.fsynr0);(void)read32(off+A830_SMMU_CB_FSYNR1,&fault.fsynr1);
     (void)read32(A830_SMMU_GR1_CBFRSYNRA(b.cb),&frsynra);
-    fault.far=uint64_t(far_hi)<<32|far_lo;fault.fsr=fsr;fault.sid=uint16_t(frsynra);fault.cb=b.cb;fault.polled=polled;
-    fault.sampled=sampled;fault.completed=completed;fault.issued=issued;
+    fault.far=uint64_t(far_hi)<<32|far_lo;fault.fsr=fsr;fault.sid=uint16_t(frsynra);fault.cb=b.cb;
+#ifndef ADRENO830_HOST_TEST
+    if(b.cb==config_.cb_gpu)ERHAI_TRACE(&erhai_trace_gpu,kErhaiTraceGpuFault,fault.completed,fault.issued,fault.traceInfo());
+#endif
     (void)pushFault(fault);
     /* Written back to clear; a stalled transaction (stall mode only) is terminated. */
     (void)write32(off+A830_SMMU_CB_FSR,fsr);
@@ -676,11 +681,9 @@ void A830Smmu::contextIrq(void *context)
     Bank *b=static_cast<Bank *>(context);
     if(!b || !b->owner)return;
     A830Smmu *s=b->owner;
-    /* The jobs in flight right now, before any register read (M14 P0): the faulting one is among them unless it completed in the
-     * few microseconds since the fault. */
-    uint32_t completed=0,issued=0;
-    const bool sampled=s->config_.platform.fences!=nullptr;
-    if(sampled)s->config_.platform.fences(s->config_.platform.cookie,&completed,&issued);
+    /* Sample before any register read. The GMU has no job on the GPU rings. */
+    A830SmmuFault fault{};
+    if(b->cb==s->config_.cb_gpu && s->config_.platform.fences)s->config_.platform.fences(s->config_.platform.cookie,fault);
     const uint32_t off=s->cbOffset(b->cb);
     __atomic_fetch_add(&b->irqs,uint64_t(1),__ATOMIC_RELAXED);
     uint32_t fsr=0;
@@ -689,7 +692,7 @@ void A830Smmu::contextIrq(void *context)
         /* A value from before this driver enabled the bank: cleared, neither recorded nor counted. */
         (void)s->write32(off+A830_SMMU_CB_FSR,fsr);(void)s->barrier();
     } else {
-        s->recordFault(*b,fsr,false,sampled,completed,issued);
+        s->recordFault(*b,fsr,fault);
         if(s->config_.platform.fault_notify)s->config_.platform.fault_notify(s->config_.platform.cookie);
     }
     uint32_t again=0;
@@ -726,7 +729,9 @@ void A830Smmu::poll()
         uint32_t fsr=0;
         if(read32(off+A830_SMMU_CB_FSR,&fsr) || !(fsr&kFault))continue;
         if(__atomic_load_n(&b.enabled,__ATOMIC_ACQUIRE)) {
-            recordFault(b,fsr,true);
+            A830SmmuFault fault{};
+            fault.polled=1;
+            recordFault(b,fsr,fault);
             if(config_.platform.fault_notify)config_.platform.fault_notify(config_.platform.cookie);
         } else {(void)write32(off+A830_SMMU_CB_FSR,fsr);(void)barrier();}
     }

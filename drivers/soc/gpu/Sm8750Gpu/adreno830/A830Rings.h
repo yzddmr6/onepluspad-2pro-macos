@@ -38,6 +38,7 @@ public:
 
     NativeAdrenoRing &operator[](unsigned ring) {return ring_[ring];}
     unsigned current() const {return __atomic_load_n(&current_,__ATOMIC_ACQUIRE);}
+    bool switching() const {return __atomic_load_n(&switching_,__ATOMIC_ACQUIRE);}
     /* An application's idle ring gets a program that has had so much of the GPU; how much that is by now. */
     void enter(unsigned ring,uint64_t used);
     uint64_t used(unsigned ring) const {return __atomic_load_n(&used_[ring],__ATOMIC_RELAXED);}

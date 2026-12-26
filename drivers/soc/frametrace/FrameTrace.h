@@ -15,7 +15,7 @@
 // Event kinds. a/b/c meaning per kind; 0 when unused.
 enum {
   // GPU ring (Sm8750Gpu)
-  kErhaiTraceGpuSubmit = 1,   // a: fence handed out, b: submitting pid, c: queue
+  kErhaiTraceGpuSubmit = 1,   // a: fence handed out, b: submitting pid, c: connection context
   kErhaiTraceGpuRetire = 2,   // a: newest completed fence seen by this pass, b: previous one, c: 1 when the pass came from a poll
   kErhaiTraceGpuFreq = 3,     // a: MHz, b: busy permille (0 on a vote), c: GMU level | bus level << 8 | (1 << 16 on a vote)
   kErhaiTraceGpuIrq = 4,          // a: RBBM_INT_0_STATUS, b: memptrs fence, c: bit0 IFPC, bit1 GX on, [31:16] keep-alive us (all 0: GX off)
@@ -23,7 +23,9 @@ enum {
   kErhaiTraceGpuSubmitState = 6,  // a: fence, b: phase | IFPC << 4 | DCVS idle << 5 | woke << 6 | RPMh state << 8 | GX clk << 16 | level << 24,
                                   // c: acquire us [19:0] | wptr retries << 20
   kErhaiTraceGpuFrame = 7,        // a: MHz, b: us the GPU worked on a frame, c: us it had until the display needed the frame
-  // 8..15: free for GPU kinds
+  kErhaiTraceGpuFault = 8,        // GPU context bank. a: completed, b: issued, c: software ring [7:0], sampled bit 8, switching bit 9,
+                                  // polled bit 10, MID [23:16], FAR bit length [31:24]. Fences are IRQ observations, not attribution.
+  // 9..15: free for GPU kinds
   // Display ring (NativeGopDisplay, 16..31)
   kErhaiTraceSwapSubmit = 16,   // a: swap id (IOMobileFramebuffer swap_submit, before the family's fence gate)
   kErhaiTraceSwapProgram = 17,  // a: swap id, b: 0, c: content generation (low 32 bits)
