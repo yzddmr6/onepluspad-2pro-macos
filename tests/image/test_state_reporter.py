@@ -75,6 +75,7 @@ def rewrite_script(stub, root, console_path):
         ('/usr/sbin/sysctl', str(stub / 'sysctl')),
         ('/bin/ps', str(stub / 'ps')),
         ('/usr/bin/log', str(stub / 'log')),
+        ('/usr/bin/sample', str(stub / 'sample')),
         ('/Users/*/Library/Logs/DiagnosticReports', str(root / 'users/*/diag')),
         ('/Library/Logs/DiagnosticReports', str(root / 'lib-diag')),
         ('/private/var/db', str(root / 'db')),
@@ -117,6 +118,8 @@ echo "kern.maxvnodes: 1000"
     (stub / 'ps').chmod(0o755)
     (stub / 'log').write_text('#!/bin/sh\necho "stub windowserver exit log"\n', encoding='utf-8')
     (stub / 'log').chmod(0o755)
+    (stub / 'sample').write_text('#!/bin/sh\necho "sampled $1" > "$4"\n', encoding='utf-8')
+    (stub / 'sample').chmod(0o755)
 
     script = root / 'erhai-state.sh'
     script.write_text(rewrite_script(stub, root, console), encoding='utf-8')
@@ -163,6 +166,25 @@ class StateReporterTests(unittest.TestCase):
             self.assertIn('ERHAI-STATE settled', out)
             # Pass 1 reports crash (resets healthy_passes), passes 2 and 3 settle.
             self.assertEqual(len(re.findall(r'^ERHAI-STATE uptime_s=', out, re.M)), 3)
+
+    def test_account_updater_that_hangs_is_sampled_and_ended(self):
+        for passes, hung in ((20, False), (21, True)):
+            with self.subTest(passes=passes), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                with subprocess.Popen(['sleep', '60']) as updater:
+                    try:
+                        ps = f"echo '  {updater.pid} /System/Library/CoreServices/UserAccountUpdater'"
+                        rc, err, out = run_reporter(root, ['--watch'], ps, max_passes=passes)
+                        self.assertEqual(rc, 0, err)
+                        self.assertEqual(f'account updater {updater.pid} hung' in out, hung)
+                        report = root / 'lib-diag/UserAccountUpdater-hang.txt'
+                        self.assertEqual(report.exists() and report.read_text(), hung and f'sampled {updater.pid}\n')
+                        if hung:
+                            self.assertEqual(updater.wait(5), -9)
+                        else:
+                            self.assertIsNone(updater.poll())
+                    finally:
+                        updater.kill()
 
     def test_non_crash_ips_is_cached_and_not_reparsed(self):
         with tempfile.TemporaryDirectory() as tmp:
