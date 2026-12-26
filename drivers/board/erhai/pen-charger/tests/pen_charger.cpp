@@ -1205,6 +1205,67 @@ void testAttachThenSuspendWithBridgeAndBackoffReuse()
     }
 }
 
+void testSuspendDuringInFlightHboostInitDropsRail()
+{
+    MockRig rig;
+    erhaipower::PenHboostBridge bridge;
+    bridge.onReset(1, true);
+    struct BridgeCtx {
+        MockRig *rig;
+        erhaipower::PenHboostBridge *bridge;
+    } bctx = {&rig, &bridge};
+
+    Hardware hw = rig.hw();
+    hw.ctx = &bctx;
+    hw.read8 = [](void *ctx, uint16_t reg, uint8_t *v) {
+        auto *c = static_cast<BridgeCtx *>(ctx);
+        return c->rig->hw().read8(c->rig, reg, v);
+    };
+    hw.write8 = [](void *ctx, uint16_t reg, uint8_t v) {
+        auto *c = static_cast<BridgeCtx *>(ctx);
+        return c->rig->hw().write8(c->rig, reg, v);
+    };
+    hw.setSleep = [](void *ctx, bool h) { static_cast<BridgeCtx *>(ctx)->rig->hw().setSleep(static_cast<BridgeCtx *>(ctx)->rig, h); };
+    hw.setScan = [](void *ctx, bool h) { static_cast<BridgeCtx *>(ctx)->rig->hw().setScan(static_cast<BridgeCtx *>(ctx)->rig, h); };
+    hw.setSwEn = [](void *ctx, bool h) { static_cast<BridgeCtx *>(ctx)->rig->hw().setSwEn(static_cast<BridgeCtx *>(ctx)->rig, h); };
+    hw.setOffState = [](void *ctx, bool h) { static_cast<BridgeCtx *>(ctx)->rig->hw().setOffState(static_cast<BridgeCtx *>(ctx)->rig, h); };
+    hw.armIrq = [](void *ctx, bool cl) { static_cast<BridgeCtx *>(ctx)->rig->hw().armIrq(static_cast<BridgeCtx *>(ctx)->rig, cl); };
+    hw.maskIrq = [](void *ctx) { static_cast<BridgeCtx *>(ctx)->rig->hw().maskIrq(static_cast<BridgeCtx *>(ctx)->rig); };
+    hw.requestHboost = [](void *ctx, uint8_t code) -> uint32_t {
+        auto *c = static_cast<BridgeCtx *>(ctx);
+        c->rig->hboostCodes.push_back(code);
+        return c->bridge->submit(code);
+    };
+
+    Session s(hw, kBoardConfig);
+    uint64_t now = 20000;
+
+    // Enter HboostInit: requestHboost(hboostDefaultCode) is now in flight while hboostActive_ is still false.
+    (void)s.step(now, bridge.snapshot(), false);
+    assert(s.status().phase == Phase::HboostInit);
+    auto act = bridge.nextAction(true, now);
+    assert(act.send && act.code == kBoardConfig.hboostDefaultCode);
+
+    // Suspend before ADSP replies to the init request: must queue code=0 and wait for both replies.
+    now += 2;
+    s.beginSuspend(now, bridge.snapshot());
+    assert(s.status().phase == Phase::Suspending && !s.sleepAckReady());
+    assert(rig.hboostCodes.size() == 2u && rig.hboostCodes.back() == 0u);
+    assert(!bridge.nextAction(true, now).send);
+
+    now += 3;
+    assert(bridge.onReply(0));
+    assert(s.step(now, bridge.snapshot(), false) > 0u);
+    assert(!s.sleepAckReady());
+
+    act = bridge.nextAction(true, now);
+    assert(act.send && act.code == 0u);
+    now += 3;
+    assert(bridge.onReply(0));
+    assert(s.step(now, bridge.snapshot(), false) == Session::kIdle);
+    assert(s.sleepAckReady() && s.status().phase == Phase::Suspended);
+}
+
 }  // namespace
 
 int main()
@@ -1223,6 +1284,7 @@ int main()
     testCoalescedDetachWithEptAndSoc();
     testDetachDuringInFlightAttachTimeoutStillDropsTo7V();
     testAttachThenSuspendWithBridgeAndBackoffReuse();
+    testSuspendDuringInFlightHboostInitDropsRail();
     puts("pen_charger host tests passed");
     return 0;
 }
