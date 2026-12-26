@@ -211,6 +211,10 @@ VkIndexType indexType(MTLIndexType type) { return type == MTLIndexTypeUInt16 ? V
     vkCmdSetDepthBoundsTestEnable(_commands, min > 0 || max < 1);
     vkCmdSetDepthBounds(_commands, min, max);
 }
+// gldClearFramebufferData can send these without checking. Like IOGPUMetalRenderCommandEncoder,
+// accept the notifications without issuing another clear.
+- (void)setDepthCleared {}
+- (void)setStencilCleared {}
 - (void)setBlendColorRed:(float)red green:(float)green blue:(float)blue alpha:(float)alpha {
     const float constants[4] = {red, green, blue, alpha};
     vkCmdSetBlendConstants(_commands, constants);

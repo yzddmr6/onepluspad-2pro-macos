@@ -43,8 +43,8 @@ OBJECTS = {
     'AdrenoIndirectRenderCommand': ('_MTLIndirectRenderCommand', 'MTLIndirectRenderCommand'),
     'AdrenoIndirectComputeCommand': ('_MTLIndirectComputeCommand', 'MTLIndirectComputeCommand'),
 }
-# Optional methods that are left out. A client that asks respondsToSelector: takes its other way, which a refusal would keep it from, and
-# no framework of the desktop sends one of these to a driver's object without asking: only wrappers, which pass on what they are sent.
+# Optional methods deliberately left unanswered. Keep setDepthCleared and setStencilCleared out of this list:
+# gldClearFramebufferData can send them without first asking respondsToSelector:.
 UNANSWERED = {
     # Resource groups, fixed addresses, captures, and shaders from compiled graphs.
     'AdrenoDevice': """
@@ -69,9 +69,9 @@ UNANSWERED = {
         dispatchThreadsPerTile:inRegion:withRenderTargetArrayIndex:withCondition: dispatchThreadsPerTile:withCondition:
         enableNullBufferBinds: resetTileCondition setAlphaTestReferenceValue: setClipPlane:p2:p3:p4:atIndex:
         setColorResolveTexture:slice:depthPlane:level:atIndex: setColorResolveTexture:slice:depthPlane:level:yInvert:atIndex:
-        setCommandDataCorruptModeSPI: setDepthCleared setDepthResolveTexture:slice:depthPlane:level:
+        setCommandDataCorruptModeSPI: setDepthResolveTexture:slice:depthPlane:level:
         setDepthResolveTexture:slice:depthPlane:level:yInvert: setFragmentSamplerState:lodMinClamp:lodMaxClamp:lodBias:atIndex:
-        setPointSize: setPrimitiveRestartEnabled: setPrimitiveRestartEnabled:index: setProvokingVertexMode: setStencilCleared
+        setPointSize: setPrimitiveRestartEnabled: setPrimitiveRestartEnabled:index: setProvokingVertexMode:
         setStencilResolveTexture:slice:depthPlane:level: setStencilResolveTexture:slice:depthPlane:level:yInvert:
         setTransformFeedbackState: setTriangleFrontFillMode:backFillMode: setVertexSamplerState:lodMinClamp:lodMaxClamp:lodBias:atIndex:
         setViewportTransformEnabled: useResourceGroup:usage:stages:""",
