@@ -551,7 +551,7 @@ struct Sink {
       return Aux::Ack;
     }
     if (addr == 0x107 && size == 2) {
-      CHECK(data[0] == (caps[3] & 1 ? 0x10 : 0) && data[1] == 1);
+      CHECK(!data[0] && data[1] == 1);
       return Aux::Ack;
     }
     if (addr == 0x102 && size == 1 && data[0] == 0) return Aux::Ack;
@@ -605,7 +605,7 @@ static void testTrainSuccess()
     const auto result = trainDpLink(sink, 4);
     CHECK(result.status == Train::Trained && result.auxStatus == Aux::Ack && result.attempts == 1);
     CHECK(result.link.rateKhz == kDpHbr2Khz && result.link.lanes == 4);
-    CHECK(result.enhancedFraming && result.downspread);
+    CHECK(result.enhancedFraming);
     CHECK((sink.patterns == std::vector{Pattern::Tps1, Pattern::Tps3, Pattern::Disabled}));
     CHECK((sink.delays == std::vector{100u, 400u}));
     CHECK(sink.reads == 3 && sink.writes == 5 && sink.disableWrites == 1);
@@ -628,7 +628,7 @@ static void testTrainSuccess()
     sink.extendedCaps[14] = 2;
     const auto result = trainDpLink(sink, 2);
     CHECK(result.status == Train::Trained && result.link.rateKhz == kDpHbr3Khz && result.link.lanes == 2);
-    CHECK(!result.downspread && (sink.patterns == std::vector{Pattern::Tps1, Pattern::Tps4, Pattern::Disabled}));
+    CHECK((sink.patterns == std::vector{Pattern::Tps1, Pattern::Tps4, Pattern::Disabled}));
     CHECK((sink.delays == std::vector{100u, 8000u}) && sink.reads == 4);
   }
   {
@@ -766,7 +766,7 @@ static void testReceiverCaps()
         bytes[14] = 4;
         CHECK(parseDpReceiverCaps(bytes.data(), bytes.size(), caps));
         CHECK(caps.revision == revision && caps.maxLanes == lanes && caps.maxRateKhz == clocks[r]);
-        CHECK(caps.enhancedFraming && caps.downspread && caps.eqDelayUs == 16000);
+        CHECK(caps.enhancedFraming && caps.eqDelayUs == 16000);
         CHECK(caps.crDelayUs == (revision >= 0x14 ? 100u : 16000u));
         const Pattern eq = revision == 0x11 ? Pattern::Tps2 : revision < 0x14 ? Pattern::Tps3 : Pattern::Tps4;
         CHECK(caps.eqPattern == eq);

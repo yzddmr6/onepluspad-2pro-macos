@@ -15,7 +15,7 @@ struct DpReceiverCaps {
   uint32_t maxRateKhz = 0;
   unsigned maxLanes = 0;
   unsigned crDelayUs = 0, eqDelayUs = 0;
-  bool enhancedFraming = false, downspread = false;
+  bool enhancedFraming = false;
   DpTrainingPattern eqPattern = DpTrainingPattern::Tps2;
   DpDownstreamPort downstream = DpDownstreamPort::None;
   uint8_t downstreamPorts = 0;
@@ -52,7 +52,6 @@ inline bool parseDpReceiverCaps(const uint8_t *dpcd, size_t length, DpReceiverCa
   caps.crDelayUs = caps.revision >= 0x14 || !interval ? 100 : interval * 4000;
   caps.eqDelayUs = interval ? interval * 4000 : 400;
   caps.enhancedFraming = dpcd[2] & 0x80;
-  caps.downspread = dpcd[3] & 1;
   if (caps.revision >= 0x14 && (dpcd[3] & 0x80)) caps.eqPattern = DpTrainingPattern::Tps4;
   else if (caps.revision >= 0x12 && (dpcd[2] & 0x40)) caps.eqPattern = DpTrainingPattern::Tps3;
   if (dpcd[5] & 1) {
@@ -91,7 +90,6 @@ struct DpTrainResult {
   DpLink link;   // last attempted configuration
   unsigned attempts = 0;
   bool enhancedFraming = false;
-  bool downspread = false;
 };
 
 namespace dp_train_detail {
@@ -229,7 +227,7 @@ struct TrainAttempt {
     if (!setDrive()) return DpTrainStatus::PhyError;
     const uint8_t linkConfig[] = {uint8_t(result.link.rateKhz / 27000),
                                   uint8_t(result.link.lanes | (caps.enhancedFraming ? 0x80 : 0))};
-    const uint8_t coding[] = {uint8_t(caps.downspread ? 0x10 : 0), 1}; // 0.5% spread, 8b/10b coding
+    const uint8_t coding[] = {0, 1};   // the PHY's clock is not spread; 8b/10b coding
     if (!write(kLinkConfig, linkConfig, sizeof linkConfig) || !write(kDownspreadCtrl, coding, sizeof coding))
       return DpTrainStatus::AuxError;
 
@@ -252,8 +250,7 @@ struct TrainAttempt {
 template <typename Io>
 DpTrainResult trainWithCaps(Io &io, unsigned pinLanes, const DpReceiverCaps &caps)
 {
-  DpTrainResult result{.status = DpTrainStatus::InvalidCaps, .link = {},
-                       .enhancedFraming = caps.enhancedFraming, .downspread = caps.downspread};
+  DpTrainResult result{.status = DpTrainStatus::InvalidCaps, .link = {}, .enhancedFraming = caps.enhancedFraming};
   constexpr uint32_t rates[] = {kDpHbr3Khz, kDpHbr2Khz, kDpHbrKhz, kDpRbrKhz};
   static_assert(rates[0] == kSm8750DpMaxRateKhz);
   const unsigned maxLanes = pinLanes < caps.maxLanes ? pinLanes : caps.maxLanes;
