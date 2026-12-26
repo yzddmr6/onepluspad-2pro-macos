@@ -1219,11 +1219,12 @@ def graphics_versions(*, image=''):
     metal, support = REPO / 'userland/metal', REPO / 'tools/build-support'
     mesa = [REPO / 'pins/mesa.lock.toml', support / 'metal_backend.py', metal / 'mesa', metal / 'shader_abi.h']
     backend = key(*mesa, metal / 'backend', REPO / 'drivers/soc/gpu/Sm8750Gpu/gpu_abi.h')
-    compiler = key(*mesa, REPO / 'pins/metal-compiler.lock.toml', support / 'metal_compiler.py', metal / 'compiler')
+    runtime = key(REPO / 'pins/metal-compiler.lock.toml', support / 'compiler_rt.py', support / 'darwin_ld.py')
+    compiler = key(*mesa, support / 'metal_compiler.py', metal / 'compiler', after=[runtime])
     graphics = key(support / 'graphics.py', support / 'metal_driver.py', metal / 'driver', metal / 'shader_abi.h',
                    REPO / 'drivers/common/include/SurfacePixels.h',
                    REPO / 'userland/firmware-loader', REPO / 'userland/metal-probe', after=[backend, compiler])
-    return {'metal-backend': backend, 'metal-compiler': compiler, 'graphics': graphics}
+    return {'compiler-rt': runtime, 'metal-backend': backend, 'metal-compiler': compiler, 'graphics': graphics}
 
 
 def metal_backend(output, inputs, image):
@@ -1243,25 +1244,45 @@ def metal_backend(output, inputs, image):
     stamp.write_text(version)
 
 
+def llvm_sources(directory, inputs, component):
+    llvm = tomllib.loads((REPO / 'pins/metal-compiler.lock.toml').read_text())['llvm']
+    directory.mkdir(parents=True, exist_ok=True)
+    for name in (component, 'cmake', 'third-party'):
+        sha256 = llvm['sha256'][name]
+        url, tree = llvm['url'].format(name=name), directory / 'llvm' / name
+        archive = directory / url.rsplit('/', 1)[1]
+        stage_file({'filename': archive.name, 'url': url, 'sha256': sha256}, inputs, archive)
+        stamp = directory / 'llvm' / (name + '.sha256')
+        if not stamp.is_file() or stamp.read_text() != sha256:
+            stamp.unlink(missing_ok=True)
+            shutil.rmtree(tree, ignore_errors=True)
+            tree.mkdir(parents=True)
+            run('tar', '-xJf', archive, '-C', tree, '--strip-components=1')
+            stamp.write_text(sha256)
+
+
+def userland_compile(output, inputs, script, image=None):
+    if image is None:
+        image = graphics_image(container_image(inputs, output), required=True)
+    directory = output / 'compiler-rt'
+    archive = directory / 'lib/darwin/libclang_rt.osx.a'
+
+    def build(image):
+        llvm_sources(directory, inputs, 'compiler-rt')
+        graphics_compile(output, inputs, 'compiler_rt.py', image)
+
+    graphics_product(output, inputs, 'compiler-rt', [(archive.name, archive)], image, build)
+    graphics_compile(output, inputs, script, image)
+
+
 def metal_compiler(output, inputs, image):
     """The Metal driver's shader compiler, from the libraries of metal_backend and LLVM."""
     directory = output / 'metal-compiler'
     product = directory / 'libMetalCompiler.dylib'
 
     def build(image):
-        llvm = tomllib.loads((REPO / 'pins/metal-compiler.lock.toml').read_text())['llvm']
-        directory.mkdir(parents=True, exist_ok=True)
-        for name, sha256 in llvm['sha256'].items():
-            url, tree = llvm['url'].format(name=name), directory / 'llvm' / name
-            archive = directory / url.rsplit('/', 1)[1]
-            stage_file({'filename': archive.name, 'url': url, 'sha256': sha256}, inputs, archive)
-            stamp = directory / 'llvm' / (name + '.sha256')
-            if not stamp.is_file() or stamp.read_text() != sha256:
-                shutil.rmtree(tree, ignore_errors=True)
-                tree.mkdir(parents=True)
-                run('tar', '-xJf', archive, '-C', tree, '--strip-components=1')
-                stamp.write_text(sha256)
-        graphics_compile(output, inputs, 'metal_compiler.py', image)
+        llvm_sources(directory, inputs, 'llvm')
+        userland_compile(output, inputs, 'metal_compiler.py', image)
 
     graphics_product(output, inputs, 'metal-compiler', [(product.name, product)], image, build)
 
@@ -1331,7 +1352,7 @@ def graphics(output, inputs):
         metal_compiler(output, inputs, image)
         shutil.rmtree(directory, ignore_errors=True)
         directory.mkdir()
-        graphics_compile(output, inputs, 'graphics.py', image)
+        userland_compile(output, inputs, 'graphics.py', image)
 
     items = [(name, directory / name) for name in ('TurnipMetal.bundle', 'adreno-firmware', 'erhai-metal-probe')]
     graphics_product(output, inputs, 'graphics', items, None, build)

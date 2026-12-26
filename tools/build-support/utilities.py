@@ -101,6 +101,9 @@ def version():
         PROJECT / 'VERSION',
         PROJECT / 'tools/project_identity.py',
         PROJECT / 'tools/build-support/utilities.py',
+        PROJECT / 'tools/build-support/darwin_ld.py',
+        PROJECT / 'tools/build-support/compiler_rt.py',
+        PROJECT / 'pins/metal-compiler.lock.toml',
         PROJECT / 'boot/stage0/handoff.h',
         PROJECT / 'boot/guard/boot_guard.h',
         PROJECT / 'tools/boot-switch/boot-switch.c',
@@ -122,7 +125,7 @@ def _container_compile():
     (root / 'usr/local/bin').mkdir(parents=True, exist_ok=True)
     sdk = os.environ['MACOS_SDK']
     cc = '/usr/lib/ccache/clang'
-    ld = '/opt/apple-toolchain/bin/aarch64-apple-darwin-ld'
+    ld = '/project/tools/build-support/darwin_ld.py'
     signer = '/usr/local/bin/rcodesign'
     for name, folder, src_files, frameworks in [
         ('gop-shot', 'gop-shot', ('gop-shot.c', 'Decompress.m'),
@@ -206,7 +209,7 @@ def artifacts(output, inputs, build, development=False):
     # The container has no network: the pinned release is staged here.
     pin = erhaistatus_pin()
     build['stage_file'](pin, inputs, work / pin['filename'])
-    build['graphics_compile'](output, inputs, 'utilities.py', build['container_image'](inputs, output))
+    build['userland_compile'](output, inputs, 'utilities.py')
     tar_tmp = work / 'install.tar.tmp'
     with tarfile.open(tar_tmp, 'w') as tar:
         for path, mode in install_entries(root):

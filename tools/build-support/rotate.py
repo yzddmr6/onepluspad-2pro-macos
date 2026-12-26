@@ -41,6 +41,9 @@ def version():
     pc = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))
     paths = [
         PROJECT / 'tools/build-support/rotate.py',
+        PROJECT / 'tools/build-support/darwin_ld.py',
+        PROJECT / 'tools/build-support/compiler_rt.py',
+        PROJECT / 'pins/metal-compiler.lock.toml',
         SENSORS / 'board-header.py',
         AUTO / 'daemon' / JOB,
         *SOURCES,
@@ -63,7 +66,7 @@ def _container_compile():
                         *includes, '-c', source, '-o', obj], check=True)
         objects.append(obj)
     binary = work / NAME
-    subprocess.run(['/opt/apple-toolchain/bin/aarch64-apple-darwin-ld', '-arch', 'arm64e', '-platform_version',
+    subprocess.run(['/project/tools/build-support/darwin_ld.py', '-arch', 'arm64e', '-platform_version',
                     'macos', '14.0', '26.1', '-syslibroot', sdk, '-o', binary, *objects,
                     '-framework', 'Foundation', '-framework', 'CoreFoundation', '-framework', 'CoreGraphics',
                     '-framework', 'IOKit', '-lobjc', '-lSystem'], check=True)
@@ -91,7 +94,7 @@ def artifacts(output, inputs, build):
     shutil.rmtree(root, ignore_errors=True)
     subprocess.run([sys.executable, SENSORS / 'board-header.py', runpy.run_path(str(PROJECT / 'tools/board.py'))['TOML'],
                     work / 'ErhaiSensorsBoard.h'], check=True)
-    build['graphics_compile'](output, inputs, 'rotate.py', build['container_image'](inputs, output))
+    build['userland_compile'](output, inputs, 'rotate.py')
     temp = work / 'install.tar.tmp'
     with tarfile.open(temp, 'w') as tar:
         for (path, mode), src in zip(install_entries(root), (work / NAME, AUTO / 'daemon' / JOB)):

@@ -67,12 +67,21 @@ def artifacts_version():
     pc = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))
     paths = [
         PROJECT / 'tools/build-support/wifi.py',
+        PROJECT / 'tools/build-support/darwin_ld.py',
+        PROJECT / 'tools/build-support/compiler_rt.py',
+        PROJECT / 'pins/metal-compiler.lock.toml',
         KEXT / 'Sm8750Wifi/Sm8750WifiNet.h',
         KEXT / 'Sm8750Wifi/WifiProfile.h',
         SERVICES,
     ]
     pc['hash_paths'](state, PROJECT, paths)
     return state.hexdigest()
+
+
+def link_service(cc, sdk, obj, frameworks, output):
+    from darwin_ld import link
+    link('-target', 'arm64-apple-macos14.0', '-isysroot', sdk, '-fuse-ld=lld', '-Wl,-adhoc_codesign',
+         obj, *(v for f in frameworks for v in ('-framework', f)), '-o', output, clang=cc)
 
 
 def compile_services():
@@ -83,7 +92,7 @@ def compile_services():
     plists.mkdir(parents=True, exist_ok=True)
     output.mkdir(parents=True, exist_ok=True)
     (work / 'WifiFiles.inc').write_text(''.join(f'{{"{f["name"]}", {f["size"]}}},\n' for f in board()['CONFIG']['wifi']['firmware']))
-    sdk = Path('/sdk')
+    sdk = Path(os.environ['MACOS_SDK'])
     cc = '/usr/lib/llvm-21/bin/clang'
     frameworks = {'wcn7860-firmware': ['CoreFoundation', 'IOKit'],
                   'sm8750-wifi-supplicant': [], 'sm8750-wifi-controls': ['CoreFoundation', 'SystemConfiguration', 'IOKit'],
@@ -96,9 +105,7 @@ def compile_services():
         obj = work / (name + '.o')
         subprocess.run(['/usr/bin/ccache', cc, '-target', 'arm64-apple-macos14.0', '-isysroot', sdk, '-O2',
                         '-Wall', '-Wextra', '-I', SERVICES, '-I', work, *flags, '-c', code, '-o', obj], check=True)
-        subprocess.run([cc, '-target', 'arm64-apple-macos14.0', '-isysroot', sdk, '-fuse-ld=lld',
-                        '-Wl,-adhoc_codesign', obj, *(v for f in frameworks[name] for v in ('-framework', f)),
-                        '-o', output / name], check=True)
+        link_service(cc, sdk, obj, frameworks[name], output / name)
         if name == BIN[0]:
             job = dict(Label='org.erhai.wcn7860-firmware', ProgramArguments=['/usr/local/libexec/' + name],
                        RunAtLoad=True, KeepAlive=dict(SuccessfulExit=False))
@@ -144,7 +151,8 @@ def artifacts(output, inputs, build, model=None):
         cache_root = pc['resolve'](inputs)
         if pc['restore_tree'](cache_root, 'wifi-user', key, [('install', root)]) is None or not services():
             pc['evict'](cache_root, 'wifi-user', key)
-            build_services(output, inputs, build, root)
+            shutil.rmtree(root, ignore_errors=True)
+            build['userland_compile'](output, inputs, 'wifi.py')
             pc['store_tree'](cache_root, 'wifi-user', key, [('install', root)])
         stamp.write_text(key)
     place_firmware(root, model)
@@ -159,21 +167,6 @@ def artifacts(output, inputs, build, model=None):
     (work / 'install.tar.tmp').replace(work / 'install.tar')
     return root
 
-
-def build_services(output, inputs, build, root):
-    shutil.rmtree(root, ignore_errors=True)
-    sdk_pin = build['PIN']['mac_sdk']
-    sdk = (inputs / sdk_pin['directory']).resolve()
-    if not sdk.is_dir() or build['digest'](sdk / 'SDKSettings.json') != sdk_pin['settings_sha256']:
-        raise ValueError(f'Supply the pinned macOS SDK at {sdk}')
-    image = build['container_image'](inputs, output / 'wifi')
-    jobs = build['build_jobs']()
-    subprocess.run(['docker', 'run', '--rm', '--platform', 'linux/amd64', '--network=none',
-                    '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs, '--user', f'{os.getuid()}:{os.getgid()}',
-                    '-v', f'{output}:/build', '-v', f'{PROJECT}:/project:ro', '-v', f'{sdk}:/sdk:ro',
-                    *build['compile_cache_args'](inputs),
-                    '-e', 'PYTHONDONTWRITEBYTECODE=1', '-e', f'JOBS={jobs}', image,
-                    'python3', '/project/tools/build-support/wifi.py'], check=True)
 
 if __name__ == '__main__':
     compile_services()
