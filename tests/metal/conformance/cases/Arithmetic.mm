@@ -243,3 +243,26 @@ kernel void run(device uint *out [[buffer(0)]], uint at [[thread_position_in_gri
         require(contents<uint32_t>(out)[at] == total, @"thread %u has %u, not %u", at, contents<uint32_t>(out)[at], total);
     }
 }
+
+CASE("arithmetic.loop-sum") {
+    // LLVM folds the loop into a 33-bit multiply (mul i33) and shift; counts come from a buffer so it stays runtime work.
+    id<MTLComputePipelineState> state = kernel(@R"metal(
+kernel void run(device const uint *counts [[buffer(0)]], device uint *out [[buffer(1)]], uint at [[thread_position_in_grid]]) {
+    uint sum = 0;
+    for (uint i = 0; i < counts[at]; i++) sum += i;
+    out[at] = sum;
+}
+)metal");
+    const std::vector<uint32_t> counts = {0, 1, 2, 10, 65536, 65537, 65538, 120000};
+    id<MTLBuffer> in = buffer(counts), out = buffer(counts.size() * 4);
+    dispatch(state, MTLSizeMake(counts.size(), 1, 1), ^(id<MTLComputeCommandEncoder> encoder) {
+        [encoder setBuffer:in offset:0 atIndex:0];
+        [encoder setBuffer:out offset:0 atIndex:1];
+    });
+    for (size_t i = 0; i < counts.size(); i++) {
+        const uint64_t n = counts[i];
+        const uint32_t want = n ? uint32_t(n * (n - 1) / 2) : 0;
+        const uint32_t got = contents<uint32_t>(out)[i];
+        expect(got == want, @"sum(0..%llu) is %u, not %u", n, got, want);
+    }
+}

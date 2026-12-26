@@ -15,14 +15,15 @@ namespace {
 unsigned memberCount(llvm::Type *type) { return type->isStructTy() ? type->getStructNumElements() : type->getArrayNumElements(); }
 llvm::Type *memberType(llvm::Type *type, unsigned i) { return type->isStructTy() ? type->getStructElementType(i) : type->getArrayElementType(); }
 
-// An integer of a width NIR lacks is held in the next one, with the bits above it zero. Few instructions leave them so.
+// An integer of a width NIR lacks is held in the next one, with the bits above it zero. These instructions leave or mask them so.
 bool hasOddWidth(llvm::Type *type) {
     auto *integer = dyn_cast<llvm::IntegerType>(type->getScalarType());
     return integer && heldBits(integer->getBitWidth()) != integer->getBitWidth();
 }
-bool leavesOddWidths(const llvm::Instruction &i) {
+bool handlesOddWidths(const llvm::Instruction &i) {
     using I = llvm::Instruction;
-    static constexpr unsigned those[] = {I::Trunc, I::ZExt, I::UIToFP, I::And, I::Or, I::Xor, I::LShr, I::UDiv, I::URem, I::Select, I::Freeze};
+    static constexpr unsigned those[] = {I::Trunc, I::ZExt, I::UIToFP, I::Add, I::Sub, I::Mul, I::Shl, I::And, I::Or, I::Xor, I::LShr, I::UDiv,
+                                         I::URem, I::Select, I::Freeze};
     if (auto *call = dyn_cast<llvm::CallInst>(&i)) return call->getIntrinsicID() == llvm::Intrinsic::bitreverse;
     auto *compare = dyn_cast<llvm::ICmpInst>(&i);
     return compare ? !compare->isSigned() : llvm::is_contained(those, i.getOpcode());
@@ -394,7 +395,8 @@ Value Translator::instruction(const llvm::Instruction &i) {
     if (t->isSized()) type(t);                         // refuses what NIR has no values of
     const unsigned bits = t->isPtrOrPtrVectorTy() ? 0 : heldBits(t->getScalarSizeInBits());
     const bool odd = hasOddWidth(t);
-    if ((odd || llvm::any_of(i.operand_values(), [](const llvm::Value *v) { return hasOddWidth(v->getType()); })) && !leavesOddWidths(i))
+    auto maskOdd = [&](nir_def *v) { return odd ? nir_iand_imm(&b, v, llvm::maskTrailingOnes<uint64_t>(t->getScalarSizeInBits())) : v; };
+    if ((odd || llvm::any_of(i.operand_values(), [](const llvm::Value *v) { return hasOddWidth(v->getType()); })) && !handlesOddWidths(i))
         throw Refusal(std::string("The instruction ") + i.getOpcodeName() + " is not supported for integers of other widths than 1, 8, 16, 32 and 64 bits");
     if (auto *c = dyn_cast<llvm::CallInst>(&i)) return invoke(*c);
     switch (i.getOpcode()) {
@@ -404,14 +406,14 @@ Value Translator::instruction(const llvm::Instruction &i) {
     case I::FDiv: return {nir_fdiv(&b, x(0), x(1))};
     case I::FRem: return {nir_frem(&b, x(0), x(1))};
     case I::FNeg: return {nir_fneg(&b, x(0))};
-    case I::Add: return {nir_iadd(&b, x(0), x(1))};
-    case I::Sub: return {nir_isub(&b, x(0), x(1))};
-    case I::Mul: return {nir_imul(&b, x(0), x(1))};
+    case I::Add: return {maskOdd(nir_iadd(&b, x(0), x(1)))};
+    case I::Sub: return {maskOdd(nir_isub(&b, x(0), x(1)))};
+    case I::Mul: return {maskOdd(nir_imul(&b, x(0), x(1)))};
     case I::SDiv: return {nir_idiv(&b, x(0), x(1))};
     case I::UDiv: return {nir_udiv(&b, x(0), x(1))};
     case I::SRem: return {nir_irem(&b, x(0), x(1))};
     case I::URem: return {nir_umod(&b, x(0), x(1))};
-    case I::Shl: return {nir_ishl(&b, x(0), nir_u2u32(&b, x(1)))};
+    case I::Shl: return {maskOdd(nir_ishl(&b, x(0), nir_u2u32(&b, x(1))))};
     case I::LShr: return {nir_ushr(&b, x(0), nir_u2u32(&b, x(1)))};
     case I::AShr: return {nir_ishr(&b, x(0), nir_u2u32(&b, x(1)))};
     case I::And: return {nir_iand(&b, x(0), x(1))};
@@ -421,7 +423,7 @@ Value Translator::instruction(const llvm::Instruction &i) {
     case I::Select: return select(x(0), get(i.getOperand(1)), get(i.getOperand(2)), i.getType());
     case I::Trunc:
         if (bits == 1) return {nir_ine_imm(&b, nir_iand_imm(&b, x(0), 1), 0)};
-        return {odd ? nir_iand_imm(&b, nir_u2uN(&b, x(0), bits), llvm::maskTrailingOnes<uint64_t>(t->getScalarSizeInBits())) : nir_u2uN(&b, x(0), bits)};
+        return {maskOdd(nir_u2uN(&b, x(0), bits))};
     case I::ZExt: return {convertNumber(&b, x(0), 'u', 'u', bits)};
     case I::SExt: return {convertNumber(&b, x(0), 's', 's', bits)};
     case I::FPTrunc: case I::FPExt: return {convertFloat(&b, x(0), i.getOperand(0)->getType(), t)};

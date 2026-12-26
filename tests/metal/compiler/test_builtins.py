@@ -256,8 +256,39 @@ after:
 %small = phi i2 [ -1, %start ], [ 0, %one ], [ 1, %minus ]
 %r0 = zext i2 %small to i32""", ['i32'], ['i32', 'i32'], [values])
         self.assertEqual([[{1: 0, 2: 1}.get(v & 3, 3) for v in values], [(~v & 31) >> 2 for v in values]], got)
-        with self.assertRaisesRegex(lab.Refused, 'The instruction add .* widths'):
-            self.evaluate('%a = trunc i32 %x0 to i5\n%b = add i5 %a, 1\n%r0 = zext i5 %b to i32', ['i32'], ['i32'], [[1]])
+
+        arith = self.evaluate("""%five = trunc i32 %x0 to i5
+%sum = add i5 %five, 1
+%diff = sub i5 %five, 3
+%shifted = shl i5 %five, 2
+%r0 = zext i5 %sum to i32
+%r1 = zext i5 %diff to i32
+%r2 = zext i5 %shifted to i32""", ['i32'], ['i32', 'i32', 'i32'], [values])
+        self.assertEqual([[(v + 1) & 31 for v in values], [(v - 3) & 31 for v in values], [(v << 2) & 31 for v in values]], arith)
+
+        counts = [0, 1, 2, 10, 65537, 65538, 120000]
+        wide = self.evaluate("""%n1 = add i32 %x0, -1
+%n2 = add i32 %x0, -2
+%a = zext i32 %n1 to i33
+%b = zext i32 %n2 to i33
+%prod = mul i33 %a, %b
+%half = lshr i33 %prod, 1
+%top = shl i33 %a, 32
+%r0 = zext i33 %prod to i64
+%r1 = zext i33 %half to i64
+%r2 = zext i33 %top to i64""", ['i32'], ['i64', 'i64', 'i64'], [counts])
+        mask33 = (1 << 33) - 1
+        prods = [(((n - 1) & 0xffffffff) * ((n - 2) & 0xffffffff)) & mask33 for n in counts]
+        self.assertEqual([prods, [p >> 1 for p in prods], [(((n - 1) & 1) << 32) for n in counts]], wide)
+
+        pairs = [(0, 31), (15, 17), (31, 31)]
+        vec, = self.evaluate("""%v = trunc <2 x i32> %x0 to <2 x i5>
+%sum = add <2 x i5> %v, <i5 1, i5 5>
+%r0 = zext <2 x i5> %sum to <2 x i32>""", ['<2 x i32>'], ['<2 x i32>'], [pairs])
+        self.assertEqual([((a + 1) & 31, (b + 5) & 31) for a, b in pairs], vec)
+
+        with self.assertRaisesRegex(lab.Refused, 'The instruction sdiv .* widths'):
+            self.evaluate('%a = trunc i32 %x0 to i5\n%b = sdiv i5 %a, 3\n%r0 = zext i5 %b to i32', ['i32'], ['i32'], [[1]])
 
     def test_types_without_a_register(self):
         """Those that LLVM's own passes make of others, each cast from one that there is and back."""
