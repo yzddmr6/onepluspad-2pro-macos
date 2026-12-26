@@ -4,6 +4,11 @@
  * a slumber entry and of a wake, aborts and failures at every step, IFPC, the screen rule and the recovery's interface. */
 #include "A830PowerFakes.h"
 #include "A830Suspend.h"
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 
 static uint32_t gSinkCause,gSinkCalls;
 static uint64_t gSinkDetail;
@@ -610,6 +615,97 @@ static void testSuspend()
     CHECK(gPower.resume(true,nullptr)==A830ReturnNotResponding && gSinkCause==A830FaultWake && !gPower.suspended());
 }
 
+static void testAccessBeginBackoffWakesDrain()
+{
+    static std::atomic<unsigned> wakeEvents{0};
+    static std::atomic<bool> wakeSeen{false};
+    static std::mutex cvMu;
+    static std::condition_variable cv;
+    static bool doPhaseBackoff=false;
+    static A830PowerState *target=nullptr;
+    static std::atomic<bool> oobEntered{false},oobRelease{false};
+
+    // Case 1: phase_ != Active backoff while drain() has registered waiters_.
+    {
+        resetAll();
+        wakeEvents=0;doPhaseBackoff=true;
+        A830PowerEnv env=gPowerEnv;
+        env.waitEvent=[](void *,const void *,bool (*ready)(void *),void *arg,uint64_t deadline) {
+            if(doPhaseBackoff) {
+                doPhaseBackoff=false;
+                // Release seed reader first, then bump/back off inside accessBegin() while waiters_ > 0.
+                target->accessEnd(false);
+                // Re-seed so access_ stays 1 -> 0 across the backoff test: hold one dummy access while calling enterSlumber?
+                // Wait: enterSlumber already set phase_ != Active; check wakeEvents increments during backoff call itself!
+                const unsigned before=wakeEvents.load();
+                CHECK(!target->accessBegin(false));
+                CHECK(wakeEvents.load()==before+1);
+            }
+            if(!ready(arg) && deadline>gEnv.now)gEnv.now=deadline;
+        };
+        env.wakeEvent=[](void *,const void *) {++wakeEvents;};
+        A830PowerState p;target=&p;
+        CHECK(p.init(full(),gIo,env,gPowerOps)==kIOReturnSuccess);
+        p.setFaultSink(sink,nullptr);
+        p.start(2,2);
+        CHECK(p.accessBegin(false));
+        const uint64_t before=gEnv.now;
+        CHECK(p.enterSlumber(A830SlumberFull)==kIOReturnSuccess);
+        CHECK(wakeEvents.load()>=1 && gEnv.now-before<100000000ull);
+    }
+
+    // Case 2: oobSet failure backoff while another thread is sleeping in drain().
+    {
+        resetAll();
+        wakeEvents=0;wakeSeen=false;oobEntered=false;oobRelease=false;
+        A830PowerEnv env=gPowerEnv;
+        static std::mutex lockMu;
+        env.lock=[](void *) {lockMu.lock();};
+        env.unlock=[](void *) {lockMu.unlock();};
+        env.waitEvent=[](void *,const void *,bool (*ready)(void *),void *arg,uint64_t deadline) {
+            if(ready(arg))return;
+            // Release the concurrent reader stuck inside oobSet() so it fails and decrements access_ 1 -> 0.
+            oobRelease=true;
+            std::unique_lock<std::mutex> lk(cvMu);
+            cv.wait_for(lk,std::chrono::milliseconds(500),[] {return wakeSeen.load();});
+            CHECK(wakeSeen.load());
+            if(!ready(arg) && deadline>gEnv.now)gEnv.now=deadline;
+        };
+        env.wakeEvent=[](void *,const void *) {
+            ++wakeEvents;
+            {std::lock_guard<std::mutex> lk(cvMu);wakeSeen=true;}
+            cv.notify_all();
+        };
+        static std::atomic<bool> blockOob{false};
+        blockOob=false;
+        A830PowerOps ops=gPowerOps;
+        ops.oobSet=[](void *) -> IOReturn {
+            if(!blockOob.exchange(false))return kIOReturnSuccess;
+            oobEntered=true;
+            while(!oobRelease.load())std::this_thread::yield();
+            return kIOReturnTimeout;
+        };
+        A830PowerState p;
+        A830PowerConfig c=full();c.ifpc=true;
+        CHECK(p.init(c,gIo,env,ops)==kIOReturnSuccess);
+        p.setFaultSink(sink,nullptr);
+        p.start(2,2);
+        // Trigger the initial quiet IFPC activation cycle (S5 boots P0 until first tick activates IFPC).
+        gEnv.now+=300000000ull;
+        p.tick(gEnv.now);
+        CHECK(p.ifpcActive());
+        gHw.at(A830PowerWinGmu,M(A8XX_GMUCX_RPMH_POWER_STATE))=A830_GMU_RPMH_POWER_STATE_IFPC;
+        gHw.at(A830PowerWinGmu,M(A8XX_GMUCX_GFX_PWR_CLK_STATUS))=A8XX_GMUCX_GFX_PWR_CLK_STATUS_GX_OFF;
+        blockOob=true;
+        std::thread reader([&] {CHECK(!p.accessBegin(true));});
+        while(!oobEntered.load())std::this_thread::yield();
+        const uint64_t before=gEnv.now;
+        CHECK(p.enterSlumber(A830SlumberFull)==kIOReturnSuccess);
+        reader.join();
+        CHECK(wakeEvents.load()>=1 && gEnv.now-before<100000000ull);
+    }
+}
+
 int main()
 {
     testInit();
@@ -626,6 +722,7 @@ int main()
     testSuspendTargets();
     testSuspendMachine();
     testSuspend();
+    testAccessBeginBackoffWakesDrain();
     std::printf("PASS: A830 power states (%u checks)\n",gChecks);
     return 0;
 }

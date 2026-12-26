@@ -118,13 +118,13 @@ bool A830PowerState::accessBegin(bool gx)
 {
     __atomic_fetch_add(&access_,1u,__ATOMIC_SEQ_CST);
     if(__atomic_load_n(&phase_,__ATOMIC_SEQ_CST)!=A830PowerActive) {
-        __atomic_fetch_sub(&access_,1u,__ATOMIC_SEQ_CST);
+        accessEnd(false);
         return false;
     }
     /* P2: GX may be collapsed between submissions; OOB_GPU (reference counted in A830Gmu) keeps it up. */
     if(gx && ifpcActive()) {
         if(ops_.oobSet(ops_.context)!=kIOReturnSuccess) {
-            __atomic_fetch_sub(&access_,1u,__ATOMIC_SEQ_CST);
+            accessEnd(false);
             return false;
         }
         __atomic_fetch_add(&gxAccess_,1u,__ATOMIC_SEQ_CST);
