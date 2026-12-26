@@ -81,7 +81,7 @@ With the default account, change the password after installation by running `pas
 
 ## How do I rescue a broken installation
 
-The installer stops at an error, and it has backed up the partition table and the boot partitions to the ESP before writing. The stock bootloaders are never changed, so the tablet can always enter fastboot and run `fastboot boot installer.img` again, and a stopped installation carries on where it stopped. Find the section for the tablet's current state under [Recovery](INSTALL.en.md#recovery); how to read the error screen is under [When something goes wrong](INSTALL.en.md#when-something-goes-wrong). If you cannot solve it, open an issue with the error screen's reason and `EFI/erhai-installer/install.log`; see [How to collect logs](#how-to-collect-logs).
+The installer stops at an error, and it has backed up the partition table and the boot partitions to the ESP before writing. This project leaves the stock bootloaders unchanged: after the checks in [Entering fastboot](INSTALL.en.md#entering-fastboot), run `fastboot boot installer.img` again, and a stopped installation carries on where it stopped. Find the section for the tablet's current state under [Recovery](INSTALL.en.md#recovery); how to read the error screen is under [When something goes wrong](INSTALL.en.md#when-something-goes-wrong). If you cannot solve it, open an issue with the error screen's reason and `EFI/erhai-installer/install.log`; see [How to collect logs](#how-to-collect-logs).
 
 ## The tablet stops in fastboot, or starts Android without the boot menu
 

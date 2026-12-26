@@ -81,7 +81,7 @@ Release 的预构建包不含 Apple 文件，也没有和 Apple 内核扩展链�
 
 ## 装坏了怎么救
 
-安装器出错就停下，写盘之前已经把分区表和启动分区备份到 ESP 上。原厂引导程序不会被改动，平板总能进 fastboot，总能再运行一次 `fastboot boot installer.img`，中断的安装从停下的地方接着做。按平板现在的状态，在[恢复](INSTALL.md#恢复)里找对应的一节；出错屏怎么看见[出错时](INSTALL.md#出错时)。自己解决不了时，带上出错屏的原因和 `EFI/erhai-installer/install.log` 提 Issue，见[怎么取日志](#怎么取日志)。
+安装器出错就停下，写盘之前已经把分区表和启动分区备份到 ESP 上。本项目不改动原厂引导程序：按[进入 fastboot](INSTALL.md#进入-fastboot)核对后，可以再运行一次 `fastboot boot installer.img`，中断的安装从停下的地方接着做。按平板现在的状态，在[恢复](INSTALL.md#恢复)里找对应的一节；出错屏怎么看见[出错时](INSTALL.md#出错时)。自己解决不了时，带上出错屏的原因和 `EFI/erhai-installer/install.log` 提 Issue，见[怎么取日志](#怎么取日志)。
 
 ## 开机停在 fastboot，或者没有启动菜单、直接进了 Android
 
