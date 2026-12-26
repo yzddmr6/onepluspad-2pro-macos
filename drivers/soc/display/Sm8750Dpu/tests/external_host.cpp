@@ -440,6 +440,9 @@ static void testVsync()
   CHECK(p.out.stop());
   activity();   // one that came late
   CHECK(p.out.start(k1440p60, kExternalMixer) && vsyncs() >= 20);
+  p.ext.next = p.hw.now + p.ext.period;   // a frame has just started: one wait lasts to the next one
+  const Latch l = p.out.flushTo(Target{});
+  CHECK(l.ok && l.slices == 1 && l.irqs == 1 && p.ext.misses == 0);
 }
 
 // The panel takes the same stores in the same order whether the output is on, off or on its way.

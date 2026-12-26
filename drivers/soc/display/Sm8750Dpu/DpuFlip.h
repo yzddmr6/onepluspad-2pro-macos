@@ -574,6 +574,12 @@ class Flipper {
     if constexpr (Out::kPanel) return kModes[mode].hz;
     else return uint32_t(uint64_t(layout.timing.pixelKhz) * 1000 / layout.timing.htotal() / layout.timing.vtotal());
   }
+  // One frame rounded up to ms, plus 1 ms for waitVsync()'s step: a vsync always falls into it.
+  uint32_t latchSliceUs() const
+  {
+    const uint32_t hz = __atomic_load_n(&stretched, __ATOMIC_ACQUIRE) ? kStillHz : refresh();
+    return ((1000 + hz - 1) / hz + 1) * 1000;
+  }
   uint32_t fsr() { return shared.smmuOn ? hw.smmuRd(shared.plan.cb + smmu::kFsr) : 0; }
   uint32_t frames()
   {
@@ -685,12 +691,13 @@ class Flipper {
       if (dt >= limit) return l;
       const bool live = hw.irqLive();
       const uint64_t before = hw.nowUs();
+      const uint32_t slice = latchSliceUs();
       ++l.slices;
-      const bool woke = hw.waitVsync(uint32_t(limit - dt < 10000 ? limit - dt : 10000));
+      const bool woke = hw.waitVsync(uint32_t(limit - dt < slice ? limit - dt : slice));
       if (woke) {
         ++l.irqs;
         hw.irqDelivered();
-      } else if (live && hw.nowUs() - before >= 10000 && (irqStatus() & intrEn & Out::kVsync)) {
+      } else if (live && hw.nowUs() - before >= slice && (irqStatus() & intrEn & Out::kVsync)) {
         hw.irqMiss();   // the vsync is pending with its enable on and the handler never cleared it: the interrupt was lost
         if (stretched && !hw.irqLive()) hw.withIntrLock([&] { stretches = false, stretch(false); });
       }

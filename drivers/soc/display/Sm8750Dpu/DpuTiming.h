@@ -14,7 +14,7 @@ namespace timing {
 
 using namespace slices;
 
-constexpr unsigned kStillHz = 30;      // the slowest rate of the stock device tree's dfps list
+using sm8750dpu::kStillHz;
 constexpr uint32_t kLatchUs = 84000;   // msm dpu_encoder_phys.h KICKOFF_TIMEOUT_MS
 // INTF_CONFIG2 (sde_hw_intf_setup_timing_engine for DPU 12): the peripherals latch with the flush, and at INTF_PROG_DR_START's line.
 constexpr uint32_t kDynamicRefresh = 1u << 24 | 1u << 28;

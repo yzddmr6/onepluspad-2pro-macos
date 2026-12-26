@@ -826,6 +826,26 @@ static void testIrq()
   t.hw.nextFrame = t.hw.now + 60000;
   q = req(&a);
   CHECK(t.f.request(q) == kSm8750DpuFlipShown && q.latchUs > 50000 && t.hw.misses == 0 && t.hw.irqLive());
+  // Right after a frame start, in every mode and in a still picture's long frame: one wait lasts to the next one.
+  for (const Mode &m : kModes)
+    for (const bool still : {false, true}) {
+      Rig w;
+      CHECK(w.ready());
+      w.f.mode = unsigned(&m - kModes);
+      w.f.stretches = w.f.stretched = still;
+      w.hw.frameUs = 1000000 / (still ? kStillHz : m.hz) + 1;
+      w.hw.nextFrame = w.hw.now + w.hw.frameUs;
+      const Latch l = w.f.flushTo(Target{});
+      CHECK(l.ok && l.slices == 1 && l.irqs == 1 && w.hw.misses == 0);
+    }
+  // Interrupts lost in a still picture's long frames are still found, and the frames get the mode's length back.
+  Rig lost;
+  CHECK(lost.ready());
+  lost.hw.deliver = false;
+  lost.hw.frameUs = 33334;
+  lost.f.stretches = lost.f.stretched = true;
+  for (unsigned i = 0; i < 3; ++i) CHECK(lost.f.flushTo(Target{}).ok);
+  CHECK(!lost.hw.irqLive() && !lost.f.stretches && !lost.f.stretched);
 }
 
 // 2026-11-15 (zcflip1, zcflip-nc1): WindowServer's three frames got windows 0/1/2 at the first flips and kept them (a window is kept
