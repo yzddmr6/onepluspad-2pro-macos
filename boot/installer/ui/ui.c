@@ -167,7 +167,7 @@ static const struct name DATA_NAMES[] = {
 static const struct name STEP_NAMES[] = {
     { "check", "检查设备", "Check the tablet" }, { "partition", "分区", "Partition storage" },
     { "download", "下载", "Download" }, { "assemble", "组装系统盘", "Assemble the system disk" },
-    { "boot", "写入启动", "Install the boot files" },
+    { "boot", "写入启动", "Install the boot files" }, { "esp", "写入 ESP 分区", "Write to the ESP" },
     { NULL, NULL, NULL },
 };
 static const struct name MODE_NAMES[] = {

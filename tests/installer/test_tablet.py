@@ -3,6 +3,7 @@
 """Offline acceptance of the installer on the tablet: the local backend over partition files and a scratch sysfs, the
 four transactions against the host route's writes, a stop after every write, and the interface protocol."""
 import contextlib
+import errno
 from dataclasses import replace
 import io
 import json
@@ -1309,7 +1310,7 @@ class Protocol(unittest.TestCase):
                 if extra:
                     self.assertIsInstance(step['rate_bps'], (int, type(None)))
         elif screen == 'error':
-            self.assertIn(message['step'], self.IDS['step'])
+            self.assertIn(message['step'], self.IDS['step'] | {'esp'})
         return message
 
     def test_the_interface_samples_have_this_format(self):
@@ -1782,9 +1783,9 @@ class SelfUpdate(unittest.TestCase):
         for enough in (0, 1):   # for nothing, and for the download but not for what is in it
             t = self.tablet()
             before = t.esp()
-            free = iter([1 << 20] * enough + [1])
+            free = iter([1 << 20] * (1 + enough) + [1])  # mount check, then capacity tests
             with self.subTest(enough=enough), self.assertRaisesRegex(ValueError, 'which has 0 MiB free; the one there stays'), \
-                    mock.patch.object(tablet.os, 'statvfs', lambda path: types.SimpleNamespace(f_frsize=4096, f_bavail=next(free))):
+                    mock.patch.object(tablet.os, 'statvfs', lambda path: types.SimpleNamespace(f_flag=0, f_frsize=4096, f_bavail=next(free))):
                 self.update(t, release)
             self.assertEqual(t.esp(), before)
             self.assertEqual(t.events, [])
@@ -1831,6 +1832,89 @@ class SelfUpdate(unittest.TestCase):
             if server.checking:
                 server.checking.join(10)
         return self.sent[-1]
+
+    def test_read_only_esp_stops_before_the_image_download(self):
+        release = Release('0.17.0')
+        server = self.server(lambda: release.target)
+        self.press(server, action='check_update')
+        server.options['assembly'] = release
+        shell = server.options['shell']
+        number = shell.tablet.table.part('macos_esp').number
+        # Like init, use the disk with super, even when it is not sda.
+        shell.path(CFG['disk']).symlink_to('../sdb')
+        part = shell.path(CFG['disk'] + str(number))
+        part.unlink()
+        part.symlink_to(f'../sdb{number}')
+        before = shell.tablet.esp()
+        shell.path('/espfs/sda' + str(number)).rename(shell.path('/espfs/sdb' + str(number)))
+        for name, ro in [('sdb', '0'), (f'sdb{number}', '1')]:
+            node = shell.path('/sys/class/block') / name
+            node.mkdir()
+            (node / 'ro').write_text(ro)
+        with mock.patch.object(tablet.os, 'statvfs', return_value=types.SimpleNamespace(
+                f_flag=os.ST_RDONLY, f_frsize=4096, f_bavail=1 << 20)), \
+                mock.patch.object(release, 'download', wraps=release.download) as fetch:
+            server.run()
+        error = self.sent[-1]
+        self.assertEqual(error['screen'], 'error')
+        self.assertEqual((error['step'], error['log']), ('esp', None))
+        self.assertIn('sdb ro=0', error['detail'])
+        self.assertIn(f'sdb{number} ro=1', error['detail'])
+        self.assertIn('read-only', server.log.text())
+        self.assertEqual([call.args[0] for call in fetch.call_args_list], [release.target['sums_url']])
+        self.assertFalse(shell.path(tablet.ESP_MOUNT).is_symlink())
+        shell.path('/espfs/sdb' + str(number)).rename(shell.path('/espfs/sda' + str(number)))
+        self.assertEqual(shell.tablet.esp(), before)
+
+    def test_esp_becomes_read_only_during_download(self):
+        for chained in (False, True):
+            release = Release('0.17.0')
+            server = self.server(lambda: release.target)
+            self.press(server, action='check_update')
+            server.options['assembly'] = release
+            shell = server.options['shell']
+            before = self.started(shell.tablet)
+            download = release.download
+            readonly = False
+            statvfs = os.statvfs
+
+            def fetch(url, destination, *args):
+                nonlocal readonly
+                if url == release.target['image_url']:
+                    readonly = True
+                    if chained:
+                        raise RuntimeError('installer.img') from OSError(errno.EROFS, 'read-only')
+                    raise OSError(errno.EROFS, 'read-only', str(destination) + '.part')
+                return download(url, destination, *args)
+
+            release.download = fetch
+            with mock.patch.object(tablet.os, 'statvfs', lambda path: types.SimpleNamespace(f_flag=os.ST_RDONLY)
+                                   if readonly else statvfs(path)):
+                server.run()
+            error = self.sent[-1]
+            self.assertEqual((error['screen'], error['step'], error['log']), ('error', 'esp', None))
+            self.assertIn('read-only', server.log.text())
+            self.assertFalse(shell.path(tablet.ESP_MOUNT).is_symlink())
+            self.assertEqual(self.started(shell.tablet), before)
+            self.assertEqual(shell.commands[-1], 'blockdev --setro ' + CFG['disk'])
+
+    def test_read_only_ram_staging_is_not_an_esp_failure(self):
+        server = self.server(lambda: None)
+        installer = server.probe
+        fault = OSError(errno.EROFS, 'read-only', str(installer.work / 'staged'))
+        with self.assertRaises(OSError) as raised, installer.esp(write=True):
+            raise fault
+        self.assertIs(raised.exception, fault)
+
+    def test_an_old_log_does_not_describe_a_new_failure(self):
+        server = self.server(lambda: None)
+        server.installer = server.probe
+        server.report('previous step')
+        server.flush_log()
+        self.assertIn(b'previous step', server.options['shell'].tablet.esp()[tablet.LOG])
+        with mock.patch.object(server.installer, 'put_bytes', side_effect=OSError(errno.ENOSPC, 'full')):
+            server.fail('download', RuntimeError('HTTP 404'))
+        self.assertEqual(self.sent[-1], dict(screen='error', step='download', detail='HTTP 404', log=None))
 
     def test_what_a_release_check_finds_is_shown(self):
         found = Release('0.16.0').target

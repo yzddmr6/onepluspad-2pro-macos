@@ -16,6 +16,7 @@ differently:
 import argparse
 from contextlib import contextmanager
 from dataclasses import asdict, replace
+import errno
 import hashlib
 import json
 import os
@@ -138,6 +139,10 @@ def attribute(path):
         return ''
 
 
+class ReadOnlyEsp(RuntimeError):
+    """The mounted ESP cannot accept writes, including the failure log."""
+
+
 class Events:
     """What the setup server shows; the transactions call it as they go."""
 
@@ -236,8 +241,29 @@ class TabletInstaller(main.Installer):
             self.channel.run('blockdev --setrw ' + CFG['disk'])
         self.channel.run(f'mkdir -p {ESP_MOUNT}; mount -t vfat -o {"rw" if write else "ro"} '
                          f'{self.esp_device(table)} {ESP_MOUNT}')
+        root = self.path(ESP_MOUNT)
         try:
-            yield self.path(ESP_MOUNT)
+            # A successful mount with -o rw need not have produced a writable filesystem.
+            if write and os.statvfs(root).f_flag & os.ST_RDONLY:
+                raise OSError(errno.EROFS, os.strerror(errno.EROFS), str(root))
+            yield root
+        except (OSError, RuntimeError) as error:
+            # FAT can turn read-only later. download() chains a failed write, which
+            # may carry no filename. Do not attribute a RAM staging failure to the ESP.
+            cause = error.__cause__ or error
+            if not write or not isinstance(cause, OSError) or cause.errno != errno.EROFS:
+                raise
+            if cause.filename:
+                if not Path(cause.filename).is_relative_to(root):
+                    raise
+            elif not os.statvfs(root).f_flag & os.ST_RDONLY:
+                raise
+            # init links internal and internal<N> to the disk with super on this boot.
+            disk, part = (self.path(dev).resolve().name for dev in (CFG['disk'], self.esp_device(table)))
+            block = self.path('/sys/class/block')
+            raise ReadOnlyEsp(f'macos_esp is read-only at {ESP_MOUNT} '
+                              f'({disk} ro={attribute(block / disk / "ro") or "?"}, '
+                              f'{part} ro={attribute(block / part / "ro") or "?"}): {cause}') from error
         finally:
             self.channel.run(f'sync; umount {ESP_MOUNT}')
 

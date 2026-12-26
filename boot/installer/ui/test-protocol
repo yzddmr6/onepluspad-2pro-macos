@@ -93,6 +93,7 @@ def main():
         *restore,
         *(step for m, label in zip(environment, ('更新安装环境到 0.15.0', '正在更新', '安装环境已更新'))
           for step in (m, {'tap': label})), {'tap': '重启'},
+        dict(errors[1], step='esp'), {'tap': '停在：写入 ESP 分区'},
         errors[0], {'tap': '重试'}, errors[1], {'tap': '关机'},
         *({'screen': s} for s in ('welcome', 'layouts', 'wifi', 'confirm', 'progress', 'done', 'error', 'bogus')),
         {'screen': 7}, 'not json', '[1,2]',
