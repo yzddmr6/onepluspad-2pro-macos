@@ -177,7 +177,11 @@ class DpOutput {
 
   bool testStream()
   {
-    if (source_.setPhy(kTestLink.rateKhz, kTestLink.lanes, true, 0, 0) && startStream(kTestLink, *test)) return true;
+    constexpr uint32_t rates[] = {kDpRbrKhz, kDpHbrKhz, kDpHbr2Khz, kDpHbr3Khz};
+    bool locks = true;   // the PLL, at every rate
+    for (const uint32_t rate : rates)
+      locks = locks && source_.setPhy(rate, kTestLink.lanes, true, 0, 0);
+    if (locks && startStream(kTestLink, *test)) return true;
     teardown();
     return false;
   }

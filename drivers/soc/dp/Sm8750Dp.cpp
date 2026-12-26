@@ -17,6 +17,8 @@
 extern "C" {   // Sm8750Gpu
 extern volatile uint32_t sm8750_mm_votes_owner;
 extern volatile uint32_t sm8750_mm_votes[32];
+// A level on a rail beside the other votes of DRV-2, 0 to take it back (osfmk/arm64/sm8750_pm.c).
+int sm8750_rpmh_proxy_arc(uint32_t voter, uint32_t addr, uint32_t level);
 }
 
 namespace {
@@ -27,6 +29,7 @@ constexpr uint64_t kCmdDb = 0x81c60000;
 constexpr uint32_t kCmdDbBytes = 0x20000;
 constexpr uint32_t kMmTag = 0x44505458;     // "DPTX"
 constexpr uint32_t kMmcxNeed = 0x140;       // NOM_L1, the display subsystem's own (DpuSlices.cpp kMmcxNeed)
+constexpr uint32_t kMxHbr3 = 0x180;         // TURBO, qcom,pll-supply-entries
 
 struct Window {
     uint64_t base;
@@ -47,7 +50,8 @@ struct DpHost {
     IOService *owner = nullptr;
     // DpBlock's order.
     Window windows[3] = {{0x0af00000, 0x9000}, {0x088e8000, 0x4000}, {0x0af54000, 0x3000}};
-    Sm8750MmArc mmcx = {};
+    Sm8750MmArc mmcx = {}, mx = {};
+    uint32_t mxVote = 0;
     Sm8750MmVotes votes = {};
     bool prepared = false;
 
@@ -65,6 +69,14 @@ struct DpHost {
     void sleepMs(unsigned ms) { IOSleep(ms); }
     bool wanted() { return !sm8750_port_stale(); }
     bool phy(bool on, uint8_t lanes, bool reverse) { return sm8750_port_phy(on, lanes, reverse); }
+    bool pllRail(bool turbo)
+    {
+        uint32_t level = 0;
+        if (turbo && sm8750_mm_arc_level(&mx, kMxHbr3, &level)) return false;
+        if (level != mxVote && sm8750_rpmh_proxy_arc(kMmTag, mx.addr, level)) return false;
+        mxVote = level;
+        return true;
+    }
 
     bool scanout(Sm8750DpuOutputOp op, const Sm8750DpuTiming *timing) { return request(op, timing) == kIOReturnSuccess; }
     // One wait, of a second at most: the panel may stay dark for long, and the port has a USB session to look after.
@@ -118,7 +130,7 @@ const Sm8750MmVotesOps kMmOps = {
     nullptr,
 };
 
-// Once: the register windows, and MMCX's levels from AOP's command database.
+// Once: the register windows, and the rails' levels from AOP's command database.
 bool DpHost::prepare()
 {
     for (Window &w : windows) {
@@ -136,7 +148,7 @@ bool DpHost::prepare()
     if (db) {
         const auto *words = reinterpret_cast<const volatile uint32_t *>(map->getVirtualAddress());
         for (uint32_t i = 0; i < kCmdDbBytes / 4; ++i) reinterpret_cast<uint32_t *>(db)[i] = words[i];
-        found = sm8750_mm_cmd_db_arc(db, kCmdDbBytes, "mmcx.lvl", &mmcx) == 0;
+        found = !sm8750_mm_cmd_db_arc(db, kCmdDbBytes, "mmcx.lvl", &mmcx) && !sm8750_mm_cmd_db_arc(db, kCmdDbBytes, "mx.lvl", &mx);
         IOFreeData(db, kCmdDbBytes);
     }
     OSSafeReleaseNULL(map);

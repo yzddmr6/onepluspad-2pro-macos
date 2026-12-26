@@ -383,6 +383,12 @@ struct Model {
     combo.off(kPhyDisplay);
     return true;
   }
+  bool turbo = false;
+  bool pllRail(bool want)
+  {
+    turbo = want;
+    return true;
+  }
   void usbSleeps()
   {
     CHECK(sm8750usb::sleepPowerDown(usb).ok());

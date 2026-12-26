@@ -64,7 +64,7 @@ constexpr uint8_t dpSdpParity(uint8_t byte)
 }
 
 // Hw supplies rd(DpBlock, offset), wr(DpBlock, offset, value), delayUs(us), sleepMs(ms), phy(on, lanes, reverse), the PHY its DP half
-// can run on (sm8750_port_phy), and wanted(): false once the sink this works for is gone, which ends AUX retries.
+// can run on (sm8750_port_phy), pllRail(turbo), what its PLL needs of MX at HBR3, and wanted(): false once the sink this works for is gone, which ends AUX retries.
 template <class Hw>
 class DpSource {
  public:
@@ -136,6 +136,7 @@ class DpSource {
       hw_.sleepMs(20);
     }
     link_ = {rateKhz, lanes};
+    if (!hw_.pllRail(rateKhz == kDpHbr3Khz)) return fail("PLL rail");   // dp_pll_3nm.c dp_pll_prepare
     if (!phyLink(settings) || !linkClocksOn()) return false;
 
     // msm_dp_ctrl_mainlink_enable, then msm_dp_ctrl_config_ctrl_link.
@@ -421,6 +422,7 @@ class DpSource {
   void phyOff()
   {
     hw_.phy(false, lanes_, reverse_);
+    hw_.pllRail(false);
     auxOn_ = false;
   }
   void drive(const DpQmpPhySettings &s)   // qmp_v4_configure_dp_tx
