@@ -826,6 +826,111 @@ static void testIrq()
   t.hw.nextFrame = t.hw.now + 60000;
   q = req(&a);
   CHECK(t.f.request(q) == kSm8750DpuFlipShown && q.latchUs > 50000 && t.hw.misses == 0 && t.hw.irqLive());
+  // 90 Hz (11,111 us frame): waitLatch uses a 13 ms slice, so a normal frame finishes in 1 slice with 0 misses.
+  {
+    Rig r90;
+    CHECK(r90.ready());
+    r90.f.mode = 2;   // 90 Hz in boards/erhai/board.toml
+    r90.hw.frameUs = 11111;
+    r90.hw.nextFrame = r90.hw.now + 11111;
+    r90.f.beforeFlush(Target{});
+    r90.f.vsyncOn();
+    r90.f.program(Target{});
+    r90.f.afterFlush();
+    const Latch l = r90.f.waitLatch(r90.hw.lastVsyncSeq());
+    r90.f.vsyncOff();
+    CHECK(l.ok && l.slices == 1 && l.irqs == 1 && r90.hw.misses == 0 && r90.hw.irqLive());
+    CHECK(r90.f.latchSliceUs() == 13000);
+  }
+  // 30 Hz AVR stretched frame at 120 Hz (33,334 us) and 90 Hz (33,286 us): 35 ms slice waits through without false miss or disabling AVR.
+  for (const auto &cfg : {std::pair<unsigned, uint64_t>{0u, 33334u}, std::pair<unsigned, uint64_t>{2u, 33286u}}) {
+    Rig ravr;
+    CHECK(ravr.ready());
+    ravr.f.mode = cfg.first;
+    ravr.hw.onVsyncIrq = [&] { return ravr.f.frameStarted(); };
+    ravr.f.stretches = true;
+    ravr.f.stretched = true;
+    CHECK(ravr.f.latchSliceUs() == 35000);
+    ravr.hw.frameUs = cfg.second;
+    ravr.hw.nextFrame = ravr.hw.now + cfg.second;
+    ravr.f.beforeFlush(Target{});
+    ravr.f.vsyncOn();
+    ravr.f.program(Target{});
+    ravr.f.afterFlush();
+    const Latch l = ravr.f.waitLatch(ravr.hw.lastVsyncSeq());
+    CHECK(l.ok && l.slices == 1 && l.irqs == 1 && ravr.hw.misses == 0 && ravr.hw.irqLive());
+    CHECK(ravr.f.stretches && !ravr.f.stretched);
+    ravr.f.vsyncOff();
+  }
+  // Interleaving race: INTR_STATUS reads pending while CPU0 is entering the ISR; once irqStatus() returns pending,
+  // the ISR clears status, latches the flush, and increments vsyncSeq before waitLatch() compares it with seqBefore.
+  {
+    Rig race;
+    CHECK(race.ready());
+    race.hw.deliver = false;
+    bool injected = false;
+    race.hw.onRd = [&](uint64_t pa) {
+      if (!injected && pa == kMdp + kTopIntrStatus && (race.dpu.status & kVsyncIntf1)) {
+        injected = true;
+        race.dpu.status &= ~kVsyncIntf1;
+        race.dpu.pendingFlush = 0;
+        ++race.hw.vsyncSeq;
+        race.hw.vsyncAbs = race.hw.now * 24;
+      }
+    };
+    const uint64_t beforeSeq = race.hw.lastVsyncSeq();
+    race.f.vsyncOn();
+    race.f.program(Target{});
+    race.dpu.status |= kVsyncIntf1;
+    race.hw.nextFrame = race.hw.now + 50000;
+    const Latch l = race.f.waitLatch(beforeSeq);
+    race.f.vsyncOff();
+    CHECK(injected && l.ok && race.hw.misses == 0 && race.hw.irqLive());
+  }
+  // A delivered vsync seen when the flush clears resets a prior miss.
+  {
+    Rig rst;
+    CHECK(rst.ready());
+    rst.hw.irqMiss();
+    CHECK(rst.hw.misses == 1);
+    const uint64_t beforeSeq = rst.hw.lastVsyncSeq();
+    rst.f.vsyncOn();
+    rst.f.program(Target{});
+    rst.hw.tick();   // latches and delivers vsync before waitLatch() polls CTL_FLUSH
+    const Latch l = rst.f.waitLatch(beforeSeq);
+    rst.f.vsyncOff();
+    CHECK(l.ok && l.slices == 0 && rst.hw.misses == 0 && rst.hw.irqLive());
+  }
+  // Genuinely lost interrupts in 90 Hz and stretched 30 Hz AVR still trip MissGuard(3) and clear AVR.
+  {
+    Rig lost90;
+    CHECK(lost90.ready());
+    lost90.f.mode = 2;
+    lost90.hw.frameUs = 11111;
+    lost90.hw.nextFrame = lost90.hw.now + 11111;
+    lost90.hw.deliver = false;
+    for (int i = 0; i < 4 && lost90.hw.irqLive(); ++i) {
+      q = req(i & 1 ? &a : &b);
+      CHECK(lost90.f.request(q) == kSm8750DpuFlipShown);
+    }
+    CHECK(!lost90.hw.irqLive());
+  }
+  {
+    Rig lostAvr;
+    CHECK(lostAvr.ready());
+    lostAvr.hw.frameUs = 33333;
+    lostAvr.hw.nextFrame = lostAvr.hw.now + 33333;
+    lostAvr.hw.deliver = false;
+    lostAvr.f.stretches = true;
+    lostAvr.f.stretched = true;
+    lostAvr.hw.irqMiss();
+    lostAvr.hw.irqMiss();
+    lostAvr.f.vsyncOn();
+    lostAvr.f.program(Target{});
+    const Latch l = lostAvr.f.waitLatch(lostAvr.hw.lastVsyncSeq());
+    lostAvr.f.vsyncOff();
+    CHECK(l.ok && !lostAvr.hw.irqLive() && !lostAvr.f.stretches && !lostAvr.f.stretched);
+  }
 }
 
 // 2026-11-15 (zcflip1, zcflip-nc1): WindowServer's three frames got windows 0/1/2 at the first flips and kept them (a window is kept

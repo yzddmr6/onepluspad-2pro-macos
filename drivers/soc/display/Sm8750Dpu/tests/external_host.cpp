@@ -434,6 +434,16 @@ static void testVsync()
   CHECK(p.out.stop());
   activity();   // one that came late
   CHECK(p.out.start(k1440p60, kExternalMixer) && vsyncs() >= 20);
+  // 60 Hz external output: 18 ms slice covers the 16.667 ms frame in one wait slice with zero misses.
+  CHECK(p.out.latchSliceUs() == 18000);
+  p.ext.next = p.hw.now + p.ext.period;
+  p.out.beforeFlush(Target{});
+  p.out.vsyncOn();
+  p.out.program(Target{});
+  p.out.afterFlush();
+  const Latch l = p.out.waitLatch(p.ext.lastVsyncSeq());
+  p.out.vsyncOff();
+  CHECK(l.ok && l.slices == 1 && l.irqs == 1 && p.ext.misses == 0);
 }
 
 // The panel takes the same stores in the same order whether the output is on, off or on its way.

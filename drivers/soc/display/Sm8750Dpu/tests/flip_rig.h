@@ -214,12 +214,13 @@ struct HostHw {
   DpuModel &dpu;
   SmmuModel &smmu;
   Ram &ram;
-  uint64_t now = 0, nextFrame = 8333;
+  uint64_t now = 0, nextFrame = 8333, frameUs = 8333;
   bool irq = true, deliver = true, irqDead = false;
   unsigned misses = 0, handled = 0, strays = 0;
   uint32_t gen = 0, armed = 0, sticky = 0;
   uint64_t vsyncAbs = 0, vsyncSeq = 0;
   std::function<bool()> onVsyncIrq;
+  std::function<void(uint64_t)> onRd;
   std::vector<std::string> notes;
   bool verbose = false, allocFails = false;
   FakeSurface testBuf{0x900000000ull, 2400ull * 13568};
@@ -231,7 +232,12 @@ struct HostHw {
   std::vector<Store> *stores = nullptr;   // every store of the engine and the interrupt handler, in order
   HostHw(DpuModel &d, SmmuModel &s, Ram &r) : dpu(d), smmu(s), ram(r) {}
 
-  uint32_t rd(uint64_t pa) { return dpu.rd(pa); }
+  uint32_t rd(uint64_t pa)
+  {
+    const uint32_t v = dpu.rd(pa);
+    if (onRd) onRd(pa);
+    return v;
+  }
   void wr(uint64_t pa, uint32_t v)
   {
     if (traceClean && v && pa == DpuModel::kFlush) cleanEvents.emplace_back("flush");
@@ -259,7 +265,7 @@ struct HostHw {
   void tick()   // one frame start: the DPU, then the interrupt when live
   {
     now = nextFrame;
-    nextFrame += 8333;
+    nextFrame += frameUs;
     dpu.frame();
     if (irqLive() && deliver && (dpu.rd(kMdss + kMdssIntrStatus) & kMdssIntrMdp)) {
       const uint32_t bits = serviceIrq([&](uint64_t pa) { return dpu.rd(pa); }, [&](uint64_t pa, uint32_t v) { wr(pa, v); });

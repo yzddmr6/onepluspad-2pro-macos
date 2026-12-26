@@ -572,7 +572,18 @@ class Flipper {
   uint32_t refresh() const   // Hz
   {
     if constexpr (Out::kPanel) return kModes[mode].hz;
-    else return uint32_t(uint64_t(layout.timing.pixelKhz) * 1000 / layout.timing.htotal() / layout.timing.vtotal());
+    else {
+      const uint64_t total = uint64_t(layout.timing.htotal()) * layout.timing.vtotal();
+      return total ? uint32_t(uint64_t(layout.timing.pixelKhz) * 1000 / total) : 0u;
+    }
+  }
+  uint32_t latchSliceUs() const
+  {
+    const uint32_t hz = (Out::kPanel && !Out::kCommand && __atomic_load_n(&stretched, __ATOMIC_ACQUIRE)) ? kStillHz : refresh();
+    if (!hz) return kLatchTimeoutMs * 1000u;
+    // One frame rounded up to ms plus 1 ms for waitVsync()'s millisecond sleep step: keeps >= 1 ms slack for exact-ms
+    // rates (50/100 Hz) and sub-nominal clocks (e.g. Erhai ~119.876 Hz, docs/ARCHITECTURE.en.md:283, and 59.94 Hz).
+    return ((1000u + hz - 1) / hz + 1) * 1000u;
   }
   uint32_t fsr() { return shared.smmuOn ? hw.smmuRd(shared.plan.cb + smmu::kFsr) : 0; }
   uint32_t frames()
@@ -663,7 +674,7 @@ class Flipper {
     hw.wr(path.flushPa(), path.flushMask);
     hw.barrier();
   }
-  Latch waitLatch(uint64_t beforeSeq = 0, uint32_t waitMask = 0)
+  Latch waitLatch(uint64_t beforeSeq, uint32_t waitMask = 0)
   {
     Latch l;
     const uint32_t mask = waitMask ? waitMask : path.flushMask;
@@ -676,6 +687,7 @@ class Flipper {
         l.ok = true;
         const uint64_t seqNow = hw.lastVsyncSeq();
         const uint64_t tsNow = hw.lastVsyncAbs();
+        if (seqNow != beforeSeq) hw.irqDelivered();
         if (tsNow && ((!Out::kCommand && l.irqs > 0) || seqNow != beforeSeq)) {
           l.latchTimeAbs = tsNow;
           l.latchSeq = seqNow;
@@ -685,14 +697,18 @@ class Flipper {
       if (dt >= limit) return l;
       const bool live = hw.irqLive();
       const uint64_t before = hw.nowUs();
+      const uint64_t seqBefore = hw.lastVsyncSeq();
+      const uint32_t slice = latchSliceUs();
+      const uint32_t waitUs = uint32_t(limit - dt < slice ? limit - dt : slice);
       ++l.slices;
-      const bool woke = hw.waitVsync(uint32_t(limit - dt < 10000 ? limit - dt : 10000));
+      const bool woke = hw.waitVsync(waitUs);
       if (woke) {
         ++l.irqs;
         hw.irqDelivered();
-      } else if (live && hw.nowUs() - before >= 10000 && (irqStatus() & intrEn & Out::kVsync)) {
+      // Compare against slice (not waitUs) so a truncated final slice never declares a miss before one frame elapses.
+      } else if (live && hw.nowUs() - before >= slice && (irqStatus() & intrEn & Out::kVsync) && hw.lastVsyncSeq() == seqBefore) {
         hw.irqMiss();   // the vsync is pending with its enable on and the handler never cleared it: the interrupt was lost
-        if (stretched && !hw.irqLive()) hw.withIntrLock([&] { stretches = false, stretch(false); });
+        if (__atomic_load_n(&stretched, __ATOMIC_ACQUIRE) && !hw.irqLive()) hw.withIntrLock([&] { stretches = false, stretch(false); });
       }
     }
   }
