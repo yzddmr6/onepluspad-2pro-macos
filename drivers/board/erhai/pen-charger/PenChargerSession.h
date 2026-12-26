@@ -229,10 +229,6 @@ public:
                 st_.initRetries = 0;
                 wantHboostCode_ = cfg_.hboostDefaultCode;
                 resetTransientHboost();
-                // Arm IRQ and clear any sw_en reset glitch before releasing off_state so a pen already
-                // seated on the coil delivers a clean RX_ATTACH edge while hboost can raise to 10 V.
-                hw_.armIrq(hw_.ctx, true);
-                hw_.setOffState(hw_.ctx, false);
                 st_.phase = Phase::Running;
                 return irqPending ? stepRunning(nowMs, hb, true) : 0u;
             }
@@ -372,8 +368,8 @@ private:
                 if (hb.status == erhaipower::PenHboostStatus::Ok) {
                     hboostActive_ = (cfg_.hboostDefaultCode != 0);
                     st_.hboostCode = cfg_.hboostDefaultCode;
-                    // Hold off_state high across WakeLead/WakeWait/ProbeId/hw_reset so an already-seated
-                    // pen cannot start a 7 V transfer before IRQ is armed in Running (cps8601.c:311-317).
+                    // Hold off_state high until the IRQ is armed, so an already-seated pen cannot start a
+                    // 7 V transfer that nothing here sees.
                     hw_.setOffState(hw_.ctx, true);
                     hw_.setSleep(hw_.ctx, true);
                     st_.phase = Phase::WakeLead;
@@ -437,9 +433,11 @@ private:
         uint16_t staleIrq = 0;
         if (!read16(kRegIrqStatus, &staleIrq) && staleIrq != 0) (void)write16(kRegIrqAck, staleIrq);
 
-        // Enable ping scan, release sleep, and pulse sw_en while keeping off_state high until Running.
+        // The order in which cps8601_init_work() and stock init_work_func() end: sw_en restarts the MCU with
+        // charging allowed and wake low. An attach during the reset stays latched until Running.
         hw_.setScan(hw_.ctx, true);
-        hw_.setOffState(hw_.ctx, true);
+        hw_.armIrq(hw_.ctx, true);
+        hw_.setOffState(hw_.ctx, false);
         hw_.setSleep(hw_.ctx, false);
         hw_.setSwEn(hw_.ctx, false);
         st_.phase = Phase::ResetLow;

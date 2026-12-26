@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <string>
 #include <vector>
 
 #include "Cps8601Regs.h"
@@ -277,7 +278,6 @@ struct MockRig {
     uint8_t regs[0x100] = {};
     bool sleep = false, scan = false, swEn = false, offState = false;
     bool irqArmed = false;
-    unsigned irqClearCount = 0;
     int failIdReads = 0;
     bool failAllI2c = false;
     bool failHboostSubmit = false;
@@ -306,6 +306,13 @@ struct MockRig {
     uint16_t get16(uint16_t reg) const
     {
         return uint16_t(regs[reg] | (uint16_t(regs[reg + 1]) << 8));
+    }
+
+    std::string order() const
+    {
+        std::string out;
+        for (const GpioEvent &e : events) out += {e.pin, e.val ? '1' : '0', ' '};
+        return out;
     }
 
     void setRxFrame(const uint8_t frame[kRxFrameBytes])
@@ -358,7 +365,6 @@ struct MockRig {
             [](void *ctx, bool clearLatch) {
                 auto *r = static_cast<MockRig *>(ctx);
                 r->irqArmed = true;
-                if (clearLatch) ++r->irqClearCount;
                 r->events.push_back({'A', clearLatch});
             },
             [](void *ctx) {
@@ -402,28 +408,27 @@ void bringUpToRunning(MockRig &rig, Session &s, PenHboostState &hb, uint64_t &no
     assert(d == kWakeWaitMs);
     assert(rig.sleep && rig.swEn && rig.offState);
 
-    // Advance 2500 ms -> ProbeId -> ResetLow (50 ms); off_state stays high and IRQ stays masked until Running.
+    // Advance 2500 ms -> ProbeId -> ResetLow (50 ms): the MCU restarts with the IRQ armed, charging allowed and wake low.
     now += kWakeWaitMs;
+    rig.events.clear();
     d = s.step(now, hb, false);
     assert(s.status().phase == Phase::ResetLow);
     assert(d == kHwResetPulseMs);
-    assert(rig.scan && !rig.sleep && !rig.swEn && rig.offState && !rig.irqArmed);
+    assert(rig.order() == "C1 A1 O0 L0 E0 ");
     assert(rig.lastIrqClear == kIrqClearAll);
 
-    // Advance 50 ms -> ResetHigh (50 ms), sw_en rises while off_state stays high.
+    // Advance 50 ms -> ResetHigh (50 ms), sw_en rises.
     now += kHwResetPulseMs;
-    const unsigned clearsBefore = rig.irqClearCount;
     d = s.step(now, hb, false);
     assert(s.status().phase == Phase::ResetHigh);
     assert(d == kHwResetPulseMs);
-    assert(rig.swEn && rig.offState && !rig.irqArmed);
 
-    // Advance 50 ms -> Running arms IRQ, clears reset latch, releases off_state, and returns 0.
+    // Advance 50 ms -> Running, which moves no line and returns 0.
     now += kHwResetPulseMs;
     d = s.step(now, hb, false);
     assert(s.status().phase == Phase::Running);
     assert(s.status().ready);
-    assert(rig.irqArmed && !rig.offState && rig.irqClearCount == clearsBefore + 1);
+    assert(rig.order() == "C1 A1 O0 L0 E0 E1 ");
     assert(d == 0u);
     d = s.step(now, hb, false);
     assert(d == Session::kIdle);
