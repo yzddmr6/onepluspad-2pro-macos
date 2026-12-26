@@ -86,6 +86,7 @@ def main():
                                                'rate_bps': 3}, {'id': 'boot', 'state': 'pending'}]},
         {'screen': 'progress', 'percent': 10, 'eta_s': None, 'steps': [
             {'id': 'download', 'state': 'active', 'done_bytes': 1, 'total_bytes': 2, 'rate_bps': None}]},
+        {'tap': '更换网络或代理'},
         {'screen': 'done', 'reboot_in': 2}, {'tap': '重启进入 macOS'}, {'wait': 2500},
         {'screen': 'done', 'reboot_in': 2}, {'wait': 2500},
         *(step for m, versions in zip(changes, ['27.3 (26C62) → 27.3.1 (26C91)', '27.3.1 (26C91)'])
@@ -112,7 +113,7 @@ def main():
         {'action': 'layout', 'id': 'android-macos', 'region': 'zh_CN'}, {'action': 'layout', 'id': 'macos', 'region': 'zh_CN'},
         {'action': 'account', 'user': 'a', 'password': '1', 'confirm': '1'}, {'action': 'default_account'},
         {'action': 'wifi_scan'}, {'action': 'wifi_connect', 'ssid': 'Home-5G', 'psk': 'aS', 'proxy': '1:2'},
-        {'action': 'back'}, {'action': 'confirm'},
+        {'action': 'back'}, {'action': 'confirm'}, {'action': 'change_network'},
         {'action': 'reboot'}, {'action': 'reboot'}, {'action': 'mode', 'value': 'update'}, {'action': 'reboot'},
         {'action': 'reboot'},
         {'action': 'back'}, {'action': 'poweroff'},
