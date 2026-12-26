@@ -58,6 +58,26 @@ class Workspace(unittest.TestCase):
         self.assertEqual(workspace * PAGE, TABLET['WORKSPACE'])
 
 
+class DiskCopy(unittest.TestCase):
+    def test_sparse_copy_without_copy_file_range(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source, disk = Path(folder) / 'source', Path(folder) / 'disk'
+            with source.open('wb') as stream:
+                stream.write(b'x' * (4 * system_disk.MIB + PAGE))
+                stream.seek(6 * system_disk.MIB)
+                stream.write(b'end')
+            data = source.read_bytes()
+            expected = bytearray(b'.' * (len(data) + 2 * PAGE))
+            disk.write_bytes(expected)
+            with source.open('rb') as stream:
+                for start, end in system_disk.data_ranges(stream, len(data)):
+                    expected[PAGE + start:PAGE + end] = data[start:end]
+            with mock.patch.object(system_disk, 'os', wraps=os) as host:
+                del host.copy_file_range
+                system_disk.copy_into(source, disk, PAGE)
+            self.assertEqual(disk.read_bytes(), expected)
+
+
 class PartitionTableEnd(unittest.TestCase):
     def test_whole_pages_of_the_backup(self):
         logical = 64 << 30
