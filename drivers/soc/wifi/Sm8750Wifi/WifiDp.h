@@ -1180,7 +1180,7 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
           for (uint32_t m = 0; m < kDpMsdusPerLink; ++m) {
             const uint8_t *det = link + kDpLinkMsduAt + m * kDpLinkMsduBytes;
             const uint64_t bus = addrOf(det);
-            if (!bus) continue;
+            if (!bus) break;   // the first empty slot ends the list (ath12k wifi7/hal_rx.c:304-312)
             const uint32_t cookie = cookieOf(det);
             const uint32_t msduInfo0 = get32(det + kDpLinkMsduInfoAt);
             const bool ours = cookie + 1 < kRxRefillEntries && bus == rx->refillBus[cookie];

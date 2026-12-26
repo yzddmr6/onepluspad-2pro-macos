@@ -566,7 +566,7 @@ static void testAwdlRx()
     assert(seenEth == 1u && seenEapol == 1u && rejectedEn0 == 3u && seenOther == 0u);
     assert(dp.st.excLinksReturned == linksBefore + 10u);
 
-    // Sparse link descriptor (slot 0 = 0, slot 1 = valid) + >16-link chain (20 links) must return all links & buffers.
+    // A chain of 20 links returns every link and buffer; an empty slot ends a link's list, so what follows it is left alone.
     const uint32_t recBefore = dp.st.errDstBufRecycled;
     const uint32_t retBefore = dp.st.excLinksReturned;
     constexpr uint32_t kChainLen = 20u;
@@ -582,13 +582,15 @@ static void testAwdlRx()
         put32(lk + kDpLinkNextAt + 0, uint32_t(nb));
         put32(lk + kDpLinkNextAt + 4, (uint32_t(nb >> 32) & 0xffu) | (kDpRbmIdleDescDev0 << 8) | (nextLid << 12));
       }
-      // Put the MSDU in slot 1 (leaving slot 0 empty) on even links to exercise sparse link descriptors!
-      const uint32_t mSlot = (i % 2u == 0u) ? 1u : 0u;
-      uint8_t *det = lk + kDpLinkMsduAt + mSlot * kDpLinkMsduBytes;
-      const uint64_t mb = rx.refillBus[bufC];
-      put32(det + 0, uint32_t(mb));
-      put32(det + 4, (uint32_t(mb >> 32) & 0xffu) | (kDpRbmSw1 << 8) | (bufC << 12));
-      put32(det + kDpLinkMsduInfoAt, kDpMsduFirst | kDpMsduLast);
+      auto putDet = [&](uint32_t slot, uint32_t c) {
+        uint8_t *det = lk + kDpLinkMsduAt + slot * kDpLinkMsduBytes;
+        const uint64_t mb = rx.refillBus[c];
+        put32(det + 0, uint32_t(mb));
+        put32(det + 4, (uint32_t(mb >> 32) & 0xffu) | (kDpRbmSw1 << 8) | (c << 12));
+        put32(det + kDpLinkMsduInfoAt, kDpMsduFirst | kDpMsduLast);
+      };
+      putDet(0u, bufC);
+      if (i == 0u) putDet(2u, 60u);   // an entry of an earlier use, whose buffer the hardware holds
     }
     {
       uint8_t *ent = errors.va + errors.ours * errors.entryWords * 4;
