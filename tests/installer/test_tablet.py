@@ -513,6 +513,7 @@ class TabletFlows(unittest.TestCase):
 
     def run_installer(self, app, change=None):
         shown = app.events = ShownSteps(app.mode, change)
+        shown.probe = app
         with contextlib.redirect_stdout(self.log):
             app.run()
         shown.check(self)
@@ -1191,6 +1192,18 @@ class TabletFlows(unittest.TestCase):
         self.run_installer(self.installer(t, 'update'))
         self.check_installed(t, 'macos')
 
+    def test_progress_refreshes_the_battery_and_external_power(self):
+        t = self.tablet()
+        shown = ShownSteps('reinstall-macos')
+        shown.probe = self.installer(t, 'reinstall-macos', 'macos')
+        for capacity, online in [(74, False), (75, True), (None, True), (0, False)]:
+            t.power(capacity or 0, online)
+            if capacity is None:
+                (t.root / 'sys/class/power_supply/battery/capacity').unlink()
+            shown.show_progress()
+            frame = shown.sent[-1]
+            self.assertEqual((frame['battery'], frame['charging']), (capacity, online))
+
     def test_unreadable_battery_attributes_leave_the_charge_unknown(self):
         t = self.tablet()
         battery = t.root / 'sys/class/power_supply/battery'
@@ -1252,7 +1265,8 @@ class Protocol(unittest.TestCase):
                  'download_gib': (int, float)},
         'confirm': {'mode': str, 'erase': list, 'keep': list, 'sizes': list, 'minutes': int, 'reserved': list,
                     'change': (dict, type(None)), 'target_version': (str, type(None))},
-        'progress': {'mode': str, 'percent': int, 'eta_s': (int, type(None)), 'steps': list},
+        'progress': {'mode': str, 'percent': int, 'eta_s': (int, type(None)), 'steps': list,
+                     'battery': (int, type(None)), 'charging': bool},
         'done': {'mode': str, 'reboot_in': int, 'reserved': list, 'unmarked': bool},
         'error': {'step': str, 'detail': str, 'log': (str, type(None))},
     }

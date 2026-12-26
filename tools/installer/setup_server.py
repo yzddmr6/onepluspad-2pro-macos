@@ -434,7 +434,8 @@ class Server(tablet.Events):
         return Progress(STEPS['new-macos' if self.change else self.mode], totals)
 
     def show_progress(self):
-        self.send(dict(self.progress.message(), mode=self.mode))
+        battery, charging = self.probe.power()
+        self.send(dict(self.progress.message(), mode=self.mode, battery=battery, charging=charging))
 
     # Events from the transaction (tablet.Events).
 

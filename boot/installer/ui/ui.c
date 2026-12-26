@@ -32,7 +32,7 @@
 
 enum {
     S_HEADER, S_FOOTER, S_HERO, S_PROJECT_VERSION, S_START, S_OTHER_LANG, S_THIS_TABLET, S_MODEL,
-    S_PRODUCT, S_MEMORY, S_SYSTEMS, S_NONE, S_BATTERY, S_CHARGING, S_UNFINISHED,
+    S_PRODUCT, S_MEMORY, S_SYSTEMS, S_NONE, S_BATTERY, S_PLUGGED, S_UNFINISHED,
     S_MAINTAIN, S_INSTALLED, S_THIS_RELEASE, S_LAYOUT_TITLE, S_RESIZE,
     S_RESIZE_TITLE, S_RESIZE_NOTE, S_RANGE, S_REST, S_REGION, S_CONTINUE, S_BACK, S_WIFI_TITLE,
     S_ACCOUNT, S_USER, S_REPEAT, S_DEFAULT, S_PUBLIC, S_RESERVED, S_BAD_USER, S_BAD_PASSWORD,
@@ -60,7 +60,7 @@ static const char *const STR[S_COUNT][2] = {
     [S_SYSTEMS] = { "现有系统", "Installed systems" },
     [S_NONE] = { "无", "None" },
     [S_BATTERY] = { "电量", "Battery" },
-    [S_CHARGING] = { "正在充电", "charging" },
+    [S_PLUGGED] = { "已接电源", "power connected" },
     [S_MAINTAIN] = { "安装与更新", "Install and update" },
     [S_INSTALLED] = { "已安装 %s · %s", "Installed %s · %s" },
     [S_UNFINISHED] = { "上次没有装完 · %s", "Not finished last time · %s" },
@@ -430,6 +430,16 @@ static void on_reboot(lv_event_t *e)
     send_action("reboot", NULL, NULL, NULL, NULL);
 }
 
+static void battery_text(const cJSON *m, char *out, size_t size)
+{
+    char value[16] = "—";
+    double battery = jnum(m, "battery", -1);
+    if (battery >= 0 && battery <= 100)
+        snprintf(value, sizeof value, "%d%%", (int)battery);
+    int plugged = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m, "charging"));
+    snprintf(out, size, "%s%s%s", value, plugged ? " · " : "", plugged ? T(S_PLUGGED) : "");
+}
+
 static void build_welcome(const cJSON *m)
 {
     char a[256], b[256];
@@ -516,8 +526,7 @@ static void build_welcome(const cJSON *m)
     hline(card, 1112);
     device_row(card, T(S_SYSTEMS), systems_text(cJSON_GetObjectItemCaseSensitive(dev, "systems"), b, sizeof b), C_FG);
     hline(card, 1112);
-    int charging = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(dev, "charging"));
-    snprintf(a, sizeof a, charging ? "%d%% · %s" : "%d%%", (int)jnum(dev, "battery", 0), T(S_CHARGING));
+    battery_text(dev, a, sizeof a);
     device_row(card, T(S_BATTERY), a, C_FG);
 }
 
@@ -1262,7 +1271,7 @@ static void build_confirm(const cJSON *m)
 
 /* ---- progress ---- */
 
-static lv_obj_t *pg_pct, *pg_eta, *pg_bar, *pg_steps, *pg_network;
+static lv_obj_t *pg_pct, *pg_eta, *pg_bar, *pg_steps, *pg_battery, *pg_network;
 
 static void on_change_network(lv_event_t *e)
 {
@@ -1334,6 +1343,8 @@ static void update_progress(const cJSON *m)
     else
         snprintf(a, sizeof a, T(S_ETA_MIN), (int)((eta + 59) / 60));
     lv_label_set_text(pg_eta, a);
+    battery_text(m, a, sizeof a);
+    lv_label_set_text_fmt(pg_battery, "%s %s", T(S_BATTERY), a);
     fill_steps(m);
 }
 
@@ -1360,6 +1371,7 @@ static void build_progress(const cJSON *m)
     lv_obj_t *hint = box(left, 0, 0, 1400, LV_SIZE_CONTENT, -1, C_AMBER, 2, 24);
     lv_obj_set_style_pad_all(hint, 40, 0);
     text(hint, T(S_CHARGER), F44, C_AMBER, 1316);
+    pg_battery = text(left, "", F44, C_FG, 0);
 
     pg_network = button(root, 1000, 140, T(S_CHANGE_NETWORK), 0, on_change_network, NULL);
     lv_obj_align(pg_network, LV_ALIGN_BOTTOM_LEFT, M, -M);
