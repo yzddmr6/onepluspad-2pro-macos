@@ -44,6 +44,7 @@ def main():
     wifi = first['wifi']
     progress = first['progress']
     errors = [m for m in samples if m['screen'] == 'error']
+    host_busy = first['host_busy']
     reserved = [m for m in samples if m.get('reserved')]
     changes = [m for m in samples if m.get('change')]
     layouts = first['layouts']
@@ -98,14 +99,15 @@ def main():
         *(step for m, label in zip(environment, ('更新安装环境到 0.15.0', '正在更新', '安装环境已更新'))
           for step in (m, {'tap': label})), {'tap': '重启'},
         errors[0], {'tap': '重试'}, errors[1], {'tap': '关机'},
+        host_busy, {'tap': '电脑正在操作这台平板'}, {'tap': '请在电脑上查看进度，完成前不要关机。'},
         *({'screen': s} for s in ('welcome', 'layouts', 'wifi', 'confirm', 'progress', 'done', 'error', 'bogus')),
         {'screen': 7}, 'not json', '[1,2]',
         {'screen': 'layouts', 'selected': 'x', 'options': [{'id': 'x', 'parts': [5, ['macos'], ['a', 'b', 'c'], ['macos', 1, 9]] * 2}]},
         {'screen': 'progress', 'percent': 'x', 'steps': [{'id': None}, 5, {'state': 'active', 'total_bytes': 1e12}]},
     ]
     lines = [m if isinstance(m, str) else json.dumps(m, ensure_ascii=False) for m in feed]
-    run = subprocess.run([out / 'host/erhai-installer-ui', '--headless', '--font', inputs / 'NotoSansCJKsc-Regular.otf'],
-                         input='\n'.join(lines) + '\n', text=True, capture_output=True)
+    command = [out / 'host/erhai-installer-ui', '--headless', '--font', inputs / 'NotoSansCJKsc-Regular.otf']
+    run = subprocess.run(command, input='\n'.join(lines) + '\n', text=True, capture_output=True)
     got = [json.loads(line) for line in run.stdout.splitlines()]
     want = [
         {'action': 'lang', 'value': 'en'}, {'action': 'lang', 'value': 'zh'}, {'action': 'mode', 'value': 'install'},
@@ -123,6 +125,11 @@ def main():
     ]
     if run.returncode or got != want:
         sys.exit(f'exit {run.returncode}\n{run.stderr}\ngot  {got}\nwant {want}')
+    for label in ('重试', '关机', '重启'):   # nothing there may end what the computer does
+        check = subprocess.run(command, input=f'{json.dumps(host_busy)}\n{json.dumps({"tap": label})}\n', text=True,
+                               capture_output=True)
+        if check.returncode != 3:
+            sys.exit(f'{label} on the host_busy screen: exit {check.returncode}\n{check.stderr}')
     print(f'{len(feed)} lines, {len(got)} actions as expected')
 
 

@@ -1269,6 +1269,7 @@ class Protocol(unittest.TestCase):
                      'battery': (int, type(None)), 'charging': bool},
         'done': {'mode': str, 'reboot_in': int, 'reserved': list, 'unmarked': bool},
         'error': {'step': str, 'detail': str, 'log': (str, type(None))},
+        'host_busy': {},
     }
     DEVICE = {'model': str, 'ram_gb': int, 'disk_gb': int, 'battery': (int, type(None)), 'charging': bool,
               'systems': list}
@@ -1452,6 +1453,50 @@ class Protocol(unittest.TestCase):
         self.assertEqual((error['screen'], error['step']), ('error', 'check'))
         self.assertIn('erhai-net', error['detail'])
 
+    def test_a_computer_that_drives_the_session_takes_the_screen(self):
+        sent, reboots, found = [], [], threading.Event()
+
+        def latest():
+            found.wait(10)
+            return dict(version='9.0.0')
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        host = Path(folder.name) / 'installer-host'
+        with mock.patch.object(setup, 'HOST', host):
+            server = setup.Server(sent.append, reboot=reboots.append, mark=lambda: None, latest_release=latest)
+            server.welcome = lambda: dict(screen='welcome')
+            server.online = lambda: True
+            watch = threading.Thread(target=server.watch_host, daemon=True)
+            watch.start()
+            server.handle(dict(action='check_update'))
+            check = server.checking
+            host.touch()
+            watch.join(10)   # nobody touches the tablet
+            self.assertEqual(self.check(sent[-1]), dict(screen='host_busy'))
+            shown = len(sent)
+            found.set()
+            check.join(10)
+            for action in ('reboot', 'poweroff', 'confirm', 'back', 'wifi_scan', 'check_update'):
+                server.handle(dict(action=action))
+            self.assertEqual({json.loads(line)['screen'] for line in sent[shown:]}, {'host_busy'})
+            self.assertEqual(reboots, [])
+
+    def test_a_computer_does_not_take_over_what_this_side_does(self):
+        sent, reboots, working = [], [], threading.Event()
+        with tempfile.NamedTemporaryFile() as host, mock.patch.object(setup, 'HOST', host.name):
+            server = setup.Server(sent.append, reboot=reboots.append, mark=lambda: None)
+            server.worker = threading.Thread(target=working.wait, daemon=True)
+            server.worker.start()
+            server.watch_host()
+            server.handle(dict(action='reboot'))
+            self.assertEqual((sent, reboots), ([], []))
+            working.set()
+            server.worker.join()
+            server.send(dict(screen='done'))
+            server.watch_host()
+            server.handle(dict(action='reboot'))
+            self.assertEqual((len(sent), reboots), (1, ['reboot']))
+
     def confirm_install(self):
         flows = TabletFlows('test_low_battery_without_charger_stops_before_any_write')
         TabletFlows.setUpClass()
@@ -1562,15 +1607,11 @@ class Protocol(unittest.TestCase):
         server.handle(dict(action='back'))
         self.assertEqual(json.loads(sent[-1])['screen'], 'confirm')
         # A computer that drives the tablet over USB keeps this side from writing.
-        driven = shell.path(setup.HOST)
+        driven, before = shell.path(setup.HOST), list(t.events)
         driven.touch()
-        before = list(t.events)
-        server.handle(dict(action='confirm'))
-        server.worker.join()
-        self.assertEqual((json.loads(sent[-1])['screen'], t.events), ('error', before))
-        self.assertIn('over USB', json.loads(sent[-1])['detail'])
-        server.handle(dict(action='back'))
-        driven.unlink()
+        with mock.patch.object(setup, 'HOST', driven):
+            server.handle(dict(action='confirm'))
+        self.assertEqual((json.loads(sent[-1]), t.events), (dict(screen='host_busy'), before))
         server.handle(dict(action='confirm'))
         server.worker.join()
         self.assertEqual(json.loads(sent[-1]), dict(screen='done', mode='install', reboot_in=setup.REBOOT_SECONDS, reserved=[], unmarked=False))

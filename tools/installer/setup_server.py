@@ -19,7 +19,7 @@ import traceback
 import urllib.request
 
 import tablet
-from layout import GIB, LAYOUT_SYSTEMS, LAYOUTS, LEAST_GIB, need, plan, shares
+from layout import GIB, LAYOUT_SYSTEMS, LAYOUTS, LEAST_GIB, plan, shares
 import seed_settings  # in image/, which main puts on the path
 
 RELEASE = Path('/opt/erhai/release.json')
@@ -209,6 +209,22 @@ class Server(tablet.Events):
 
     def report(self, text):
         self.log.write(time.strftime('%H:%M:%S ') + text + '\n')
+
+    # A computer that drives the session over USB.
+
+    def yield_to_host(self):
+        """Show that a computer works on the tablet, without a button that could end that, and whether it is shown: not while
+        this side works, nor over its result, whose restart starts what it installed."""
+        if not Path(HOST).exists() or (self.worker and self.worker.is_alive()) or (self.current() or {}).get('screen') == 'done':
+            return False
+        self.checking = None   # what a release check still finds is not shown
+        self.send(dict(screen='host_busy'), remember=False)
+        return True
+
+    def watch_host(self):
+        while not Path(HOST).exists():
+            time.sleep(1)
+        self.guarded(self.yield_to_host)
 
     # The tablet.
 
@@ -481,8 +497,6 @@ class Server(tablet.Events):
         self.progress = self.new_progress()
         self.show_progress()
         try:
-            need(not self.probe.path(HOST).exists(), 'A computer is working on this tablet over USB (tools/install). '
-                 'Finish there, or restart the tablet to install here')
             with contextlib.redirect_stdout(self.log):
                 options = dict(self.options, events=self)
                 options['layout'] = self.layout
@@ -548,6 +562,8 @@ class Server(tablet.Events):
         if kind == 'lang':
             # The interface switches by itself; the language goes into the log only.
             self.lang = action.get('value', self.lang)
+            return
+        if self.yield_to_host():
             return
         self.checking = None   # any other action leaves the welcome screen, or asks anew
         if kind == 'check_update':
@@ -635,6 +651,7 @@ def main():
 
     server = Server(send, release=release)
     server.start()
+    threading.Thread(target=server.watch_host, daemon=True).start()
     for line in ui.stdout:
         try:
             action = json.loads(line)
