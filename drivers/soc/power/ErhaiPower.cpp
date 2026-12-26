@@ -15,6 +15,7 @@
 #include "UsbcWake.h"
 #include <Sm8750PowerContract.h>
 #include "ErhaiGauge.h"
+#include "ErhaiPowerHid.h"
 #include "Sm8750TlmmPins.h"
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSNumber.h>
@@ -1080,7 +1081,9 @@ public:
         return kIOReturnSuccess;
     }
     bool start(IOService *provider) override {
-        return IOService::start(provider) && erhaipower::start(this);
+        if (!IOService::start(provider) || !erhaipower::start(this)) return false;
+        sm8750_hid::publish<ErhaiPowerHidService>(this, erhaipower::kBatteryHidSensors);
+        return true;
     }
 };
 OSDefineMetaClassAndStructors(ErhaiPower, IOService)

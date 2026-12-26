@@ -2066,3 +2066,14 @@ paths = [
   "tests/adt/test_cpu_topology.py",
 ]
 run = "PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests/adt/test_cpu_topology.py"
+
+[[test]]
+name = "hid-sensor-service"
+paths = ["drivers/common/hid/", "drivers/soc/power/ErhaiPowerHid.h", "drivers/soc/thermal/Sm8750ThermalHid.h"]
+run = '''
+for h in IOKit/IOLib.h IOKit/IOService.h IOKit/IOTypes.h IOKit/hidevent/IOHIDEventService.h kern/clock.h libkern/c++/OSObject.h libkern/c++/OSBoolean.h libkern/c++/OSNumber.h libkern/c++/OSString.h; do
+  mkdir -p "$OUT/host/$(dirname $h)"
+  echo '#include "hid_sensor_fixture.h"' > "$OUT/host/$h"
+done
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/host" -Idrivers/common/hid -Idrivers/common/hid/tests -Idrivers/soc/thermal -Idrivers/soc/power drivers/common/hid/tests/hid_sensor_host.cpp -o "$OUT/t" && "$OUT/t"
+'''
