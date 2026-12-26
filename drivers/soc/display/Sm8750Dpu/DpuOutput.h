@@ -5,21 +5,25 @@
 // (dpu_encoder_helper_phys_cleanup), dpu_hw_intf.c, dpu_hw_ctl.c, dpu_hw_lm.c, dpu_hw_merge3d.c, dpu_hw_top.c, dpu_plane.c.
 #pragma once
 #include "DpuCursor.h"
+#include "DpuDsc.h"
 #include "Sm8750DpuOutput.h"
 
 namespace sm8750dpu {
 namespace output {
 
 constexpr unsigned kCtl = 1, kIntf = 0, kPipe[2] = {4, 5}, kCursorPipe = 6;   // DMA0, DMA1; DMA2
+constexpr unsigned kDscFirst = 4u, kDscPair = 2u;                             // DSC 4 & DSC 5 (dce_2 at 0x82000); never DSC 0..3
+constexpr uint32_t kDscMask = (1u << kDscFirst) | (1u << (kDscFirst + 1u));   // 0x30
 constexpr uint32_t kFormat = 0x000236ffu;            // linear BGRA8888, its alpha not used
 constexpr uint32_t kSolidFill = 1u << 22;            // SRC_FORMAT: the constant color, nothing fetched
 constexpr uint32_t kOpaque = 0x100, kOpaqueAlpha = 0x03ff0000u;   // BLEND_OP and CONST_ALPHA of the base stage
 constexpr uint32_t kRightMixer = 1u << 31;           // LM_OP_MODE
 constexpr uint32_t kMergeRows = 3;                   // MERGE_3D_MODE: on, BLEND_3D_H_ROW_INT
-constexpr uint32_t kFlushMerge3d = 1u << 23, kFlushIntf = 1u << 31;
+constexpr uint32_t kFlushDsc = 1u << 22, kFlushMerge3d = 1u << 23, kFlushPeriph = 1u << 30, kFlushIntf = 1u << 31;
 constexpr uint32_t kDpPhySelect = 1u | 2u << 3 | 1u << 6 | 2u << 9;   // INTF0 to PHY0, INTF1 to PHY1, and back
 constexpr uint32_t kFetchLines = 24;                 // catalog intf_0 prog_fetch_lines_worst_case
-constexpr uint32_t kConfigActive = 1u << 29 | 1u << 30, kConfigFetch = 1u << 31, kConfig2DataHctl = 1u << 4;
+constexpr uint32_t kConfigActive = 1u << 29 | 1u << 30, kConfigFetch = 1u << 31;
+constexpr uint32_t kConfig2WideBus = 1u << 0, kConfig2DataHctl = 1u << 4, kConfig2DceCompress = 1u << 12;
 constexpr uint32_t kPanelFormat8 = 0x213f, kUnderflow = 0xff;
 
 constexpr uint64_t ctl(uint32_t off) { return kMdp + kCtlBase + kCtlStride * kCtl + off; }
@@ -31,6 +35,7 @@ constexpr uint64_t merge3d(unsigned pair, uint32_t off) { return kMdp + kMerge3d
 struct Layout {
   Sm8750DpuTiming timing{};
   unsigned first = 0, mixers = 0;
+  Sm8750DpuDscConfig dsc{};
   constexpr uint32_t part() const { return timing.width / mixers; }
   constexpr uint32_t mixerFlush() const { return 1u << kLmFlushBit[first] | (mixers == 2 ? 1u << kLmFlushBit[first + 1] : 0u); }
   constexpr uint32_t pipeBits(unsigned Pipe::*bit) const
@@ -39,7 +44,8 @@ struct Layout {
   }
   constexpr uint32_t pathFlush() const
   {
-    return mixerFlush() | cursor::kCtlFlushBit | kFlushMerge3d | kFlushIntf | pipeBits(&Pipe::flushBit);
+    return mixerFlush() | cursor::kCtlFlushBit | (dsc.enabled ? (kFlushDsc | kFlushPeriph) : 0u) | kFlushMerge3d | kFlushIntf |
+           pipeBits(&Pipe::flushBit);
   }
   constexpr cursor::Plane plane() const
   {
@@ -48,30 +54,60 @@ struct Layout {
 };
 
 template <class Hw>
-void timing(Hw &hw, const Sm8750DpuTiming &t)
+void timing(Hw &hw, const Sm8750DpuTiming &t, const Sm8750DpuDscConfig &dsc = {})
 {
-  const uint32_t htotal = t.htotal(), vtotal = t.vtotal(), left = t.hsync + t.hbp, above = t.vsync + t.vbp;
-  const uint32_t across = (left + t.width - 1) << 16 | left, first = above * htotal + left;
-  hw.wr(intf(kIntfHsyncCtl), htotal << 16 | t.hsync);
+  uint32_t width = t.width, hfp = t.hfp, hsync = t.hsync, hbp = t.hbp;
+  uint32_t height = t.height, vfp = t.vfp, vsync = t.vsync, vbp = t.vbp;
+  uint32_t cfg2 = kConfig2DataHctl;
+  const bool widebus = dsc.enabled && dsc.widebus;
+  if (widebus) {
+    // Qualcomm sde_encoder_phys_vid.c: DP widebus shifts porches to back porch and halves horizontal parameters.
+    hbp += hfp;
+    hfp = 0;
+    vbp += vfp;
+    vfp = 0;
+    width >>= 1;
+    hbp >>= 1;
+    hsync >>= 1;
+    cfg2 |= kConfig2WideBus;
+  }
+  if (dsc.enabled) cfg2 |= kConfig2DceCompress;
+  const uint32_t htotal = width + hfp + hsync + hbp;
+  const uint32_t vtotal = height + vfp + vsync + vbp;
+  const uint32_t left = hsync + hbp, above = vsync + vbp;
+  const uint32_t across = (left + width - 1) << 16 | left, first = above * htotal + left;
+  uint32_t dataHctl = across, actDataHctl = 0;
+  if (dsc.enabled) {
+    uint32_t pclkPerLine = dsc.pclkPerLine;
+    if (!pclkPerLine && dsc.sliceChunkSize && dsc.sliceCount) {
+      const uint32_t bytesPerLine = uint32_t(dsc.sliceChunkSize) * dsc.sliceCount;
+      const uint32_t bytesPerClk = widebus ? 6u : 3u;
+      const uint32_t pclks = (bytesPerLine + bytesPerClk - 1u) / bytesPerClk;
+      pclkPerLine = pclks > 0 ? pclks - 1u : 0u;
+    }
+    dataHctl = ((left + pclkPerLine) << 16) | left;
+    actDataHctl = dataHctl;
+  }
+  hw.wr(intf(kIntfHsyncCtl), htotal << 16 | hsync);
   hw.wr(intf(kIntfVsyncPeriod), vtotal * htotal);
-  hw.wr(intf(kIntfVsyncWidth), t.vsync * htotal);
+  hw.wr(intf(kIntfVsyncWidth), vsync * htotal);
   hw.wr(intf(kIntfDispHctl), across);
   hw.wr(intf(kIntfDispVStart), first);
-  hw.wr(intf(kIntfDispVEnd), (vtotal - t.vfp) * htotal - 1 - t.hfp);
+  hw.wr(intf(kIntfDispVEnd), (vtotal - vfp) * htotal - 1 - hfp);
   hw.wr(intf(kIntfActHctl), across);
   hw.wr(intf(kIntfActVStart), first);
-  hw.wr(intf(kIntfActVEnd), first + t.height * htotal - 1);
+  hw.wr(intf(kIntfActVEnd), first + height * htotal - 1);
   hw.wr(intf(kIntfBorder), 0);
   hw.wr(intf(kIntfUnderflowColor), kUnderflow);
   hw.wr(intf(kIntfHsyncSkew), 0);
   hw.wr(intf(kIntfPolarity), uint32_t(t.vsyncLow) << 1 | uint32_t(t.hsyncLow));
   hw.wr(intf(kIntfCountEn), 3);
   hw.wr(intf(kIntfPanelFormat), kPanelFormat8);
-  hw.wr(intf(kIntfConfig2), kConfig2DataHctl);
-  hw.wr(intf(kIntfDataHctl), across);
-  hw.wr(intf(kIntfActDataHctl), 0);
+  hw.wr(intf(kIntfConfig2), cfg2);
+  hw.wr(intf(kIntfDataHctl), dataHctl);
+  hw.wr(intf(kIntfActDataHctl), actDataHctl);
   // The fetch of a frame starts in the front porch of the one before when sync and back porch are short for it.
-  const uint32_t missing = above < kFetchLines ? kFetchLines - above : 0, early = missing < t.vfp ? missing : t.vfp;
+  const uint32_t missing = above < kFetchLines ? kFetchLines - above : 0, early = missing < vfp ? missing : vfp;
   if (early) hw.wr(intf(kIntfProgFetch), (vtotal - early) * htotal + 1);
   hw.wr(intf(kIntfConfig), (hw.rd(intf(kIntfConfig)) & ~kConfigFetch) | kConfigActive | (early ? kConfigFetch : 0));
 }
@@ -110,17 +146,32 @@ void connect(Hw &hw, const Layout &l, const cursor::PipeDefaults &defs)
           l.mixers == 2 ? kPipes[kPipe[0]].id | kPipes[kPipe[1]].id << 8 : 0xc000u | kPipes[kPipe[0]].id);
   }
   hw.wr(kMdp + kTopDpPhyIntfSel, kDpPhySelect);
-  timing(hw, l.timing);
+  timing(hw, l.timing, l.dsc);
   hw.wr(intf(kIntfMux), (hw.rd(intf(kIntfMux)) & ~0xfu) | l.first);   // the first mixer's PINGPONG
-  hw.wr(merge3d(l.first / 2, kMerge3dMode), l.mixers == 2 ? kMergeRows : 0);
-  if (l.mixers != 2) hw.wr(merge3d(l.first / 2, kMerge3dMux), 0);
+  // Linux dpu_encoder_phys.h: MERGE_3D is used for 2-LM uncompressed; DSC merge (DSC 4 + DSC 5) bypasses MERGE_3D.
+  const bool useMerge3d = l.mixers == 2 && !l.dsc.enabled;
+  hw.wr(merge3d(l.first / 2, kMerge3dMode), useMerge3d ? kMergeRows : 0);
+  if (!useMerge3d) hw.wr(merge3d(l.first / 2, kMerge3dMux), 0);
+  if (l.dsc.enabled) {
+    const uint32_t dscMode = dsc::kModeSplitPanel | dsc::kModeMultiplex | dsc::kModeVideo;
+    const uint32_t initLines = dsc::initialLines(l.dsc, l.timing.width / kDscPair, dscMode);
+    for (unsigned i = 0; i < kDscPair; ++i) {
+      dsc::config(hw, kDscFirst + i, l.dsc, dscMode, initLines);
+      dsc::configThresh(hw, kDscFirst + i, l.dsc);
+      dsc::bindPingpong(hw, kDscFirst + i, l.first + i);
+    }
+  }
   hw.wr(ctl(kCtlTop), 0xf0000000u);
   hw.wr(ctl(kCtlIntfActive), 1u << kIntf);
-  hw.wr(ctl(kCtlDscActive), 0);
-  hw.wr(ctl(kCtlMerge3dActive), l.mixers == 2 ? 1u << l.first / 2 : 0);
+  hw.wr(ctl(kCtlDscActive), l.dsc.enabled ? kDscMask : 0u);
+  hw.wr(ctl(kCtlMerge3dActive), useMerge3d ? 1u << l.first / 2 : 0);
   hw.wr(ctl(kCtlLayerActive), (l.mixers == 2 ? 3u : 1u) << l.first);
   hw.wr(ctl(kCtlFetchActive), active);
   hw.wr(ctl(kCtlPipeActive), active);
+  if (l.dsc.enabled) {
+    hw.wr(ctl(kCtlDscFlush), kDscMask);
+    hw.wr(ctl(kCtlPeriphFlush), 1u << kIntf);
+  }
   hw.wr(ctl(kCtlMerge3dFlush), 1u << l.first / 2);
   hw.wr(ctl(kCtlIntfFlush), 1u << kIntf);
   hw.barrier();
@@ -146,6 +197,12 @@ bool disconnect(Hw &hw, const Layout &l, uint32_t timeoutMs)
   hw.wr(ctl(kCtlLayerActive), 0);
   hw.wr(ctl(kCtlFetchActive), 0);
   hw.wr(ctl(kCtlPipeActive), 0);
+  if (l.dsc.enabled) {
+    for (unsigned i = 0; i < kDscPair; ++i) dsc::disable(hw, kDscFirst + i);
+    hw.wr(ctl(kCtlDscActive), 0);
+    hw.wr(ctl(kCtlDscFlush), kDscMask);
+    hw.wr(intf(kIntfConfig2), kConfig2DataHctl);
+  }
   hw.wr(intf(kIntfMux), hw.rd(intf(kIntfMux)) | 0xfu);
   hw.wr(merge3d(l.first / 2, kMerge3dMode), 0);
   hw.wr(merge3d(l.first / 2, kMerge3dMux), 0);

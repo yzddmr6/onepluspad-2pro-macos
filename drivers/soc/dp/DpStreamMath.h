@@ -159,7 +159,8 @@ struct Tu {
 
 }  // namespace dp_tu_detail
 
-inline DpTransferUnit dpTransferUnit(uint32_t pixelKhz, unsigned hActive, unsigned hBlank, uint32_t rateKhz, unsigned lanes)
+inline DpTransferUnit dpTransferUnit(uint32_t pixelKhz, unsigned hActive, unsigned hBlank, uint32_t rateKhz, unsigned lanes,
+                                     bool dscEn = false, bool fecEn = false, unsigned dscSlices = 0, unsigned compressRatio = 300)
 {
   using namespace dp_tu_detail;
   Tu t{};
@@ -167,8 +168,32 @@ inline DpTransferUnit dpTransferUnit(uint32_t pixelKhz, unsigned hActive, unsign
   t.pclk = fraction(pixelKhz, 1000);
   t.width = whole(hActive);
   t.hblank = whole(hBlank);
-  t.symbols = mul(t.width, whole(3));
   t.lanes = int(lanes);
+
+  // msm_dp_panel_update_tu_timings (drivers/gpu/drm/msm/dp/dp_ctrl.c)
+  if (dscEn && dscSlices && compressRatio) {
+    const int64_t compFp = fraction(compressRatio, 100);
+    const int64_t bppPerComp = div(whole(24), compFp);
+    const int64_t dscBytesTotal = div(mul(t.width, bppPerComp), whole(8));
+    const int numerator = toInt(dscBytesTotal);
+    const int dscNumBytes = numerator / int(dscSlices);
+    const int eocBytes = dscNumBytes % int(lanes);
+    const int totEocSymbols = int(lanes) * int(dscSlices);
+    const int totHorBytes = dscNumBytes * int(dscSlices);
+    const int totDummyBytes = (int(lanes) - eocBytes) * int(dscSlices);
+    const int dwidthDscBytes = totHorBytes + totEocSymbols + (eocBytes == 0 ? 0 : totDummyBytes);
+    const int64_t dwidthDscFp = fraction(uint32_t(dwidthDscBytes), 3);
+    const int64_t pclkDscFp = div(mul(t.pclk, dwidthDscFp), t.width);
+    const int64_t hbpDscFp = mul(t.hblank, div(pclkDscFp, t.pclk));
+    t.pclk = pclkDscFp;
+    t.width = dwidthDscFp;
+    t.hblank = hbpDscFp;
+  }
+  if (fecEn) {
+    t.lclk = mul(t.lclk, fraction(976, 1000));
+  }
+
+  t.symbols = mul(t.width, whole(3));
   t.margin = ceilInt(div(mul(whole(4), t.lclk), t.pclk));
   t.ratio = t.originalRatio = div(div(mul(t.pclk, whole(3)), whole(lanes)), t.lclk);
   if (hActive % lanes && !toInt(t.ratio)) {

@@ -26,7 +26,10 @@ constexpr uint32_t kAuxIndexWrite = 1u << 31, kAuxDataRead = 1u << 0;
 constexpr uint32_t kIntAuxDone = 1u << 3, kIntWrongAddress = 1u << 6, kIntTimeout = 1u << 9, kIntNackDefer = 1u << 12,
                    kIntI2cNack = 1u << 18, kIntI2cDefer = 1u << 21, kIntAuxError = 1u << 27, kIntAux = 0x09249248;
 constexpr uint32_t kIntReadyForVideo = 1u << 0, kIntIdleSent = 1u << 3, kIntVideo = 0x249;
-constexpr uint32_t kMainlinkEnable = 1u << 0, kMainlinkReset = 1u << 1, kMainlinkPeripheralFlush = 3u << 23, kMainlinkFbBoundary = 1u << 25;
+constexpr uint32_t kMainlinkEnable = 1u << 0, kMainlinkReset = 1u << 1, kMainlinkFecEn = 1u << 12,
+                   kMainlinkFecSeqMode = 1u << 22, kMainlinkPeripheralFlush = 3u << 23, kMainlinkFbBoundary = 1u << 25;
+constexpr uint32_t kLinkFlushPps = 1u << 0;
+constexpr uint32_t kDpcdFecConfig = 0x120, kDpcdDscEnable = 0x160, kDpcdFecStatus = 0x280;
 constexpr uint32_t kStateSendVideo = 1u << 7, kStatePushIdle = 1u << 8;
 constexpr uint32_t kConfigVideo = 0x4107;   // LSCLK a quarter of the link clock, 8 bpc, progressive, static M, synchronous clock
 constexpr uint32_t kConfigEnhanced = 1u << 6;
@@ -45,7 +48,7 @@ struct DpSdp {
 constexpr DpSdp kAudioSdps[] = {
   {0x240, {0, 0x02, 0, 1}}, {0x230, {0, 0x01, 0x17, 0x44}}, {0x2a8, {0, 0x84, 0x1b, 0x44}}, {0x278, {0, 0x05, 0x0f, 0}}, {0x290, {0, 0x06, 0x0f, 0}},
 };
-constexpr uint32_t kP0DscDto = 0x7c, kP0WideBus = 1u << 4;
+constexpr uint32_t kP0WideBus = 1u << 4;
 // The PHY's words neither DpHw.h nor the tables name.
 constexpr uint32_t kSerdesBiasEn = 0xdc, kSerdesResetSm = 0x118, kPhyAuxIntMask = 0x54, kPhyLaneCtl01 = 0x78, kPhyLaneCtl23 = 0x9c;
 constexpr uint32_t kQmpDpTx[] = {kQmpDpTxA, kQmpDpTxB}, kTxEmphasis = 0x0c, kTxDrive = 0x14, kTxBias = 0x54, kTxHighZ = 0x58, kTxPolarity = 0x5c;
@@ -164,7 +167,13 @@ class DpSource {
   {
     const auto &h = t.horizontal, &v = t.vertical;
     const uint32_t pixelKhz = t.pixelHz / 1000;
-    const DpFraction clock = dpPixelFraction(pixelKhz, vcoDivKhz_);
+    const bool dsc = t.dsc && t.dscCfg.enabled;
+    const bool widebus = dsc && t.dscCfg.widebus;
+
+    if (!dsc) disableDscAndFec();
+
+    const uint32_t streamClkKhz = widebus ? ((pixelKhz + 1u) / 2u) : pixelKhz;
+    const DpFraction clock = dpPixelFraction(streamClkKhz, vcoDivKhz_);
     if (!pixelClockOn(clock)) return fail("pixel clock");
     wr(DpBlock::Dp, kLink + kLinkLaneMap, 0xe4);
     wr(DpBlock::Dp, kLink + kLinkMainlinkCtrl, rd(DpBlock::Dp, kLink + kLinkMainlinkCtrl) | kMainlinkPeripheralFlush);
@@ -174,12 +183,45 @@ class DpSource {
     wr(DpBlock::Dp, kLink + kLinkSync, (v.positiveSync ? 0 : 1u << 31) | uint32_t(v.syncWidth) << 16 |
                                            (h.positiveSync ? 0 : 1u << 15) | h.syncWidth);
     wr(DpBlock::Dp, kLink + kLinkActiveHorVer, uint32_t(v.active) << 16 | h.active);
-    wr(DpBlock::Dp, kP0 + kP0IntfConfig, rd(DpBlock::Dp, kP0 + kP0IntfConfig) & ~kP0WideBus);
-    const DpMvidNvid ratio = dpMvidNvid(clock, link.rateKhz);
+
+    const uint32_t intfCfg = rd(DpBlock::Dp, kP0 + kP0IntfConfig);
+    wr(DpBlock::Dp, kP0 + kP0IntfConfig, widebus ? (intfCfg | kP0WideBus) : (intfCfg & ~kP0WideBus));
+    // Qualcomm dp_catalog_panel_config_ctrl: configure async FIFO and set MMSS_DP_TIMING_ENGINE_EN BIT(8).
+    wr(DpBlock::Dp, kP0 + kP0AsyncFifoConfig, (rd(DpBlock::Dp, kLink + kLinkMainlinkCtrl) & (1u << 8)) ? 1u : 0u);
+    wr(DpBlock::Dp, kP0 + kP0TimingEngineEn, rd(DpBlock::Dp, kP0 + kP0TimingEngineEn) | (1u << 8));
+    DpMvidNvid ratio = dpMvidNvid(clock, link.rateKhz);
+    if (widebus) ratio.m <<= 1;
     wr(DpBlock::Dp, kLink + kLinkMvid, ratio.m);
     wr(DpBlock::Dp, kLink + kLinkNvid, ratio.n);
-    wr(DpBlock::Dp, kP0 + kP0DscDto, 0);
-    const DpTransferUnit unit = dpTransferUnit(pixelKhz, h.active, h.total - h.active, link.rateKhz, link.lanes);
+
+    DpTransferUnit unit{};
+    if (dsc) {
+      const DpTiming rawTiming{pixelKhz, h.active, uint16_t(h.total - h.active), h.frontPorch, h.syncWidth,
+                               v.active, uint16_t(v.total - v.active), v.frontPorch, v.syncWidth,
+                               h.positiveSync, v.positiveSync};
+      const DpDscStreamLayout layout = dpDscComputeStreamLayout(rawTiming, t.dscCfg, widebus);
+      wr(DpBlock::Dp, kP0 + kP0DscDtoCount, layout.pclkPerLine);
+      wr(DpBlock::Dp, kP0 + kP0DscDto, 1u | (1u << 3) | (layout.dtoN << 8) | (layout.dtoD << 16));
+      wr(DpBlock::Dp, kLink + kLinkPpsHb03, 0x7f1000u);
+      wr(DpBlock::Dp, kLink + kLinkPpsPb03, 0xa22300u);
+      for (size_t i = 0; i < kDpDscParityWords; ++i)
+        wr(DpBlock::Dp, kLink + kLinkPpsPb47 + uint32_t(i * 4), layout.parityWords[i]);
+      for (size_t i = 0; i < kDpDscPpsWords; ++i)
+        wr(DpBlock::Dp, kLink + kLinkPpsData03 + uint32_t(i * 4), layout.ppsWords[i]);
+      const uint32_t compCtrl = 1u | (layout.eolByteNum << 3) | ((layout.slicePerPkt - 1u) << 5) |
+                                (layout.beInLane << 10) | ((layout.bytesPerPkt / layout.slicePerPkt) << 16);
+      wr(DpBlock::Dp, kLink + kLinkCompressionCtrl, compCtrl);
+      wr(DpBlock::Dp, kLink + kLinkFlush, (rd(DpBlock::Dp, kLink + kLinkFlush) & ~(1u << 2)) | kLinkFlushPps);
+      dscOn_ = true;
+      unit = dpTransferUnit(pixelKhz, h.active, h.total - h.active, link.rateKhz, link.lanes, true, true, layout.slicePerPkt, 300);
+    } else {
+      wr(DpBlock::Dp, kP0 + kP0DscDto, 0);
+      wr(DpBlock::Dp, kP0 + kP0DscDtoCount, 0);
+      wr(DpBlock::Dp, kLink + kLinkCompressionCtrl, 0);
+      unit = dpTransferUnit(pixelKhz, h.active, h.total - h.active, link.rateKhz, link.lanes);
+    }
+    const uint32_t safeToExit = link.lanes == 4 ? 5 : link.lanes == 2 ? 8 : 14;
+    wr(DpBlock::Dp, kLink + kLinkLevels, (rd(DpBlock::Dp, kLink + kLinkLevels) & kLevelsKept) | safeToExit);
     wr(DpBlock::Dp, kLink + kLinkValidBoundary, unit.validBoundary);
     wr(DpBlock::Dp, kLink + kLinkTu, unit.tu);
     wr(DpBlock::Dp, kLink + kLinkValidBoundary2, unit.validBoundary2);
@@ -191,6 +233,12 @@ class DpSource {
       if (!ready) hw_.sleepMs(1);
     }
     ackVideo();
+    if (ready && dsc) {
+      // Qualcomm dp_ctrl_stream_on: enable FEC and sink DP_DSC_ENABLE AFTER send_video + wait4video_ready.
+      enableFec();
+      const uint8_t dscEnable = 1;
+      auxWrite(kDpcdDscEnable, &dscEnable, 1);
+    }
     return ready || fail("ready for video");
   }
   // msm_dp_audio_prepare, while the stream runs.
@@ -227,8 +275,16 @@ class DpSource {
   // Once the DPU has stopped.
   void videoOff()
   {
-    if (pixelOn_) clockOff(kCcDpPixel0);
+    if (pixelOn_) {
+      if (dscOn_) {
+        wr(DpBlock::Dp, kP0 + kP0DscDto, 0);
+        wr(DpBlock::Dp, kP0 + kP0DscDtoCount, 0);
+        wr(DpBlock::Dp, kP0 + kP0IntfConfig, rd(DpBlock::Dp, kP0 + kP0IntfConfig) & ~kP0WideBus);
+      }
+      clockOff(kCcDpPixel0);
+    }
     pixelOn_ = false;
+    disableDscAndFec();
   }
   // msm_dp_ctrl_off_link. The next AUX transfer brings the PHY back up.
   void linkOff()
@@ -241,13 +297,53 @@ class DpSource {
     phyOff();
   }
 
+  uint8_t fecStatus() const { return fecStatus_; }
+
  private:
   Hw &hw_;
   uint32_t interrupts_ = 0;   // the last transfer's
   uint8_t lanes_ = 0;
   bool reverse_ = false, open_ = false, auxOn_ = false, linkOn_ = false, pixelOn_ = false, audioOn_ = false;
+  bool fecOn_ = false, dscOn_ = false;
+  uint8_t fecStatus_ = 0;
   DpLink link_{};
   uint32_t vcoDivKhz_ = 0;
+
+  void enableFec()
+  {
+    fecStatus_ = 0;
+    // dp_ctrl_fec_setup: retry up to 3 times due to BS symbol collisions.
+    for (unsigned i = 0; i < 3; ++i) {
+      wr(DpBlock::Dp, kLink + kLinkMainlinkCtrl,
+         rd(DpBlock::Dp, kLink + kLinkMainlinkCtrl) | kMainlinkFecEn | kMainlinkFecSeqMode |
+             kMainlinkPeripheralFlush | kMainlinkFbBoundary);
+      hw_.delayUs(1000);
+      uint8_t sts = 0;
+      if (auxRead(kDpcdFecStatus, &sts, 1) == DpAuxStatus::Ack) {
+        fecStatus_ = sts;
+        if (sts & 0x01u) break;
+      }
+    }
+    fecOn_ = true;
+  }
+
+  void disableDscAndFec()
+  {
+    if (dscOn_) {
+      if (linkOn_) wr(DpBlock::Dp, kLink + kLinkCompressionCtrl, 0);
+      const uint8_t off = 0;
+      if (open_) auxWrite(kDpcdDscEnable, &off, 1);
+      dscOn_ = false;
+    }
+    if (fecOn_) {
+      if (linkOn_)
+        wr(DpBlock::Dp, kLink + kLinkMainlinkCtrl,
+           rd(DpBlock::Dp, kLink + kLinkMainlinkCtrl) & ~(kMainlinkFecEn | kMainlinkFecSeqMode));
+      const uint8_t off = 0;
+      if (open_) auxWrite(kDpcdFecConfig, &off, 1);
+      fecOn_ = false;
+    }
+  }
 
   uint32_t rd(DpBlock block, uint32_t offset) { return hw_.rd(block, offset); }
   void wr(DpBlock block, uint32_t offset, uint32_t value) { hw_.wr(block, offset, value); }

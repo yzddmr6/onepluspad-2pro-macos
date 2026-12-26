@@ -402,6 +402,7 @@ private:
     // 239x163 mm, about 340 dpi at 3200x2136). macOS offers its HiDPI ("looks like" half the pixels) modes by the density these give.
     uint32_t fWidthMM, fHeightMM;
     static constexpr uint32_t kColorID = 100, kTimingID = 1000;  // AppleParavirtDisplay's IDs of its first color and timing element
+    uint32_t fColorID = kColorID;     // of the mode it runs in
     uint32_t fTimingID = kTimingID;   // of the mode it runs in
     // The panel's modes, the board's in order. A command-mode panel runs the first.
     static constexpr uint32_t kPanelModes = sm8750dpu::kPanelCommand ? 1 : sizeof sm8750dpu::kModes / sizeof sm8750dpu::kModes[0];
@@ -3872,20 +3873,27 @@ bool NativeGopDisplay::createDisplayAttributes()
     OSDictionary *whitePoint = point(primaries.whiteX, primaries.whiteY);
     OSDictionary *transport = OSDictionary::withCapacity(2), *sourceLimits = OSDictionary::withCapacity(5);
     OSDictionary *scalingLimits = OSDictionary::withCapacity(2), *numLayers = OSDictionary::withCapacity(1);
-    OSArray *colors = OSArray::withCapacity(1), *timings = OSArray::withCapacity(1), *timingColors = OSArray::withCapacity(1);
+    OSArray *colors = OSArray::withCapacity(2), *timings = OSArray::withCapacity(1), *timingColors = OSArray::withCapacity(1);
+    OSArray *timingColorsDsc = isExternal() ? OSArray::withCapacity(1) : nullptr;
     OSObject *color = ioavColorWithCapabilities(2, 8, 0, 0, 0, isExternal() ? 1 : 16, false, nullptr, nullptr, nullptr, nullptr);
+    OSObject *colorDsc = isExternal() ? ioavColorWithCapabilities(2, 8, 0, 0, 0, 1, true, nullptr, nullptr, nullptr, nullptr) : nullptr;
     do {
         if (!attributes || !product || !chromaticity || !whitePoint || !transport || !sourceLimits || !scalingLimits || !numLayers || !colors ||
-            !timings || !timingColors || !color)
+            !timings || !timingColors || !color || (isExternal() && (!timingColorsDsc || !colorDsc)))
             break;
         at<uint64_t>(color, kElementID) = kColorID;
         at<uint32_t>(color, kElementScore) = kColorID;
         if (!colors->setObject(color) || !timingColors->setObject(color))
             break;
         if (isExternal()) {
+            at<uint64_t>(colorDsc, kElementID) = kColorID + 1;
+            at<uint32_t>(colorDsc, kElementScore) = kColorID + 1;
+            if (!colors->setObject(colorDsc) || !timingColorsDsc->setObject(colorDsc))
+                break;
             const Sm8750DpDisplay &d = fExternal;
             uint32_t i = 0;
-            while (i < d.count && appendTiming(timings, timingColors, d.modes[i].id, goprefresh::timingScore(d.count, i), d.modes[i].timing,
+            while (i < d.count && appendTiming(timings, d.modes[i].dsc ? timingColorsDsc : timingColors, d.modes[i].id,
+                                               goprefresh::timingScore(d.count, i), d.modes[i].timing,
                                                d.modes[i].refresh, d.modes[i].timing.pixelKhz * 1000))
                 ++i;
             if (i < d.count)
@@ -4010,8 +4018,11 @@ bool NativeGopDisplay::createDisplayAttributes()
     OSSafeReleaseNULL(colors);
     OSSafeReleaseNULL(timings);
     OSSafeReleaseNULL(timingColors);
+    OSSafeReleaseNULL(timingColorsDsc);
     OSSafeReleaseNULL(color);
-    if (!done || set_digital_out_mode(kColorID, isExternal() ? fExternal.modes[fExternal.current].id : fTimingID) != kIOReturnSuccess) {
+    OSSafeReleaseNULL(colorDsc);
+    const uint32_t activeColorID = (isExternal() && fExternal.modes[fExternal.current].dsc) ? (kColorID + 1) : kColorID;
+    if (!done || set_digital_out_mode(activeColorID, isExternal() ? fExternal.modes[fExternal.current].id : fTimingID) != kIOReturnSuccess) {
         GOPLOG("createDisplayAttributes failed (%s)\n", done ? "set_digital_out_mode" : "an element or a property");
         return false;
     }
@@ -4039,7 +4050,7 @@ IOReturn NativeGopDisplay::get_timing_attributes_gated(IOMFB::RefreshTimingAttri
 // The mode of a color and a timing element (the IDs published above); AppleParavirtDisplay's block takes the timing's active size.
 IOReturn NativeGopDisplay::set_digital_out_mode(unsigned int colorID, unsigned int timingID)
 {
-    if (colorID != kColorID)
+    if (colorID != kColorID && !(isExternal() && colorID == kColorID + 1))
         return kIOReturnBadArgument;
     if (!isExternal() && timingID != fTimingID) {
         const uintptr_t mode = timingID - kTimingID;
@@ -4067,11 +4078,13 @@ IOReturn NativeGopDisplay::selectMode_gated(unsigned int timingID)
         const Sm8750DpDisplay::Mode *mode = gopexternal::findMode(fExternal, timingID);
         if (!mode)
             return kIOReturnBadArgument;
+        __atomic_store_n(&fColorID, mode->dsc ? (kColorID + 1) : kColorID, __ATOMIC_RELEASE);
         if (mode == &fExternal.modes[fExternal.current])
             return publishMode(timingID);
         setExternalMode_gated(*mode);
         askDisplayPort(kSm8750DpSelect);
     } else {
+        __atomic_store_n(&fColorID, kColorID, __ATOMIC_RELEASE);
         if (timingID == fTimingID)
             return publishMode(timingID);
         setRefresh_gated(sm8750dpu::kModes[timingID - kTimingID].hz);
@@ -4105,7 +4118,8 @@ IOReturn NativeGopDisplay::get_block_size(task *, unsigned int block, unsigned i
 IOReturn NativeGopDisplay::get_block(task *, unsigned int block, unsigned int offset, unsigned long long const *, unsigned int,
                                      unsigned char *out, unsigned long bytes) const
 {
-    const goprefresh::ModeBlock mode = {0, kColorID, __atomic_load_n(&fTimingID, __ATOMIC_ACQUIRE), {}};
+    const goprefresh::ModeBlock mode = {0, __atomic_load_n(&fColorID, __ATOMIC_ACQUIRE),
+                                        __atomic_load_n(&fTimingID, __ATOMIC_ACQUIRE), {}};
     if (block != goprefresh::kModeBlock)
         return kIOReturnUnsupported;
     if (offset || bytes != sizeof mode)

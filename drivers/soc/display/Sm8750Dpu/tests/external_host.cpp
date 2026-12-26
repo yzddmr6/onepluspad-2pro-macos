@@ -55,6 +55,9 @@ struct Display : DpuModel {
     for (unsigned m = 0; m < kLmCount; ++m)
       if (flush1 >> kLmFlushBit[m] & 1u) take(kMdp + kLmBase + kLmStride * m, 0x400);
     if (flush1 >> 17 & 1u) take(kC, 0x200);
+    if (flush1 >> 22 & 1u)
+      for (unsigned i = 0; i < kDscCount; ++i)
+        if (regs[kC + kCtlDscFlush] & (3u << (i * 2u))) take(kMdp + kDscBase + kDscStride * i, kDscStride);
     if (flush1 >> 23 & 1u)
       for (unsigned i = 0; i < 4; ++i)
         if (regs[kC + kCtlMerge3dFlush] >> i & 1u) take(kMdp + kMerge3dBase[i], 0x10);
@@ -95,7 +98,10 @@ struct Display : DpuModel {
   void scan()
   {
     const uint32_t across = now(kI + kIntfActHctl), htotal = now(kI + kIntfHsyncCtl) >> 16;
-    const uint32_t width = (across >> 16) - (across & 0xffffu) + 1,
+    const uint32_t dscActive = now(kC + kCtlDscActive);
+    const bool widebus = (now(kI + kIntfConfig2) & output::kConfig2WideBus) != 0;
+    const uint32_t intfWidth = (across >> 16) - (across & 0xffffu) + 1;
+    const uint32_t width = widebus ? intfWidth * 2u : intfWidth,
                    height = (now(kI + kIntfActVEnd) - now(kI + kIntfActVStart) + 1) / htotal;
     if (now(kC + kCtlIntfActive) != 1 || now(kC + kCtlTop) != 0xf0000000u) wrong("CTL1 does not drive INTF0 in video mode");
     std::vector<unsigned> mixers;
@@ -105,8 +111,13 @@ struct Display : DpuModel {
     const unsigned pair = mixers[0] / 2;
     const bool two = mixers.size() == 2;
     if (two && mixers[1] != mixers[0] + 1) wrong("the mixers are no pair");
-    if (now(kMdp + kMerge3dBase[pair] + kMerge3dMode) != (two ? 3u : 0u) || now(kC + kCtlMerge3dActive) != (two ? 1u << pair : 0u))
+    if (dscActive) {
+      if (dscActive != output::kDscMask || !two) wrong("DSC active mask does not match DSC 4/5 + 2-LM");
+      if (now(kMdp + kMerge3dBase[pair] + kMerge3dMode) != 0 || now(kC + kCtlMerge3dActive) != 0)
+        wrong("MERGE_3D must be disabled during DSC merge");
+    } else if (now(kMdp + kMerge3dBase[pair] + kMerge3dMode) != (two ? 3u : 0u) || now(kC + kCtlMerge3dActive) != (two ? 1u << pair : 0u)) {
       wrong("MERGE_3D does not fit the mixers");
+    }
     const uint32_t part = width / unsigned(mixers.size());
     shown.clear();
     pointer.clear();
@@ -471,11 +482,114 @@ static void testPanel()
   CHECK(!alone.empty() && plain(alone) == plain(beside));
 }
 
+static void testDsc4k120()
+{
+  // Real CVT-RBv2 3840x2160 @ 120Hz (3920 * 2250 * 120 = 1058.4 MHz) fits 2-LM @ 575 MHz MDP clock;
+  // 4K@240Hz (~2220 MHz) exceeds 2-LM throughput and must be rejected.
+  constexpr Sm8750DpuTiming k2160p120{3840, 8, 32, 40, 2160, 76, 8, 6, 1058400, false, true};
+  constexpr Sm8750DpuTiming k2160p240{3840, 8, 32, 40, 2160, 180, 8, 6, 2219000, false, true};
+  static_assert(sm8750DpuMixers(k2160p120, true, true) == 2);
+  static_assert(sm8750DpuMixers(k2160p240, true, true) == 0);
+
+  Sm8750DpuDscConfig dsc{};
+  dsc.enabled = true;
+  dsc.widebus = true;
+  dsc.dscVersionMajor = 1;
+  dsc.dscVersionMinor = 2;
+  dsc.bitsPerComponent = 8;
+  dsc.bitsPerPixel = 128;
+  dsc.picWidth = 3840;
+  dsc.picHeight = 2160;
+  dsc.sliceWidth = 960;
+  dsc.sliceHeight = 108;
+  dsc.sliceCount = 4;
+  dsc.sliceChunkSize = 960;
+  dsc.blockPredEnable = true;
+  dsc.convertRgb = true;
+  dsc.lineBufDepth = 9;
+  dsc.initialXmitDelay = 512;
+  dsc.initialDecDelay = 526;
+  dsc.initialScaleValue = 32;
+  dsc.scaleIncrementInterval = 2856;
+  dsc.scaleDecrementInterval = 13;
+  dsc.firstLineBpgOffset = 12;
+  dsc.nflBpgOffset = 223;
+  dsc.sliceBpgOffset = 152;
+  dsc.initialOffset = 6144;
+  dsc.finalOffset = 4336;
+  dsc.flatnessMinQp = 3;
+  dsc.flatnessMaxQp = 12;
+  dsc.rcModelSize = 8192;
+  dsc.rcEdgeFactor = 6;
+  dsc.rcQuantIncrLimit0 = 11;
+  dsc.rcQuantIncrLimit1 = 11;
+  dsc.rcTgtOffsetHigh = 3;
+  dsc.rcTgtOffsetLow = 3;
+  dsc.pclkPerLine = 639;
+
+  Pair p;
+  std::vector<Store> extStores;
+  p.ext.stores = &extStores;
+  p.ext.period = uint64_t(k2160p120.htotal()) * k2160p120.vtotal() * 1000 / k2160p120.pixelKhz;
+  const uint32_t stride = k2160p120.width * 4;
+  FakeSurface a(0x910000000ull, uint64_t(stride) * k2160p120.height);
+
+  CHECK(p.out.start(k2160p120, kExternalMixer, dsc) && p.out.layout.mixers == 2 && p.out.layout.dsc.enabled);
+  CHECK(p.black() && p.dpu.frames1 && p.dpu.problems.empty());
+
+  // Red line: ZERO writes to DSC 0..3 (dce_0 0x80000, dce_1 0x81000), and MUST write DSC 4 & 5 (dce_2 0x82000).
+  bool wroteDsc4 = false, wroteDsc5 = false;
+  for (const Store &s : extStores) {
+    CHECK(!(s.pa >= kMdp + kDscBase && s.pa < kMdp + kDscBase + 2u * kDscStride));
+    if (s.pa == dsc::ctlBase(4) + dsc::kCtlMux) wroteDsc4 = true;
+    if (s.pa == dsc::ctlBase(5) + dsc::kCtlMux) wroteDsc5 = true;
+  }
+  CHECK(wroteDsc4 && wroteDsc5);
+
+  // Verify CTL1 DSC active/flush, peripheral flush (for DP PPS latch), DSC 4/5 registers, and INTF0 widebus+DSC timing.
+  CHECK(p.dpu.now(Display::kC + kCtlDscActive) == output::kDscMask);
+  CHECK(p.dpu.regs[Display::kC + kCtlDscFlush] == output::kDscMask);
+  CHECK(p.dpu.regs[Display::kC + kCtlPeriphFlush] == (1u << output::kIntf));
+  CHECK(p.dpu.now(dsc::ctlBase(4) + dsc::kCtlMux) == kExternalMixer);
+  CHECK(p.dpu.now(dsc::ctlBase(5) + dsc::kCtlMux) == kExternalMixer + 1);
+  CHECK((p.dpu.now(dsc::ctlBase(4) + dsc::kCtlCfg) & 1u) == 1u);
+  CHECK((p.dpu.now(dsc::ctlBase(5) + dsc::kCtlCfg) & 1u) == 1u);
+  CHECK(p.dpu.now(dsc::encBase(4) + dsc::kDscPictureSize) == (2160u << 16 | 3840u));
+  CHECK(p.dpu.now(dsc::encBase(5) + dsc::kDscSliceSize) == (108u << 16 | 960u));
+
+  const auto intf = [&](uint32_t off) { return p.dpu.now(Display::kI + off); };
+  CHECK(intf(kIntfConfig2) == (output::kConfig2DataHctl | output::kConfig2WideBus | output::kConfig2DceCompress));
+  // Widebus halves horizontal parameters: width=1920, hsync=16, hbp=(40+8)/2=24, hfp=0, htotal=1960.
+  CHECK(intf(kIntfHsyncCtl) == (1960u << 16 | 16u));
+  const uint32_t left = 16u + 24u;
+  CHECK(intf(kIntfActHctl) == ((left + 1920u - 1u) << 16 | left));
+  CHECK(intf(kIntfDataHctl) == ((left + 639u) << 16 | left));
+  CHECK(intf(kIntfActDataHctl) == ((left + 639u) << 16 | left));
+
+  // Flip a 4K surface in DSC mode.
+  Sm8750DpuFlipRequest q = outReq(&a, k2160p120, stride);
+  CHECK(p.out.request(q) == kSm8750DpuFlipShown && q.latched && p.shows(a, stride) && p.dpu.problems.empty());
+
+  // Teardown must cleanly disable DSC 4/5, clear CTL_DSC_ACTIVE, and restore INTF_CONFIG2.
+  CHECK(p.out.stop() && p.empty());
+  CHECK(p.dpu.now(Display::kC + kCtlDscActive) == 0u);
+  CHECK(p.dpu.now(dsc::ctlBase(4) + dsc::kCtlCfg) == 0u && p.dpu.now(dsc::ctlBase(5) + dsc::kCtlCfg) == 0u);
+  CHECK(p.dpu.now(dsc::ctlBase(4) + dsc::kCtlMux) == dsc::kPingpongNone);
+  CHECK(p.dpu.now(dsc::ctlBase(5) + dsc::kCtlMux) == dsc::kPingpongNone);
+  CHECK(p.dpu.now(Display::kI + kIntfConfig2) == output::kConfig2DataHctl);
+
+  // Subsequent uncompressed 4K@60Hz works cleanly after DSC teardown.
+  CHECK(p.out.start(k2160p60, kExternalMixer) && p.black() && p.dpu.problems.empty());
+  CHECK(p.dpu.now(Display::kC + kCtlDscActive) == 0u);
+  CHECK(p.out.stop());
+}
+
 int main()
 {
   testMode(k1440p60, 1);
   testMode(k2160p60, 2);
   testMode(k1440p144, 2);
+  testDsc4k120();
   testTrouble();
   testVsync();
   testPanel();
