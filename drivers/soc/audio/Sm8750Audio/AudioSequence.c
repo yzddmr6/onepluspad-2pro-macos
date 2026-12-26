@@ -184,6 +184,8 @@ static const ArPlayback *graph(const ArSeq *s) {return plan(s)->graph;}
 static uint32_t clock_on(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_prm_clock(o, c, s->prm_port, t, AR_CLK_SEC_TDM_IBIT, AR_TDM_BIT_CLOCK);}
 static uint32_t clock_off(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_prm_clock(o, c, s->prm_port, t, AR_CLK_SEC_TDM_IBIT, 0);}
 static uint32_t open_dev(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_open_playback_device(o, c, s->port, t, graph(s));}
+static uint32_t open_dev_adsp(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_open_playback_device_adsp(o, c, s->port, t, graph(s));}
+static uint32_t aw_enable_copp(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_awinic_enable(o, c, s->port, t, AR_IID_SPK_AW_COPP);}
 static uint32_t close_dev(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_CLOSE, graph(s)->device);}
 static uint32_t dev_log(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_device_logger(o, c, s->port, t, graph(s));}
 static uint32_t dev_mfc(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_playback_mfc(o, c, s->port, t, graph(s), &plan(s)->device);}
@@ -233,10 +235,31 @@ static int sink_off(const ArSeq *s) {const ArPlaybackPlan *p = plan(s); return p
 #define SPEAKER_GRAPH_STEPS \
     GRAPH_STEPS("open speaker device graph", "device MFC 4 x 32-bit FL FR LS RS", "device TDM interface", dev_tdm), \
     START_STEPS("start device (bit clock runs)"), SINK_STEP("amplifiers on")
+#define AWINIC_ENABLE_STEP \
+    {CMD("Awinic COPP AWDSP enable", aw_enable_copp, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}
+#define SPEAKER_GRAPH_STEPS_ADSP \
+    {CMD("open speaker device graph (Awinic COPP and RX)", open_dev_adsp, AR_OP_GRAPH_OPEN, ArBasicResult), UNDO(close_dev, AR_OP_GRAPH_CLOSE, ArBasicResult), 0}, \
+    {CMD("device logger", dev_log, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
+    {CMD("device MFC 4 x 32-bit FL FR LS RS", dev_mfc, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
+    {CMD("device TDM interface", dev_tdm, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
+    AWINIC_ENABLE_STEP, \
+    {CMD("open playback stream graph", open_str, AR_OP_GRAPH_OPEN, ArBasicResult), UNDO(close_str, AR_OP_GRAPH_CLOSE, ArBasicResult), 0}, \
+    {CMD("stream shared memory format", str_shmem, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
+    {CMD("stream decoder and converter", str_pcm, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
+    {CMD("stream logger", str_log, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
+    {CMD("map the period buffer", map, AR_OP_MEM_MAP, ArMapped), UNDO(unmap, AR_OP_MEM_UNMAP, ArBasicResult), 0}, \
+    {CMD("prepare device", prep_dev, AR_OP_GRAPH_PREPARE, ArBasicResult), NOUNDO, 0}, \
+    {CMD("prepare stream", prep_str, AR_OP_GRAPH_PREPARE, ArBasicResult), NOUNDO, 0}
 
 static const ArStep kSpeaker[] = {
     {CMD("tdm bit clock 6.144 MHz", clock_on, AR_OP_PRM_REQUEST, ArPrmDone), UNDO(clock_off, AR_OP_PRM_RELEASE, ArPrmDone), 1},
     SPEAKER_GRAPH_STEPS,
+};
+
+static const ArStep kSpeakerAdsp[] = {
+    {CMD("tdm bit clock 6.144 MHz", clock_on, AR_OP_PRM_REQUEST, ArPrmDone), UNDO(clock_off, AR_OP_PRM_RELEASE, ArPrmDone), 1},
+    SPEAKER_GRAPH_STEPS_ADSP,
+    START_STEPS("start device (bit clock runs)"), SINK_STEP("amplifiers on")
 };
 
 static const ArStep kSpeakerHoldClock[] = {
@@ -244,10 +267,22 @@ static const ArStep kSpeakerHoldClock[] = {
     SPEAKER_GRAPH_STEPS,
 };
 
+static const ArStep kSpeakerAdspHoldClock[] = {
+    {CMD("tdm bit clock 6.144 MHz", clock_on, AR_OP_PRM_REQUEST, ArPrmDone), NOUNDO, 1},
+    SPEAKER_GRAPH_STEPS_ADSP,
+    START_STEPS("start device (bit clock runs)"), SINK_STEP("amplifiers on")
+};
+
 /* The bit clock an earlier session held, released at this close. */
 static const ArStep kSpeakerReleaseHeld[] = {
     {"tdm bit clock 6.144 MHz (held)", 0, 0, 0, 0, UNDO(clock_off, AR_OP_PRM_RELEASE, ArPrmDone), 1},
     SPEAKER_GRAPH_STEPS,
+};
+
+static const ArStep kSpeakerAdspReleaseHeld[] = {
+    {"tdm bit clock 6.144 MHz (held)", 0, 0, 0, 0, UNDO(clock_off, AR_OP_PRM_RELEASE, ArPrmDone), 1},
+    SPEAKER_GRAPH_STEPS_ADSP,
+    START_STEPS("start device (bit clock runs)"), SINK_STEP("amplifiers on")
 };
 
 static const ArStep kDisplay[] = {
@@ -283,6 +318,24 @@ const ArStep *ar_speaker_steps_held(int clock_already_on, int keep_clock_on, uns
         return kSpeakerHoldClock;
     }
     return ar_speaker_steps(count);
+}
+
+const ArStep *ar_speaker_steps_adsp(int clock_already_on, int keep_clock_on, unsigned *count)
+{
+    if (clock_already_on && keep_clock_on) {
+        *count = sizeof kSpeakerAdsp / sizeof kSpeakerAdsp[0] - 1u;
+        return kSpeakerAdsp + 1;
+    }
+    if (clock_already_on) {
+        *count = sizeof kSpeakerAdspReleaseHeld / sizeof kSpeakerAdspReleaseHeld[0];
+        return kSpeakerAdspReleaseHeld;
+    }
+    if (keep_clock_on) {
+        *count = sizeof kSpeakerAdspHoldClock / sizeof kSpeakerAdspHoldClock[0];
+        return kSpeakerAdspHoldClock;
+    }
+    *count = sizeof kSpeakerAdsp / sizeof kSpeakerAdsp[0];
+    return kSpeakerAdsp;
 }
 
 void ar_speaker_defaults(ArPlaybackPlan *p)

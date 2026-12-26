@@ -171,6 +171,18 @@ uint32_t ar_open_playback_device(uint8_t *out, uint32_t capacity, uint32_t port,
     return graph_open(out, capacity, port, token, &sg, &c, m, 3, l, 2);
 }
 
+uint32_t ar_open_playback_device_adsp(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArPlayback *g)
+{
+    const Sg sg = {g->device, PERF_LOW_LATENCY, DIR_TX, SCENARIO_PLAYBACK};
+    const Container c = {g->device, POS_STREAM};
+    const Module m[] = {{AR_MOD_LOG, g->device_log, 1, 1}, {AR_MOD_AW_COPP, AR_IID_SPK_AW_COPP, 1, 1},
+                        {AR_MOD_MFC, g->mfc, 1, 1}, {AR_MOD_AW_RX, AR_IID_SPK_AW_RX, 1, 1},
+                        {g->sink_module, g->sink, 1, 0}};
+    const Link l[] = {{g->device_log, AR_IID_SPK_AW_COPP}, {AR_IID_SPK_AW_COPP, g->mfc},
+                      {g->mfc, AR_IID_SPK_AW_RX}, {AR_IID_SPK_AW_RX, g->sink}};
+    return graph_open(out, capacity, port, token, &sg, &c, m, 5, l, 4);
+}
+
 uint32_t ar_open_playback_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArPlayback *g)
 {
     const Sg sg = {g->stream, PERF_LOW_LATENCY, DIR_RX, SCENARIO_PLAYBACK};
@@ -276,6 +288,18 @@ uint32_t ar_config_speaker_tdm(uint8_t *out, uint32_t capacity, uint32_t port, u
     const uint32_t lane = param_begin(&w, AR_IID_SPK_TDM, 0x0800106au);
     put32(&w, 2);
     param_end_aligned(&w, lane, 4);
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
+uint32_t ar_config_awinic_enable(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t iid)
+{
+    W w;
+    begin(&w, out, capacity, port, AR_APM_IID, token, AR_OP_SET_CFG);
+    const uint32_t cmd = cmd_payload_start(&w);
+    const uint32_t at = param_begin(&w, iid, AR_AW_PARAM_AWDSP_ENABLE);
+    put32(&w, 1); put32(&w, 0);
+    param_end(&w, at);
     cmd_payload_end(&w, cmd);
     return finish(&w);
 }

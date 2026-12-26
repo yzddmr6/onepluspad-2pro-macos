@@ -479,8 +479,40 @@ static void testCaptureValidation(void)
     }
 }
 
+// The optional experimental speaker steps: the same plan with the Awinic COPP enable between TDM config and the stream open.
+static void testSpeakerAdsp(void)
+{
+    unsigned adspCount = 0, heldCount = 0;
+    const ArStep *plain = ar_speaker_steps_held(1, 1, &heldCount);
+    const ArStep *held = ar_speaker_steps_adsp(1, 1, &adspCount);
+    unsigned n = 0;
+    const ArStep *steps = ar_speaker_steps_adsp(0, 0, &n);
+    CHECK(held != plain && adspCount == heldCount + 1 && n == kSteps + 1);
+    ar_speaker_defaults(&plan);
+    plan.buffer_phys = 0x9f000000ull; plan.buffer_bytes = 4 * 7680; plan.owner = &owner;
+    plan.sink_on = amps_on; plan.sink_off = amps_off;
+    memset(&owner, 0, sizeof owner);
+    ArSeq s;
+    ar_seq_init(&s, steps, n, AR_PORT_APM, AR_PORT_PRM, 0x100, &plan);
+    lines = 0;
+    struct Dsp d = healthy();
+    drive(&s, &d);
+    CHECK(s.state == ArSeqUp && s.done == n && lines == n && !strcmp(lg[n - 1], "AMPS ON"));
+    CHECK(!strcmp(lg[1], "OPEN 0x4010") && !strcmp(lg[2], "CFG 0x6100") && !strcmp(lg[3], "CFG 0x6101") &&
+          !strcmp(lg[4], "CFG 0x6102") && !strcmp(lg[5], "CFG 0x4433") && !strcmp(lg[6], "OPEN 0x4001"));
+    // A refused Awinic enable unwinds the steps already done, so the owner can fall back to the default graph.
+    lines = 0;
+    ar_seq_init(&s, steps, n, AR_PORT_APM, AR_PORT_PRM, 0x100, &plan);
+    struct Dsp bad = healthy();
+    bad.fail_at = 5; bad.fail_status = 0x0b;
+    drive(&s, &bad);
+    CHECK(s.state == ArSeqFailed && s.failed_step == 5 && s.error_status == 0x0b && s.undo_errors == 0);
+    CHECK(lines == 8 && !strcmp(lg[6], "CLOSE 0x4010") && !strcmp(lg[7], "PRM REL 0x202"));
+}
+
 int main(void)
 {
+    testSpeakerAdsp();
     testUpAndStop();
     testErrorAtEveryStep();
     testTimeoutAtEveryStep();

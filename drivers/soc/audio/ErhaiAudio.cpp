@@ -6,6 +6,7 @@
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <kern/thread.h>
+#include <pexpert/pexpert.h>
 #include <LogLine.h>
 #include "Hardware.h"
 #include "HardwareJobs.h"
@@ -15,6 +16,8 @@
 #include "Playback.h"
 #include "OutputVolume.h"
 #include "SpeakerRoute.h"
+#include "SpeakerTuning.h"
+#include "SpeakerAdsp.h"
 #include "TouchRotation.h"
 #include "../../common/privilege/CallerPrivilege.h"
 #include "AudioSequence.h"
@@ -26,7 +29,8 @@ extern "C" void erhai_adsp_irq_counters(uint64_t *irqs,uint64_t *wakeups,uint64_
 namespace {
 using namespace erhai;
 constexpr unsigned queueSize=40, spfPauseMs=500;
-constexpr const char *speakerRotationKey="erhai-speaker-rotation";
+constexpr const char *speakerRotationKey="erhai-speaker-rotation", *speakerAdspKey="erhai-speaker-adsp";
+constexpr const char *speakerAdspBootArg="erhai-speaker-adsp";
 static_assert(slots*periodBytes<=pcmDirectionBytes,"periods must fit their actual mapping");
 IOService *service;
 IOLock *lock;
@@ -43,10 +47,21 @@ bool gChannelRegistrationComplete;
 GprSpfProbe probe;
 uint64_t probeDeadline, probeSentAt;
 DspSession dsp;
+ErhaiSpeakerAdsp speakerAdsp;
 
 void wake() {
     wakeup=true;
     IOLockWakeup(lock,&wakeup,true);
+}
+void publishSpeakerAdsp() {
+    IOLockLock(lock);
+    const int state=speakerAdsp.state();
+    const uint32_t status=speakerAdsp.status();
+    IOLockUnlock(lock);
+    const char *name=ErhaiSpeakerAdsp::stateName(state);
+    service->setProperty("PlaybackAdspTuning",name);
+    service->setProperty("PlaybackAdspStatus",uint64_t(status),32);
+    if(state!=kErhaiAdspOff) IOLog("ErhaiAudio: speaker ADSP experimental path: %s (status %#x)\n",name,status);
 }
 void linkState(void *,int state) {
     IOLockLock(lock);
@@ -117,6 +132,8 @@ struct Speaker {
     static constexpr uint32_t kTokens=0, kPort=AR_PORT_DATA;
     static constexpr unsigned kOffset=0;
     Amplifiers amps;
+    ErhaiSpeakerTuning tuning;
+    bool adspGraph=false, adspFallback=false;   // experimental Awinic graph for this open / after a fallback
     bool clockHeld=false, acquiring=false, releasing=false;   // the TDM's clock at PRM
 
     bool usable() const { return true; }
@@ -133,7 +150,16 @@ struct Speaker {
             service->setProperty("PlaybackStartupPhase","hardware preparation failed; tried again at the next open");
             return false;
         }
-        return probe();
+        tuning.reset();
+        if(!probe()) return false;
+        IOLockLock(lock);
+        if(!adspFallback && speakerAdsp.wantsGraph()) {
+            adspGraph=true;
+            speakerAdsp.beginGraph();
+        } else adspGraph=false;
+        IOLockUnlock(lock);
+        if(adspGraph) publishSpeakerAdsp();
+        return true;
     }
     void release() { releasePlaybackHardware(); }
     void plan(ArPlaybackPlan &p) {
@@ -145,9 +171,30 @@ struct Speaker {
         const bool hold=!sm8750power::llccIslandReady();
         acquiring=!clockHeld && hold;
         releasing=clockHeld && !hold;
+        if(adspGraph) return ar_speaker_steps_adsp(clockHeld?1:0,hold?1:0,count);
         return ar_speaker_steps_held(clockHeld?1:0,hold?1:0,count);
     }
+    // A failed experimental graph falls back to the default graph for this same open.
+    bool fallback(const ArSeq &seq) {
+        if(!adspGraph) return false;
+        adspGraph=false;
+        adspFallback=true;
+        IOLockLock(lock);
+        speakerAdsp.graphFailed(seq.error_status);
+        IOLockUnlock(lock);
+        IOLog("ErhaiAudio: Awinic experimental speaker graph failed (error %d step %s status %#x); using the default graph\n",
+              seq.error,ar_seq_step_name(&seq,seq.failed_step),seq.error_status);
+        publishSpeakerAdsp();
+        return true;
+    }
     void closed(const ArSeq &seq,bool uncertain) {
+        if(adspGraph && !seq.error) {
+            adspGraph=false;
+            IOLockLock(lock);
+            speakerAdsp.release();
+            IOLockUnlock(lock);
+            if(speakerAdsp.experimental()) publishSpeakerAdsp();
+        }
         if(acquiring && seq.done>=1 && !seq.dsp_down) {
             clockHeld=true;
             service->setProperty("PlaybackPRMHeldForIsland",kOSBooleanTrue);
@@ -163,18 +210,24 @@ struct Speaker {
         if(!clockHeld) releasePlaybackHardware();
     }
     void cleaned() { clockHeld=false; }
-    void lost() { clockHeld=acquiring=releasing=false; }
+    void lost() { clockHeld=acquiring=releasing=false; adspGraph=adspFallback=false; }
     unsigned fill(void *slot,const Sm8750OutputSink &sink,uint64_t hostTime) {
         int16_t stereo[periodFrames*2];
         const unsigned pulled=sink.pull(sink.context,stereo,periodFrames,hostTime);
         const unsigned n=pulled<periodFrames?pulled:periodFrames;
         IOLockLock(lock);
         const int32_t gain=mute?0:erhai_output_volume_q15(int(volume));
+        const int volumePercent=int(volume);
         IOLockUnlock(lock);
+        tuning.setVolumePercent(volumePercent);
         const unsigned *route=erhai_speaker_route_for(__atomic_load_n(&speakerDegrees,__ATOMIC_ACQUIRE));
         auto *dst=static_cast<int16_t *>(slot);
-        for(unsigned j=0;j<n;++j,dst+=4)
-            erhai_speaker_frame(dst,erhai_output_scale_sample(stereo[2*j],gain),erhai_output_scale_sample(stereo[2*j+1],gain),route);
+        for(unsigned j=0;j<n;++j,dst+=4) {
+            int16_t frame[4];
+            erhai_speaker_frame(frame,erhai_output_scale_sample(stereo[2*j],gain),erhai_output_scale_sample(stereo[2*j+1],gain),route);
+            for(unsigned ch=0;ch<4;++ch)
+                dst[ch]=tuning.process(ch,frame[ch]);
+        }
         return n;
     }
 };
@@ -202,6 +255,7 @@ struct Display {
     void closed(const ArSeq &,bool) {}
     void cleaned() {}
     void lost() {}
+    bool fallback(const ArSeq &) { return false; }
     // The DSP takes 24 bits at the bottom of 32, the HAL's are at the top.
     unsigned fill(void *slot,const Sm8750OutputSink &sink,uint64_t hostTime) {
         const unsigned n=sink.pull(sink.context,slot,periodFrames,hostTime);
@@ -364,6 +418,11 @@ void worker(void *,wait_result_t) {
             erhaicapture::disconnect(true);
             service->setProperty("PlaybackStartupPhase","waiting for the DSP to come back");
             service->setProperty("CaptureStartupPhase","waiting for the DSP to come back");
+            IOLockLock(lock);
+            const bool adspExperimental=speakerAdsp.experimental();
+            if(adspExperimental) speakerAdsp.reset();
+            IOLockUnlock(lock);
+            if(adspExperimental) publishSpeakerAdsp();
         }
         if(events&DspSession::Back) {
             IOLog("ErhaiAudio: adsp_apps link up: probing SPF\n");
@@ -401,6 +460,13 @@ void worker(void *,wait_result_t) {
         const bool ready=!dsp.down && spfAnnounced;
         speakerPlayback.run(now,ready,!erhaicapture::commandPending() && !displayPlayback.commandPending(),periodTicks);
         displayPlayback.run(now,ready,!erhaicapture::commandPending() && !speakerPlayback.commandPending(),periodTicks);
+        {
+            IOLockLock(lock);
+            const bool adspActive=speakerAdsp.trying() && speakerPlayback.graphUp();
+            if(adspActive) speakerAdsp.graphStarted();
+            IOLockUnlock(lock);
+            if(adspActive) publishSpeakerAdsp();
+        }
         if(probe.state==SpfReady || erhaicapture::active())
             erhaicapture::advance(now,!speakerPlayback.commandPending() && !displayPlayback.commandPending());
         publishReady(ready,ready && erhaicapture::usable());
@@ -447,16 +513,30 @@ class ErhaiAudio : public IOService {
 public:
     IOReturn setProperties(OSObject *properties) override {
         auto *dict=OSDynamicCast(OSDictionary,properties);
-        auto *value=dict?dict->getObject(speakerRotationKey):nullptr;
-        if(!value) return IOService::setProperties(properties);
-        auto *number=OSDynamicCast(OSNumber,value);
-        if(!number || dict->getCount()!=1) return kIOReturnBadArgument;
+        if(!dict) return IOService::setProperties(properties);
+        auto *rotation=dict->getObject(speakerRotationKey);
+        auto *adsp=dict->getObject(speakerAdspKey);
+        if(!rotation && !adsp) return IOService::setProperties(properties);
+        auto *number=OSDynamicCast(OSNumber,rotation?rotation:adsp);
+        if(!number || dict->getCount()!=1 || (rotation && adsp)) return kIOReturnBadArgument;
         if(callerPrivilege(current_task())==CallerPrivilege::None) return kIOReturnNotPrivileged;
-        const uint64_t degrees=number->unsigned64BitValue();
-        if(degrees>270 || !pat_valid(uint32_t(degrees))) return kIOReturnBadArgument;
+        const uint64_t value=number->unsigned64BitValue();
+        if(adsp) {
+            if(value>1) return kIOReturnBadArgument;
+            if(!lock) return kIOReturnNotReady;
+            IOLockLock(lock);
+            speakerAdsp.configure(int(value));
+            speakerPlayback.route.adspFallback=false;
+            speakerPlayback.route.adspGraph=false;
+            IOLockUnlock(lock);
+            wake();
+            publishSpeakerAdsp();
+            return kIOReturnSuccess;
+        }
+        if(value>270 || !pat_valid(uint32_t(value))) return kIOReturnBadArgument;
         lockForArbitration();
-        const bool published=setProperty(speakerRotationKey,degrees,32);
-        if(published) __atomic_store_n(&speakerDegrees,uint32_t(degrees),__ATOMIC_RELEASE);
+        const bool published=setProperty(speakerRotationKey,value,32);
+        if(published) __atomic_store_n(&speakerDegrees,uint32_t(value),__ATOMIC_RELEASE);
         unlockForArbitration();
         return published?kIOReturnSuccess:kIOReturnNoMemory;
     }
@@ -469,6 +549,10 @@ public:
         setProperty("PlaybackTransportReady",kOSBooleanFalse);
         setProperty("CaptureTransportReady",kOSBooleanFalse);
         setProperty("PlaybackGainQ15",uint64_t(erhai_output_volume_q15(int(volume))),32);
+        int adspArg=0;
+        PE_parse_boot_argn(speakerAdspBootArg,&adspArg,sizeof adspArg);
+        speakerAdsp.configure(adspArg);
+        publishSpeakerAdsp();
         thread_t th=THREAD_NULL;
         if(kernel_thread_start(worker,nullptr,&th)!=KERN_SUCCESS) {
             service=nullptr; IOLockFree(lock); lock=nullptr;

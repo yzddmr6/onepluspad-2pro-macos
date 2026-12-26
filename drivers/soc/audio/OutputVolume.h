@@ -5,12 +5,15 @@
 #include <stdint.h>
 
 /* Built-in speaker output shares one -60..0 dB linear-in-dB curve between
- * the IOAudio2 range map published to the HAL (0.6 dB/step, transfer
- * function 0) and the PCM gain applied in ErhaiAudio::fill(). Raw 0 is
- * exact silence; raw 1..100 maps -59.4..0 dB as Q15 (32767 = 0 dB). */
+ * the IOAudio2 range map published to the HAL (0.6 dB/step) and the PCM gain
+ * applied in ErhaiAudio::fill(). Raw 0 is exact silence; raw 1..100 maps
+ * -59.4..0 dB as Q15 (32767 = 0 dB). */
 #define ERHAI_OUTPUT_VOLUME_FLOOR_DB (-60)
 #define ERHAI_OUTPUT_VOLUME_STEPS 100
 #define ERHAI_OUTPUT_VOLUME_Q15_ONE 32767
+/* kAudioLevelControlTranferFunction2Over1: the slider is the square of the raw value, so half of it is -18 dB. Android's speaker
+ * curve is at -16 dB there; a slider linear in dB is at -30. */
+#define ERHAI_OUTPUT_VOLUME_TRANSFER 5
 
 static inline int32_t erhai_output_volume_q15(int percent)
 {
@@ -63,7 +66,7 @@ static bool erhai_output_level_dictionary(Dictionary *d, uint32_t value, SetNumb
     map->release();
     number(d, "minimum value", 0, 32);
     number(d, "maximum value", ERHAI_OUTPUT_VOLUME_STEPS, 32);
-    number(d, "transfer function", 0, 32);
+    number(d, "transfer function", ERHAI_OUTPUT_VOLUME_TRANSFER, 32);
     number(d, "left value", value, 32);
     number(d, "center value", value, 32);
     number(d, "right value", value, 32);

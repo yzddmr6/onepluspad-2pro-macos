@@ -83,7 +83,7 @@ int main()
     CHECK((erhai_output_level_dictionary<Dictionary, Array>(dict, 6U, setNumber, 2U)));
     CHECK(dict->numbers["minimum value"] == 0);
     CHECK(dict->numbers["maximum value"] == 100);
-    CHECK(dict->numbers["transfer function"] == 0);
+    CHECK(dict->numbers["transfer function"] == 5);
     CHECK(dict->numbers["left value"] == 6);
     CHECK(dict->numbers["center value"] == 6);
     CHECK(dict->numbers["right value"] == 6);

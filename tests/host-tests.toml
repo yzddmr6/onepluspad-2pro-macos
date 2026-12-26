@@ -352,6 +352,23 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 '''
 
 [[test]]
+name = "audio-speaker-tuning"
+paths = ["drivers/soc/audio/SpeakerTuning.h", "drivers/soc/audio/tests/speaker_tuning.cpp"]
+run = '''
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/audio drivers/soc/audio/tests/speaker_tuning.cpp -lm -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "audio-speaker-adsp"
+paths = ["boards/erhai/board.toml", "drivers/soc/audio/board-header.py", "drivers/soc/audio/SpeakerAdsp.h", "drivers/soc/audio/Sm8750Audio/Sm8750AudioReach.h", "drivers/soc/audio/tests/speaker_adsp.cpp"]
+run = '''
+python3 drivers/soc/audio/board-header.py boards/erhai/board.toml "$OUT/ErhaiAudioBoard.h"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/audio -Idrivers/soc/audio/Sm8750Audio -I"$OUT" drivers/soc/audio/tests/speaker_adsp.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "audio-driver-host"
 paths = ["drivers/soc/audio/AudioDriverHost.h", "drivers/soc/audio/tests/", "drivers/soc/audio/Sm8750Audio/Sm8750AudioDevice.cpp"]
 run = '''

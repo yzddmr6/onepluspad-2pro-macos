@@ -66,6 +66,30 @@ int main(void)
     link_at(b, off[4], 0, AR_IID_SPK_LOG, AR_IID_SPK_MFC);
     link_at(b, off[4], 1, AR_IID_SPK_MFC, AR_IID_SPK_TDM);
 
+    /* ---- the optional experimental speaker device graph: Awinic COPP and RX in the chain. */
+    n = ar_open_playback_device_adsp(b, sizeof b, AR_PORT_APM, 9, &ar_speaker);
+    CHECK(n && gpr_decode(b, n, &p) == GprOk && p.opcode == AR_OP_GRAPH_OPEN && p.token == 9);
+    CHECK(blocks(b, n, iid, id, off, sz, 8) == 5);
+    CHECK(id[0] == 0x08001001 && id[1] == 0x08001000 && id[2] == 0x08001002 && id[3] == 0x08001003 && id[4] == 0x08001004);
+    CHECK(le32(b + off[2]) == 1 && le32(b + off[2] + 4) == AR_SG_SPEAKER && le32(b + off[2] + 8) == AR_SG_SPEAKER && le32(b + off[2] + 12) == 5);
+    CHECK(le32(b + off[2] + 16) == AR_MOD_LOG && le32(b + off[2] + 20) == AR_IID_SPK_LOG);
+    CHECK(le32(b + off[2] + 24) == AR_MOD_AW_COPP && le32(b + off[2] + 28) == AR_IID_SPK_AW_COPP);
+    CHECK(le32(b + off[2] + 32) == AR_MOD_MFC && le32(b + off[2] + 36) == AR_IID_SPK_MFC);
+    CHECK(le32(b + off[2] + 40) == AR_MOD_AW_RX && le32(b + off[2] + 44) == AR_IID_SPK_AW_RX);
+    CHECK(le32(b + off[2] + 48) == AR_MOD_TDM_SINK && le32(b + off[2] + 52) == AR_IID_SPK_TDM);
+    CHECK(le32(b + off[4]) == 4);
+    link_at(b, off[4], 0, AR_IID_SPK_LOG, AR_IID_SPK_AW_COPP);
+    link_at(b, off[4], 1, AR_IID_SPK_AW_COPP, AR_IID_SPK_MFC);
+    link_at(b, off[4], 2, AR_IID_SPK_MFC, AR_IID_SPK_AW_RX);
+    link_at(b, off[4], 3, AR_IID_SPK_AW_RX, AR_IID_SPK_TDM);
+
+    /* ---- the Awinic enable parameter: one APM_CMD_SET_CFG for the COPP instance. */
+    n = ar_config_awinic_enable(b, sizeof b, AR_PORT_APM, 10, AR_IID_SPK_AW_COPP);
+    CHECK(n == 64 && gpr_decode(b, n, &p) == GprOk && p.opcode == AR_OP_SET_CFG && p.token == 10 && p.src_port == AR_PORT_APM && p.dst_port == AR_APM_IID);
+    CHECK(p.payload_bytes == 40 && le32(p.payload + 12) == 24 && le32(p.payload + 16) == AR_IID_SPK_AW_COPP &&
+          le32(p.payload + 20) == AR_AW_PARAM_AWDSP_ENABLE && le32(p.payload + 24) == 8 && le32(p.payload + 32) == 1 && le32(p.payload + 36) == 0);
+    CHECK(ar_config_awinic_enable(b, 63, AR_PORT_APM, 10, AR_IID_SPK_AW_COPP) == 0);
+
     /* ---- the playback stream graph: WR_SH (no input, output port 1) -> DEC -> CNV -> LOG, and the link into the device's logger. */
     n = ar_open_playback_stream(b, sizeof b, AR_PORT_APM, 8, &ar_speaker);
     CHECK(n && blocks(b, n, iid, id, off, sz, 8) == 5);

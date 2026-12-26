@@ -46,6 +46,14 @@ extern "C" {
 #define AR_MOD_LOG 0x0700101Au
 #define AR_MOD_CODEC_DMA_SOURCE 0x07001024u
 #define AR_MOD_DP_SINK 0x07001069u
+/* Awinic AW882xx AudioReach modules and public parameters (aw882xx Linux driver); only the optional,
+ * default-off experimental speaker graph uses them. */
+#define AR_MOD_AW_RX 0x10013D01u
+#define AR_MOD_AW_COPP 0x10013D02u
+#define AR_IID_SPK_AW_RX 0x4023u
+#define AR_IID_SPK_AW_COPP 0x4433u
+#define AR_AW_PARAM_AWDSP_ENABLE 0x10013D14u
+#define AR_AW_PARAM_SKTUNE 0x10013D12u
 
 /* piano's subgraphs and the instance ids the topology gives their modules. */
 #define AR_SG_PLAY 0x4001u
@@ -110,6 +118,11 @@ unsigned ar_channel_map(unsigned channels, uint8_t map[8]);
 /* Each builder writes one complete GPR packet into out (capacity bytes) and returns its size, or 0 when it does not fit.
  * port: the GPR port the answers come back to; token: echoed in the answer. */
 uint32_t ar_open_playback_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArPlayback *g);
+/* Optional experimental speaker device graph: the same subgraph, logger, MFC and TDM sink with the Awinic COPP and RX
+ * modules in the chain (LOG -> COPP -> MFC -> RX -> TDM sink). */
+uint32_t ar_open_playback_device_adsp(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArPlayback *g);
+/* One SET_CFG carrying AWDSP_ENABLE = 1 for one Awinic instance (public parameter AR_AW_PARAM_AWDSP_ENABLE). */
+uint32_t ar_config_awinic_enable(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t iid);
 uint32_t ar_config_device_logger(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArPlayback *g);
 /* f: the device's format (the speaker's slots: 48000, 32, 4); the MFC's output channel map is the default map of f->channels. The
  * speaker's has the board's mix too. */

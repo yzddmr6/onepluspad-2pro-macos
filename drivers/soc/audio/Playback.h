@@ -52,6 +52,7 @@ public:
 
     // The rest is the worker's.
     bool active() const { return started; }
+    bool graphUp() const { return started && seq.state==ArSeqUp; }
     bool commandPending() const { return started && seq.state==ArSeqWaiting; }
     void lost() {
         route.lost();
@@ -216,6 +217,7 @@ private:
             if(wanted) notifyStopped();
             return;
         }
+        const bool retry=seq.error && route.fallback(seq);
         leftovers.closed(seq);
         route.closed(seq,leftovers.uncertain);
         if(seq.state==ArSeqDown) {
@@ -245,9 +247,10 @@ private:
                  (unsigned long long)(irq[2]-irqStart[2]));
         Env::log("%sgraph closed error %d step %s status %#x undo errors %u, returned periods %u, starts %u stops %u",
                  Route::kTag,seq.error,ar_seq_step_name(&seq,seq.failed_step),seq.error_status,seq.undo_errors,pump.returned,starts,stops);
-        // A stream that ran and then failed is rebuilt for the same open.
-        if(readyNotified && seq.error) attempted=~0u;
-        const bool wakeStart=!readyNotified && opened==current;
+        // A stream that ran and then failed is rebuilt for the same open. A failed graph whose route can fall back
+        // (the experimental Awinic path) is rebuilt at once as its fallback graph, without telling the sink it stopped.
+        if(seq.error && (readyNotified || retry)) attempted=~0u;
+        const bool wakeStart=!retry && !readyNotified && opened==current;
         priming=readyNotified=false;
         if(wakeStart) notifyStopped();
     }

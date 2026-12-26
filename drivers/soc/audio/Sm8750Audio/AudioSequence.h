@@ -98,6 +98,9 @@ typedef struct {
 const ArStep *ar_speaker_steps(unsigned *count);
 /* clock_already_on: held from an earlier session, released at this close unless keep_clock_on. */
 const ArStep *ar_speaker_steps_held(int clock_already_on, int keep_clock_on, unsigned *count);
+/* The optional experimental variant: the speaker device graph opens with the Awinic COPP and RX modules and enables COPP's AWDSP
+ * parameter; a failure unwinds the same steps and the owner falls back to the default graph. */
+const ArStep *ar_speaker_steps_adsp(int clock_already_on, int keep_clock_on, unsigned *count);
 const ArStep *ar_display_steps(unsigned *count);
 void ar_speaker_defaults(ArPlaybackPlan *p);
 void ar_display_defaults(ArPlaybackPlan *p);

@@ -93,16 +93,32 @@ struct Route {
     void closed(const ArSeq &, bool) {}
     void cleaned() {}
     void lost() {}
+    bool fallback(const ArSeq &) { return false; }
     unsigned fill(void *slot, const Sm8750OutputSink &sink, uint64_t hostTime) { return sink.pull(sink.context, slot, periodFrames, hostTime); }
     static int done(void *) { return 0; }
 };
+static uint32_t badBuild(const ArSeq *, uint8_t *, uint32_t, uint32_t) { return 0; }
 struct Speaker : Route {
     static constexpr const char *kName = "speaker", *kTag = "", *kProperties = "Playback";
     static constexpr uint32_t kTokens = 0, kPort = AR_PORT_DATA;
     static constexpr unsigned kOffset = 0;
+    bool failOnce = false, fellBack = false;
     void plan(ArPlaybackPlan &p) { ar_speaker_defaults(&p); p.sink_on = p.sink_off = done; }
     // The clock is held: no PRM command, which the model does not know.
-    const ArStep *steps(bool, unsigned *n) { return ar_speaker_steps_held(1, 1, n); }
+    const ArStep *steps(bool, unsigned *n) {
+        if (failOnce) {
+            static const ArStep bad[] = {{"experimental open", badBuild, 0, 0, 0, 0, 0, 0, 0, 0}};
+            *n = 1;
+            return bad;
+        }
+        return ar_speaker_steps_held(1, 1, n);
+    }
+    bool fallback(const ArSeq &seq) {
+        if (!failOnce || !seq.error) return false;
+        failOnce = false;
+        fellBack = true;
+        return true;
+    }
 };
 struct Display : Route {
     static constexpr const char *kName = "display", *kTag = "display ", *kProperties = "DisplayPlayback";
@@ -288,6 +304,18 @@ static void testCleanupSilent() {
     CHECK(r.displayDevice.ready == 2);
 }
 
+// A graph whose route can fall back is rebuilt at once as the fallback graph, without stopping the sink.
+static void testFallback() {
+    Rig r;
+    r.speaker.route.failOnce = true;
+    r.speaker.requestLocked(true);
+    r.turns(20);
+    CHECK(r.speaker.route.fellBack && !r.speaker.route.failOnce);
+    CHECK(r.speakerDevice.ready == 1 && r.speakerDevice.pulls > 0 && r.speakerDevice.stopped == 0);
+    CHECK(r.speaker.active() && properties["PlaybackGraphStarts"] == 1);
+    r.undisturbed([&] { r.turns(10); });
+}
+
 // The DSP restarted under both.
 static void testLost() {
     Rig r;
@@ -312,6 +340,7 @@ int main() {
     testPeriodError();
     testSilent();
     testCleanupSilent();
+    testFallback();
     testLost();
     puts("PASS playback");
 }
