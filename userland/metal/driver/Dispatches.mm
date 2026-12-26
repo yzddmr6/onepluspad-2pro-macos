@@ -21,11 +21,20 @@ void Dispatches::setThreadgroupMemory(NSUInteger bytes, NSUInteger index) {
     _arguments.rewrite();
 }
 void Dispatches::setStageInRegion(const MTLRegion &region) {
+    _region = {};
     const uint32_t origin[] = {uint32_t(region.origin.x), uint32_t(region.origin.y), uint32_t(region.origin.z)};
     const uint32_t size[] = {uint32_t(region.size.width), uint32_t(region.size.height), uint32_t(region.size.depth)};
     std::ranges::copy(origin, _grid.origin);
     std::ranges::copy(size, _grid.size);
     _arguments.rewrite();
+}
+
+void Dispatches::setStageInRegion(AdrenoBuffer *buffer, NSUInteger offset) {
+    if (!buffer || offset % alignof(MTLStageInRegionIndirectArguments) || offset > buffer->_length ||
+        sizeof(MTLStageInRegionIndirectArguments) > buffer->_length - offset)
+        return _recording.fail(@"invalid indirect stage-in region");
+    _recording.upkeep.retain(buffer);
+    _region = {buffer->_address, buffer->_length, offset, buffer->_memory, 0};
 }
 
 // Brings a copy up to date, once: nothing but a dispatch of this encoder that has the rows as a buffer could change them after that.
@@ -58,6 +67,8 @@ void Dispatches::dispatch(const adreno::Dispatch &asked, AdrenoMemory *indirect)
     });
     hazards.access(_indirect);
     if (indirect) hazards.access(indirect, bit(UnitCommand), 0);
+    const bool copyRegion = asked.indirect && used.readsGrid && _region.memory;
+    if (copyRegion) hazards.access(_region.memory, bit(UnitTransfer), 0);
     _recording.recordBarrier();
 
     if (used.readsGrid && memcmp(asked.threadsPerGrid, _grid.threads, sizeof _grid.threads)) {
@@ -65,12 +76,22 @@ void Dispatches::dispatch(const adreno::Dispatch &asked, AdrenoMemory *indirect)
         _arguments.rewrite();
     }
     const uint32_t declared = (_bound->_threadgroupBytes + 15) & ~15u;
-    if (_arguments.changed()) {
+    if (copyRegion || _arguments.changed()) {
         const KernelArguments kernel = {_grid, _threadgroupBytes, declared};
         const uint64_t record = _arguments->write(_recording.upkeep, _bound->_kernel, &kernel, nullptr);
         vkCmdPushConstants(commands, _recording.device->_gpu->layout, VK_SHADER_STAGE_ALL, shader::recordAddressOffset(shader::Stage::Compute),
                            sizeof record, &record);
-        _arguments.written();
+        if (copyRegion) {
+            // Each dispatch needs its own snapshot, even when the bindings stay the same.
+            static_assert(offsetof(shader::Grid, origin) + sizeof(MTLStageInRegionIndirectArguments) == sizeof(shader::Grid));
+            adreno::copy(commands, _region.address(), record + used.gridOffset() + offsetof(shader::Grid, origin),
+                         sizeof(MTLStageInRegionIndirectArguments));
+            hazards.wait(bit(UnitTransfer), bit(UnitCompute));
+            _recording.recordBarrier();
+            _arguments.rewrite();
+        } else {
+            _arguments.written();
+        }
     }
     adreno::Dispatch dispatch = asked;
     dispatch.threadgroupBytes = declared;

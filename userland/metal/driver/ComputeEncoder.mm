@@ -78,6 +78,10 @@
 
 - (void)setStageInRegion:(MTLRegion)region { _dispatches->setStageInRegion(region); }
 
+- (void)setStageInRegionWithIndirectBuffer:(id<MTLBuffer>)buffer indirectBufferOffset:(NSUInteger)offset {
+    _dispatches->setStageInRegion((AdrenoBuffer *)buffer, offset);
+}
+
 // ---- dispatching
 
 - (void)dispatchThreadgroups:(MTLSize)threadgroups threadsPerThreadgroup:(MTLSize)threads { _dispatches->dispatchThreadgroups(threadgroups, threads); }
@@ -121,18 +125,20 @@
 
 // ---- order
 
+// An indirect dispatch can read its stage-in region with a transfer before the kernel runs.
+static constexpr Units dispatchReads = bit(UnitCommand) | bit(UnitCompute) | bit(UnitTransfer);
+
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope { _dispatches->wait(bit(UnitCompute), bit(UnitCompute)); }
 - (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])resources count:(NSUInteger)count {
     _dispatches->wait(bit(UnitCompute), bit(UnitCompute));
 }
-- (void)barrierAfterQueueStages:(MTLStages)after beforeStages:(MTLStages)before { _dispatches->wait(everyUnit); }
-- (void)waitForFence:(id<MTLFence>)fence { _recording->waitForFence((AdrenoFence *)fence, bit(UnitCommand) | bit(UnitCompute)); }
+- (void)barrierAfterQueueStages:(MTLStages)after beforeStages:(MTLStages)before { _dispatches->wait(everyUnit, dispatchReads); }
+- (void)waitForFence:(id<MTLFence>)fence { _recording->waitForFence((AdrenoFence *)fence, dispatchReads); }
 - (void)updateFence:(id<MTLFence>)fence { _recording->updateFence((AdrenoFence *)fence, bit(UnitCompute)); }
 - (void)insertSplit {}
 - (void)setThreadgroupPackingDisabled:(BOOL)disabled {}
 
 REFUSED(executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)commands indirectBuffer:(id<MTLBuffer>)range indirectBufferOffset:(NSUInteger)offset)
-REFUSED(setStageInRegionWithIndirectBuffer:(id<MTLBuffer>)buffer indirectBufferOffset:(NSUInteger)offset)
 REFUSED(setImageblockWidth:(NSUInteger)width height:(NSUInteger)height)
 REFUSED(sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)buffer atSampleIndex:(NSUInteger)index withBarrier:(BOOL)barrier)
 

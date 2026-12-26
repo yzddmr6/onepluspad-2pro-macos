@@ -371,6 +371,11 @@ struct In {
     float2 across [[attribute(0)]];
     uint down [[attribute(1)]];
 };
+kernel void prepare(device uint *args [[buffer(0)]]) {
+    args[0] = 2; args[1] = 2; args[2] = 1;
+    args[3] = 3; args[4] = 2; args[5] = 0;
+    args[6] = 4; args[7] = 3; args[8] = 1;
+}
 kernel void run(In in [[stage_in]], device float4 *out [[buffer(2)]], uint2 at [[thread_position_in_grid]]) {
     out[at.y * 8 + at.x] = float4(in.across, in.down, 1);
 }
@@ -396,7 +401,17 @@ kernel void run(In in [[stage_in]], device float4 *out [[buffer(2)]], uint2 at [
     for (uint8_t i = 0; i < 8; i++) down.push_back(uint8_t(i * 30));
     id<MTLBuffer> first = buffer(across), second = buffer(down);
     // Threads beyond the region have the attributes of its last one.
-    for (MTLRegion region : {MTLRegionMake2D(0, 0, 8, 8), MTLRegionMake2D(3, 2, 4, 3)}) {
+    auto check = [&](id<MTLBuffer> out, MTLRegion region) {
+        for (size_t i = 0; i < 64; i++) {
+            const size_t x = region.origin.x + std::min(i % 8, region.size.width - 1), y = region.origin.y + std::min(i / 8, region.size.height - 1);
+            Color got = contents<Color>(out)[i];
+            Color want = {across[x * 2] / 65535.f, across[x * 2 + 1] / 65535.f, float(down[y]), 1};
+            require(near(got, want, 1e-6f), @"thread (%zu, %zu) of the region at (%lu, %lu) is given %@, not %@", i % 8, i / 8, region.origin.x,
+                    region.origin.y, text(got), text(want));
+        }
+    };
+    const MTLRegion full = MTLRegionMake2D(0, 0, 8, 8), part = MTLRegionMake2D(3, 2, 4, 3);
+    for (MTLRegion region : {full, part}) {
         id<MTLBuffer> out = buffer(64 * 16);
         compute(^(id<MTLComputeCommandEncoder> encoder) {
             [encoder setComputePipelineState:state];
@@ -406,14 +421,30 @@ kernel void run(In in [[stage_in]], device float4 *out [[buffer(2)]], uint2 at [
             [encoder setStageInRegion:region];
             [encoder dispatchThreads:MTLSizeMake(8, 8, 1) threadsPerThreadgroup:MTLSizeMake(4, 4, 1)];
         });
-        for (size_t i = 0; i < 64; i++) {
-            const size_t x = region.origin.x + std::min(i % 8, region.size.width - 1), y = region.origin.y + std::min(i / 8, region.size.height - 1);
-            Color got = contents<Color>(out)[i];
-            Color want = {across[x * 2] / 65535.f, across[x * 2 + 1] / 65535.f, float(down[y]), 1};
-            require(near(got, want, 1e-6f), @"thread (%zu, %zu) of the region at (%lu, %lu) is given %@, not %@", i % 8, i / 8, region.origin.x,
-                    region.origin.y, text(got), text(want));
-        }
+        check(out, region);
     }
+
+    // The preceding kernel supplies both the group counts and the region in private memory.
+    id<MTLComputePipelineState> prepare = kernel(functions, @"prepare");
+    id<MTLBuffer> args = buffer(sizeof(MTLDispatchThreadgroupsIndirectArguments) + sizeof(MTLStageInRegionIndirectArguments),
+                                MTLResourceStorageModePrivate);
+    id<MTLBuffer> indirect = buffer(64 * 16), direct = buffer(64 * 16);
+    compute(^(id<MTLComputeCommandEncoder> encoder) {
+        [encoder setComputePipelineState:prepare];
+        [encoder setBuffer:args offset:0 atIndex:0];
+        [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        [encoder setComputePipelineState:state];
+        [encoder setBuffer:first offset:0 atIndex:0];
+        [encoder setBuffer:second offset:0 atIndex:1];
+        [encoder setBuffer:indirect offset:0 atIndex:2];
+        [encoder setStageInRegionWithIndirectBuffer:args indirectBufferOffset:sizeof(MTLDispatchThreadgroupsIndirectArguments)];
+        [encoder dispatchThreadgroupsWithIndirectBuffer:args indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(4, 4, 1)];
+        [encoder setStageInRegion:full];
+        [encoder setBuffer:direct offset:0 atIndex:2];
+        [encoder dispatchThreadgroupsWithIndirectBuffer:args indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(4, 4, 1)];
+    });
+    check(indirect, part);
+    check(direct, full);
 }
 
 CASE("compute.required-and-largest-threadgroups") {

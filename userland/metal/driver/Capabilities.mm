@@ -92,7 +92,7 @@ MTLDeviceLimits limitsFor(const adreno::Device *gpu) {
 // A pass resolves depth and stencil by their first sample.
 - (BOOL)supportsMSAADepthResolveFilter { return NO; }
 - (BOOL)supportsMSAAStencilResolveFilter { return NO; }
-- (BOOL)supportsIndirectStageInRegion { return NO; }
+- (BOOL)supportsIndirectStageInRegion { return YES; }
 - (BOOL)supportsMemorylessRenderTargets { return YES; }
 
 // The base class asks an Apple GPU's family for each part of Metal 4. Placement sparse resources, tensors, views in pools and attachments

@@ -17,6 +17,7 @@ public:
     void setBuffer(AdrenoBuffer *_Nullable buffer, NSUInteger offset, NSUInteger index);
     void setThreadgroupMemory(NSUInteger bytes, NSUInteger index);
     void setStageInRegion(const MTLRegion &region);
+    void setStageInRegion(AdrenoBuffer *buffer, NSUInteger offset);
     StageArguments arguments;                          // that Metal 3 sets one by one, until a table is set
     void setTable(const StageArguments &table) { _arguments.set(table); }
 
@@ -42,6 +43,7 @@ private:
     BoundArguments _arguments{arguments};
     uint32_t _threadgroupBytes[31] = {};
     shader::Grid _grid = {};                           // that the last record holds
+    BoundBuffer _region = {};                          // read by the GPU on indirect dispatches
     Accesses _indirect;                                // what the client says its dispatches use
 };
 
