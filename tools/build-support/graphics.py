@@ -12,7 +12,7 @@ BASE = Path('/build')
 GFX = BASE / 'graphics'
 SDK = Path(os.environ['MACOS_SDK'])
 CC = Path('/usr/lib/llvm-21/bin/clang')
-LD = Path('/opt/apple-toolchain/bin/aarch64-apple-darwin-ld')
+LD = Path('/project/tools/build-support/darwin_ld.py')
 
 
 def run(*args):

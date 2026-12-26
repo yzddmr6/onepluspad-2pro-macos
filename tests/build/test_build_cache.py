@@ -411,7 +411,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         initial = build['graphics_versions'](image=image)
         with patch.dict(build['PIN']['container'], image='erhai-macos-build:' + 'a' * 16):
             upgraded = build['graphics_versions'](image=image)
-        for name in ('metal-compiler', 'graphics'):
+        for name in ('compiler-rt', 'metal-compiler', 'graphics'):
             self.assertNotEqual(initial[name], upgraded[name])
             stamp = out / f'{name}.inputs.sha256'
             inputs = self.root / f'inputs-{name}'
@@ -526,7 +526,9 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         for name, rebuilt in (('userland/metal/driver/Device.mm', {'graphics'}),
                               ('userland/metal-probe/main.m', {'graphics'}),
                               ('userland/metal/compiler/air.cpp', compiler),
-                              ('pins/metal-compiler.lock.toml', compiler),
+                              ('pins/metal-compiler.lock.toml', compiler | {'compiler-rt'}),
+                              ('tools/build-support/compiler_rt.py', compiler | {'compiler-rt'}),
+                              ('tools/build-support/darwin_ld.py', compiler | {'compiler-rt'}),
                               ('userland/metal/backend/queue.cc', backend),
                               ('drivers/soc/gpu/Sm8750Gpu/gpu_abi.h', backend),
                               ('userland/metal/mesa/series', everything),
@@ -538,6 +540,17 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
                 file.write_bytes(file.read_bytes() + b'\n')
                 after = versions()
                 self.assertEqual({stage for stage in after if after[stage] != before[stage]}, rebuilt)
+
+    def test_darwin_link_inputs_invalidate_all_userland_products(self):
+        repo = cloned_repo(self.root, ['tools', 'pins'])
+        versions = [runpy.run_path(str(repo / f'tools/build-support/{name}.py'))[function]
+                    for name, function in [('utilities', 'version'), ('rotate', 'version'), ('wifi', 'artifacts_version')]]
+        for name in ('tools/build-support/compiler_rt.py', 'tools/build-support/darwin_ld.py', 'pins/metal-compiler.lock.toml'):
+            before = [version() for version in versions]
+            path = repo / name
+            path.write_bytes(path.read_bytes() + b'\n')
+            for version, previous in zip(versions, before):
+                self.assertNotEqual(version(), previous, f'{name} left {version.__code__.co_filename} stale')
 
     def test_ninja_trees_of_the_metal_driver_start_over_with_another_toolchain_or_llvm(self):
         def ninja_tree(script, tree, make):

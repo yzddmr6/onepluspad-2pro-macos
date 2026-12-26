@@ -17,7 +17,7 @@ PROJECT = Path(__file__).resolve().parents[2]
 METAL = PROJECT / 'userland/metal'
 SDK = Path(os.environ.get('MACOS_SDK', '/macos-sdk'))
 LLVM = Path('/usr/lib/llvm-21/bin')
-LD = '/opt/apple-toolchain/bin/aarch64-apple-darwin-ld'
+LD = '/project/tools/build-support/darwin_ld.py'
 DEPLOYMENT, SDK_VERSION = '26.0', '26.1'
 PRINCIPAL = '_OBJC_CLASS_$_TurnipMetalDevice'
 

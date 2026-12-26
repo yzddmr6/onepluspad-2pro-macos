@@ -16,7 +16,7 @@ ROOT = Path('/build/metal-compiler')
 TURNIP = Path('/build/metal-backend/compiler')
 SOURCES = Path(__file__).resolve().parents[2] / 'userland/metal/compiler'
 LLVM = Path('/usr/lib/llvm-21/bin')
-LINKER = '/opt/apple-toolchain/bin/aarch64-apple-darwin-ld'
+LINKER = '/project/tools/build-support/darwin_ld.py'
 LLVM_LIBRARIES = ('BitReader', 'ScalarOpts', 'TransformUtils', 'Analysis', 'ProfileData', 'Core', 'Remarks', 'BitstreamReader', 'BinaryFormat', 'TargetParser', 'Support', 'Demangle')
 WARNINGS = ('-Wall', '-Werror')
 

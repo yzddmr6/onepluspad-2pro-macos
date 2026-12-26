@@ -1069,6 +1069,15 @@ paths = ["pins/apple.lock.toml", "pins/kernel-build.lock.toml", "drivers/soc/wif
 run = "python3 -m unittest tests/build/test_desktop_collection.py"
 
 [[test]]
+name = "darwin-builtins"
+paths = ["tools/build", "tools/build-support/compiler_rt.py", "tools/build-support/darwin_ld.py",
+         "tools/build-support/metal_driver.py", "tools/build-support/wifi.py", "pins/metal-compiler.lock.toml",
+         "tests/build/darwin_builtins.py"]
+# Use graphics/TurnipMetal from a source build with the SDK and link inputs retained.
+needs = ["METAL_DRIVER"]
+run = 'python3 tests/build/darwin_builtins.py "$METAL_DRIVER"'
+
+[[test]]
 name = "build-cache"
 paths = ["tests/build/", "tools/build", "tools/build-support/", "tools/boot-build-kc.py", "tools/boot-switch/", "tools/installer-pack", "tools/installer/sparse.py", "tools/project_identity.py", "boards/erhai/board.toml", "boot/stage0/handoff.h", "image/org.erhai.boot-healthy.plist"]
 run = "python3 tests/build/test_build_cache.py"
