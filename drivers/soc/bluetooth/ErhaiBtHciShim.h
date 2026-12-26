@@ -757,7 +757,7 @@ struct ErhaiBtHciShim {
       return true;
     }
     if (plen >= 20u && params[0] == 0x04u && params[1] == 0x39u) {
-      // MultiCore wire layout: [0..1]=04 39, [9]=core0_en, [13]=dup_filter,
+      // MultiCore wire layout: [0..1]=04 39, [3]=dup_filter, [9]=core0_en, [13]=priority,
       // [16]=own_addr_type, [17]=filter_policy, [18]=scanning_phys, [19]=0,
       // [20]=scan_type, [21..22]=interval, [23..24]=window, [25]=flags (when scanning_phys != 0).
       const bool core0On = (params[9] != 0u) && (params[18] != 0u) && (plen >= 26u);
@@ -766,7 +766,7 @@ struct ErhaiBtHciShim {
       } else {
         const uint16_t interval = uint16_t(params[21]) | (uint16_t(params[22]) << 8);
         const uint16_t window = uint16_t(params[23]) | (uint16_t(params[24]) << 8);
-        startSrsScanTranslation(0x39u, 1u, params[13], params[20], params[16], params[17], interval, window);
+        startSrsScanTranslation(0x39u, 1u, params[3], params[20], params[16], params[17], interval, window);
       }
       return true;
     }
