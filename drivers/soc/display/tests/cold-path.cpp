@@ -574,10 +574,12 @@ static void offFailsUndo()
   CHECK(capture(m, kMdssDepth, s, &why));
   m.failVbif = true;
   const Report off = powerOff(m, s);
-  CHECK(!off.ok && off.reached == kMdssDepth && std::string(off.failed) == "VBIF's AXI port did not halt" && m.gdscOn());
+  // VBIF halt failed before any MDSS clock or GDSC change: halt must be cleared and reached must stay at kLink
+  // so undo rebuilds only link/panel and never runs mdssOn()/dpuOn() against an uncollapsed MDSS GDSC.
+  CHECK(!off.ok && off.reached == kLink && std::string(off.failed) == "VBIF's AXI port did not halt" && m.gdscOn() &&
+        !(m.get(kVbif + kVbifAxiHalt0) & 1u));
   m.failVbif = false;
   const Report undo = powerOn(m, s, off.reached);
-  interruptsOn(m, s);
   CHECK(undo.ok && differences(m, b, true) == 0);
   noViolations(m);
 }
@@ -660,12 +662,93 @@ static void refusals()
   }
 }
 
+void keepPowerCycle()
+{
+  Model m;
+  boot(m);
+  Snapshot s;
+  const char *why = "";
+  CHECK(capture(m, kPanel, s, &why));
+  // Keep-power display-off sends DCS 0x28 and 0x10 on both links while keeping reset, bias and vddio on.
+  const Report off = powerOff(m, s, true);
+  CHECK(off.ok && off.reached == kPanel && off.dcsSent == 2);
+  CHECK(m.vddioOn && (m.get(pinIo(kPanelResetGpio)) & kPinOut) && (m.get(pinIo(kPanelVspGpio)) & kPinOut) &&
+        (m.get(pinIo(kPanelVsnGpio)) & kPinOut));
+  CHECK(m.events.empty());
+  for (unsigned l = 0; l < 2; ++l)
+    CHECK(m.dcs[l].size() == 2 && m.dcs[l][0] == Bytes{0x28} && m.dcs[l][1] == Bytes{0x10});
+  // Keep-power wake skips supplies, pulses reset (H->L->H), sends on-commands + 0x11 + 0x29 and restores video.
+  for (unsigned l = 0; l < 2; ++l) m.dcs[l].clear();
+  const Report on = powerOn(m, s, kPanel, true);
+  CHECK(on.ok && on.dcsSent == kPanelOnCount + 2);
+  CHECK(m.vddioOn && (m.get(pinIo(kPanelResetGpio)) & kPinOut));
+  CHECK(m.events.size() == 3 && m.events[0].what == int(kPanelResetGpio) && m.events[0].on &&
+        m.events[1].what == int(kPanelResetGpio) && !m.events[1].on &&
+        m.events[2].what == int(kPanelResetGpio) && m.events[2].on);
+  for (unsigned l = 0; l < 2; ++l) {
+    CHECK(m.dcs[l].size() == kPanelOnCount + 2);
+    CHECK(m.dcs[l][kPanelOnCount] == Bytes{0x11} && m.dcs[l][kPanelOnCount + 1] == Bytes{0x29});
+  }
+  noViolations(m);
+}
+
+void keepPowerHandoffToCold()
+{
+  Model m;
+  boot(m);
+  Snapshot s;
+  const char *why = "";
+  CHECK(capture(m, kMdssDepth, s, &why));
+  // Unified depth-3 keep-power display-off collapses link and MDSS while keeping panel rails high.
+  const Report lpwg = powerOff(m, s, true);
+  CHECK(lpwg.ok && lpwg.reached == kMdssDepth && !m.gdscOn() && m.vddioOn &&
+        (m.get(pinIo(kPanelResetGpio)) & kPinOut) && (m.get(pinIo(kPanelVspGpio)) & kPinOut) &&
+        (m.get(pinIo(kPanelVsnGpio)) & kPinOut));
+  // Display-off wake rebuilds depth-3 cleanly without cutting panel rails.
+  m.events.clear();
+  const Report lpwgWake = powerOn(m, s, kMdssDepth, true);
+  interruptsOn(m, s);
+  CHECK(lpwgWake.ok && lpwgWake.dcsSent == kPanelOnCount + 2 && m.gdscOn() && m.vddioOn && m.events.size() == 3);
+  // Second depth-3 keep-power sleep followed by s2idle handoff cuts panel rails only.
+  CHECK(powerOff(m, s, true).ok && !m.gdscOn() && m.vddioOn);
+  m.events.clear();
+  const Report cut = cutPanelPowerOnly(m, s);
+  CHECK(cut.ok && !m.vddioOn && !(m.get(pinIo(kPanelResetGpio)) & kPinOut) &&
+        !(m.get(pinIo(kPanelVspGpio)) & kPinOut) && !(m.get(pinIo(kPanelVsnGpio)) & kPinOut));
+  CHECK(m.events.size() == 4 && m.events[0].what == int(kPanelResetGpio) && !m.events[0].on &&
+        m.events[1].what == int(kPanelVsnGpio) && !m.events[1].on &&
+        m.events[2].what == int(kPanelVspGpio) && !m.events[2].on &&
+        m.events[3].what == -1 && !m.events[3].on);
+  // System wake rebuilds from full depth-3 cleanly.
+  const Report on = powerOn(m, s, kMdssDepth, false);
+  interruptsOn(m, s);
+  CHECK(on.ok && m.gdscOn() && m.vddioOn && (m.get(pinIo(kPanelResetGpio)) & kPinOut) &&
+        (m.get(pinIo(kPanelVspGpio)) & kPinOut) && (m.get(pinIo(kPanelVsnGpio)) & kPinOut));
+  noViolations(m);
+
+  // VBIF halt failure during depth-3 keep-power sleep clears halt and stays at kLink so undo never touches uncollapsed MDSS.
+  Model m2;
+  Boot b2 = boot(m2);
+  slaveAsLinux(b2);
+  Snapshot s2;
+  CHECK(capture(m2, kMdssDepth, s2, &why));
+  m2.failVbif = true;
+  const Report fail = powerOff(m2, s2, true);
+  CHECK(!fail.ok && fail.reached == kLink && m2.gdscOn() && !(m2.get(kVbif + kVbifAxiHalt0) & 1u) && m2.vddioOn);
+  m2.failVbif = false;
+  const Report undo = powerOn(m2, s2, fail.reached, true);
+  CHECK(undo.ok && differences(m2, b2, true) == 0 && m2.vddioOn && (m2.get(pinIo(kPanelResetGpio)) & kPinOut));
+  noViolations(m2);
+}
+
 int main()
 {
   packets();
   guard();
   for (unsigned depth : {kPanel, kLink, kMdssDepth}) cycle(depth);
   cycle(kMdssDepth, kAhbOnPll1);
+  keepPowerCycle();
+  keepPowerHandoffToCold();
   slavePll();
   pllFails();
   offFailsUndo();

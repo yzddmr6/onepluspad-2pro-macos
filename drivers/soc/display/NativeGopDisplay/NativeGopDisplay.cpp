@@ -653,7 +653,9 @@ private:
     static constexpr unsigned kColorFunctions = gopcolor::kSwapColorFunctions, kGammaWords = 771;
     uint32_t fDpuPcc;
     bool fDpuPanel;
+    bool fTouchPanelSleep;
     IOService *fDpuSlices;            // retained once found (the flip's fDpu is the copy thread's)
+    IOService *fTouch;                // retained once found (SM8750_TOUCH_SERVICE)
     uint64_t fDpuSlicesLookupNext;
     uint32_t fColorCalls, fColorChanges, fColorSeen, fGammaCalls, fGammaChanges, fGammaHash;
     uint32_t fColorFunction[kColorFunctions];
@@ -664,6 +666,7 @@ private:
     bool fColorLog, fDpuNightShift;
     uint32_t fMatrixCalls, fMatrixChanges, fMatrixHash, fCorrectionCalls, fCorrectionChanges, fCorrectionLast;
     IOService *dpuService(bool now);
+    IOService *touchService();
     IOReturn nightShiftCall(const char *name, void *value = nullptr);
     // The copy's cost (boot-arg native-gop-display-copy=BITS, default 0: nothing of this runs). A copy is ~20-39 ms for 3200x2136
     // BGRA, most of it reading the surface (uncached).
@@ -948,6 +951,7 @@ bool NativeGopDisplay::startPanel(IOService *provider)
     unsigned dpuPanel = 0;
     PE_parse_boot_argn("sm8750-dpu-panel", &dpuPanel, sizeof(dpuPanel));
     fDpuPanel = dpuPanel == 1;
+    fTouchPanelSleep = !isExternal() && !fDpuPanel && !sm8750dpu::kPanelCommand;
     if (fDpuPcc || fDpuPanel)
         GOPLOG("Sm8750Dpu callouts:%s%s\n", fDpuPcc ? " colour matrices and gamma tables (sm8750-dpu-pcc)" : "",
               fDpuPanel ? " display power (sm8750-dpu-panel)" : "");
@@ -1184,6 +1188,7 @@ void NativeGopDisplay::stop(IOService *provider)
     OSSafeReleaseNULL(fVsyncEvent);
     OSSafeReleaseNULL(fJobDone);
     OSSafeReleaseNULL(fDpuSlices);
+    OSSafeReleaseNULL(fTouch);
 }
 
 void NativeGopDisplay::releaseLayers()
@@ -1313,6 +1318,7 @@ bool NativeGopDisplay::start_hardware()
         OSSafeReleaseNULL(fJobDone);
         fFlipMode = false;
         fDpuPanel = false;
+        fTouchPanelSleep = false;
         fDefer = gopcompose::kDeferNever;
         GOPLOG("no work-loop source for the deferred completions: every swap completes at once, flip mode off\n");
     }
@@ -1431,7 +1437,7 @@ IOReturn NativeGopDisplay::swap_begin_gated()
     if (!fVBL)
         return kIOReturnNotReady;
     fVBL->cancelTimeout();
-    if (fDpuPanel && fPowerPublished && !fPowerPublishedOn) {
+    if ((fDpuPanel || fTouchPanelSleep) && fPowerPublished && !fPowerPublishedOn) {
         fVblStopped = true;
         fVBLDue = 0;
         return kIOReturnSuccess;
@@ -2058,7 +2064,7 @@ IOReturn NativeGopDisplay::do_power_state_change_gated()
         fPowerPublishedOn = on;
         if (on != fDisplayOn)
             askDisplayPort(kSm8750DpPower, on);
-    } else if (fDpuPanel) {
+    } else if (fDpuPanel || fTouchPanelSleep) {
         if (!on) {
             publishDisplayPower(false);
             if (fBacklightCallout)
@@ -2097,7 +2103,7 @@ IOReturn NativeGopDisplay::do_power_state_change_gated()
     // With sm8750-dpu-panel=1 the copy worker hands transitions to Sm8750Dpu synchronously (setPanelPower); without it,
     // Sm8750Dpu tracks display power and replays Night Shift from publishDisplayPower() via Sm8750DisplayFollow.
     powerstate_notify(true, on);
-    if (on && !fDpuPanel && (fVblStopped || fVblIdle))
+    if (on && !(fDpuPanel || fTouchPanelSleep) && (fVblStopped || fVblIdle))
         swap_begin_gated();
     return kIOReturnSuccess;
 }
@@ -2128,6 +2134,23 @@ IOService *NativeGopDisplay::dpuService(bool now)
     }
     GOPLOG("Sm8750Dpu service found: %s\n", dpu->getName());
     return dpu;
+}
+
+IOService *NativeGopDisplay::touchService()
+{
+    IOService *found = __atomic_load_n(&fTouch, __ATOMIC_ACQUIRE);
+    if (found)
+        return found;
+    OSDictionary *match = IOService::nameMatching(SM8750_TOUCH_SERVICE);
+    IOService *touch = match ? IOService::copyMatchingService(match) : nullptr;
+    OSSafeReleaseNULL(match);
+    if (!touch)
+        return nullptr;
+    if (!__atomic_compare_exchange_n(&fTouch, &found, touch, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        touch->release();
+        return found;
+    }
+    return touch;
 }
 
 // Every call: "sm8750-display-power" (Sm8750Policy, ErhaiBacklight, ErhaiKeyboard read it), and on a change of it a property-change
@@ -2221,23 +2244,65 @@ void NativeGopDisplay::setPanelPower(bool on, uintptr_t system, uintptr_t api)
         if (fPanelNeedsWake) {
             fPanelNeedsWake = false;
             IOService *dpu = dpuService(true);
-            const IOReturn result = dpu ? dpu->callPlatformFunction("Sm8750DpuPanel", false, enable, nullptr, nullptr, nullptr)
-                                        : kIOReturnNotReady;
-            if (result != kIOReturnSuccess) {
+            const char *fn = fDpuPanel ? "Sm8750DpuPanel" : "Sm8750DpuTouchPanelSleep";
+            if (dpu) {
+                const IOReturn result = dpu->callPlatformFunction(fn, false, enable, nullptr, nullptr, nullptr);
+                if (result != kIOReturnSuccess) {
+                    fPanelBacklightOnly = true;
+                    GOPLOG("panel wake failed (%#x), using backlight-only power for this boot\n", result);
+                }
+            } else {
                 fPanelBacklightOnly = true;
-                GOPLOG("panel wake failed (%#x), using backlight-only power for this boot\n", result);
+                GOPLOG("panel wake failed (%#x), using backlight-only power for this boot\n", kIOReturnNotReady);
             }
-        } else if (fDpuNightShift) {
-            // Backlight-only wake still needs the PCC replay.
+        } else if (fDpuPanel && fDpuNightShift) {
+            // Backlight-only wake under sm8750-dpu-panel=1 still needs the PCC replay; without it gDisplayFollow replays.
             nightShiftCall("Sm8750DpuNightShiftModeSet");
         }
         return;
     }
 
-    if (fPanelBacklightOnly)
+    if (fPanelBacklightOnly) {
+        if (!fDpuPanel) {
+            if (IOService *touch = touchService())
+                touch->callPlatformFunction(SM8750_TOUCH_PANEL_SLEEP, false, nullptr, nullptr, nullptr, nullptr);
+        }
         return;   // the display gate has already queued the backlight blank
+    }
     IOService *dpu = dpuService(true);
     IOService *backlight = erhaibacklight::service();
+    if (!fDpuPanel) {
+        IOService *touch = touchService();
+        if (!touch || !dpu || !backlight || !fBacklightCallout ||
+            dpu->callPlatformFunction("Sm8750DpuTouchPanelSleep", false, reinterpret_cast<void *>(uintptr_t(2)), nullptr,
+                                      nullptr, nullptr) != kIOReturnSuccess) {
+            if (touch)
+                touch->callPlatformFunction(SM8750_TOUCH_PANEL_SLEEP, false, nullptr, nullptr, nullptr, nullptr);
+            return;
+        }
+        // Stock TDDI order: touch finishes 0x13 + settle before DCS 0x28/0x10; backlight-only when gesture is off.
+        if (touch->callPlatformFunction(SM8750_TOUCH_PANEL_SLEEP, false, reinterpret_cast<void *>(uintptr_t(1)), nullptr,
+                                        nullptr, nullptr) != kIOReturnSuccess)
+            return;
+        IOLockLock(fCopyLock);
+        const bool superseded = fPanelPower.wantedOn;
+        IOLockUnlock(fCopyLock);
+        if (superseded || backlight->callPlatformFunction(erhaibacklight::kFunctionDisplay, false, nullptr,
+                                                          reinterpret_cast<void *>(system), reinterpret_cast<void *>(api),
+                                                          this) != kIOReturnSuccess) {
+            touch->callPlatformFunction(SM8750_TOUCH_PANEL_SLEEP, false, nullptr, nullptr, nullptr, nullptr);
+            return;
+        }
+        const IOReturn result = dpu->callPlatformFunction("Sm8750DpuTouchPanelSleep", false, nullptr, nullptr, nullptr, nullptr);
+        if (result == kIOReturnSuccess) {
+            fPanelNeedsWake = true;
+        } else {
+            touch->callPlatformFunction(SM8750_TOUCH_PANEL_SLEEP, false, nullptr, nullptr, nullptr, nullptr);
+            if (result != kIOReturnUnsupported && result != kIOReturnNotReady)
+                GOPLOG("touch panel sleep refused by Sm8750Dpu (%#x)\n", result);
+        }
+        return;
+    }
     if (!dpu || !backlight || !fBacklightCallout || backlight->callPlatformFunction(
             erhaibacklight::kFunctionDisplay, false, nullptr, reinterpret_cast<void *>(system), reinterpret_cast<void *>(api),
             this) != kIOReturnSuccess) {

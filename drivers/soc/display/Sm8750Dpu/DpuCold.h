@@ -444,7 +444,7 @@ struct Run {
       io.delayUs(stepUs);
     }
   }
-  void ms(uint32_t n) { io.delayUs(1000 * n); }
+  void ms(uint32_t n) { io.sleepMs(n); }
 
   // ----------------------------------------------------------------------------------------------------- the hosts
   // dsi_sw_reset: the clocks forced on, RESET held 20 ms (both hosts together, the bonded pair).
@@ -509,20 +509,9 @@ struct Run {
   void pin(unsigned gpio, bool high) { wr(pinIo(gpio), high ? kPinOut : 0); }
 
   // ----------------------------------------------------------------------------------------------------- the panel
-  // msm_dsi_host_disable (op mode off, dsi_sw_reset: the stopped INTF leaves the video engine holding the command engine), then
-  // csot_xn242_unprepare. A display-off or sleep-in that does not go out stops here, before any supply changes.
-  bool panelOff()
+  // Stock oplus_display_notify_tp.c:105-118,138-140: drop reset, bias and vddio when leaving TDDI power off.
+  bool panelPowerCut()
   {
-    at("hosts disabled");
-    for (unsigned l = 0; l < 2; ++l) wr(kDsi[l] + kDsiCtrl, s.dsiWord(l, kDsiCtrl) & ~panel::kCtrlRun);
-    swReset();
-    commandMode();
-    at("display-off");
-    if (!dcs1(panel::kDcsDisplayOff)) return fail("display-off was not sent");
-    ms(kPanelDisplayOffMs);
-    at("sleep-in");
-    if (!dcs1(panel::kDcsSleepIn)) return fail("sleep-in was not sent");
-    ms(kPanelSleepInMs);
     at("panel power off");
     r.reached = kPanel;
     pin(kPanelResetGpio, false);
@@ -535,16 +524,40 @@ struct Run {
     return r.ok;
   }
 
-  // csot_xn242_power_on, _reset, _on, then the hosts' video mode as captured.
-  bool panelOn()
+  // msm_dsi_host_disable (op mode off, dsi_sw_reset: the stopped INTF leaves the video engine holding the command engine), then
+  // csot_xn242_unprepare. A display-off or sleep-in that does not go out stops here, before any supply changes.
+  // With keepPower (stock oplus_display_notify_tp.c:105-108,138-140) reset, bias and vddio stay on for TDDI gesture scanning.
+  bool panelOff(bool keepPower = false)
   {
-    at("panel power on");
-    if (!io.vddio(true)) return fail("the vddio vote (on) did not complete");
-    ms(kPanelOnMs[0]);
-    pin(kPanelVspGpio, true);
-    ms(kPanelOnMs[1]);
-    pin(kPanelVsnGpio, true);
-    ms(kPanelOnMs[2]);
+    at("hosts disabled");
+    for (unsigned l = 0; l < 2; ++l) wr(kDsi[l] + kDsiCtrl, s.dsiWord(l, kDsiCtrl) & ~panel::kCtrlRun);
+    swReset();
+    commandMode();
+    at("display-off");
+    if (!dcs1(panel::kDcsDisplayOff)) return fail("display-off was not sent");
+    ms(kPanelDisplayOffMs);
+    at("sleep-in");
+    if (!dcs1(panel::kDcsSleepIn)) return fail("sleep-in was not sent");
+    ms(kPanelSleepInMs);
+    r.reached = kPanel;
+    if (keepPower) return r.ok;
+    return panelPowerCut();
+  }
+
+  // csot_xn242_power_on, _reset, _on, then the hosts' video mode as captured.
+  // With keepPower (stock oplus_display_power.c:1120-1168,1256-1267) supplies are already up; reset pulse and on-commands still run.
+  bool panelOn(bool keepPower = false)
+  {
+    if (!keepPower) {
+      at("panel power on");
+      if (!io.vddio(true)) return fail("the vddio vote (on) did not complete");
+      ms(kPanelOnMs[0]);
+      pin(kPanelVspGpio, true);
+      ms(kPanelOnMs[1]);
+      pin(kPanelVsnGpio, true);
+      ms(kPanelOnMs[2]);
+    }
+    at("panel reset");
     pin(kPanelResetGpio, true);
     ms(kPanelResetMs[0]);
     pin(kPanelResetGpio, false);
@@ -810,13 +823,19 @@ struct Run {
   bool mdssOff()
   {
     at("MDSS off");
-    r.reached = kMdssDepth;
     // VBIF's AXI port halted, then dpu_runtime_suspend's clocks (vsync, LUT; MDP is aon, its source parked), msm_mdss's (GCC's
     // display AXI, the MDSS AHB, its source parked), the escape sources, the GDSC, the DISPCC PLLs in use to standby (both sources
-    // are on XO by then).
+    // are on XO by then). Only advance r.reached after VBIF halts; if it times out, release the halt and stay at kLink so
+    // undo rebuilds only link/panel and never runs mdssOn()/dpuOn() against an uncollapsed MDSS GDSC.
     set(kVbif + kVbifClkOn, 1);
     wr(kVbif + kVbifAxiHalt0, 1);
-    if (!poll(kVbif + kVbifAxiHalt1, 1, 1, 100, 4000, "VBIF's AXI port did not halt")) return false;
+    // Linux drivers/gpu/drm/msm/disp/dpu1/dpu_hw_catalog.c: xin_halt_timeout = 0x4000 (16384 us).
+    if (!poll(kVbif + kVbifAxiHalt1, 1, 1, 100, 0x4000, "VBIF's AXI port did not halt")) {
+      wr(kVbif + kVbifAxiHalt0, 0);
+      wr(kVbif + kVbifClkOn, s.vbifClkOn);
+      return false;
+    }
+    r.reached = kMdssDepth;
     if (!branch(kCcVsync, false) || !branch(kCcMdpLut, false) || !rcgPark(kRcgMdp, true) || !rcgPark(kRcgEsc0, true) ||
         !rcgPark(kRcgEsc1, true))
       return false;
@@ -905,13 +924,26 @@ struct Run {
 // Power-off down to the snapshot's depth; the caller stopped both timing engines and holds every other display access off.
 // Stops at the first failure: Report::reached says what the undo (powerOn from that depth) has to bring back.
 template <class Io>
-Report powerOff(Io &io, const Snapshot &s)
+Report powerOff(Io &io, const Snapshot &s, bool keepPower = false)
 {
   Report r;
   {
     Run<Io> run(io, s, r);
     if (!s.valid) run.fail("no capture");
-    else if (run.panelOff() && s.depth >= kLink && run.linkOff() && s.depth >= kMdssDepth) run.mdssOff();
+    else if (run.panelOff(keepPower) && s.depth >= kLink && run.linkOff() && s.depth >= kMdssDepth) run.mdssOff();
+  }
+  return r;
+}
+
+// Cut panel power rails only (when link and MDSS were already collapsed during keep-power display-off).
+template <class Io>
+Report cutPanelPowerOnly(Io &io, const Snapshot &s)
+{
+  Report r;
+  {
+    Run<Io> run(io, s, r);
+    if (!s.valid || s.depth < kPanel) run.fail("no capture");
+    else (void)run.panelPowerCut();
   }
   return r;
 }
@@ -919,7 +951,7 @@ Report powerOff(Io &io, const Snapshot &s)
 // Power-on from `depth` (the snapshot's after a sleep, a failed power-off's reached for its undo) to stopped engines with the panel
 // on and the DPU flushed. Stops at the first failure (a later step would reach a block an earlier one left unpowered).
 template <class Io>
-Report powerOn(Io &io, const Snapshot &s, unsigned depth)
+Report powerOn(Io &io, const Snapshot &s, unsigned depth, bool keepPower = false)
 {
   Report r;
   {
@@ -928,7 +960,7 @@ Report powerOn(Io &io, const Snapshot &s, unsigned depth)
     else if (depth == kHosts) run.hostsBack();
     else if ((depth < kMdssDepth || run.mdssOn()) && (depth < kLink || run.linkOn())) {
       if (depth == kPanel) run.resetHosts();
-      if (run.panelOn() && depth >= kMdssDepth) run.dpuOn();
+      if (run.panelOn(keepPower) && depth >= kMdssDepth) run.dpuOn();
     }
   }
   return r;
