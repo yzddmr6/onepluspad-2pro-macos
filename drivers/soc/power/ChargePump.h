@@ -52,7 +52,7 @@ struct PumpWant {
     bool ppsEntered = false;       // every write of the entry sequence was acknowledged
     uint16_t ppsMv = 0, ppsMa = 0; // the request the firmware acknowledged last
     bool ppsRefused = false;       // the last request was refused
-    bool bypass = false;           // SUPERVOOC PLC_CHG_MODE_CP bypass: regulate IBAT ~ 0 at charge-limit hold
+    bool bypass = false;           // PLC_CHG_MODE_CP bypass: regulate IBAT ~ 0 at charge-limit hold
 };
 
 // Field-wise equality: a change on either side wakes the other side.

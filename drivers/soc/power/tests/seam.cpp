@@ -906,6 +906,36 @@ int main(int argc, char **argv) {
                pumping, w.ppsOpens - opens, w.m.supply.path, w.st.delivering, w.ppsReqMa, w.ppsBusMa,
                w.revertedAt != 0, w.ppsRefusals);
     }
+    if (want("ppshold")) {
+        World w;
+        w.pd = true; w.adapterType = 17; w.adapterSvooc = false; w.apdoMa = 3000;
+        w.limit = 80; w.soc = 79; w.cellMv = 4200; w.loadMa = 2200;
+        const bool charging = w.until([&] { return w.ppsBusMa >= 2800; }, 60000);
+        w.run(2000);
+        w.soc = 80;
+        w.run(10000);
+        const int light = w.batteryMa();
+        const bool held = w.m.bypassActive() && w.st.delivering;
+        w.loadMa = 4400;
+        w.run(10000);
+        const int heavy = w.batteryMa();
+        const bool continuous = w.m.bypassActive() && w.ppsOpens == 1;
+        w.s->suspend();
+        w.st = w.s->currentStatus();
+        w.st.suspended = w.pumpSuspended = true;
+        w.nextModel = w.now;
+        w.run(10000);
+        const bool parked = !w.pumpOn() && w.icl && !w.chgEn && !w.ppsEn;
+        w.pumpSuspended = false; w.st.suspended = false; w.nextPump = w.now; w.nextModel = w.now; w.m.wake(60000);
+        w.run(15000);
+        const bool buck = !w.pumpOn() && !w.chgEn && !w.ppsEn && w.icl && w.vbusMv == 9000;
+        if (verbose) w.dump();
+        report("ppshold", charging && held && continuous && parked && buck && !w.overlapMs && !w.pdoWhilePump &&
+               abs(light) <= 50 && abs(heavy) <= 50 && !w.outsideApdo && !w.ppsRefusals,
+               "PPS holds at two loads, parks before sleep, wakes at fixed PD without charging",
+               "charging %d held %d continuous %d IBAT %d/%d parked %d buck %d VBUS %d",
+               charging, held, continuous, light, heavy, parked, buck, w.vbusMv);
+    }
     // Another APDO mid-session (new source capabilities): the session ends, the model reverts PPS and the fixed
     // contract starts in the decision that completes the revert.
     if (want("ppsexit")) {

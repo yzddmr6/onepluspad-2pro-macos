@@ -169,7 +169,8 @@ public:
         if (!in.want.session) opening_ = false;
         wanted_ = in.want.session;
         wantedKind_ = in.want.kind;
-        bypass_ = wantedKind_ == PumpWant::Svooc && in.want.bypass;
+        const bool enteringHold = in.want.bypass && !bypass_;
+        bypass_ = in.want.bypass;
         if (started_ && (!wanted_ || state_ == Off || kind_ != wantedKind_)) close();
         if (opening_ && !started_) {
             opening_ = false;
@@ -183,6 +184,10 @@ public:
             else finishStop();
         }
         if (in.want.buckSampled) buckSample(in.want.buckUA);
+        // An unseen servo step can race the model's last report.
+        if (enteringHold && ppsRunning() && (!pps_.started || !pps_.carrying ||
+            in.want.ppsMv != pps_.setMv || in.want.ppsMa != pps_.setMa))
+            ppsExit("hold-unsettled", Done);
         ppsWant(in.want);
         if (btb_.online && now_ >= btb_.due) btbWork();
         if (attachScheduled_ && now_ >= attachAt_) attachWork(in);
@@ -1949,7 +1954,7 @@ private:
             ppsExit("request-range", Done);
             return;
         }
-        const int rc = ppsCpStep(applied);
+        const int rc = ppsCpStep(applied, in.gauge.ageMs);
         if (rc == kENODATA) {
             ppsExit("cell-taper-complete", Done, true);
         } else if (rc == kETIMEDOUT && !pps_.rose) {
@@ -1963,6 +1968,8 @@ private:
             ppsExit("entry-exhausted", Declined);
         } else if (rc == kEFAULT) {
             ppsExit("pump-not-switching", Done);
+        } else if (rc == kEAGAIN && bypass_) {
+            ppsExit("hold-low-demand", Done);
         } else if (rc == kENOLINK) {
             ppsExit("pump-low-ibus", Done);
         } else if (rc) {
@@ -1975,7 +1982,7 @@ private:
     // the check that the primary switches, kPpsPollMs after the enable (V2256-2315); then feed, share, ramp the
     // current with the voltage held (V3767-3771, V4040-4094) and servo the voltage on the pumps' IBUS (V3783-3858).
     // The stock start has no time limit; it fails on its counts, and its hold on the under-current count.
-    int ppsCpStep(bool applied) {
+    int ppsCpStep(bool applied, uint32_t ageMs) {
         Chip &m = chip_[0];
         unsigned target = pps_.targetMa;
         const int cvbus = getVbus(m), cvbat = getVbat(m);
@@ -2000,10 +2007,20 @@ private:
         }
         if (pps_.engaged) {
             int slaveMa = 0;
+            if (bypass_) {
+                if (!pps_.started || !pps_.carrying || pps_.slaveFailures) return kEFAULT;
+                for (unsigned i = 0; i < (pps_.slaveEngaged ? 2u : 1u); ++i) {
+                    uint8_t status;
+                    if (read8(chip_[i], sc8547a::kConverterStatus, &status)) return kEIO;
+                    if (!(status & sc8547a::kSwitching)) return kEFAULT;
+                }
+            }
             const int fed = ppsFeed();
             if (fed) return fed;
             if (!pps_.slaveFailures || now_ >= pps_.slaveRetryAt) {
-                if (ppsShare(cibus, diff, umin(pps_.sourceMa, pps_.cellMa), &slaveMa)) {
+                const unsigned demand = umin(pps_.sourceMa, pps_.cellMa);
+                if (ppsShare(cibus, diff, bypass_ ? umin(demand, pps_.setMa) : demand, &slaveMa)) {
+                    if (bypass_) return kEIO;
                     // Remove any uncertain enable; retry on the next observation.
                     ppsShare(cibus, diff, 0, &slaveMa);
                     slaveMa = 0;
@@ -2022,25 +2039,48 @@ private:
             cibus += slaveMa;
             if (cibus >= kPpsMinIbusMa) pps_.carrying = true;
             pps_.fedAt = now_;
-            // The under-current count runs once the ramp is done (V3767-3771, V3795-3828).
+            constexpr int quantum = 50;   // mA, smallest ppsNextCurrent step
+            // OnePlusOSS oplus_chg_pps.c:4992 and oplus_chg_plc.c:920.
+            // Vote for load on the 2:1 bus. Preserve the PPS over-current band,
+            // current ramp and limits. Only correct from a post-ack sample.
+            const bool sampleReady = applied && pps_.acked && now_ > pps_.ackedAt + ageMs;
+            if (bypass_ && sampleReady) {
+                // Never request a current that would itself trip the PPS disconnect
+                // counter. Measured dips still have the normal four-poll debounce.
+                if (target < kPpsMinIbusMa) return kEAGAIN;
+                const int ibat = clampi(pps_.ibat, -kPpsIbatMaxMa, kPpsIbatMaxMa);
+                int load = int(pps_.setMa);
+                // Half a bus step converted to the cell side is 50 mA.
+                if (ibat > quantum || ibat < -quantum) {
+                    load = (cibus - ibat / 2 + quantum / 2) / quantum * quantum;
+                }
+                if (load < kPpsMinIbusMa) return kEAGAIN;
+                target = umin(target, unsigned(load));
+                pps_.targetMa = target;
+            }
+            // Monitor throughout hold, otherwise after the ramp (V3767-3771, V3795-3828).
             const bool ramped = pps_.setMa >= target;
-            if (ramped && cibus >= kPpsMinIbusMa) {
+            const bool monitor = bypass_ || ramped;
+            if (monitor && cibus >= kPpsMinIbusMa) {
                 pps_.lowCount = 0;
-            } else if (ramped && ++pps_.lowCount >= kPpsLowPolls) {
+            } else if (monitor && ++pps_.lowCount >= kPpsLowPolls) {
                 if (pps_.curve->steps[pps_.idx].last) return kENODATA;
                 ppsNote("pump-low-ibus", cvbus, cvbat, cibus);
                 return kENOLINK;
             }
+            if (bypass_ && !sampleReady)
+                return cvbus > pps_.capMv || leg >= kPpsLegTripMa ? kERANGE : 0;
             if (!applied) return 0;
             int nv = int(pps_.setMv);
-            unsigned ma = pps_.setMa;
+            unsigned ma = bypass_ ? umin(pps_.setMa, target) : pps_.setMa;
             if (cibus > int(target) + 500 || cvbus > pps_.capMv || leg >= kPpsLegTripMa)
                 nv -= kPpsStepOverMv;
             else if (cibus > int(target) + kPpsBandMa || pps_.ibat > kPpsIbatMaxMa)
                 nv -= kPpsStepMv;
             else if (!ramped)
                 ma = ppsNextCurrent(ma, target);
-            else if (cibus < int(target) - kPpsBandMa)
+            else if (bypass_ ? pps_.ibat < -quantum && cibus < int(target) - quantum / 2
+                             : cibus < int(target) - kPpsBandMa)
                 nv += kPpsStepMv;
             // CP_MIN_VOLT_DELTA above 2 * vbat (V3756, V3778) up to the ceiling.
             nv = clampi(nv, cvbat * 2 + 100, pps_.capMv);
@@ -2186,7 +2226,7 @@ private:
         if (!secondary_ || !pps_.engaged) return 0;
         if (demandMa <= kPpsShareCloseMa) return ppsSlaveOff();
         if (!pps_.slaveEngaged) {
-            if (demandMa < kPpsShareOpenMa || masterMa < int(kPpsShareOpenMa) || marginMv < kPpsShareMarginMv)
+            if (bypass_ || demandMa < kPpsShareOpenMa || masterMa < int(kPpsShareOpenMa) || marginMv < kPpsShareMarginMv)
                 return 0;
             const int ret = slaveHwSetting();
             if (ret) return ret;

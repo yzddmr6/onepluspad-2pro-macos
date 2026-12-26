@@ -875,6 +875,114 @@ void ppsEntry() {
     printf("  entry: buck off at the open, engaged at 8400 mV/1000 mA, ramp to 5000 mA, %d mA\n", b.total());
 }
 
+void ppsHold() {
+    // Ideal 2:1 load changes with feedback from the simulated circuit.
+    for (int limit : {3000, 5000}) {
+        Bench b;
+        b.open(limit);
+        b.run(20000);
+        b.sim.in.want.bypass = true;
+        for (int load : {1800, 2500, 1400}) {
+            for (int i = 0; i < 30; ++i) {
+                b.settle();
+                b.sim.in.gauge.ma = 2 * (b.total() - load);
+                b.run(500);
+                assert(b.sim.out.status.delivering && b.sim.in.want.ppsMa <= limit);
+            }
+            b.settle();
+            assert(abs(b.total() - load) <= 100);
+        }
+    }
+    {   // A last charge step unseen by the model must not cross the hold edge.
+        Bench b;
+        b.open(3000);
+        b.run(20000);
+        b.holdAck = true;
+        b.sim.in.want.ppsLimitMa = 2000;
+        b.run(500);
+        assert(b.sim.out.status.ppsWantMa != b.sim.in.want.ppsMa);
+        b.sim.in.want.bypass = true;
+        b.step();
+        assert(!b.sim.out.status.delivering && !strcmp(b.sim.s.lastExit, "hold-unsettled"));
+    }
+    // One measured dip does not disconnect. At 300 mA the vote
+    // is still legal, one 50 mA step below would request a disconnect.
+    for (int load : {250, 300}) {
+        Bench b;
+        b.open(3000);
+        b.run(20000);
+        b.sim.in.want.bypass = true;
+        b.sim.in.gauge.ma = 2 * (3000 - load);
+        b.run(500);
+        if (load == 250) {
+            assert(!strcmp(b.sim.s.lastExit, "hold-low-demand"));
+            continue;
+        }
+        assert(b.sim.in.want.ppsMa == 300);
+        b.sim.in.gauge.ma = 0;
+        b.src.acceptMa = 200;
+        b.run(500);
+        assert(b.sim.out.status.delivering);
+        b.src.acceptMa = 0;
+        b.run(3000);
+        assert(b.sim.out.status.delivering);
+    }
+    {   // A pending request must not mask loss of input current.
+        Bench b;
+        b.open(3000);
+        b.run(20000);
+        b.sim.in.want.bypass = b.holdAck = true;
+        b.sim.in.gauge.ma = 2000;
+        b.run(500);
+        b.src.acceptMa = 200;
+        b.run(1500);
+        assert(b.sim.out.status.delivering);
+        b.run(500);
+        assert(!b.sim.out.status.delivering);
+    }
+    for (int stop = 0; stop < 6; ++stop) {
+        Bench b;
+        b.open(3000);
+        b.run(20000);
+        assert(b.sim.out.status.delivering && b.sim.pump[1].on());
+        auto &g = b.sim.in.gauge;
+        auto &w = b.sim.in.want;
+        w.bypass = true;
+        g.ma = 2000;
+        b.run(500);
+        assert(w.ppsMa == 2000);
+        g.ageMs = 500;  // The same reading predates the new request's acknowledgement.
+        b.run(500);
+        assert(w.ppsMa == 2000);
+        g.ageMs = 0;
+        g.ma = 0;
+        b.run(1000);
+        assert(w.ppsMa == 2000);
+        g.ma = -1000;
+        b.run(500);
+        assert(w.ppsMa >= 2400 && w.ppsMa <= 2500);
+        g.ma = 0;
+        if (stop == 0) g.ageMs = 1001;
+        if (stop == 1) g.ma = 5000;
+        if (stop == 2) b.sim.pump[0].r[0x0f] = 0x10;
+        if (stop == 3 || stop == 4) b.sim.pump[stop - 3].stalled = true;
+        if (stop == 5) {
+            const int mv = w.ppsMv;
+            b.src.cableMohm = 200;
+            g.ma = -300;
+            b.run(2000);
+            assert(w.ppsMv > mv);
+            w.bypass = false;
+            b.run(5000);
+            assert(w.ppsMa == 3000 && b.sim.out.status.delivering);
+            continue;
+        }
+        b.run(2000);
+        assert(!b.sim.out.status.delivering && !b.sim.pump[0].on() && !b.sim.pump[1].on());
+        if (stop == 2) assert(b.sim.out.status.faulted);
+    }
+}
+
 // 15. 3 A and 5 A sources: the target is min(source, cell row, pumps) (P1131-1133, P938-943); the source's current
 // limit holds the bus at the target.
 void ppsSources() {
@@ -1741,6 +1849,7 @@ int main() {
     fence();
     ppsEntry();
     ppsSources();
+    ppsHold();
     ppsSingle();
     ppsRise();
     ppsExhausted();
@@ -1759,5 +1868,5 @@ int main() {
     eightyWatts();
     temperature();
     plcBypass();
-    puts("pump session: 33 scenarios ok");
+    puts("pump session: 34 scenarios ok");
 }

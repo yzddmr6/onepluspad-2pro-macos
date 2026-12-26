@@ -949,7 +949,45 @@ int main() {
         assert(twp.m.bypassWarm && !twp.m.pumpWant.session);
         twp.f.battery.temp = PumpRoute::cooledTemp - 1; twp.run(5000, 1000);
         assert(!twp.m.bypassWarm && twp.m.pumpWant.session && twp.m.pumpWant.bypass);
-        // PPS never enters bypass at a charge-limit hold, and ErhaiPump clean suspend closes PPS without
+        // Fixed PD powers the buck during a hold even without a 9 V PDO.
+        Sim five; five.f.port.pdos = 1; five.f.limit = 80; five.f.battery.capacity = 8000;
+        five.run(10000, 1000);
+        assert(five.m.held && !five.f.battery.enable && !five.m.supply.suspended && !five.count(Pdo));
+        Sim entry; entry.pps(3000); entry.f.limit = 80; entry.tick(1000);
+        assert(entry.step() && entry.count(PpsEn) == 1);
+        entry.f.battery.capacity = 8000;
+        entry.run(10000, 1000);
+        assert(!entry.m.pumpWant.session && !entry.count(CpInit) && !entry.f.battery.enable);
+        for (int partial : {0, 1, 2}) {
+            Sim h; h.pps(3000); h.f.limit = 80; h.run(10000, 1000);
+            h.f.usb.vbusUV = 8400000;
+            h.f.pump.buckReady = h.f.pump.delivering = true;
+            h.tick(1000);
+            if (partial) {
+                h.f.pump.ppsWantMv = 8800; h.f.pump.ppsWantMa = 2500;
+                if (partial == 2) assert(h.step());
+            }
+            h.f.battery.capacity = 8000;
+            const size_t mark = h.mark();
+            h.tick(1000);
+            if (partial) {
+                assert(!h.m.pumpWant.session && h.find(PpsMa, 2500, mark) < 0);
+                continue;
+            }
+            assert(h.m.pumpWant.bypass && h.m.pumpWant.session && h.m.supply.suspended);
+            h.f.pump.ppsWantMa = 1500; h.tick(1000);
+            assert(h.m.bypassActive() && h.find(PpsMa, 1500, mark) >= 0);
+            h.f.battery.capacity = 7499; h.tick(1000);
+            assert(!h.m.pumpWant.bypass && h.m.pumpWant.session);
+            h.f.pump.ppsWantMa = 2000; h.tick(1000);
+            assert(h.m.pumpWant.ppsMa == 2000);
+            h.f.battery.capacity = 8000; h.tick(1000);
+            h.f.battery.capacity = 8100; h.tick(1000);
+            assert(!h.m.pumpWant.session && !h.m.bypassActive());
+            h.run(5000, 1000);
+            assert(!h.f.battery.enable);
+        }
+        // No PPS start when plugged in held. ErhaiPump clean suspend closes PPS without
         // fellBack and holds off starting Fixed9 while ErhaiPump is parked waiting for 5 V.
         Sim p; p.pps(3000); p.f.limit = 80; p.f.battery.capacity = 8000; p.f.battery.mv = 4200;
         p.run(10000, 1000);

@@ -38,7 +38,7 @@ struct ChargeModel {
     bool online = false, portConnected = false, held = false, stallOff = false;
     bool bypassCapped = false;        // paused bypass after trickle drift to limit + 1%; resumes at limit - 1%
     bool bypassWarm = false;          // paused bypass at warm cell (>= warmTemp); resumes below cooledTemp (40 C)
-    bool bypassDelivering = false;    // telemetry: SUPERVOOC bypass session is actively delivering
+    bool bypassDelivering = false;    // telemetry: pump bypass session is actively delivering
     bool releasing = false, releaseEnable = false;
     bool fccTouched = false, pendingOffline = false;
     Plan planned;                     // the last decision's plan
@@ -215,12 +215,28 @@ struct ChargeModel {
         // closes (pd_update, then buck_tick; serial_stop keeps serial_probe
         // until the session is stopped).
         PumpRoute &r = supply.pump;
+        // The pump could charge through a buck inhibit. Only hand a settled,
+        // delivering PPS contract to PLC. Never finish a charging request
+        // across the hold edge, even if its voltage write already succeeded.
+        if (r.open && r.kind == PumpWant::Pps && held) {
+            const PumpStatus &st = f.pump;
+            const bool settled = st.seen == pumpWant.sequence && st.ppsWantMv == pumpWant.ppsMv &&
+                st.ppsWantMa == pumpWant.ppsMa && !levers.script.active();
+            if (!f.usb.known || !bypassCellOk(f) || !ppsCellOk(f) || !raiseAllowed(f) ||
+                !r.pps.entered || !st.delivering || !st.buckReady || !st.needsBuckOff ||
+                !supply.suspended || (!pumpWant.bypass && !settled))
+                withdraw(now);
+        }
         pumpFirst = false;
         if (online && f.usb.known) {
             observeInput(f, s);
             pumpRoute(f, s, now);
         }
         else if (!online && ppsRevert(f, now)) supply.leave();   // offline the revert needs no VBUS
+        if (held && !r.open && (ppsScript == PpsScript::Request || ppsScript == PpsScript::Entry)) {
+            levers.script = {};
+            ppsScript = PpsScript::None;
+        }
         const bool session = online && (r.open || r.closing);
         if (online && !session) supervise(f, now);
 
@@ -260,7 +276,7 @@ struct ChargeModel {
         if (releasing && levers.cellDone(p)) { cell = {}; releasing = false; }
         ppsWrites(f, p, now);
         publish(now);
-        bypassDelivering = online && r.open && r.kind == PumpWant::Svooc && pumpWant.bypass &&
+        bypassDelivering = online && r.open && pumpWant.bypass &&
             f.pump.delivering && f.pump.seen == pumpWant.sequence;
         // The pump session takes a buck sample once the firmware acknowledged
         // the suspension; this snapshot was read after that answer.
@@ -320,7 +336,7 @@ private:
         PumpRoute &r = supply.pump;
         const bool want = online && r.open;
         const PumpWant::Kind kind = want ? r.kind : pumpWant.kind;
-        const bool bypass = want && kind == PumpWant::Svooc && held;
+        const bool bypass = want && held;
         if (want != pumpWant.session || online != pumpWant.online || kind != pumpWant.kind ||
             bypass != pumpWant.bypass) pumpWant.sequence++;
         if (want && (!pumpWant.session || kind != pumpWant.kind)) r.openSeq = pumpWant.sequence;
@@ -597,7 +613,7 @@ private:
         // reports closed it keeps the pump path (a charger service restart
         // may have reset it, and a PPS session then lost its entry).
         if (r.open && (svooc ? !st.ready || !canProbe || r.tail || r.blocked || (fresh && st.faulted)
-                             : !st.ppsReady || !pumpCellOk(f) || st.blocked || st.suspended || r.tail || r.blocked ||
+                             : !st.ppsReady || (!held && !pumpCellOk(f)) || st.blocked || st.suspended || r.tail || r.blocked ||
                                (fresh && st.faulted) || r.reserved || !ppsApdo || ppsRestart))
             withdraw(now);
         ppsRestart = false;
@@ -671,7 +687,7 @@ private:
         PumpRoute &r = supply.pump;
         const PumpStatus &st = f.pump;
         if (!online || !r.open || r.kind != PumpWant::Pps || levers.script.active()) return;
-        if (st.seen != r.openSeq || st.end != PumpStatus::Running || !st.ppsWantMv || !st.ppsWantMa) return;
+        if (st.seen != pumpWant.sequence || st.end != PumpStatus::Running || !st.ppsWantMv || !st.ppsWantMa) return;
         const uint16_t mv = st.ppsWantMv, ma = st.ppsWantMa;
         if (r.pps.started && !r.pps.entered) return;
         if (r.pps.entered && levers.same(PpsMv, mv) && levers.same(PpsMa, ma)) return;
