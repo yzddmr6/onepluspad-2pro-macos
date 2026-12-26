@@ -685,6 +685,48 @@ static void resolve()
   CHECK(view(c, in, true).close == Close::lock);
 }
 
+static void touchWake()
+{
+  const Engine e(actLid());
+  Inputs in = base();
+  in.screen = Screen::off;
+  in.lid = Lid::open;
+  in.attached = false;
+  Actions out;
+  const char *why = "";
+  CHECK(e.touchWake(in, out, &why) && out.n == 1 && out.a[0].kind == Kind::userActive && std::string(out.a[0].why) == "touch");
+
+  // Also succeeds with keyboard cover attached.
+  in.attached = true;
+  out = Actions{};
+  CHECK(e.touchWake(in, out, &why) && out.n == 1 && out.a[0].kind == Kind::userActive);
+
+  // Refused when display is on or unknown.
+  in.screen = Screen::on;
+  out = Actions{};
+  CHECK(!e.touchWake(in, out, &why) && out.n == 0);
+  in.screen = Screen::unknown;
+  out = Actions{};
+  CHECK(!e.touchWake(in, out, &why) && out.n == 0);
+
+  // Refused when cover is closed or unknown.
+  in.screen = Screen::off;
+  in.lid = Lid::closed;
+  out = Actions{};
+  CHECK(!e.touchWake(in, out, &why) && out.n == 0);
+  in.lid = Lid::unknown;
+  out = Actions{};
+  CHECK(!e.touchWake(in, out, &why) && out.n == 0);
+
+  // Decisions-only mode refuses.
+  Config obs = actLid();
+  obs.act = false;
+  const Engine passive(obs);
+  in.lid = Lid::open;
+  out = Actions{};
+  CHECK(!passive.touchWake(in, out, &why) && out.n == 0);
+}
+
 // `date -u -d ... +%s`
 static void wakeDates()
 {
@@ -713,6 +755,7 @@ int main()
   observe();
   parse();
   resolve();
+  touchWake();
   wakeDates();
   if (failures) {
     std::printf("policy_host: %d of %d checks FAILED\n", failures, checks);

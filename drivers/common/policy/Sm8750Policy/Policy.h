@@ -17,6 +17,7 @@
 //   cover opened                     -> clamshell open and a user-active request (the display wakes; from a suspend 0062 wakes)
 //   keyboard status (gpio95) rising  -> display wake, only while the display is off, the cover open and attached, and the display
 //                                       has been off for the hold-off (1 s); never gpio97 (not an input here at all)
+//   touch double-tap                 -> display wake while the display is off and the cover is open (keyboard attachment not required)
 //   power key short press            -> display on (or not known): sleep now; display off: display wake; no system sleep, a long
 //                                       press, level 1: macOS's own power key (ErhaiButtons's HID usage, as today)
 //   Low Power Mode                   -> Power Saver (Sm8750Thermal's Low Power Mode CPU ceiling, the GPU ceiling); without it -> Balanced
@@ -260,6 +261,16 @@ class Engine {
     }
     out.add(Kind::root, kSleepNow, "power key");
     return *why = in.screen == Screen::on ? "the display is on: sleep now" : "display state unknown: sleep now", Key::sleep;
+  }
+
+  // Touch double-tap wake (ErhaiTouch's "sm8750-policy-touch-wake"): wake the display while it is off and the cover is open.
+  bool touchWake(const Inputs &in, Actions &out, const char **why) const
+  {
+    if (!c_.act) return *why = "sm8750-policy=1: decisions only", false;
+    if (in.screen != Screen::off) return *why = in.screen == Screen::on ? "the display is on" : "display state unknown", false;
+    if (in.lid != Lid::open) return *why = in.lid == Lid::closed ? "the cover is closed" : "no hall reading", false;
+    out.add(Kind::userActive, 0, "touch");
+    return *why = "display off, cover open: wake the display", true;
   }
 
   // gpio95 went high (ErhaiKeyboard's erhai-keyboard-status 0 -> 1). One display wake per display-off period.

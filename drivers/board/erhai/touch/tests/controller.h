@@ -17,12 +17,13 @@ struct touch_spi {
     int paced;                  /* since the last clock edge: 1 queued, 2 behind a barrier */
     int needs_barrier;          /* the transfer returns data */
     int select_out, select_held;        /* the last chip select edge: behind a barrier, then held for 2 us */
-    unsigned slept_ms, resets, copy_reads, state_reads;
+    unsigned slept_ms, resets, copy_reads, state_reads, cmd_reads, cmd_writes;
     int selected;               /* ever, and what had been slept by then */
     unsigned settled_ms;
     /* What the controller does. */
     uint8_t trim[6], cascade, version_bar;
-    unsigned copy_polls, state_polls;
+    unsigned copy_polls, state_polls, cmd_polls;
+    uint8_t cmd_busy_value;
     uint8_t report[65];
     /* What it was given. */
     uint8_t crc[2][12], host_command, reset_state, boot_ready;
@@ -41,6 +42,12 @@ static uint8_t chip_read(struct touch_spi *s, uint32_t address)
         assert(!s->copy_reads || s->slept_ms >= 1);
         s->slept_ms = 0;
         return ++s->copy_reads >= s->copy_polls ? 0 : 0x56;
+    }
+    if (address == 0x130950) {
+        assert(s->slept_ms >= 20);
+        s->slept_ms = 0;
+        if (++s->cmd_reads >= s->cmd_polls) return 0;
+        return s->cmd_busy_value ? s->cmd_busy_value : s->host_command;
     }
     if (address == 0x130960) {
         assert(s->slept_ms >= 10);
@@ -77,6 +84,8 @@ static void chip_write(struct touch_spi *s, uint32_t address, uint8_t value)
         s->reset_state = value;
     } else if (address == 0x130950) {
         s->host_command = value;
+        ++s->cmd_writes;
+        s->slept_ms = 0;
     } else {
         assert(address == 0x1fb50d && value == 1 && s->host_command == 0xae);
         s->boot_ready = 1;

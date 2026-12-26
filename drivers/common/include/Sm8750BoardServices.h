@@ -6,6 +6,7 @@
 
 #define SM8750_BACKLIGHT_SERVICE "sm8750-backlight"
 #define SM8750_TOUCH_SERVICE "sm8750-touch"
+#define SM8750_TOUCH_PANEL_SLEEP "Sm8750TouchPanelSleep"
 #define SM8750_KEYBOARD_SERVICE "sm8750-keyboard"
 
 #endif

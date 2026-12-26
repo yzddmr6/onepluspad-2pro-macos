@@ -30,12 +30,15 @@
 //   "Sm8750DpuNightShiftMatrix"     p1 = nine S31.32 matrix words copied synchronously
 //   "Sm8750DpuNightShiftCorrection" p1 = the unsigned Q16.16 gain
 //   "Sm8750DpuNightShiftModeSet"    replay the colour after a display mode change
+//   "Sm8750DpuTouchPanelSleep"      p1 = 0 sleep, 1 wake, 2 probe readiness: keep-power DCS 0x28/0x10 sleep for TDDI gesture wake
 // Display stores go through DpuSlices.h's guard.
 // Nothing is mapped while interrupts are off.
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <libkern/libkern.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
@@ -61,6 +64,7 @@
 #include "Sm8750DisplayFollow.h"
 #include "SleepScanout.h"
 #include "DpuCold.h"
+#include "DpuTiming.h"
 #endif
 #include <Sm8750Bandwidth.h>
 #include <Sm8750MmVotes.h>
@@ -279,6 +283,7 @@ struct Shared {
 // The worker's own state (only it touches these).
 LivePath gPath;
 bool gAsleep, gEnginesStopped, gPanelBroken, gPanelUnsafe, gPccBroken;
+volatile uint32_t gLpwgState = 0;   // 0 awake, 1 transitioning, 2 keep-power panel asleep
 #if !SM8750_DPU_COMMAND_PANEL
 panel::Fetch gPanelFetch;
 #endif
@@ -447,13 +452,20 @@ void pccStart()
 
 void pccUpdate(bool force, const char *why)
 {
-  if (gPccBroken || gAsleep || gPanelUnsafe) return;
-  bool approximate = false;
-  const pcc::Matrix m = pccWanted(&approximate);
-  if (!force && gPccLastValid && pcc::same(m, gPccLast)) return;
-  if (approximate) note("pcc: the matrix is not a diagonal: applied to the encoded values as sent (an approximation)");
-  logMatrix(why, m);
-  pccApply(m, why);
+  IOLock *flipLock = flipTransactionLock();
+  if (flipLock) IOLockLock(flipLock);
+  if (!gPccBroken && !__atomic_load_n(&gAsleep, __ATOMIC_ACQUIRE) &&
+      !__atomic_load_n(&gPanelUnsafe, __ATOMIC_ACQUIRE) &&
+      __atomic_load_n(&gLpwgState, __ATOMIC_ACQUIRE) == 0u) {
+    bool approximate = false;
+    const pcc::Matrix m = pccWanted(&approximate);
+    if (force || !gPccLastValid || !pcc::same(m, gPccLast)) {
+      if (approximate) note("pcc: the matrix is not a diagonal: applied to the encoded values as sent (an approximation)");
+      logMatrix(why, m);
+      pccApply(m, why);
+    }
+  }
+  if (flipLock) IOLockUnlock(flipLock);
 }
 
 bool nightShiftDisplayOff();
@@ -462,7 +474,9 @@ bool nightShiftDisplayOff();
 void nightShiftUpdateLocked(bool replay, const char *why)
 {
   const bool displayOff = gA.panel ? gDisplayOff : nightShiftDisplayOff();
-  if (gPccBroken || displayOff || gAsleep || gPanelUnsafe) return;
+  if (gPccBroken || displayOff || __atomic_load_n(&gAsleep, __ATOMIC_ACQUIRE) ||
+      __atomic_load_n(&gPanelUnsafe, __ATOMIC_ACQUIRE) || __atomic_load_n(&gLpwgState, __ATOMIC_ACQUIRE) != 0u)
+    return;
   IOLockLock(gLock);
   const pcc::NightShift state = gS.nightShift;
   IOLockUnlock(gLock);
@@ -1038,12 +1052,15 @@ void sleepProbeEnqueue(uint32_t *pending)
   IOLockUnlock(gSleepProbeLock);
 }
 
+bool sleepProbeClockOpen(const char **why);
+uint32_t sleepProbeReadIntf(volatile uint32_t *intf, uint32_t o);
+
 void sleepProbeMeasure(const char *kind, uint32_t seq)
 {
   if (!gSleepIntf) return;
   auto *intf = reinterpret_cast<volatile uint32_t *>(gSleepIntf->getVirtualAddress());
-  const auto rd = [intf](uint32_t o) -> uint32_t { return intf[o >> 2]; };
-  const auto m = sleep_scanout::measureRateGate(rd, [](uint32_t ms) { IOSleep(ms); }, nowUs, sleepClockOpen, 200u);
+  const auto rd = [intf](uint32_t o) -> uint32_t { return sleepProbeReadIntf(intf, o); };
+  const auto m = sleep_scanout::measureRateGate(rd, [](uint32_t ms) { IOSleep(ms); }, nowUs, sleepProbeClockOpen, 200u);
   char body[160];
   sleep_scanout::formatRate(body, sizeof body, m);
   note("display-scan (%s #%u): %s", kind, seq, body);
@@ -1127,7 +1144,37 @@ ColdRegion gColdRegions[] = {
 unsigned gColdConfigured, gColdDepth;   // sm8750-dpu-cold; the depth in force (0 after a failure)
 bool gColdFailed;                       // a step failed: the cold path is off for the boot
 bool gColdOff, gColdSleepVote;          // the display is off; MMCX's SLEEP vote is 0 for this sleep
+bool gColdNeedsIntr = false;            // finishColdOff depth-3 undo needs cold::interruptsOn at resume
 cold::Snapshot *gColdSnap;
+cold::Snapshot *gLpwgSnap;
+sleep_scanout::State gLpwgScan;
+IOLock *gLpwgLock = nullptr;
+bool gLpwgSystemSleep = false;
+
+bool sleepProbeClockOpen(const char **why)
+{
+  if (gLpwgLock) {
+    IOLockLock(gLpwgLock);
+    const bool blocked = __atomic_load_n(&gLpwgState, __ATOMIC_ACQUIRE) != 0u || gLpwgSystemSleep;
+    IOLockUnlock(gLpwgLock);
+    if (blocked) {
+      if (why) *why = "touch-panel-sleep";
+      return false;
+    }
+  }
+  return sleepClockOpen(why);
+}
+
+uint32_t sleepProbeReadIntf(volatile uint32_t *intf, uint32_t o)
+{
+  if (!gLpwgLock) return sleepClockOpen(nullptr) ? intf[o >> 2] : 0xffffffffu;
+  IOLockLock(gLpwgLock);
+  const bool ok = __atomic_load_n(&gLpwgState, __ATOMIC_ACQUIRE) == 0u && !gLpwgSystemSleep && sleepClockOpen(nullptr);
+  const uint32_t v = ok ? intf[o >> 2] : 0xffffffffu;
+  IOLockUnlock(gLpwgLock);
+  return v;
+}
+bool gLpwgBroken = false;
 Sm8750MmArc gColdMmcx;
 uint32_t gColdLdo;                      // the panel's vddio VRM (board.toml [display.panel.power] vddio)
 Sm8750MmVotes gColdVotes;
@@ -1175,6 +1222,11 @@ struct ColdIo {
     return gColdLdo && sm8750_rpmh_write_batch(kRpmhActive, &c, 1) == 0;
   }
 } gColdIo;
+
+// Normal-thread variant of gColdIo: sleeps with IOSleep instead of busy-spinning with IODelay.
+struct TouchColdIo : ColdIo {
+  void sleepMs(uint32_t ms) { IOSleep(ms); }
+} gTouchColdIo;
 
 uint32_t coldMmAddress(void *, unsigned r) { return r == SM8750_MM_MMCX ? gColdMmcx.addr : 0; }
 int coldMmLevel(void *, unsigned r, uint32_t vlvl, uint32_t *hlvl) { return r == SM8750_MM_MMCX ? sm8750_mm_arc_level(&gColdMmcx, vlvl, hlvl) : -3; }
@@ -1273,6 +1325,8 @@ void coldInit()
   }
   gColdSnap = why ? nullptr : static_cast<cold::Snapshot *>(IOMallocZero(sizeof(cold::Snapshot)));
   if (!why && !gColdSnap) why = "no memory for the capture";
+  gLpwgSnap = why ? nullptr : static_cast<cold::Snapshot *>(IOMallocZero(sizeof(cold::Snapshot)));
+  if (!why && !gLpwgSnap) why = "no memory for the touch-panel capture";
   if (!why) {
     uint8_t *db = static_cast<uint8_t *>(IOMallocData(kCmdDbBytes));
     IODeviceMemory *m = db ? IODeviceMemory::withRange(kCmdDb, kCmdDbBytes) : nullptr;
@@ -1323,10 +1377,44 @@ void coldInit()
   }
 }
 
+bool finishColdOff(unsigned seq, const cold::Report &off)
+{
+  if (!off.ok) {
+    const cold::Report undo = cold::powerOn(gColdIo, *gColdSnap, off.reached);
+    if (undo.ok && off.reached >= cold::kMdssDepth) gColdNeedsIntr = true;
+    if (gColdConfigured >= cold::kMdssDepth && gColdMmcx.addr) {
+      uint32_t held = 0;
+      (void)coldMmcx(false, &held);   // keep MMCX voted in SLEEP TCS so s2idle does not drop mdss-gdsc after undo
+    }
+    note("cold #%u: off FAILED at %s (%s; DCS %02x: %s, %u stores): undone from depth %u %s in %llu ms%s%s; cold off for this boot",
+         seq, off.step, off.failed, off.lastDcs, off.dcsWhy, off.stores, off.reached, undo.ok ? "ok" : "FAILED",
+         (unsigned long long)(undo.us / 1000), undo.ok ? "" : " at ", undo.ok ? "" : undo.failed);
+    gColdDepth = 0;
+    gColdFailed = true;
+    if (!undo.ok) __atomic_store_n(&gPanelUnsafe, true, __ATOMIC_RELEASE);
+    return false;
+  }
+  gColdOff = true;
+  const char *vote = "not asked";
+  if (gColdSnap->depth >= cold::kMdssDepth && __atomic_load_n(&gColdDepth, __ATOMIC_RELAXED) >= cold::kMdssDepth) {
+    uint32_t held = 0;
+    const int rc = coldMmcx(true, &held);
+    gColdSleepVote = rc == Sm8750MmOk;
+    vote = rc == Sm8750MmOk ? "0 (held level " : rc == Sm8750MmBusy ? "kept: another client needs it (" : "kept: FAILED (";
+    note("cold #%u: off to depth %u in %llu ms (%u stores, DCS %u, DISPCC PLLs%s%s%s); MMCX sleep vote %s%u)", seq,
+         gColdSnap->depth, (unsigned long long)(off.us / 1000), off.stores, off.dcsSent, gColdSnap->ccUse & 1u ? " pll0" : "",
+         gColdSnap->ccUse & 2u ? " pll1" : "", gColdSnap->ccUse ? "" : " none", vote, held);
+    return true;
+  }
+  note("cold #%u: off to depth %u in %llu ms (%u stores, DCS %u); MMCX %s", seq, gColdSnap->depth,
+       (unsigned long long)(off.us / 1000), off.stores, off.dcsSent, vote);
+  return true;
+}
+
 // Sleep entry, both engines stopped (the gate was open for that).
 void coldSleep(unsigned seq)
 {
-  gColdOff = gColdSleepVote = false;
+  gColdOff = gColdSleepVote = gColdNeedsIntr = false;
   const unsigned depth = __atomic_load_n(&gColdDepth, __ATOMIC_RELAXED);
   if (!depth) return;
   const char *why = "";
@@ -1344,30 +1432,7 @@ void coldSleep(unsigned seq)
     }
     return;
   }
-  const cold::Report off = cold::powerOff(gColdIo, *gColdSnap);
-  if (!off.ok) {
-    const cold::Report undo = cold::powerOn(gColdIo, *gColdSnap, off.reached);
-    note("cold #%u: off FAILED at %s (%s; DCS %02x: %s, %u stores): undone from depth %u %s in %llu ms%s%s; cold off for this boot",
-         seq, off.step, off.failed, off.lastDcs, off.dcsWhy, off.stores, off.reached, undo.ok ? "ok" : "FAILED",
-         (unsigned long long)(undo.us / 1000), undo.ok ? "" : " at ", undo.ok ? "" : undo.failed);
-    gColdDepth = 0;
-    gColdFailed = true;
-    return;
-  }
-  gColdOff = true;
-  const char *vote = "not asked";
-  if (gColdSnap->depth >= cold::kMdssDepth) {
-    uint32_t held = 0;
-    const int rc = coldMmcx(true, &held);
-    gColdSleepVote = rc == Sm8750MmOk;
-    vote = rc == Sm8750MmOk ? "0 (held level " : rc == Sm8750MmBusy ? "kept: another client needs it (" : "kept: FAILED (";
-    note("cold #%u: off to depth %u in %llu ms (%u stores, DCS %u, DISPCC PLLs%s%s%s); MMCX sleep vote %s%u)", seq,
-         gColdSnap->depth, (unsigned long long)(off.us / 1000), off.stores, off.dcsSent, gColdSnap->ccUse & 1u ? " pll0" : "",
-         gColdSnap->ccUse & 2u ? " pll1" : "", gColdSnap->ccUse ? "" : " none", vote, held);
-    return;
-  }
-  note("cold #%u: off to depth %u in %llu ms (%u stores, DCS %u); MMCX %s", seq, gColdSnap->depth,
-       (unsigned long long)(off.us / 1000), off.stores, off.dcsSent, vote);
+  (void)finishColdOff(seq, cold::powerOff(gColdIo, *gColdSnap));
 }
 
 // A rebuilt link's hosts: TEST_PATTERN_GEN_CTRL as their power-on left it; the boot chain's words outside Linux's that the power-on
@@ -1449,6 +1514,45 @@ bool startDisplayFollow()
   return gDisplayFollowOk;
 }
 
+IOReturn lpwgSleepWake(void *, void *, UInt32 type, IOService *, void *argument, vm_size_t)
+{
+  if (!gLpwgLock) return kIOReturnSuccess;
+  auto drainAndMarkSleep = []() {
+    IOLockLock(gLpwgLock);
+    gLpwgSystemSleep = true;
+    while (__atomic_load_n(&gLpwgState, __ATOMIC_ACQUIRE) == 1u)
+      IOLockSleep(gLpwgLock, const_cast<uint32_t *>(&gLpwgState), THREAD_UNINT);
+    IOLockUnlock(gLpwgLock);
+  };
+  auto clearSleep = []() {
+    IOLockLock(gLpwgLock);
+    gLpwgSystemSleep = false;
+    IOLockWakeup(gLpwgLock, &gLpwgSystemSleep, false);
+    IOLockUnlock(gLpwgLock);
+  };
+  switch (type) {
+    case kIOMessageSystemCapabilityChange:
+      if (argument) {
+        const auto *p = static_cast<const IOPMSystemCapabilityChangeParameters *>(argument);
+        const bool fromCpu = (p->fromCapabilities & kIOPMSystemCapabilityCPU) != 0;
+        const bool toCpu = (p->toCapabilities & kIOPMSystemCapabilityCPU) != 0;
+        if ((p->changeFlags & kIOPMSystemCapabilityWillChange) && fromCpu && !toCpu) drainAndMarkSleep();
+        else if ((p->changeFlags & kIOPMSystemCapabilityDidChange) && !fromCpu && toCpu) clearSleep();
+      }
+      break;
+    case kIOMessageSystemWillSleep:
+      drainAndMarkSleep();
+      break;
+    case kIOMessageSystemWillNotSleep:
+    case kIOMessageSystemHasPoweredOn:
+      clearSleep();
+      break;
+    default:
+      break;
+  }
+  return kIOReturnSuccess;
+}
+
 void sleepScanoutInit(IOService *dpu)
 {
   if (!dpu || gSleepSvc || gA.level < 2) return;
@@ -1459,7 +1563,12 @@ void sleepScanoutInit(IOService *dpu)
   gSleepGcc = sleepMap(sleep_scanout::kGccDispPage, sleep_scanout::kGccDispPageSize, true);
   gSleepDispcc = sleepMap(sleep_scanout::kDispccPage, sleep_scanout::kDispccPageSize, true);
   gSleepIntf = sleepMap(sleep_scanout::kIntfPage, sleep_scanout::kIntfPageSize, false);
-  if (gSleepOn) coldInit();
+  if (gSleepOn) {
+    coldInit();
+    gLpwgLock = IOLockAlloc();
+    if (gLpwgLock)
+      (void)registerPrioritySleepWakeInterest(lpwgSleepWake, nullptr);
+  }
   dpu->setProperty("IOPlatformSleepAction", sleep_scanout::kPlatformActionPriority, 32);
   dpu->setProperty("IOPlatformWakeAction", sleep_scanout::kPlatformActionPriority, 32);
   gSleepProbeLock = IOLockAlloc();
@@ -1470,12 +1579,269 @@ void sleepScanoutInit(IOService *dpu)
   }
 }
 
+struct SavedProgFetch {
+  uint32_t cfg[2] = {};
+  bool cleared = false;
+};
+
+// Wait for in-flight CTL_FLUSH on active DSI CTLs, then wait for INTF1's first-half active video window
+// (DpuColdLink.h:151-155, DpuTiming.h:65) and clear kIntfConfigProgFetch before sleep_scanout::stop() disables
+// INTF_TE so front-porch PROG_FETCH (DpuTiming.h:23) cannot launch an unconsumed next-frame SSPP AXI read into VBIF.
+template <class Io, class Rd, class Wr>
+SavedProgFetch drainPanelBeforeStop(Io &io, Rd rd, Wr wr, bool open)
+{
+  SavedProgFetch saved{};
+  if (!open) return saved;
+  constexpr uint32_t kStepUs = 100u;   // DpuSlices.h:300 waitLines spin step
+  for (uint32_t waited = 0; waited < timing::kLatchUs; waited += kStepUs) {
+    uint32_t pending = 0;
+    for (unsigned c = 0; c < kCtlCount; ++c) {
+      const uint64_t cb = kMdp + kCtlBase + kCtlStride * c;
+      const uint32_t act = io.rd(cb + kCtlIntfActive);
+      if (act != 0xffffffffu && (act & kIntfFlushDsi)) {
+        const uint32_t fl = io.rd(cb + kCtlFlush);
+        if (fl != 0xffffffffu) pending |= fl;
+      }
+    }
+    if (!pending) break;
+    IODelay(kStepUs);
+  }
+  if (rd(sleep_scanout::kIntfStatus) & 1u) {
+    const uint32_t hp = rd(kIntfHsyncCtl) >> 16;
+    const uint32_t vStart = rd(kIntfDispVStart);
+    const uint32_t vEnd = rd(kIntfDispVEnd);
+    if (hp && hp != 0xffffu && vStart != 0xffffffffu && vEnd != 0xffffffffu && vEnd >= vStart) {
+      const uint32_t first = vStart / hp;
+      const uint32_t last = first + (vEnd - vStart + 1u) / (2u * hp);
+      for (uint32_t waited = 0; waited < timing::kLatchUs; waited += kStepUs) {
+        const uint32_t line = rd(kIntfLineCount);
+        if (line >= first && line <= last) break;
+        IODelay(kStepUs);
+      }
+    }
+    for (unsigned i = 0; i < 2; ++i) {
+      saved.cfg[i] = rd(i * sleep_scanout::kIntfStride + kIntfConfig);
+      if (saved.cfg[i] != 0xffffffffu && (saved.cfg[i] & kIntfConfigProgFetch)) {
+        wr(i * sleep_scanout::kIntfStride + kIntfConfig, saved.cfg[i] & ~kIntfConfigProgFetch);
+        saved.cleared = true;
+      }
+    }
+  }
+  return saved;
+}
+
+template <class Wr>
+void restoreIntfProgFetch(Wr wr, const SavedProgFetch &saved)
+{
+  if (!saved.cleared) return;
+  for (unsigned i = 0; i < 2; ++i)
+    if (saved.cfg[i] != 0xffffffffu && (saved.cfg[i] & kIntfConfigProgFetch))
+      wr(i * sleep_scanout::kIntfStride + kIntfConfig, saved.cfg[i]);
+}
+
+bool canTouchPanelSleepLocked()
+{
+  if (gLpwgBroken || gLpwgSystemSleep || !gSleepOn || !gSleepIntf || !gLpwgSnap) return false;
+  if (__atomic_load_n(&gColdDepth, __ATOMIC_ACQUIRE) < cold::kPanel) return false;
+  if (__atomic_load_n(&gPanelUnsafe, __ATOMIC_ACQUIRE) || gColdFailed) return false;
+#if SM8750_DPU_EXTERNAL
+  if (externalHeld()) return false;
+#endif
+  return true;
+}
+
+IOReturn touchPanelSleep(uintptr_t op)
+{
+  if (!gLpwgLock) return kIOReturnUnsupported;
+  if (op == 2u) {
+    IOLockLock(gLpwgLock);
+    const bool ok = canTouchPanelSleepLocked();
+    IOLockUnlock(gLpwgLock);
+    return ok ? kIOReturnSuccess : kIOReturnUnsupported;
+  }
+  if (op == 0u) {
+    IOLockLock(gLpwgLock);
+    if (!canTouchPanelSleepLocked()) {
+      IOLockUnlock(gLpwgLock);
+      return kIOReturnUnsupported;
+    }
+    const unsigned depth = __atomic_load_n(&gColdDepth, __ATOMIC_ACQUIRE);
+    const uint32_t cur = __atomic_load_n(&gLpwgState, __ATOMIC_ACQUIRE);
+    if (cur != 0u) {
+      IOLockUnlock(gLpwgLock);
+      return cur == 2u ? kIOReturnSuccess : kIOReturnBusy;
+    }
+    __atomic_store_n(&gLpwgState, 1u, __ATOMIC_RELEASE);
+    IOLockUnlock(gLpwgLock);
+
+    auto finish = [](uint32_t nextState) {
+      IOLockLock(gLpwgLock);
+      __atomic_store_n(&gLpwgState, nextState, __ATOMIC_RELEASE);
+      IOLockWakeup(gLpwgLock, const_cast<uint32_t *>(&gLpwgState), false);
+      IOLockUnlock(gLpwgLock);
+    };
+
+    flipPanelBegin();
+#if SM8750_DPU_EXTERNAL
+    if (externalHeld()) {
+      flipPanelEnd(false);
+      finish(0u);
+      return kIOReturnUnsupported;
+    }
+#endif
+    const char *clkWhy = "closed";
+    const bool open = sleepClockOpen(&clkWhy);
+    auto *intf = reinterpret_cast<volatile uint32_t *>(gSleepIntf->getVirtualAddress());
+    const auto rd = [intf](uint32_t o) -> uint32_t { return intf[o >> 2]; };
+    const auto wr = [intf](uint32_t o, uint32_t v) { intf[o >> 2] = v; __asm__ volatile("dsb sy" ::: "memory"); };
+    const SavedProgFetch savedProgFetch = drainPanelBeforeStop(gTouchColdIo, rd, wr, open);
+    const auto stopOut = sleep_scanout::stop(rd, wr, [](uint32_t us) { IODelay(us); }, open, clkWhy, gLpwgScan);
+    restoreIntfProgFetch(wr, savedProgFetch);
+    if (!stopOut.ok) {
+      flipPanelEnd(false);
+      finish(0u);
+      note("touch-panel: sleep refused: scanout stop failed (%s)", stopOut.why);
+      return kIOReturnIOError;
+    }
+    const char *capWhy = "";
+    if (!cold::capture(gTouchColdIo, depth, *gLpwgSnap, &capWhy)) {
+      beforeScanout();
+      const auto restart = sleep_scanout::start(rd, wr, [](uint32_t us) { IODelay(us); }, gLpwgScan);
+      if (!restart.ok) {
+        gLpwgBroken = true;
+        __atomic_store_n(&gPanelUnsafe, true, __ATOMIC_RELEASE);
+      }
+      flipPanelEnd(!restart.ok);
+      publishScanout(gSleepSvc);
+      finish(0u);
+      note("touch-panel: sleep refused: capture failed (%s, restart=%s)", capWhy, restart.why);
+      return kIOReturnIOError;
+    }
+    // Collapse DSI link and MDSS together with keep-power panel sleep so every wake rebuilds MDSS/VBIF/DPU cleanly
+    // (matching coldSleep/coldWake) and s2idle entry needs zero VBIF or link transitions.
+    const cold::Report off = cold::powerOff(gTouchColdIo, *gLpwgSnap, true);
+    if (!off.ok) {
+      const uint32_t failHalt1 = off.reached < cold::kMdssDepth ? gTouchColdIo.rd(kVbif + cold::kVbifAxiHalt1) : 0xffffffffu;
+      const uint32_t failLine0 = off.reached < cold::kMdssDepth ? rd(kIntfLineCount) : 0xffffffffu;
+      const uint32_t failLine1 = off.reached < cold::kMdssDepth ? rd(sleep_scanout::kIntfStride + kIntfLineCount) : 0xffffffffu;
+      const cold::Report undo = cold::powerOn(gTouchColdIo, *gLpwgSnap, off.reached, true);
+      bool started = false;
+      if (undo.ok) {
+        beforeScanout();
+        started = sleep_scanout::start(rd, wr, [](uint32_t us) { IODelay(us); }, gLpwgScan).ok;
+        if (started && off.reached >= cold::kMdssDepth) cold::interruptsOn(gTouchColdIo, *gLpwgSnap);
+      }
+      gLpwgBroken = true;
+      if (!undo.ok || !started) __atomic_store_n(&gPanelUnsafe, true, __ATOMIC_RELEASE);
+      flipPanelEnd(!undo.ok || !started);
+      publishScanout(gSleepSvc);
+      finish(0u);
+      note("touch-panel: sleep FAILED at %s (%s; DCS %02x: %s; reached=%u halt1=%#x line=%u/%u), undo=%s, start=%d",
+           off.step, off.failed, off.lastDcs, off.dcsWhy, off.reached, failHalt1, failLine0, failLine1,
+           undo.ok ? "ok" : "FAILED", started ? 1 : 0);
+      return kIOReturnIOError;
+    }
+    __atomic_store_n(&gAsleep, true, __ATOMIC_RELEASE);
+    gEnginesStopped = true;
+    gDisplayOff = true;
+    ++gSleeps;
+    publishScanout(gSleepSvc);
+    flipPanelEnd(true);
+    finish(2u);
+    note("touch-panel: sleep ok to depth %u in %llu ms (DCS %u, keep-power)", gLpwgSnap->depth,
+         (unsigned long long)(off.us / 1000), off.dcsSent);
+    return kIOReturnSuccess;
+  }
+
+  IOLockLock(gLpwgLock);
+  while (gLpwgSystemSleep) IOLockSleep(gLpwgLock, &gLpwgSystemSleep, THREAD_UNINT);
+  const uint32_t cur = __atomic_load_n(&gLpwgState, __ATOMIC_ACQUIRE);
+  if (cur != 2u) {
+    const bool unhealthy = __atomic_load_n(&gPanelUnsafe, __ATOMIC_ACQUIRE);
+    IOLockUnlock(gLpwgLock);
+    if (cur == 1u) return kIOReturnBusy;
+    return unhealthy ? kIOReturnIOError : kIOReturnSuccess;
+  }
+  __atomic_store_n(&gLpwgState, 1u, __ATOMIC_RELEASE);
+  IOLockUnlock(gLpwgLock);
+
+  auto finishWake = []() {
+    IOLockLock(gLpwgLock);
+    __atomic_store_n(&gLpwgState, 0u, __ATOMIC_RELEASE);
+    IOLockWakeup(gLpwgLock, const_cast<uint32_t *>(&gLpwgState), false);
+    IOLockUnlock(gLpwgLock);
+  };
+
+  auto *intf = gSleepIntf ? reinterpret_cast<volatile uint32_t *>(gSleepIntf->getVirtualAddress()) : nullptr;
+  if (!intf || !gLpwgSnap) {
+    __atomic_store_n(&gPanelUnsafe, true, __ATOMIC_RELEASE);
+    finishWake();
+    return kIOReturnNotReady;
+  }
+  const auto rd = [intf](uint32_t o) -> uint32_t { return intf[o >> 2]; };
+  const auto wr = [intf](uint32_t o, uint32_t v) { intf[o >> 2] = v; __asm__ volatile("dsb sy" ::: "memory"); };
+  flipPanelBegin();
+  const cold::Report wake = cold::powerOn(gTouchColdIo, *gLpwgSnap, gLpwgSnap->depth, true);
+  bool started = false;
+  const char *startWhy = "skipped";
+  if (wake.ok) {
+    beforeScanout();
+    const auto startOut = sleep_scanout::start(rd, wr, [](uint32_t us) { IODelay(us); }, gLpwgScan);
+    started = startOut.ok;
+    startWhy = startOut.why;
+    if (started && gLpwgSnap->depth >= cold::kMdssDepth) cold::interruptsOn(gTouchColdIo, *gLpwgSnap);
+  }
+  const bool ok = wake.ok && started;
+  __atomic_store_n(&gAsleep, false, __ATOMIC_RELEASE);
+  gEnginesStopped = false;
+  gDisplayOff = false;
+  if (!ok) gLpwgBroken = true;
+  __atomic_store_n(&gPanelUnsafe, !ok, __ATOMIC_RELEASE);
+  publishScanout(gSleepSvc);
+  flipPanelEnd(!ok);
+  finishWake();
+  note("touch-panel: wake %s in %llu ms (DCS %u, start=%s)", ok ? "ok" : "FAILED", (unsigned long long)(wake.us / 1000),
+       wake.dcsSent, startWhy);
+  return ok ? kIOReturnSuccess : kIOReturnIOError;
+}
+
 void sleepScanoutPreSleep()
 {
   if (!gSleepOn || !gSleepSvc) return;
   const auto pol = readDisplayPolicy();
   if (pol.internalKnown) gDisplayOff = pol.internalOff;
   gSleepExternalActive = pol.externalActive;
+  const uint32_t lpwg = __atomic_load_n(&gLpwgState, __ATOMIC_ACQUIRE);
+  if (lpwg == 1u) {
+    note("sleep scanout: skipped: touch-panel transition still in flight");
+    return;
+  }
+  // Hand off keep-power display-off panel sleep into full s2idle cold sleep so standby power collapses identically.
+  if (lpwg == 2u) {
+    bool ext = pol.externalActive;
+#if SM8750_DPU_EXTERNAL
+    ext = ext || externalHeld();
+#endif
+    uint32_t expected = 2u;
+    if (!ext && gColdSnap && gLpwgSnap && gLpwgSnap->valid && gLpwgSnap->depth >= cold::kPanel &&
+        __atomic_compare_exchange_n(&gLpwgState, &expected, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+      gSleepState = gLpwgScan;
+      gLpwgScan.stopped = false;
+      gLpwgScan.stoppedMask = 0;
+      *gColdSnap = *gLpwgSnap;
+      __atomic_store_n(&gAsleep, false, __ATOMIC_RELEASE);
+      gEnginesStopped = false;
+      gSleepScanoutStopped = true;
+      publishScanout(gSleepSvc);
+      // DSI link and MDSS are already collapsed from touchPanelSleep(0): only cut panel rails,
+      // then release MMCX's SLEEP vote without touching VBIF or link registers.
+      gColdOff = gColdSleepVote = gColdNeedsIntr = false;
+      cold::Report handoff = cold::cutPanelPowerOnly(gColdIo, *gColdSnap);
+      if (!handoff.ok) handoff.reached = gColdSnap->depth;
+      (void)finishColdOff(gSleepState.seq, handoff);
+      return;
+    }
+  }
   const auto act = sleep_scanout::evaluatePolicy(pol);
   if (act != sleep_scanout::PolicyAction::StopEngines) {
     gSleepScanoutStopped = false;
@@ -1500,7 +1866,9 @@ void sleepScanoutPreSleep()
 #endif
   const auto rd = [intf](uint32_t o) -> uint32_t { return intf[o >> 2]; };
   const auto wr = [intf](uint32_t o, uint32_t v) { intf[o >> 2] = v; __asm__ volatile("dsb sy" ::: "memory"); };
+  const SavedProgFetch savedProgFetch = drainPanelBeforeStop(gColdIo, rd, wr, open);
   const auto out = sleep_scanout::stop(rd, wr, [](uint32_t us) { IODelay(us); }, open, why, gSleepState);
+  restoreIntfProgFetch(wr, savedProgFetch);
   if (!out.ok) flipPanelEnd(false);
   gSleepScanoutStopped = gSleepState.stopped;
   publishScanout(gSleepSvc);
@@ -1525,8 +1893,12 @@ void sleepScanoutPostResume()
         beforeScanout();
         const auto out = sleep_scanout::start(rd, wr, [](uint32_t us) { IODelay(us); }, gSleepState);
         note("sleep scanout: resume %s (wrote=%#x st=%#x/%#x f=%u/%u)", out.why, out.wroteMask, out.after.st[0], out.after.st[1], out.after.f[0], out.after.f[1]);
-        if (rebuilt) cold::interruptsOn(gColdIo, *gColdSnap);
-      } else { gSleepState.stoppedMask = 0; gSleepState.stopped = false; }
+        if (rebuilt || gColdNeedsIntr) {
+          cold::interruptsOn(gColdIo, *gColdSnap);
+          gColdNeedsIntr = false;
+        }
+        gDisplayOff = false;
+      } else { gSleepState.stoppedMask = 0; gSleepState.stopped = false; gDisplayOff = false; }
       flipPanelEnd(!powered);
     }
     gSleepScanoutStopped = gSleepState.stopped;
@@ -1589,6 +1961,7 @@ bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p
 #if !SM8750_DPU_COMMAND_PANEL
   if (name && name->isEqualTo("IOPlatformSleepAction")) { sleepScanoutPreSleep(); *result = kIOReturnSuccess; return true; }
   if (name && name->isEqualTo("IOPlatformWakeAction")) { sleepScanoutPostResume(); *result = kIOReturnSuccess; return true; }
+  if (name && name->isEqualTo("Sm8750DpuTouchPanelSleep")) { *result = touchPanelSleep(uintptr_t(p1)); return true; }
 #endif
   if (!name) return false;
   if (!gLock) {

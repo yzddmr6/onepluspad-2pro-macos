@@ -35,6 +35,8 @@
 //                                consumed (sleep now, or a display wake), kIOReturnUnsupported: send macOS the HID Power usage
 //   "sm8750-policy-keyboard-wake" param1 = bool *: ErhaiKeyboard may arm its gpio95 latch for a system sleep (0062 bit 16);
 //                                param2 = bool *: gpio95 may wake the display now
+//   "sm8750-policy-touch-wake"    (ErhaiTouch, on a double-tap gesture): kIOReturnSuccess when a display wake was requested,
+//                                kIOReturnUnsupported when refused
 // Properties: sm8750-policy, -close (sleep/lock/none), -profile, -gpu-khz, -keyboard-wake, -keyboard-latch, -lpm, -changes, each
 // change a kIOMessageServicePropertyChange. sysctl machdep.sm8750_policy: the state, decisions and counters.
 //
@@ -276,7 +278,7 @@ class Sm8750Policy : public IOService {
   bool fSleepOn = false;
   uint32_t fWakeMask = 0;
   // Counters.
-  uint32_t fInputChanges = 0, fRootSent = 0, fUserActive = 0, fProfileCalls = 0, fGpuCalls = 0, fKeys = 0, fKbdWakes = 0, fChanges = 0;
+  uint32_t fInputChanges = 0, fRootSent = 0, fUserActive = 0, fProfileCalls = 0, fGpuCalls = 0, fKeys = 0, fKbdWakes = 0, fTouchCalls = 0, fTouchWakes = 0, fChanges = 0;
   Inputs fLast;
   bool fHaveLast = false;
   View fLastView;
@@ -657,14 +659,14 @@ void Sm8750Policy::describe(const Inputs &in, const View &v)
   snprintf(gStatus, sizeof gStatus,
            "level %u (%s); cover %s, %sattached; %s; display %s; Low Power Mode %u; sleep %s, wake mask %#x; thermal %s; close: %s "
            "(%s); profile %s (%s); GPU ceiling %u MHz (written %u%s); keyboard wake %u, latch %u; sent: root %u, user-active %u, "
-           "profile %u, gpu %u; power keys %u, keyboard wakes %u, input changes %u; display messages %u (%s), tick %u ms\n",
+           "profile %u, gpu %u; power keys %u, keyboard wakes %u, touch wakes %u, input changes %u; display messages %u (%s), tick %u ms\n",
            gArgs.level, fConfig.act ? "acting" : "decisions only", lidName(in.lid), in.attached ? "" : "not ", powerName(in.power),
            screenName(in.screen), in.lpm ? 1u : 0u, in.sleepOn ? "on" : "off", in.wakeMask, thermalName(in.thermal),
            closeName(v.close), v.closeWhy, profileName(v.profile), v.profileWhy, v.gpuKhz / 1000, fEngine.gpuWritten() / 1000,
            fEngine.gpuOwnSlot() ? ", client 1" : fEngine.gpuHeld() ? ", Sm8750Thermal holds the slot" : ", shared slot",
            v.keyboardWake ? 1u : 0u, v.keyboardLatch ? 1u : 0u, __atomic_load_n(&fRootSent, __ATOMIC_RELAXED),
            __atomic_load_n(&fUserActive, __ATOMIC_RELAXED), fProfileCalls, fGpuCalls, __atomic_load_n(&fKeys, __ATOMIC_RELAXED),
-           fKbdWakes, fInputChanges, __atomic_load_n(&fDisplayMessages, __ATOMIC_ACQUIRE),
+           fKbdWakes, __atomic_load_n(&fTouchWakes, __ATOMIC_RELAXED), fInputChanges, __atomic_load_n(&fDisplayMessages, __ATOMIC_ACQUIRE),
            in.displayEvents ? "events" : "polled", fEngine.tickMs(in));
   IOLockUnlock(gStatusLock);
 }
@@ -804,6 +806,18 @@ IOReturn Sm8750Policy::callPlatformFunction(const OSSymbol *functionName, bool w
     if (param1) *static_cast<bool *>(param1) = fConfig.act && v.keyboardLatch;
     if (param2) *static_cast<bool *>(param2) = fConfig.act && v.keyboardWake;
     return kIOReturnSuccess;
+  }
+  if (functionName && functionName->isEqualTo("sm8750-policy-touch-wake")) {
+    const Inputs in = gather(false);
+    Actions out;
+    const char *why = "";
+    const bool wake = fEngine.touchWake(in, out, &why);
+    const uint32_t n = __atomic_add_fetch(&fTouchCalls, 1u, __ATOMIC_ACQ_REL);
+    if (wake) __atomic_add_fetch(&fTouchWakes, 1u, __ATOMIC_RELAXED);
+    if (wake || logged(n))
+      note("touch: double-tap (%u), display %s, cover %s: %s", n, screenName(in.screen), lidName(in.lid), why);
+    perform(out, in, false);
+    return wake ? kIOReturnSuccess : kIOReturnUnsupported;
   }
   return IOService::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
 }
