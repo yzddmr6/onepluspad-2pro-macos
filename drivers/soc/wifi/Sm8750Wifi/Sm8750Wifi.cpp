@@ -4323,8 +4323,19 @@ void staReport(void *, uint32_t what, uint32_t a, uint32_t b)
     return;
   case kStaRepDisconnect:
     note("level 7: the association ended: %s, reason %u (%s), %u ms after the station came up", staDisconnectName(a), b,
-         (a == kStaDiscDeauth || a == kStaDiscDisassoc) ? dot11ReasonName(uint16_t(b)) : "the firmware's code",
+         (a == kStaDiscKickout || a == kStaDiscBeaconMiss) ? "the firmware's code" : dot11ReasonName(uint16_t(b)),
          gSta.disconnectMs);
+    return;
+  case kStaRepPmfRefused:
+    note("level 7: a deauthentication or disassociation refused (%s), %s %u; more of this kind are not logged",
+         staPmfRefusalName(a), a == kStaRefusedUnread ? "receive status" : "reason", b);
+    return;
+  case kStaRepSaQuery:
+    if (a == kStaSaQueryAsked) note("level 7: SA Query: does the access point still know us (it said reason %u)?", b);
+    else if (a == kStaSaQueryAnswered) note("level 7: SA Query: it does (the answer to request %u): the association stays", b);
+    else if (a == kStaSaQueryUnanswered)
+      note("level 7: SA Query: no answer to %u request(s), %u of them acknowledged on the air", b & 0xff, b >> 8);
+    else note("level 7: SA Query: the access point asked, our answer %u goes out", b);
     return;
   case kStaRepTry:
     note("level 7: %s: try %u of %u", staStepName(int(a)), b, gArgs.l7tries);
@@ -6428,7 +6439,7 @@ void level8Requests(uint64_t now)
     const bool uncertain = gKeys.completionUncertain;
     IOLockUnlock(gPortLock);
     if (!answered) ++gL8.keyTimeouts;
-    if (ok && !group && staPmfActive(gSta)) gSta.pmf.txProtected = true;
+    if (ok) staKeyInstalled(gSta, group);
     note("level 8: the %s key: %s", group ? "group" : "pairwise",
          ok ? "installed"
             : answered ? "refused by the firmware"
@@ -6624,7 +6635,7 @@ uint64_t turnMark()
 bool turnMoves()
 {
   const bool joining = gSta.step != kStaIdle && gSta.step != kStaProfileWait && gSta.step != kStaAssociated && !staFinished(gSta);
-  return joining || gSta.outLength || gLink.countryState != kCountryIdle || __atomic_load_n(&gEntPmkPending, __ATOMIC_ACQUIRE) ||
+  return joining || gSta.outLength || gSta.saQuery.active || gLink.countryState != kCountryIdle || __atomic_load_n(&gEntPmkPending, __ATOMIC_ACQUIRE) ||
          gL8.earlyEap.length || dpWaitsForRoom(gDp) || awdlNeedsFastWake();
 }
 
@@ -6796,7 +6807,11 @@ bool level8Event(uint32_t id, const uint8_t *payload, uint32_t length)
 // The join machine's two entries, not inlined into level7: their own temporaries (a choice, a frame's parts) stay out of
 // level7's frame (the ladder's 16 KiB stack).
 __attribute__((noinline)) void staBeginOnce(const StaOptions &o, const StaEnv &env, uint64_t now) { staBegin(gSta, o, env, now); }
-__attribute__((noinline)) void staRunOnce(uint64_t now) { staRun(gSta, now); }
+__attribute__((noinline)) void staRunOnce(uint64_t now)
+{
+  gSta.scanning = gBgScan == kBgScanSent || nameScanActive(gNameScan);
+  staRun(gSta, now);
+}
 
 // The wait for the 802.1X client (sm8750-wifi-clientwait, level 8): true while a WPA2 profile is ready for the join but no
 // client is connected to the port and the wait has time left; the join's profile deadline moves along meanwhile. waitFrom is
@@ -7666,12 +7681,8 @@ int level7(IOService *owner)
       const bool simulateNotOurs = requestedKind == 2 && !timedDrop;
       dropThisJoin = !simulateNotOurs;
       if (simulateNotOurs) {
-        gSta.disconnect = kStaDiscBeaconMiss;
-        gSta.disconnectReason = 0;
-        gSta.disconnectMs = gSta.associatedAt ? uint32_t(now - gSta.associatedAt) : 0;
         note("level 7: Sm8750WifiLossSimV1 the association ends as a beacon miss would (the teardown ours, the rejoin not)");
-        stadetail::say(gSta, kStaRepDisconnect, gSta.disconnect, 0);
-        stadetail::beginTeardown(gSta, now);   // the firmware's roam event (beacon miss) takes exactly this step (WifiSta.h)
+        stadetail::loseAssociation(gSta, kStaDiscBeaconMiss, 0, now);   // the step the firmware's beacon miss takes
       }
       if (requestedDrop) note("Sm8750WifiUsable2 link-loss probe consumed: authorized station teardown, user intent unchanged");
       note("level 7: the drop test (sm8750-wifi-droptest=%u): the station leaves its association now (our deauthentication); "
