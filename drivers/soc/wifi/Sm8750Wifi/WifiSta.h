@@ -117,11 +117,14 @@ enum StaReport : uint32_t {
   kStaRepSaeArmed,         // a: 1 if SAE H2E, 0 if H&P; b: 0
   kStaRepSaeFrame,         // a: SAE transaction (1 commit, 2 confirm), b: payload bytes
   kStaRepPmfRefused,       // a: why (StaPmfRefusal), b: the reason the frame gives, or its receive status
+  kStaRepGroupMissed,      // a: the key index a group frame names that does not decrypt (the first one under this key)
+  kStaRepGroupLost,        // a: the frames that did not decrypt, b: over how many milliseconds
   kStaRepSaQuery,          // a: the event (StaSaQueryEvent), b: the reason, the request's number, or sent | acknowledged << 8
 };
 
 enum StaDisconnect : uint32_t {
-  kStaDiscNone = 0, kStaDiscDeauth, kStaDiscDisassoc, kStaDiscKickout, kStaDiscBeaconMiss, kStaDiscSaQuery
+  kStaDiscNone = 0, kStaDiscDeauth, kStaDiscDisassoc, kStaDiscKickout, kStaDiscBeaconMiss, kStaDiscSaQuery,
+  kStaDiscGroupKey
 };
 // A deauthentication or disassociation that management frame protection does not let end the association.
 enum StaPmfRefusal : uint32_t { kStaRefusedNotKnown = 0, kStaRefusedOpen, kStaRefusedReplay, kStaRefusedGroup, kStaRefusedUnread };
@@ -179,6 +182,7 @@ inline const char *staDisconnectName(uint32_t kind)
   case kStaDiscKickout: return "the firmware's kickout";
   case kStaDiscBeaconMiss: return "a beacon miss";
   case kStaDiscSaQuery: return "no answer to our SA Query";
+  case kStaDiscGroupKey: return "a group key we were not given";
   default: return "nothing";
   }
 }
@@ -272,6 +276,20 @@ struct StaSaQuery {
   uint64_t begunAt = 0, nextAt = 0;
 };
 
+// The access point's group frames under the group key installed. When it changes the key and we miss the handshake, none
+// decrypts any more: the association ends after kGroupMissedFrames over kGroupMissedMs with not one read between them. An
+// access point that keeps a group key for each VLAN sends us frames we never could read, between ones we do: `others` counts
+// those, and as many of them mean that missed frames say nothing here. As that takes time to see, one end by this rule holds
+// the next one off for kGroupHoldOffMs, so that such a network is not left again and again. The three numbers are ours, not
+// measured ones.
+constexpr uint32_t kGroupMissedFrames = 16, kGroupMissedMs = 5000, kGroupHoldOffMs = 600000;
+
+struct StaGroupWatch {
+  bool keyed = false, read = false, said = false;   // a key is installed; it has read a frame
+  uint32_t missed = 0, others = 0;                  // since the last one read; followed by one read
+  uint64_t since = 0;
+};
+
 struct Sta {
   StaOptions options;
   PhyChoice phy;                       // boot 10r: this candidate's HT/VHT (postVdevStart)
@@ -324,6 +342,8 @@ struct Sta {
   StaPmf pmf;
   uint32_t pmfDropped = 0, pmfRefusalsSaid = 0;
   StaSaQuery saQuery;
+  StaGroupWatch group;
+  uint64_t groupLostAt = 0;             // the last end by a stale group key; kept from join to join
   bool scanning = false;                // the owner's: a scan holds the radio off the channel
   // counters
   uint32_t events = 0, mgmtSeen = 0, mgmtOurs = 0, mgmtOthers = 0;
@@ -366,7 +386,14 @@ inline uint16_t staOwnRsnCaps(const Sta &s)
 // The firmware installed a key of this association.
 inline void staKeyInstalled(Sta &s, bool group)
 {
-  if (!group && staPmfActive(s)) s.pmf.txProtected = true;
+  if (!group) {
+    if (staPmfActive(s)) s.pmf.txProtected = true;
+    return;
+  }
+  const uint32_t others = s.group.others;
+  s.group = StaGroupWatch{};
+  s.group.keyed = true;
+  if (others >= kGroupMissedFrames) s.group.others = others;
 }
 
 inline bool staPmfArm(Sta &s, uint8_t keyId, const uint8_t key[16], uint64_t rsc)
@@ -1081,6 +1108,7 @@ inline void resetJoin(Sta &s)
   saeRelayReset(s.sae);
   s.pmfDropped = s.pmfRefusalsSaid = 0;
   s.saQuery = StaSaQuery{};
+  s.group = StaGroupWatch{};
 }
 
 // The next candidate after one that failed (its teardown done): the join again from its peer.
@@ -1219,6 +1247,7 @@ inline void staBegin(Sta &s, const StaOptions &options, const StaEnv &env, uint6
   const bool hadProfile = s.profileSet;
   uint8_t ssid[kSsidMax] = {}, bssid[6] = {};
   const uint8_t ssidLength = s.ssidLength, security = s.security;
+  const uint64_t groupLostAt = s.groupLostAt;
   const bool bssidGiven = s.bssidGiven;
   for (unsigned i = 0; i < kSsidMax; ++i) ssid[i] = s.ssid[i];
   for (unsigned i = 0; i < 6; ++i) bssid[i] = s.bssidPref[i];
@@ -1228,6 +1257,7 @@ inline void staBegin(Sta &s, const StaOptions &options, const StaEnv &env, uint6
   s.note = note;
   s.report = report;
   s.ctx = ctx;
+  s.groupLostAt = groupLostAt;
   if (hadProfile) {
     s.profileSet = true;
     s.ssidLength = ssidLength;
@@ -1522,6 +1552,33 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
   }
 }
 
+// What a turn of the data path saw of the access point's group frames: how many decrypted, how many did not and the key index
+// the last of those names.
+inline void staGroupFrames(Sta &s, uint32_t read, uint32_t missed, uint32_t keyIndex, uint64_t nowMs)
+{
+  StaGroupWatch &g = s.group;
+  if (s.step != kStaAssociated || !g.keyed) return;
+  if (read) {
+    g.others += g.missed + missed;
+    g.missed = 0;
+    g.read = true;
+    return;
+  }
+  if (!missed) return;
+  if (!g.missed) g.since = nowMs;
+  g.missed += missed;
+  if (!g.said) {
+    g.said = true;
+    stadetail::say(s, kStaRepGroupMissed, keyIndex, 0);
+  }
+  if (!g.read || g.others >= kGroupMissedFrames || g.missed < kGroupMissedFrames || nowMs - g.since < kGroupMissedMs ||
+      (s.groupLostAt && nowMs - s.groupLostAt < kGroupHoldOffMs))
+    return;
+  s.groupLostAt = nowMs;
+  stadetail::say(s, kStaRepGroupLost, g.missed, uint32_t(nowMs - g.since));
+  stadetail::loseAssociation(s, kStaDiscGroupKey, kDot11ReasonGroupKeyTimeout, nowMs);
+}
+
 // One turn: the step's own progress, its deadline, the next command into the outbox. Returns the step.
 inline int staRun(Sta &s, uint64_t nowMs)
 {
@@ -1774,7 +1831,7 @@ inline int staRun(Sta &s, uint64_t nowMs)
     break;
   case kStaTeardown: {
     // In order, each piece only when what it undoes was done: our deauthentication (unless the access point ended the
-    // association; one that only did not answer may still hold it) and a moment for it to leave, the station
+    // association; one that did not answer or changed its key may still hold it) and a moment for it to leave, the station
     // down, the peer deleted (its answer waited for, bounded), the device stopped (the same). A piece the firmware does not
     // answer is reported and the teardown goes on.
     const uint32_t vdev = s.options.vdevId;
@@ -1785,7 +1842,8 @@ inline int staRun(Sta &s, uint64_t nowMs)
     switch (s.tdPhase) {
     case 0:
       s.tdPhase = 1;
-      if (s.vdevUp && (!s.disconnect || s.disconnect == kStaDiscSaQuery) && (s.options.flags & kStaFlagDeauth) && s.env.frame[kStaFrameDeauth].va) {
+      if (s.vdevUp && (!s.disconnect || s.disconnect == kStaDiscSaQuery || s.disconnect == kStaDiscGroupKey) &&
+          (s.options.flags & kStaFlagDeauth) && s.env.frame[kStaFrameDeauth].va) {
         const StaDma &d = s.env.frame[kStaFrameDeauth];
         const bool protect = staPmfActive(s) && s.pmf.txProtected;
         uint64_t nextPn = s.pmf.txMgmtPn;

@@ -362,6 +362,53 @@ int main()
     CHECK(got.size() == 1 && got[0].kind == kDpRxEthernet && got[0].bytes == arp);
     CHECK(dp.st.relDelivered == 1 && dp.st.rxFrames == frames + 1 && dp.st.relRecycled == 3);
     CHECK(chip.regs[kDpWbm2Sw0R2 + 3 * 8 + 4] == 4 * 8);
+
+    // the access point's group frames: the one just read, and those the receive DMA could not decrypt, which keep their
+    // 802.11 header; its unicast ones, another network's and those with another error are not counted
+    CHECK(dp.st.groupRead == 1 && dp.st.groupMissed == 0);
+    std::memcpy(dp.bssid, kAp, 6);
+    const uint32_t bad = kRxDescMcbc | 1u << 29;
+    const auto released = [&](uint8_t fc, uint32_t error, uint32_t info13, uint8_t lastOfBssid = kAp[5], uint8_t key = 2) {
+      const uint32_t header = (fc & 0x80) ? 26 : 24;
+      std::vector<uint8_t> raw(header + 60, 0x44);
+      raw[0] = fc;
+      raw[1] = 0x42;   // from the distribution system, protected
+      std::memset(&raw[4], (info13 & kRxDescMcbc) ? 0xff : 0x02, 6);
+      std::memcpy(&raw[10], kAp, 6);
+      raw[15] = lastOfBssid;
+      raw[header + 3] = uint8_t(key << 6 | 0x20);
+      fillRx(rx, 22, raw, 2, info13, true, kRxDecapRaw);
+      uint8_t *r = dp.rel3.va + dp.rel3.ours * dp.rel3.words * 4;
+      put32(r, uint32_t(rx.refillBus[22]));
+      put32(r + 4, (uint32_t(rx.refillBus[22] >> 32) & 0xffu) | kDpRbmSw1 << 8 | 22u << 12);
+      put32(r + 8, kDpRelSrcRxdma | error << 19);
+      *dp.rel3.theirs = (dp.rel3.ours + 1) % dp.rel3.entries * dp.rel3.words;
+      const uint32_t missed = dp.st.groupMissed;
+      CHECK(dpPoll(dp, io, deliver) == 1);
+      return dp.st.groupMissed - missed;
+    };
+    CHECK(released(0x08, kDpRxdmaErrDecrypt, bad) == 1 && dp.st.groupMissedKey == 2);
+    CHECK(released(0x88, kDpRxdmaErrDecrypt, bad, kAp[5], 3) == 1 && dp.st.groupMissedKey == 3);   // QoS data
+    CHECK(released(0x08, kDpRxdmaErrDecrypt, 1u << 29) == 0);
+    CHECK(released(0x08, kDpRxdmaErrDecrypt, bad, kAp[5] ^ 1) == 0);
+    CHECK(released(0x08, 5, bad) == 0);   // an unencrypted one, which anybody can send
+    CHECK(dp.st.groupRead == 1 && got.size() == 1);
+    // while AWDL receives, a peer's group frame is not one read from the access point
+    fillRx(rx, 23, arp, 2, kRxDescMcbc);
+    put32(rx.refillVa[23] + kRxDescMpduInfo4, kRxMpduAddr2Valid);
+    std::memcpy(rx.refillVa[23] + kRxDescMpduAddr2, kOwn, 6);
+    fillRx(rx, 24, arp, 2, kRxDescMcbc);
+    put32(rx.refillVa[24] + kRxDescMpduInfo4, kRxMpduAddr2Valid);
+    std::memcpy(rx.refillVa[24] + kRxDescMpduAddr2, kAp, 6);
+    for (const uint32_t cookie : {23u, 24u}) {
+      uint8_t *r = dp.rel3.va + dp.rel3.ours * dp.rel3.words * 4;
+      put32(r, uint32_t(rx.refillBus[cookie]));
+      put32(r + 4, (uint32_t(rx.refillBus[cookie] >> 32) & 0xffu) | kDpRbmSw1 << 8 | cookie << 12);
+      put32(r + 8, kDpRelSrcReo);
+      *dp.rel3.theirs = (dp.rel3.ours + 1) % dp.rel3.entries * dp.rel3.words;
+      CHECK(dpPoll(dp, io, deliver) == 1);
+      CHECK(dp.st.groupRead == (cookie == 23 ? 1u : 2u));
+    }
   }
   // ---- the exception ring: counted, its push reason and error kept, passed over
   {

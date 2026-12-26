@@ -139,6 +139,7 @@ struct DpStats {
   uint32_t relBySource[8] = {}, relRxdmaError[32] = {}, relReoError[32] = {}, relGroup = 0, relUnicast = 0;
   DpRelRecord rel[kDpRelRecords];   // the first kDpRelRecords releases
   uint32_t relRecorded = 0;
+  uint32_t groupRead = 0, groupMissed = 0, groupMissedKey = 0;   // the access point's group frames; the last missed one's key index
   uint32_t lastEapolLength = 0, lastDecap = 0, lastErrors = 0, lastPushReason = 0, lastErrorCode = 0;
   // transmit
   uint32_t txFrames = 0, txBytes = 0, txNoBuffer = 0, txRingFull = 0, txTooLong = 0, txNotReady = 0, txCompletions = 0,
@@ -157,6 +158,7 @@ struct Dp {
   HttRx *rx = nullptr;             // the refill ring the receive buffers go back into
   bool planned = false, programmed = false, txReady = false, rxInContinuation = false, rxAmsduActive = false;
   DpMpduMeta rxAmsduMpdu;
+  uint8_t bssid[6] = {};           // the station's access point, for the group frames' counts
   uint32_t vdevId = 0, pdevId = 0, bank = 0, tclMetadata = 0, searchIndex = 0, cacheSet = 0, tid = 0;
   uint32_t writes = 0;
   uint32_t reoCookieCfg = 0, wbmCookieConvert = 0;   // read back at programming, for the log (WifiHw.h)
@@ -702,6 +704,27 @@ inline bool isRfc1042Da(const uint8_t *frame)
   return frame[0] == 0xaa && frame[1] == 0xaa && frame[2] == 0x03 && frame[3] == 0x00 && frame[4] == 0x00 && frame[5] == 0x00;
 }
 
+inline bool sameMac(const uint8_t *a, const uint8_t *b)
+{
+  for (unsigned i = 0; i < 6; ++i)
+    if (a[i] != b[i]) return false;
+  return true;
+}
+
+// A buffer the receive DMA gave up with `error`: counted when it is a group frame of the access point's that did not decrypt.
+// Such a frame keeps its 802.11 header (on the tablet its address 2 is the BSSID) and its CCMP or TKIP one, with the key index.
+inline void countGroupMissed(Dp &dp, const uint8_t *va, uint32_t push, uint32_t error)
+{
+  if (push != kDpEntrPushErrDetected || error != kDpRxdmaErrDecrypt || !(get32(va + kRxDescInfo13) & kRxDescMcbc)) return;
+  const uint32_t pad = (get16(va + kRxDescInfo5) >> kRxDescL3PadShift) & kRxDescL3PadMask;
+  const uint32_t length = get32(va + kRxDescInfo10) & kRxDescMsduLenMask;
+  const uint8_t *f = va + kRxDescBytes + pad;
+  const uint32_t header = kDot11HeaderBytes + ((f[0] & 0x80u) ? 2u : 0u);   // QoS data
+  if (length < header + kCcmpHdrBytes || !(f[4] & 1u) || !sameMac(f + 10, dp.bssid)) return;
+  ++dp.st.groupMissed;
+  dp.st.groupMissedKey = f[header + 3] >> 6;
+}
+
 // One received MSDU out of its buffer: the descriptor's checks (done, no error, not null data, Ethernet II, a length that
 // fits), then deliver(kind, frame, length, csumValid). `first`/`last` are the MSDU's place in its MPDU; WCN7860 decapsulates
 // each single-buffer A-MSDU subframe into its own 802.3 buffer. `allowAmsdu` is true on REO2SW1 and false on WBM2SW3; EAPOL,
@@ -743,6 +766,9 @@ inline bool deliverBuffer(Dp &dp, const uint8_t *va, bool first, bool last, bool
     }
     ++dp.st.rxFrames;
     dp.st.rxBytes += length;
+    // (while AWDL receives, its peers' group frames come here too)
+    if (group && (!(get32(va + kRxDescMpduInfo4) & kRxMpduAddr2Valid) || sameMac(va + kRxDescMpduAddr2, dp.bssid)))
+      ++dp.st.groupRead;
     if (eapol) {
       ++dp.st.rxEapol;
       dp.st.lastEapolLength = length;
@@ -1114,6 +1140,7 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
     };
     auto maybeDeliver = [&](const uint8_t *va, uint32_t rxdmaPush, uint32_t rxdmaErr, bool fatalErr, bool isFirst,
                             bool isLast, bool cont) {
+      if (va) countGroupMissed(dp, va, rxdmaPush, rxdmaErr);
       if (isFirst) resetErrAmsdu();
       if (fatalErr || !va) {
         resetErrAmsdu();
@@ -1292,6 +1319,7 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
       if (ours && rx->refillVa[cookie]) {
         const uint8_t *va = rx->refillVa[cookie];
         rec.descRead = true;
+        if (rec.source == kDpRelSrcRxdma) countGroupMissed(dp, va, rec.rxdmaPush, rec.rxdmaError);
         rec.info13 = get32(va + kRxDescInfo13);
         rec.length = get32(va + kRxDescInfo10) & kRxDescMsduLenMask;
         const uint32_t pad = (get16(va + kRxDescInfo5) >> kRxDescL3PadShift) & kRxDescL3PadMask;

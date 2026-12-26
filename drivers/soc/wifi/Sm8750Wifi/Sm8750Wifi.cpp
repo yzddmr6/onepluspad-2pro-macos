@@ -4330,6 +4330,12 @@ void staReport(void *, uint32_t what, uint32_t a, uint32_t b)
     note("level 7: a deauthentication or disassociation refused (%s), %s %u; more of this kind are not logged",
          staPmfRefusalName(a), a == kStaRefusedUnread ? "receive status" : "reason", b);
     return;
+  case kStaRepGroupMissed:
+    note("level 7: a group frame of the access point does not decrypt; it names key index %u", a);
+    return;
+  case kStaRepGroupLost:
+    note("level 7: %u group frames in %u ms and none decrypts: the access point changed the group key without us", a, b);
+    return;
   case kStaRepSaQuery:
     if (a == kStaSaQueryAsked) note("level 7: SA Query: does the access point still know us (it said reason %u)?", b);
     else if (a == kStaSaQueryAnswered) note("level 7: SA Query: it does (the answer to request %u): the association stays", b);
@@ -6091,7 +6097,7 @@ void level8Deliver(uint32_t kind, const uint8_t *frame, uint32_t length, uint32_
         : NetEapRx::ignore;
     IOLockUnlock(gPortLock);
     const bool toPort = client && privateHandshake && pduLength <= SM8750_WIFI_8021X_EAPOL_MAX;
-    if (gL8.eapolLogged < 24) {
+    if (gL8.eapolLogged < 24 || k.message == 5) {   // a group key's first message always: whether it came is the question
       ++gL8.eapolLogged;
       note("level 8: EAPOL frame %u %s: %u bytes (PDU %u), %s (descriptor %u, key information %#x, key data %u bytes), "
            "%llu ms after the association; %s",
@@ -6171,7 +6177,7 @@ void level8Follow(uint64_t now)
     gL8.saeArmedGeneration = 0;
     for (unsigned i = 0; i < 6; ++i) {
       gNetLink.own[i] = gLink.vdevMac[i];
-      gNetLink.bssid[i] = gSta.bssid[i];
+      gNetLink.bssid[i] = gDp.bssid[i] = gSta.bssid[i];
     }
     const uint32_t generation = gNetLink.generation;
     IOLockUnlock(gNetLock);
@@ -6659,6 +6665,7 @@ void level8Turn(uint64_t now)
   level8Selection();
   level8Follow(now);   // the association's answer of this turn first: message 1 may be in the same turn's frames
   level8PushEnterprisePmk();   // flush pending native 802.1X PMK before dpPoll() delivers EAPOL-Key M1
+  const uint32_t groupRead = gDp.st.groupRead, groupMissed = gDp.st.groupMissed;
   {
     bool attached = false;
     sm8750_wifi_net_client client = {};
@@ -6705,6 +6712,7 @@ void level8Turn(uint64_t now)
       });
     }
   }
+  staGroupFrames(gSta, gDp.st.groupRead - groupRead, gDp.st.groupMissed - groupMissed, gDp.st.groupMissedKey, now);
   level8Follow(now);
   level8Requests(now);
   awdlTurn(gLevel7Owner, now);

@@ -502,6 +502,32 @@ static void testAwdlRx()
                dp, io, [&](DpRxKind, const DpRxMeta &, const uint8_t *, uint32_t) { ++seenOther; }, false) == 1u);
     assert(seenOther == 0u && dp.st.errDstLinks == 4u && dp.st.errDstBufRecycled == 4u);
     assert(dp.st.excLinksReturned == linksBefore + 4u);
+    // A group frame of the station's access point that did not decrypt comes this way too while AWDL receives: counted for
+    // the stale group key (WifiSta.h staGroupFrames); another network's is not.
+    std::memset(dp.bssid, 0x3c, 6);
+    for (const uint8_t from : {uint8_t(0x3c), uint8_t(0x3d)}) {
+      prepRxBuf(23u, 0u, kRxDescFirstMsdu | kRxDescLastMsdu);
+      uint8_t *b = rx.refillVa[23u];
+      put32(b + kRxDescInfo10, 80u);
+      put32(b + kRxDescInfo13, kRxDescMcbc | 1u << 29);
+      uint8_t *raw = b + kRxDescBytes;
+      std::memset(raw, 0, 80u);
+      raw[0] = 0x08;
+      raw[1] = 0x42;
+      std::memset(raw + 4, 0xff, 6);
+      std::memset(raw + 10, from, 6);
+      uint8_t *ent = errors.va + errors.ours * errors.entryWords * 4;
+      std::memset(ent, 0, errors.entryWords * 4);
+      put32(ent + 0, uint32_t(rx.refillBus[23u]));
+      put32(ent + 4, (uint32_t(rx.refillBus[23u] >> 32) & 0xffu) | (kDpRbmSw1 << 8) | (23u << 12));
+      put32(ent + kDpEntrInfo1At, kDpEntrPushErrDetected | kDpRxdmaErrDecrypt << kDpEntrRxdmaErrShift);
+      *errors.head = ((errors.ours + 1u) % errors.entries) * errors.entryWords;
+      *rx.ring[kHttRefill].tail = rx.ring[kHttRefill].ours * rx.ring[kHttRefill].entryWords;
+      const uint32_t missed = dp.st.groupMissed;
+      assert(dpPollEx(
+                 dp, io, [&](DpRxKind, const DpRxMeta &, const uint8_t *, uint32_t) { ++seenOther; }, false) == 1u);
+      assert(dp.st.groupMissed == missed + (from == 0x3c ? 1u : 0u) && seenOther == 0u);
+    }
 
     // Clean hardware-decrypted AP->STA Ethernet MSDU (push=ROUTING_INSTRUCTION, err=0, decap=Ethernet, 0 errors)
     // in kHttErrDst sets meta.fromErrDst=true and MUST pass fail-closed dpAllowEn0Frame(); unencrypted/spoofed/
