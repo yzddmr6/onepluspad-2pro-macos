@@ -228,7 +228,7 @@ class A830Irq final {
     void lockMmio();
     void unlockMmio();
     bool keepAlive(bool on);      /* IFPC: KEEPALIVE and the AHB fence poll; false when the fence stayed closed */
-    bool gxAcquire();             /* thread context: GX may be read (on, and kept alive under IFPC); gxRelease() follows */
+    bool gxAcquire();             /* thread context: GX may be read (on, and kept alive under IFPC); gxRelease() follows only if true */
     void gxRelease();
     uint32_t readPipe(unsigned pipe,uint32_t dword);    /* under lockMmio */
     void writePipe(unsigned pipe,uint32_t dword,uint32_t value);

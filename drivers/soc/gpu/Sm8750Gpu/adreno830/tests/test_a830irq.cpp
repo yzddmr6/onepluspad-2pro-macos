@@ -437,6 +437,27 @@ void escalateFromElsewhere()
     EXPECT(sink.lost==2 && sink.report.kind==A830IrqFaultGmu && adreno830_status.gmu_faults==1);
 }
 
+void ifpcGxOffNoKeepalive()
+{
+    Rig *rig=fresh(true,nullptr,false,true);
+    EXPECT(rig->irq.attach(kGpuIntid)==kIOReturnSuccess);
+    rig->irq.setIfpc(true);
+    EXPECT(rig->irq.quiesce(true)==kIOReturnSuccess);
+    {
+        std::lock_guard<std::mutex> g(rig->gmu.m);
+        rig->gmu.writes.clear();
+    }
+    A830FaultReport r{};
+    rig->irq.snapshot(&r);
+    EXPECT(!r.gx_read);
+    rig->irq.escalate(A830IrqFaultGmu,A830ReasonGmuFault,0x1234);
+    const uint32_t keepalive=A830_GMU_REG_BYTE(A8XX_GMUCX_PWR_COL_KEEPALIVE);
+    {
+        std::lock_guard<std::mutex> g(rig->gmu.m);
+        for(const auto &w:rig->gmu.writes) EXPECT(w.dword!=keepalive);
+    }
+}
+
 /* fallBack(): 332 stays off for the boot, whatever a later recovery restores, and the fence's waiters poll. */
 void fallBack()
 {
@@ -511,6 +532,7 @@ int main()
     cxHost();
     quiesceAndRestore();
     ifpcKeepalive();
+    ifpcGxOffNoKeepalive();
     escalateFromElsewhere();
     fallBack();
     maskIsNotOurs();
