@@ -458,19 +458,16 @@ def pack(output, inputs, dist, build, *, build_missing=True):
 
 def _scan_member_host_paths(archive_name, member_name, stream, violations):
     """Reject binaries or metadata containing local build-host home paths."""
-    home_bytes = (str(Path.home()).rstrip('/') + '/').encode('utf-8', 'ignore')
+    home = re.escape((str(Path.home()).rstrip('/') + '/').encode('utf-8', 'ignore'))
+    # Not /private/var/root, which XNU names itself: a build host whose user is root has its home at /root.
+    paths = re.compile(rb'(?<!/var)' + home + rb'|/(?:home|Users)/[A-Za-z0-9._-]+/')
     tail = b''
     while True:
         chunk = stream.read(1 << 20)
         if not chunk:
             break
         window = tail + chunk
-        if home_bytes and home_bytes in window:
-            at = window.index(home_bytes)
-            sample = window[at:at + 80].split(b'\0', 1)[0].decode('utf-8', 'replace')
-            violations.append(f'{archive_name}:{member_name}: embeds build-host path {sample!r}')
-            return
-        match = re.search(rb'/(?:home|Users)/[A-Za-z0-9._-]+/', window)
+        match = paths.search(window)
         if match:
             sample = window[match.start():match.start() + 80].split(b'\0', 1)[0].decode('utf-8', 'replace')
             violations.append(f'{archive_name}:{member_name}: embeds build-host path {sample!r}')

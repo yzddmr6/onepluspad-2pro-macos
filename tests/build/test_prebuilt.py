@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Offline tests for prebuilt release packing, compliance gating, hydration, and preflight."""
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -247,6 +248,13 @@ class PrebuiltTests(unittest.TestCase):
                 self._inject_and_rehash(dist, role, bad_name, payload)
                 with self.assertRaisesRegex(ValueError, 'compliance gate failed'):
                     self.prebuilt['verify_clean_prebuilt'](dist)
+
+    def test_host_paths_of_a_root_user(self):
+        for text, expected in ((b'\0/private/var/root/testdata\0', 0), (b'\0/root/src/a.c\0', 1), (b'-I/root/src\0', 1)):
+            violations = []
+            with patch.object(Path, 'home', return_value=Path('/root')):
+                self.prebuilt['_scan_member_host_paths']('kernel', 'kernel.macho', io.BytesIO(text), violations)
+            self.assertEqual(len(violations), expected, text)
 
     def test_compliance_gate_rejects_apple_pgo_runtime_in_kernel_macho(self):
         with tempfile.TemporaryDirectory() as tmp:
