@@ -2005,6 +2005,14 @@ class SelfUpdate(unittest.TestCase):
         self.press(server, action='mode', value='restore-android')
         self.assertIsNone(self.sent[-1]['target_version'])
 
+    def test_an_old_log_does_not_describe_a_new_failure(self):
+        server = self.server(lambda: None)
+        server.installer = server.probe
+        for failure, log in ((None, tablet.LOG), (OSError('No space left on device'), None)):
+            with mock.patch.object(server.installer, 'put_bytes', side_effect=failure):
+                server.fail('download', RuntimeError('HTTP 404'))
+            self.assertEqual(self.sent[-1], dict(screen='error', step='download', detail='HTTP 404', log=log))
+
     def test_a_check_that_the_user_left_does_not_change_the_screen(self):
         answer = threading.Event()
 

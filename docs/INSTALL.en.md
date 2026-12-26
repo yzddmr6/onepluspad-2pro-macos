@@ -254,7 +254,7 @@ The installer stops at an error and shows "Installation did not finish":
 
 - **Stopped at**: the step that failed (Check the tablet, Partition storage, Download, Assemble the system disk or Install the boot files);
 - a line with the reason, such as `Battery at 20% and not charging: connect a charger (at least 30% without one)` for a low battery or `HTTP 404 …` for a failed download;
-- where to open an issue and, once the ESP exists, the log file `EFI/erhai-installer/install.log`;
+- where to open an issue and, when the log with this error was saved on the ESP, its file `EFI/erhai-installer/install.log`;
 - "Try again" returns to the confirmation, and holding to start again carries on from where it stopped (to the Wi‑Fi screen when the network is needed and gone); "Power off" turns the tablet off.
 
 For network and battery reasons, fix the cause and tap "Try again". For `macos_esp is read-only`, tap "Try again" too: the installer repairs a damaged file system on the ESP before it first writes there. When the "Check the tablet" step reports `Only active slot A is supported` or `Unlock the tablet before installation`, meet the [tablet](#tablet) requirements; when it does not recognise the partition table, nothing has been written: do not change the partition table yourself, open an issue.
@@ -269,4 +269,4 @@ cp /mnt/EFI/erhai-installer/install.log ~/
 sudo umount /mnt
 ```
 
-When the error screen names no log file, the ESP does not exist yet; put the reason on the screen into the issue. More ways to collect logs are in [How to collect logs](FAQ.en.md#how-to-collect-logs).
+When the error screen names no log file, the log was not saved: the ESP does not exist yet or could not be written, and a log file there does not hold this error. Put the reason on the screen into the issue. More ways to collect logs are in [How to collect logs](FAQ.en.md#how-to-collect-logs).

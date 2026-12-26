@@ -254,7 +254,7 @@ sudo boot-switch next linux
 
 - **停在**：出错的那一步（检查设备、分区、下载、组装系统盘或写入启动）；
 - 一行原因，例如电量不够时的 `Battery at 20% and not charging: connect a charger (at least 30% without one)`，下载失败时的 `HTTP 404 …`；
-- 去哪里提 Issue，ESP 已经建好时还写明日志文件 `EFI/erhai-installer/install.log`；
+- 去哪里提 Issue，带有这次错误的日志已经存进 ESP 时还写明日志文件 `EFI/erhai-installer/install.log`；
 - “重试”回到确认屏，再按住开始就从停下的地方接着做（需要联网而网络断了时回到 Wi‑Fi 屏）；“关机”关掉平板。
 
 网络和电量这类原因，处理后点“重试”即可。报 `macos_esp is read-only` 时也点“重试”：安装器第一次写 ESP 之前会修复它损坏的文件系统。“检查设备”一步报 `Only active slot A is supported`、`Unlock the tablet before installation` 时，按[平板](#平板)的要求处理；报分区表认不出来时，什么都没写，不要自己改分区表，提 Issue。
@@ -269,4 +269,4 @@ cp /mnt/EFI/erhai-installer/install.log ~/
 sudo umount /mnt
 ```
 
-出错屏没有写日志文件时，ESP 还没建好，只能把屏幕上的原因写进 Issue。更多日志的取法见[怎么取日志](FAQ.md#怎么取日志)。
+出错屏没有写日志文件时，日志没有存下来：ESP 还没建好，或者写不进去；那里已有的日志里没有这次的错误。把屏幕上的原因写进 Issue。更多日志的取法见[怎么取日志](FAQ.md#怎么取日志)。

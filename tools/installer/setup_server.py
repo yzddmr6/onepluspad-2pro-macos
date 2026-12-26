@@ -476,20 +476,22 @@ class Server(tablet.Events):
             self.show_progress()
 
     def flush_log(self):
-        """Copy the log to the ESP once it holds the installer's directory."""
+        """Copy the log to the ESP once it holds the installer's directory. Returns its path there, None when it was not copied."""
         installer = getattr(self, 'installer', None)
         if installer is None or not installer.has_esp():
-            return
+            return None
         state = getattr(installer, 'state', None) or {}
         if not (state.get('esp') or self.esp_ready):
-            return
+            return None
         try:
             with installer.esp(write=True) as root:
                 if (root / tablet.DIR).is_dir():
                     installer.put_bytes(root, tablet.LOG, self.log.text().encode())
                     self.esp_ready = True
+                    return tablet.LOG
         except Exception as error:
             self.report(f'Log not copied to the ESP: {error}')
+        return None
 
     # The transaction.
 
@@ -533,9 +535,9 @@ class Server(tablet.Events):
 
     def fail(self, step, error):
         self.report('ERROR ' + ''.join(traceback.format_exception(error)))
-        self.flush_log()
+        log = self.flush_log()
         detail = ' '.join(str(error).split())[:300] or type(error).__name__
-        self.send(dict(screen='error', step=step, detail=detail, log=tablet.LOG if self.esp_ready else None))
+        self.send(dict(screen='error', step=step, detail=detail, log=log))
 
     # Actions from the interface.
 
