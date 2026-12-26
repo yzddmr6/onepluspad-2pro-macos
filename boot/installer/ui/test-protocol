@@ -80,7 +80,10 @@ def main():
         dict(wifi, error='timeout'), dict(wifi, error='dns'), dict(wifi, error='proxy'), dict(wifi, networks=[]),
         *reserved, first['confirm'], {'tap': '返回'}, {'press': '按住 2 秒开始'}, {'wait': 1000}, {'release': 1},
         {'press': '按住 2 秒开始'}, {'wait': 2200}, {'release': 1},
-        progress, dict(progress, percent=43, eta_s=30), dict(progress, percent=99, eta_s=None),
+        progress, {'tap': '电量 74%'},
+        dict(progress, percent=43, eta_s=30, battery=75, charging=True), {'tap': '电量 75% · 已接电源'},
+        dict(progress, battery=None, charging=True), {'tap': '电量 — · 已接电源'},
+        dict(progress, percent=99, eta_s=None, battery=0), {'tap': '电量 0%'},
         {'screen': 'progress', 'percent': 10, 'eta_s': 60, 'steps': [
             {'id': 'check', 'state': 'done'}, {'id': 'download', 'state': 'active', 'done_bytes': 1, 'total_bytes': 2,
                                                'rate_bps': 3}, {'id': 'boot', 'state': 'pending'}]},
