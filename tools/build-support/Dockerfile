@@ -15,7 +15,7 @@ RUN sed -i "s#http://archive.ubuntu.com/ubuntu/#https://snapshot.ubuntu.com/ubun
  && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
     acpica-tools autoconf automake bison build-essential ccache clang-21 cmake cpio curl \
     device-tree-compiler docker-cli file flex gcc-13 g++-13 gcc-13-aarch64-linux-gnu \
-    gcc-aarch64-linux-gnu git glslang-tools libbsd-dev libelf1t64 libfdt1 liblzfse1 libssl-dev \
+    gcc-aarch64-linux-gnu git glslang-tools libbsd-dev libc6-dev-arm64-cross libelf1t64 libfdt1 liblzfse1 libssl-dev \
     libtool llvm-21 llvm-21-dev lld-21 m4 meson mtools ninja-build patch pax pkg-config \
     python3 python3-cryptography python3-mako python3-packaging python3-yaml rsync \
     sccache tcsh unifdef uuid-dev xz-utils zlib1g-dev zstd 7zip >/dev/null \

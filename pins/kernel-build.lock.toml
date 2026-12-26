@@ -6,7 +6,7 @@ commit = "854aac22da246ae8ddacf253e19ad9b04c37d2dd"
 # The local tag of tools/build-support/Dockerfile: its suffix is the first 16 hex digits
 # of the file's SHA-256, so a changed recipe builds a new image. Change both together.
 [container]
-image = "erhai-macos-build:72bd104aabefd5bd"
+image = "erhai-macos-build:15a95ce0618802da"
 registry = "ghcr.io/yzddmr6/erhai-macos-build"
 
 [kdk]
