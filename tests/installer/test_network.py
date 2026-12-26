@@ -198,6 +198,14 @@ class ReleaseAssets(unittest.TestCase):
         self.assertEqual(self.progress.done, len(self.server.content))
         self.assertEqual([p.name for p in self.dir.iterdir()], ['asset'])
 
+    def test_interrupted_asset_is_left_for_resume(self):
+        progress = ASSEMBLY['Progress'](lambda *args: False, 'download', len(self.server.content))
+        with self.assertRaises(InterruptedError):
+            ASSEMBLY['_get'](self.url, self.dir / 'asset', progress)
+        self.assertFalse((self.dir / 'asset').exists())
+        self.assertTrue((self.dir / 'asset.part').exists())
+        self.assertEqual(self.get().read_bytes(), self.server.content)
+
     def test_a_closed_connection_is_taken_up_where_it_stopped(self):
         self.server.each = 300 << 10
         self.fetched([0, 300 << 10, 600 << 10, 900 << 10])

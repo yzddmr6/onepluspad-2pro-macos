@@ -85,7 +85,7 @@ def preflight():
 
 
 class Progress:
-    """Bytes done of a step's total, reported through CALLBACK(step, done, total)."""
+    """Report CALLBACK(step, done, total). Returning False asks a network read to stop."""
 
     def __init__(self, callback, step, total):
         self.callback, self.step, self.total, self.done = callback or (lambda *a: None), step, total, 0
@@ -93,7 +93,7 @@ class Progress:
 
     def add(self, count):
         self.done += count
-        self.callback(self.step, min(self.done, self.total), self.total)
+        return self.callback(self.step, min(self.done, self.total), self.total)
 
 
 def zero(path, start, length):
@@ -187,11 +187,14 @@ class Piece(threading.Thread):
     def __init__(self, url, start, persistent):
         super().__init__(daemon=True)
         self.url, self.first, self.persistent = str(url), start, persistent
+        self.stopped = False
         self.data, self.error = bytearray(), None
         self.end = self.size = None   # of this piece and of the file, once the server has answered
         self.start()
 
     def take(self):
+        if self.stopped:
+            return
         at = self.first + len(self.data)
         request = urllib.request.Request(self.url, headers={'Range': f'bytes={at}-{self.first + PIECE - 1}'})
         try:
@@ -210,6 +213,8 @@ class Piece(threading.Thread):
                 self.end = self.size = stream.length
                 skip = at
             while block := stream.read1(min(skip, READ) or READ):
+                if self.stopped:
+                    return
                 if skip:
                     skip -= len(block)
                 else:
@@ -250,7 +255,13 @@ def download(url, destination, progress, check):
                 raise RuntimeError(f'{destination.name}: {error}') from error   # asking again would not help
             done += len(data)
             arrived = done + sum(len(piece.data) for piece in pieces[1:])
-            progress.add(arrived - told)   # also without news: the session ends after a while without a sign
+            try:
+                if progress.add(arrived - told) is False:   # also report a stall
+                    raise InterruptedError('download interrupted')
+            except BaseException:
+                for piece in pieces:
+                    piece.stopped = True   # memory only; the caller owns the file
+                raise
             told = arrived
             while (last := pieces[-1]).end is not None and last.end < last.size and len(pieces) < CONNECTIONS:
                 pieces.append(Piece(url, last.end, persistent))
@@ -327,25 +338,35 @@ def download_member(source, member, directory, progress, mirror=None):
         return final
     fetch = _fetch_inputs()
     part = directory / (member['file'] + '.part.json')
-    done = threading.Event()
+    done, stop = threading.Event(), threading.Event()
     result = {}
+    received = 0
+
+    def arrived(count):
+        nonlocal received
+        received = count
 
     def run():
         try:
-            result['part'] = fetch['download'](source, member, directory, 4)
+            result['part'] = fetch['download'](source, member, directory, 4, arrived, stop)
         except BaseException as error:   # noqa: BLE001 - carried to the caller
             result['error'] = error
         done.set()
     threading.Thread(target=run, daemon=True).start()
     reported = 0
     while not done.wait(1):
+        # Sample even on a stall so the rate can fall to zero.
+        got = received
         try:
-            got = len(json.loads(part.read_text()).get('done', [])) * fetch['CHUNK']
-        except (OSError, ValueError):
-            continue
-        if got > reported:
-            progress.add(min(got, member['compressed']) - reported)
-            reported = min(got, member['compressed'])
+            if progress.add(got - reported) is False:
+                raise InterruptedError('download interrupted')
+        except BaseException:
+            # A callback may interrupt a slow download. Never unmount the
+            # scratch filesystem with a range writer still holding the part.
+            stop.set()
+            done.wait()
+            raise
+        reported = got
     if 'error' in result:
         raise result['error']
     progress.add(member['compressed'] - reported)
