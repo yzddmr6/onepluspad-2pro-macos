@@ -2869,9 +2869,8 @@ int level5(PowerState &power, const Options &opt)
   note("level 5: the firmware: version %#x built %s, capabilities %#llx, status %#llx, %u MAC(s), %u mV", gClient.fwVersion,
        gClient.buildTimestamp[0] ? gClient.buildTimestamp : "?", (unsigned long long)gClient.fwCaps,
        (unsigned long long)gClient.fwStatus, gClient.macs, gClient.voltageMv);
-  note("level 5: memory: %u request(s), %u region(s) of %u KiB asked for, %u KiB given%s", gClient.memRequests,
-       gClient.regionCount, gClient.regionBytes / 1024, gClient.regionGiven / 1024,
-       gClient.memDelayed ? " (the last answer asked the firmware to come back with smaller pieces)" : "");
+  note("level 5: memory: %u request(s), %u region(s) of %u KiB asked for, %u KiB given", gClient.memRequests,
+       gClient.regionCount, gClient.regionBytes / 1024, gClient.regionGiven / 1024);
   for (uint32_t i = 0; i < gClient.regionCount && i < 8; ++i)
     note("level 5: region %u: %u KiB of %s at %#llx", i, gClient.regions[i].size / 1024,
          wlfwMemTypeName(gClient.regions[i].type), (unsigned long long)gClient.regions[i].address);

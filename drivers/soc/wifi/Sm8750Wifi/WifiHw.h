@@ -438,7 +438,6 @@ enum WlfwMemType : uint32_t {
 };
 enum WlfwBdfType : uint8_t { kBdfTypeBin = 0, kBdfTypeElf = 1, kBdfTypeRegdb = 4, kBdfTypeCalibration = 5 };
 constexpr uint32_t kWlfwMaxMemSegments = 52, kWlfwMaxMemCfg = 2;
-constexpr uint32_t kWlfwChunkLimit = 2u << 20;   // a single region larger than this is answered with the "ask again smaller" form
 constexpr uint32_t kBoardFileLimit = 256 * 1024; // this chip's board-file size cap
 constexpr uint8_t kBoardIdDefault = 0xff;        // the file identifier when the firmware reports no board identifier
 constexpr uint32_t kFirmwareModeNormal = 0, kFirmwareModeOff = 4;
