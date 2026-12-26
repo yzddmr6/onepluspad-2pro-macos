@@ -187,11 +187,14 @@ bool A830Irq::keepAlive(bool on)
     }
 }
 
-/* Thread-context GX access: GX on and, under IFPC, held by KEEPALIVE with the AHB fence open. gxRelease() always follows. */
+/* Thread-context GX access: GX on and, under IFPC, held by KEEPALIVE with the AHB fence open. gxRelease() follows only if true. */
 bool A830Irq::gxAcquire()
 {
     if(!__atomic_load_n(&gx_on_,__ATOMIC_ACQUIRE))return false;
-    return !ifpc() || keepAlive(true);
+    if(!ifpc())return true;
+    if(keepAlive(true))return true;
+    keepAlive(false);
+    return false;
 }
 
 void A830Irq::gxRelease()
@@ -453,8 +456,8 @@ void A830Irq::snapshot(A830FaultReport *out)
         r.ib2_rem=readPipe(A8XX_PIPE_BR,A8XX_CP_IB2_REM_SIZE);
         gpuWrite(A8XX_CP_APERTURE_CNTL_HOST,A8XX_CP_APERTURE_CNTL_HOST_PIPE(A8XX_PIPE_NONE));
         unlockMmio();
+        gxRelease();
     }
-    gxRelease();
     *out=r;
 }
 
@@ -496,8 +499,8 @@ void A830Irq::faultWork()
         }
         if(bits&A8XX_RBBM_INT_0_TSB_WRITE_ERROR)
             record.tsb=gpuRead(A8XX_RBBM_SECVID_TSB_STATUS)|uint64_t(gpuRead(A8XX_RBBM_SECVID_TSB_STATUS_HI))<<32;
+        gxRelease();
     }
-    gxRelease();
     a830_irq_error_last=record;
     if(!(bits&A8XX_INT_FATAL) || stalled) {
         if(config_.hooks.errorNoted)config_.hooks.errorNoted(config_.hooks.cookie,bits);
@@ -524,8 +527,7 @@ void A830Irq::lose(A830FaultKind kind,uint16_t reason,uint32_t int_status,uint64
         a830_fault_last=r;
         return;
     }
-    if(gxAcquire())gpuWrite(A8XX_RBBM_INT_0_MASK,0);
-    gxRelease();
+    if(gxAcquire()) {gpuWrite(A8XX_RBBM_INT_0_MASK,0);gxRelease();}
     __atomic_store_n(&fatal_masked_,true,__ATOMIC_RELAXED);
     report(kind,reason,int_status,detail,&r);
     a830_fault_last=r;
@@ -547,9 +549,8 @@ IOReturn A830Irq::quiesce(bool force)
     if(__atomic_load_n(&gx_on_,__ATOMIC_ACQUIRE)) {
         const bool gx=gxAcquire();
         /* ARCHITECTURE 4.17 P1 S2: an unmasked interrupt still pending (or a closed AHB fence) gives the slumber up. */
-        if(!force && (!gx || gpuRead(A8XX_RBBM_INT_0_STATUS))) {gxRelease();return kIOReturnBusy;}
-        if(gx)gpuWrite(A8XX_RBBM_INT_0_MASK,0);
-        gxRelease();
+        if(!force && (!gx || gpuRead(A8XX_RBBM_INT_0_STATUS))) {if(gx)gxRelease();return kIOReturnBusy;}
+        if(gx) {gpuWrite(A8XX_RBBM_INT_0_MASK,0);gxRelease();}
     }
     __atomic_store_n(&gx_on_,false,__ATOMIC_RELEASE);
     gpu_guard_.suspend();
@@ -575,8 +576,8 @@ IOReturn A830Irq::restore()
     if(gxAcquire()) {
         const uint32_t status=gpuRead(A8XX_RBBM_INT_0_STATUS);
         if(status)gpuWrite(A8XX_RBBM_INT_CLEAR_CMD,status);
+        gxRelease();
     }
-    gxRelease();
     __atomic_store_n(&fatal_masked_,false,__ATOMIC_RELEASE);
     __atomic_store_n(&loss_active_,false,__ATOMIC_RELEASE);
     __atomic_store_n(&recoveryQuiesced_,false,__ATOMIC_SEQ_CST);
