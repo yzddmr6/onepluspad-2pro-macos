@@ -879,6 +879,10 @@ paths = ["drivers/soc/usb/Sm8750Dwc3/", "drivers/soc/usb/tests/", "boards/erhai/
 run = '''
 c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/Sm8750Dwc3 drivers/soc/usb/Sm8750Dwc3/tests/usb_sleep_host.cpp -o "$OUT/t_sleep"
 "$OUT/t_sleep"
+sed -n '/^enum : uint32_t { kAskNone/,/^uint32_t gSleepAsk/p; /^IOReturn Sm8750Dwc3::setPowerState(/,/^}/p' \
+  drivers/soc/usb/Sm8750Dwc3/Sm8750Dwc3.cpp > "$OUT/usb-sleep-ask.inc"
+c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" -Idrivers/soc/usb/Sm8750Dwc3 drivers/soc/usb/Sm8750Dwc3/tests/usb_sleep_ask_host.cpp -o "$OUT/t_ask"
+"$OUT/t_ask"
 python3 -c 'import tomllib; t=tomllib.load(open("boards/erhai/board.toml","rb")); print(*(f"{{{reg:#x},{val:#x}}}," for reg,val in t["usb"]["repeater"]["tuning"]), sep="\n")' > "$OUT/ErhaiUsbRepeater.inc"
 c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" -Idrivers/soc/usb/Sm8750Dwc3 drivers/soc/usb/Sm8750Dwc3/tests/usb_cold_host.cpp -o "$OUT/t_cold"
 "$OUT/t_cold"
