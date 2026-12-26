@@ -56,7 +56,7 @@ open(STDOUT, '>', '/dev/console') or die "console: $!";
 $| = 1;
 
 my @services = qw(WindowServer loginwindow Dock Finder SystemUIServer opendirectoryd fskitd logd cryptexd apsd);
-my (%read_file, %incomplete, %reported);
+my (%read_file, %incomplete, %reported, %deferred);
 my $last_window_pid = 0;
 my $window_exits = 0;
 my $budget = 6144;
@@ -187,16 +187,27 @@ sub new_reports {
         $read_file{$path} = 1;
         next unless $body;
         my $name = $body->{procName} // $header->{app_name} // $header->{name};
-        next unless defined $name;
-        next if $reported{$name}++;
-        my $available = $budget - (($name eq 'WindowServer' || $reported{WindowServer}) ? 0 : $window_reserve);
+        next if !defined $name || $reported{$name};
+        my $reserve = ($name eq 'WindowServer' || $reported{WindowServer}) ? 0 : $window_reserve;
+        my $available = $budget - $reserve;
         my $summary = crash_summary($body, $name);
-        for my $line (split /(?<=\n)/, $summary) {
+        my @lines = split /(?<=\n)/, $summary;
+        if (length($lines[0]) > $available) {
+            # Defer until WindowServer crashes and releases its reserve; do not re-read on unrelated polls.
+            $deferred{$path} = 1 if $reserve && length($lines[0]) <= $budget;
+            next;
+        }
+        $reported{$name} = 1;
+        for my $line (@lines) {
             last if length($line) > $available;
             print $line;
             $available -= length($line);
             $budget -= length($line);
             $emitted = 1;
+        }
+        if ($name eq 'WindowServer' && %deferred) {
+            delete $read_file{$_} for keys %deferred;
+            %deferred = ();
         }
     }
     %incomplete = %next_incomplete;

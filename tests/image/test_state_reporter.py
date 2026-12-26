@@ -430,6 +430,60 @@ fi
             self.assertIn('ERHAI-CRASH process=AfterNtpStep', out)
             self.assertIn('ERHAI-STATE settled', out)
 
+    def test_deferred_crash_emits_once_windowserver_releases_reserve(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Leave ~1892 bytes in budget (100 bytes available after the 1792-byte WindowServer reserve):
+            # DeferredApp's header line alone exceeds 100 bytes, so pass 1 holds it back.
+            write_with_mtime(
+                root / 'lib-diag/DeferredApp-01.ips',
+                make_crash_ips('DeferredApp', exc_type='EXC_CRASH', signal='SIGABRT'),
+                BOOT_TIME + 5,
+            )
+            ws_report = root / 'lib-diag/WindowServer-02.ips'
+            ws_payload = make_crash_ips('WindowServer', signal='SIGBUS')
+            ps_script = f'''
+count_file="$STUB_ROOT/ps_count"
+n=$(cat "$count_file" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > "$count_file"
+if [ "$n" -eq 2 ]; then
+    cat <<'CRASH' > "{ws_report}"
+{ws_payload}CRASH
+fi
+{HEALTHY_PS}
+'''
+            stub = root / 'stub'
+            stub.mkdir(parents=True, exist_ok=True)
+            for sub in ('lib-diag', 'db', 'users/tester/diag'):
+                (root / sub).mkdir(parents=True, exist_ok=True)
+            console = root / 'console.log'
+            console.touch()
+            (stub / 'sysctl').write_text(
+                f'#!/bin/sh\nif [ "$1" = "-n" ] && [ "$2" = "kern.boottime" ]; then '
+                f'printf \'{{ sec = {BOOT_TIME}, usec = 0 }} Thu Jan  1 00:00:00 1970\\n\'; fi\n',
+                encoding='utf-8',
+            )
+            (stub / 'sysctl').chmod(0o755)
+            (stub / 'ps').write_text('#!/bin/sh\n' + ps_script + '\n', encoding='utf-8')
+            (stub / 'ps').chmod(0o755)
+            (stub / 'log').write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+            (stub / 'log').chmod(0o755)
+            script = root / 'erhai-state.sh'
+            script.write_text(
+                rewrite_script(stub, root, console).replace('my $budget = 6144;', 'my $budget = 1892;', 1),
+                encoding='utf-8',
+            )
+            env = {'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'LC_ALL': 'C', 'STUB_MAX_PASSES': '4', 'STUB_ROOT': str(root)}
+            proc = subprocess.run(['/bin/sh', str(script), '--watch', '--forever'], env=env,
+                                  capture_output=True, text=True, timeout=15)
+            out = console.read_text(encoding='utf-8')
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn('ERHAI-CRASH process=WindowServer', out)
+            self.assertIn('ERHAI-CRASH process=DeferredApp', out)
+            self.assertEqual(out.count('ERHAI-CRASH process=DeferredApp'), 1)
+            self.assertLess(out.index('ERHAI-CRASH process=WindowServer'), out.index('ERHAI-CRASH process=DeferredApp'))
+
 
 if __name__ == '__main__':
     unittest.main()
