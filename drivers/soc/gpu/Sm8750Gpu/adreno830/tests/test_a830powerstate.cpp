@@ -610,6 +610,30 @@ static void testSuspend()
     CHECK(gPower.resume(true,nullptr)==A830ReturnNotResponding && gSinkCause==A830FaultWake && !gPower.suspended());
 }
 
+/* A reader that comes while drain() waits, and leaves again as the phase is no longer Active, wakes it as accessEnd() does. */
+static void testAccessBeginBackoffWakesDrain()
+{
+    static A830PowerState *target;
+    static unsigned wakes;
+    resetAll();
+    wakes=0;
+    A830PowerEnv env=gPowerEnv;
+    env.waitEvent=[](void *,const void *,bool (*ready)(void *),void *arg,uint64_t) {
+        target->accessEnd(false);
+        CHECK(wakes==1);
+        CHECK(!target->accessBegin(false));
+        CHECK(wakes==2 && ready(arg));
+    };
+    env.wakeEvent=[](void *,const void *) {++wakes;};
+    A830PowerState p;
+    target=&p;
+    CHECK(p.init(full(),gIo,env,gPowerOps)==kIOReturnSuccess);
+    p.setFaultSink(sink,nullptr);
+    p.start(2,2);
+    CHECK(p.accessBegin(false));
+    CHECK(p.enterSlumber(A830SlumberFull)==kIOReturnSuccess);
+}
+
 int main()
 {
     testInit();
@@ -626,6 +650,7 @@ int main()
     testSuspendTargets();
     testSuspendMachine();
     testSuspend();
+    testAccessBeginBackoffWakesDrain();
     std::printf("PASS: A830 power states (%u checks)\n",gChecks);
     return 0;
 }
