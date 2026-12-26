@@ -181,6 +181,7 @@ class Server(tablet.Events):
         self.account = {}
         self.lang = 'zh'
         self.worker = None
+        self.network_change = threading.Event()
         self.progress = None
         self.last_sent = 0.0
         self.esp_ready = False
@@ -345,7 +346,7 @@ class Server(tablet.Events):
                 if line.strip():
                     item = json.loads(line)
                     networks.append(dict(ssid=item['ssid'], signal=item.get('signal', 0), secure=item.get('secure', True)))
-        except (RuntimeError, ValueError, KeyError) as error:
+        except (RuntimeError, ValueError, KeyError, OSError, subprocess.TimeoutExpired) as error:
             self.report(f'Wi-Fi scan failed: {error}')
         return networks
 
@@ -445,6 +446,8 @@ class Server(tablet.Events):
         self.show_progress()
 
     def transferred(self, name, done, total):
+        if name == 'download' and self.network_change.is_set() and self.active_step() == 'download':
+            return False
         if name == 'assemble' and total:
             # The assembly counts its stages, not bytes: weigh them as the step's nominal bytes.
             done, total = NOMINAL_BYTES['assemble'] * done // total, NOMINAL_BYTES['assemble']
@@ -491,6 +494,13 @@ class Server(tablet.Events):
                 self.installer = self.make(self.mode, **options)
                 self.installer.run()
         except Exception as error:
+            # Only an interrupted transfer, after run() has restored the disk to read-only.
+            if isinstance(error, InterruptedError) and error.errno is None and self.network_change.is_set():
+                self.network_change.clear()
+                self.progress = None
+                self.history.pop()   # replace confirmation with Wi-Fi, as before the first attempt
+                self.send(self.wifi(networks=self.scan()))
+                return
             self.fail(self.active_step(), error)
             return
         self.progress.finish()
@@ -532,6 +542,8 @@ class Server(tablet.Events):
         kind = action.get('action')
         self.report('ACTION ' + kind)
         if self.worker and self.worker.is_alive() and kind not in ('lang',):
+            if kind == 'change_network' and self.active_step() == 'download':
+                self.network_change.set()
             return
         screen = (self.current() or {}).get('screen')
         if kind == 'lang':
@@ -581,6 +593,7 @@ class Server(tablet.Events):
         elif kind == 'wifi_connect':
             self.connect(action['ssid'], action.get('psk', ''), action.get('proxy', ''))
         elif kind == 'confirm' and screen == 'confirm':
+            self.network_change.clear()
             self.worker = threading.Thread(target=self.run, daemon=True)
             self.worker.start()
         elif kind in ('back', 'retry'):

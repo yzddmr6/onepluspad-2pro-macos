@@ -394,7 +394,7 @@ class TabletInstaller(main.Installer):
 
         def arrived(name, done, total):
             self.env_bytes = done
-            self.events.transferred(name, done, None)   # its total comes with the assembly's
+            return self.events.transferred(name, done, None)   # its total comes with the assembly's
 
         def check(part):
             if sha256:
@@ -462,7 +462,7 @@ class TabletInstaller(main.Installer):
     def transferred(self, name, done, total):
         """The assembly's progress, its download counted on from fetch_env's."""
         before = self.env_bytes if name == 'download' else 0
-        self.events.transferred(name, done + before, total + before)
+        return self.events.transferred(name, done + before, total + before)
 
     def write_menu(self, root, kept=None):
         """unixnu.toml: the user's kept one or the layout's, with the USB debug channel as the tablet had it and the

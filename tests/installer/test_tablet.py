@@ -1438,7 +1438,7 @@ class Protocol(unittest.TestCase):
         self.assertEqual((error['screen'], error['step']), ('error', 'check'))
         self.assertIn('erhai-net', error['detail'])
 
-    def test_an_error_shows_the_step_and_retry_carries_on(self):
+    def confirm_install(self):
         flows = TabletFlows('test_low_battery_without_charger_stops_before_any_write')
         TabletFlows.setUpClass()
         self.addCleanup(TabletFlows.tearDownClass)
@@ -1446,14 +1446,6 @@ class Protocol(unittest.TestCase):
         self.addCleanup(flows.doCleanups)
         t = flows.tablet()
         shell = FakeShell(t)
-        assemble = t.assembly.assemble
-        failures = [RuntimeError('HTTP 404 for https://example.invalid/part')]
-
-        def flaky(**kwargs):
-            if failures:
-                raise failures.pop()
-            return assemble(**kwargs)
-        t.assembly.assemble = flaky
         sent = []
         runs = iter(range(100))
 
@@ -1467,10 +1459,82 @@ class Protocol(unittest.TestCase):
         server.online = lambda: True
         server.start()
         for action in [dict(action='mode', value='install'), dict(action='layout', id='macos', region='en_GB'),
-                       dict(action='default_account'), dict(action='confirm')]:
+                       dict(action='default_account')]:
             server.handle(action)
-            if server.worker:
-                server.worker.join()
+        return server, sent, t
+
+    def test_change_network_waits_for_cleanup_and_confirmation(self):
+        server, sent, t = self.confirm_install()
+        shell = server.options['shell']
+        assemble = t.assembly.assemble
+
+        def slow(**kwargs):
+            server.handle(dict(action='change_network'))
+            server.handle(dict(action='change_network'))
+            if kwargs['progress']('download', 1, 2) is False:
+                raise InterruptedError('download interrupted')
+            return assemble(**kwargs)
+
+        def resume(**kwargs):
+            self.assertIsNone(kwargs['progress']('download', 1, 2))
+            server.step('assemble')
+            server.handle(dict(action='change_network'))
+            self.assertFalse(server.network_change.is_set())
+            return assemble(**kwargs)
+
+        t.assembly.assemble = slow
+        server.handle(dict(action='confirm'))
+        server.worker.join()
+        self.assertEqual(json.loads(sent[-1])['screen'], 'wifi')
+        self.assertEqual(shell.commands[-1], 'blockdev --setro ' + CFG['disk'])
+        self.assertFalse((server.installer.work / 'recipe.toml').exists())
+        before = list(t.events)
+        with mock.patch.dict(os.environ), mock.patch.object(socket, 'create_connection'):
+            server.handle(dict(action='wifi_connect', ssid='other', proxy='10.0.0.1:8080'))
+            self.assertEqual(os.environ['https_proxy'], 'http://10.0.0.1:8080')
+            self.assertEqual((json.loads(sent[-1])['screen'], t.events), ('confirm', before))
+            t.assembly.assemble = resume
+            server.handle(dict(action='confirm'))
+            server.worker.join()
+        self.assertEqual(json.loads(sent[-1])['screen'], 'done')
+        self.assertTrue(server.installer.resumed)
+        self.assertFalse(any(e[0] in ('table', 'format') for e in t.events[len(before):]))
+
+    def test_change_network_does_not_hide_cleanup_failure(self):
+        server, sent, t = self.confirm_install()
+        shell = server.options['shell']
+        run = shell.run
+
+        def fail_restore(command, *args, **kwargs):
+            if command == 'blockdev --setro ' + CFG['disk']:
+                raise RuntimeError('could not restore read-only')
+            return run(command, *args, **kwargs)
+
+        def slow(**kwargs):
+            server.handle(dict(action='change_network'))
+            shell.run = fail_restore
+            if kwargs['progress']('download', 1, 2) is False:
+                raise InterruptedError('download interrupted')
+
+        t.assembly.assemble = slow
+        server.handle(dict(action='confirm'))
+        server.worker.join()
+        error = json.loads(sent[-1])
+        self.assertEqual((error['screen'], error['detail']), ('error', 'could not restore read-only'))
+
+    def test_an_error_shows_the_step_and_retry_carries_on(self):
+        server, sent, t = self.confirm_install()
+        shell, make, options = server.options['shell'], server.make, server.options
+        assemble = t.assembly.assemble
+        failures = [RuntimeError('HTTP 404 for https://example.invalid/part')]
+
+        def flaky(**kwargs):
+            if failures:
+                raise failures.pop()
+            return assemble(**kwargs)
+        t.assembly.assemble = flaky
+        server.handle(dict(action='confirm'))
+        server.worker.join()
         error = json.loads(sent[-1])
         self.assertEqual((error['screen'], error['step'], error['log']), ('error', 'download', tablet.LOG))
         self.assertIn('HTTP 404', error['detail'])
