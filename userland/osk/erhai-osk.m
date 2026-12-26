@@ -351,9 +351,10 @@ static void setTouchKeyboard(bool on) {
 
 static void reconcile(const char *trigger) {
     if (!gUa.ready) return;
-    const enum ErhaiOskState touch = erhai_osk_target(facts()).touch;
+    const ErhaiOskFacts before = facts();
+    const enum ErhaiOskState touch = erhai_osk_target(before).touch;
     if (touch != ERHAI_OSK_LEAVE) setTouchKeyboard(touch == ERHAI_OSK_ON);
-    if (erhai_osk_starts_touch(&gTouchKeyboard, touch == ERHAI_OSK_ON)) startTouchKeyboard();
+    if (erhai_osk_starts_touch(&gTouchKeyboard, erhai_osk_wants_touch_app(before))) startTouchKeyboard();
 
     const ErhaiOskFacts now = facts();
     const ErhaiOskTarget target = erhai_osk_target(now);

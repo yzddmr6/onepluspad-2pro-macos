@@ -86,6 +86,11 @@ typedef struct {
     enum ErhaiTouchKeyboard touchKeyboard;
 } ErhaiOskFacts;
 
+// The menu bar icon still raises or hides ErhaiTouchKeyboard while a physical keyboard is present.
+static inline bool erhai_osk_wants_touch_app(ErhaiOskFacts now) {
+    return !now.switchControl && !now.loginOrLocked;
+}
+
 enum ErhaiOskState { ERHAI_OSK_LEAVE, ERHAI_OSK_ON, ERHAI_OSK_OFF };
 
 typedef struct {

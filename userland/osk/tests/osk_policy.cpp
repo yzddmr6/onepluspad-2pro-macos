@@ -89,6 +89,28 @@ static void testStart() {
     }
 }
 
+// On the desktop, the menu-bar toggle still needs ErhaiTouchKeyboard running while a physical keyboard is present.
+static void testTouchApp() {
+    for (unsigned bits = 0; bits < 8; ++bits) {
+        for (const auto touchKeyboard : {ERHAI_TOUCH_ABSENT, ERHAI_TOUCH_STARTING, ERHAI_TOUCH_THERE, ERHAI_TOUCH_FAILED}) {
+            const bool switchControl = bits & 1, keyboard = bits & 2, loginOrLocked = bits & 4;
+            const ErhaiOskFacts now = {switchControl, keyboard, loginOrLocked, touchKeyboard};
+            const bool wantApp = !switchControl && !loginOrLocked;
+            assert(erhai_osk_wants_touch_app(now) == wantApp);
+            ErhaiTouchKeyboard state = ERHAI_TOUCH_ABSENT;
+            assert(erhai_osk_starts_touch(&state, erhai_osk_wants_touch_app(now)) == wantApp);
+            assert(state == (wantApp ? ERHAI_TOUCH_STARTING : ERHAI_TOUCH_ABSENT));
+        }
+    }
+    // Physical keyboard attached on the desktop: start the app for its menu-bar icon, keep auto-raise and fallback off.
+    for (const auto state : {ERHAI_TOUCH_ABSENT, ERHAI_TOUCH_STARTING, ERHAI_TOUCH_THERE, ERHAI_TOUCH_FAILED}) {
+        const ErhaiOskFacts now = {false, true, false, state};
+        const ErhaiOskTarget target = erhai_osk_target(now);
+        assert(erhai_osk_wants_touch_app(now));
+        assert(target.touch == ERHAI_OSK_OFF && target.system == ERHAI_OSK_OFF);
+    }
+}
+
 // The system's keyboard through SEQUENCE: what is wanted, whether the keyboard is on, whether it has to be switched.
 struct Step {
     ErhaiOskState wanted;
@@ -117,6 +139,7 @@ int main() {
     testLetters();
     testRules();
     testStart();
+    testTouchApp();
     testSystemKeyboard();
     std::puts("osk policy PASS");
     return 0;
