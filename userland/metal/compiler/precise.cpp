@@ -56,9 +56,35 @@ Wave waveInQuadrant(nir_builder *b, nir_def *r, nir_def *quadrant) {
 nir_def *divide(nir_builder *b, nir_def *x, nir_def *y) {
     Exact exact(b);
     if (x->bit_size == 16) return nir_f2f16_rtne(b, nir_fdiv(b, nir_f2f32(b, x), nir_f2f32(b, y)));
-    nir_def *inverse = nir_frcp(b, y), *q = nir_fmul(b, x, inverse);
-    nir_def *closer = nir_fadd(b, q, nir_fmul(b, less(b, x, product(b, q, y)), inverse));
-    return nir_bcsel(b, nir_iand(b, within(b, x, -76), within(b, q, -102)), closer, q);
+
+    // Rebase normal binary32 numbers to signed 24-bit integers. Preserve infinities and NaNs and flush subnormals (MSL §8.5).
+    auto significand = [&](nir_def *v, nir_def *e) {
+        nir_def *scaled = nir_ior_imm(b, nir_iand_imm(b, v, 0x807fffff), (127 + 23) << 23);
+        return nir_bcsel(b, nir_ieq_imm(b, e, 255), v, nir_bcsel(b, nir_ieq_imm(b, e, 0), signOf(b, v), scaled));
+    };
+    nir_def *ex = nir_ushr_imm(b, exponentAndMantissa(b, x), 23), *ey = nir_ushr_imm(b, exponentAndMantissa(b, y), 23);
+    nir_def *a = significand(x, ex), *d = significand(y, ey);
+    nir_def *inverse = nir_frcp(b, d), *q = nir_fmul(b, a, inverse);
+    nir_def *below = nir_flt(b, nir_fabs(b, a), nir_fabs(b, d)), *shift = nir_bcsel(b, below, nir_imm_int(b, 24), nir_imm_int(b, 23));
+    nir_def *estimate = nir_f2i32(b, nir_fmul(b, nir_fabs(b, q), nir_bcsel(b, below, nir_imm_float(b, 0x1p24), nir_imm_float(b, 0x1p23))));
+
+    // Round by adding half the divisor before taking the floor. A tie would require a divisor divisible by 2^(shift+1).
+    // Shifting x by at least 23 discards its sign and exponent and the implicit leading bit of the significand.
+    nir_def *divisor = nir_ior_imm(b, nir_iand_imm(b, y, 0x7fffff), 1 << 23);
+    nir_def *biased = nir_iadd(b, nir_ishl(b, x, shift), nir_ushr_imm(b, divisor, 1));
+    // Only the low words are needed. Even a 2.5 ULP reciprocal error leaves a residual below 9 * 2^24 (Mesa nir_lower_idiv.c).
+    nir_def *residual = nir_isub(b, biased, nir_imul(b, estimate, divisor));
+    nir_def *step = nir_f2i32(b, nir_fround_even(b, nir_fmul(b, nir_i2f32(b, residual), nir_fabs(b, inverse))));
+    // The rounded step is less than one away from the exact correction. Subtract one if it rounded up.
+    nir_def *over = nir_ilt(b, residual, nir_imul(b, step, divisor));
+    nir_def *rounded = nir_isub(b, nir_iadd(b, estimate, step), nir_b2i32(b, over));
+
+    // The rounded significand stays in [2^23, 2^24). Adding (127 - 1) << 23 encodes it in [1, 2).
+    // Clamp its power of two to zero or infinity at the limits of binary32.
+    nir_def *biasedExponent = nir_iadd(b, nir_isub(b, ex, ey), nir_bcsel(b, below, nir_imm_int(b, 126), nir_imm_int(b, 127)));
+    nir_def *scale = nir_ishl_imm(b, nir_iclamp(b, biasedExponent, nir_imm_int(b, 0), nir_imm_int(b, 255)), 23);
+    nir_def *result = nir_ior(b, nir_fmul(b, nir_iadd_imm(b, rounded, 126 << 23), scale), signOf(b, q));
+    return nir_bcsel(b, nir_iand(b, nir_fisfinite(b, q), nir_fneu_imm(b, q, 0)), result, q);
 }
 
 nir_def *squareRoot(nir_builder *b, nir_def *x) {
