@@ -293,6 +293,7 @@ static void surfaceOrder()
     /* The display waits for its surface's writes and nobody else's. */
     GpuRun run{};
     CHECK(rig.device.waitSurface(Rig::surfaces()[2].get(),now()+1000000,&run)==kIOReturnTimeout);
+    CHECK(a830HostLastExact());
     int unknown = 0;
     CHECK(!rig.device.waitSurface(&unknown,now(),&run) && !run.done);
     while(rig.onRing())if(!rig.step())rig.rings.look();   /* the writer comes once its ring has room, the reader after it */
@@ -675,6 +676,7 @@ static void waiting()
     CHECK(a.wait({{q.handle,1}},now())==kIOReturnTimeout);
     CHECK(!a.wait({{q.handle,1},{e.handle,1}},now(),GpuWaitAny));
     CHECK(a.wait({{q.handle,1},{e.handle,1}},now()+2000000)==kIOReturnTimeout);
+    CHECK(!a830HostLastExact());
     IOReturn status=kIOReturnBusy;
     std::thread waiter([&] {status=a.wait({{q.handle,1},{e.handle,2}},UINT64_MAX);});
     while(!rig.device.lost() && !a.c->slots.waiting)std::this_thread::yield();
@@ -1008,6 +1010,7 @@ static void lostWriters()
     uint32_t &waiting=a.c->first->queue->waiting;
     std::thread cpu([&] {GpuRun run{};status=rig.device.waitSurface(Rig::surfaces()[1].get(),UINT64_MAX,&run);});
     while(!a830HostWaiting(&waiting))std::this_thread::yield();
+    CHECK(!a830HostLastExact());
     b.submit(b.queue().handle,{{b.ib(2)},{{in_b.handle,GpuSurfaceWrite,0}}});
     uint32_t replayed=0;
     rig.device.halt(true);

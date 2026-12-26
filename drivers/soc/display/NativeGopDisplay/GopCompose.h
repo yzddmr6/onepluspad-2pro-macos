@@ -449,11 +449,16 @@ struct Job {
   bool frameAll = true;
   Rect frameDamage;
   bool overlayChanged = false;   // layer 1 was shown, moved, given another image or hidden (a damage plan then redraws its rectangles)
+  // A swap of the job changed layer 1 together with layer 0, or showed or hid it: WindowServer moves the pointer between its layer and
+  // the frame this way, so that change is only right with the job's own frame.
+  bool ordered = false;
   const void *base = nullptr;      // layer 0 (nullptr: black)
   const void *overlay = nullptr;   // layer 1 (nullptr: hidden)
   int32_t x1 = 0, y1 = 0;
   uint64_t serial = 0;    // the order of the jobs: they run in increasing serials
   uint64_t content = 0;   // unchanged by refresh/retry; one presentation per new swap state
+  uint64_t cursorContent = 0;   // that of the cursor swaps takeCursor moved into the job (0: none); content stays the frame's
+  uint64_t newestContent() const { return cursorContent ? cursorContent : content; }
 };
 // A waiting job and a newer one: the newer state, the larger kind, a refresh only if both were, the union of what both had to compose of
 // layer 0 (the frames merged were never drawn, so each one's change is still to show).
@@ -464,6 +469,7 @@ inline Job mergeJobs(const Job &older, const Job &newer)
   j.refresh = older.refresh && newer.refresh;
   j.last = j.refresh && (older.last || newer.last);
   j.overlayChanged = older.overlayChanged || newer.overlayChanged;
+  j.ordered = older.ordered || newer.ordered;
   j.frameAll = older.frameAll || newer.frameAll;
   j.frameDamage = j.frameAll ? Rect() : unite(older.frameDamage, newer.frameDamage);
   return j;
@@ -491,6 +497,7 @@ struct Busy {   // the job the copy thread is drawing (under the caller's lock)
   uint64_t serial = 0;   // 0: none
   const void *base = nullptr, *overlay = nullptr;
   bool refresh = false;  // a refresh copy: it may stop at the next row (abortBusy)
+  uint64_t cursor = 0;   // the newest swap whose layer 1 the job has
 };
 // Whether completing the swap now would hand a surface back to WindowServer that the copy thread is reading.
 inline bool readsReleased(const Busy &busy, const LayerChange &change)
@@ -533,7 +540,9 @@ inline Admission admitSwap(Slot &slot, const Busy &busy, const Job &job, const L
 // The swaps programmed into commits that have not latched, oldest first. The work loop keeps programming the swaps that become ready
 // while one waits (the copy thread merges their jobs into the one it shows next), so a refresh shows every layer's newest state. They
 // complete in the order they were programmed, each once the job with its serial (or a newer one) is done: the family takes a completed
-// swap's layers as the ones on screen, so a swap completed before an older one would hand back a surface the panel still shows.
+// swap's layers as the ones on screen, so a swap completed before an older one would hand back a surface the panel still shows. The
+// exception is a cursor swap takeCursor put on the panel before the frames it followed: a swap changes only its own layers there
+// (27.3 updateDisplayedDataFromPendingSwap_gated, 0xfffffe000ac38424, tests the swap's mask for each), those frames only layer 0.
 template <typename Swap, unsigned N>
 struct InFlight {
   struct Entry {
@@ -541,6 +550,7 @@ struct InFlight {
     uint32_t id = 0;
     uint64_t serial = 0;
     uint64_t start = 0;
+    bool cursor = false;   // a kCursor job that is not ordered
   };
   Entry entry[N];
   unsigned first = 0, count = 0;
@@ -555,10 +565,16 @@ struct InFlight {
   // A swap programmed now waits: for the ones before it, for a reader, or for the job with this serial (0: none).
   bool mustWait(uint64_t serial, uint64_t done) const { return count || readers || (serial && done < serial); }
   void push(const Entry &e) { entry[(first + count++) % N] = e; }
-  bool popDone(uint64_t done, Entry *out)
+  // done: the last job done; cursorShown: the newest swap whose cursor is on the panel.
+  bool popDone(uint64_t done, uint64_t cursorShown, Entry *out)
   {
-    if (!count || readers || entry[first].serial > done) return false;
-    *out = entry[first];
+    if (!count || readers) return false;
+    unsigned at = 0;
+    if (entry[first].serial > done)
+      while (at < count && !(entry[(first + at) % N].cursor && entry[(first + at) % N].serial <= cursorShown)) at++;
+    if (at == count) return false;
+    *out = entry[(first + at) % N];
+    for (; at; at--) entry[(first + at) % N] = entry[(first + at - 1) % N];
     first = (first + 1) % N;
     --count;
     return true;
@@ -575,7 +591,40 @@ inline bool takeJob(Slot &slot, Busy &busy, Job *job)
   busy.base = job->base;
   busy.overlay = job->overlay;
   busy.refresh = job->refresh;
+  busy.cursor = job->serial;
   return true;
+}
+// While the GPU draws the job's frame (under the lock): layer 1 of the waiting job goes into it, and the caller may show it over the
+// frame on the panel. The rule is Linux's (drm_atomic_helper_async_check, drm_atomic_helper.c:2114 of linux-sm8750 e87020348141): an
+// update of one plane passes the updates of others, but none that changes the same plane, and it cannot turn the plane on or off.
+struct CursorTaken {
+  bool show = false;       // the job has a cursor the panel does not show yet
+  bool shared = false;     // the waiting job stays, for its newer frame: the job needs a reference of its own to the overlay
+  Job dropped;             // its references to drop
+};
+inline CursorTaken takeCursor(Slot &slot, Busy &busy, Job &job)
+{
+  CursorTaken t;
+  if (job.ordered) return t;
+  if (slot.busy && slot.job.overlayChanged && !slot.job.ordered) {
+    t.dropped.overlay = job.overlay;
+    job.overlay = busy.overlay = slot.job.overlay;
+    job.x1 = slot.job.x1;
+    job.y1 = slot.job.y1;
+    job.overlayChanged = true;
+    busy.cursor = slot.job.serial;
+    if (slot.job.kind == Job::kCursor) {   // nothing else in it: this job does it
+      t.dropped.base = slot.job.base;
+      job.serial = busy.serial = slot.job.serial;
+      job.cursorContent = slot.job.content;
+      slot = Slot();
+    } else {
+      t.shared = true;
+      slot.job.overlayChanged = false;
+    }
+  }
+  t.show = job.overlayChanged;
+  return t;
 }
 // The job is done (under the lock): *done is its serial; true when a swap waits for it (or for an earlier one).
 inline bool finishJob(Busy &busy, uint64_t *done, uint64_t waitSerial)
@@ -815,8 +864,10 @@ struct Pipeline {
   // change alone, nothing of layer 0.
   Job swapJob(const SwapLayers &swap, bool flip, LayerChange *change)
   {
+    const bool cursorOn = layers.surface[1];
     *change = applySwap(layers, swap);
     Job job;
+    job.ordered = change->overlay && (change->base || change->baseOff || cursorOn != bool(layers.surface[1]));
     if (change->base || change->baseOff) {
       job.kind = Job::kFull;
       job.frameAll = !(change->base && damage && swap.dirty.known && !afterOff);

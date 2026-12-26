@@ -6,7 +6,8 @@
 
 /* The XNU scheduling services the interrupt, fence and self-test code uses (ARCHITECTURE 4.12.3, 4.13.3), behind one small
  * contract so the host tests can run the same code on threads:
- *   - wait events: a830AssertWait (assert_wait_deadline; any signal ends the wait, or only the thread's end), a830Block (thread_block), a830ClearWait
+ *   - wait events: a830AssertWait (assert_wait_deadline, or assert_wait_deadline_with_leeway at SYS_CRITICAL with zero leeway when
+ *     exact; any signal ends the wait, or only the thread's end), a830Block (thread_block), a830ClearWait
  *     (clear_wait on the current thread, THREAD_AWAKENED), a830Wakeup (thread_wakeup: every waiter of the event; callable
  *     from the primary interrupt context);
  *   - thread calls: THREAD_CALL_PRIORITY_KERNEL_HIGH with THREAD_CALL_OPTIONS_ONCE (an entry while the call runs re-runs it
@@ -35,9 +36,11 @@ typedef struct thread_call A830Call;
 static inline uint64_t a830Now(void) {return mach_absolute_time();}
 static inline uint64_t a830NsToAbs(uint64_t ns) {uint64_t abs=0;nanoseconds_to_absolutetime(ns,&abs);return abs;}
 static inline uint64_t a830AbsToNs(uint64_t abs) {uint64_t ns=0;absolutetime_to_nanoseconds(abs,&ns);return ns;}
-static inline int a830AssertWait(void *event,uint64_t deadline,bool signals=true)
+static inline int a830AssertWait(void *event,uint64_t deadline,bool signals=true,bool exact=false)
 {
-    return assert_wait_deadline(static_cast<event_t>(event),signals?THREAD_ABORTSAFE:THREAD_INTERRUPTIBLE,deadline);
+    const wait_interrupt_t interrupt=signals?THREAD_ABORTSAFE:THREAD_INTERRUPTIBLE;
+    return exact?assert_wait_deadline_with_leeway(static_cast<event_t>(event),interrupt,TIMEOUT_URGENCY_SYS_CRITICAL,deadline,0):
+                 assert_wait_deadline(static_cast<event_t>(event),interrupt,deadline);
 }
 static inline int a830Block(void) {return thread_block(THREAD_CONTINUE_NULL);}
 static inline void a830ClearWait(void) {clear_wait(current_thread(),THREAD_AWAKENED);}
@@ -61,7 +64,7 @@ struct A830Call;
 uint64_t a830Now(void);
 uint64_t a830NsToAbs(uint64_t ns);
 uint64_t a830AbsToNs(uint64_t abs);
-int a830AssertWait(void *event,uint64_t deadline,bool signals=true);
+int a830AssertWait(void *event,uint64_t deadline,bool signals=true,bool exact=false);
 int a830Block(void);
 void a830ClearWait(void);
 void a830Wakeup(void *event);

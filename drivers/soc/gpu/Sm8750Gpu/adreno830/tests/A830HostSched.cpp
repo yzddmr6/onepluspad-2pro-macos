@@ -30,6 +30,7 @@ std::condition_variable &changed() {static std::condition_variable c;return c;}
 std::vector<Waiter *> &waiters() {static std::vector<Waiter *> v;return v;}
 /* Aborts aimed at threads that have not waited yet (they register on their first wait). */
 std::vector<std::thread::id> &pendingAborts() {static std::vector<std::thread::id> v;return v;}
+bool gLastExact=false;
 
 struct Registered {
     Waiter waiter;
@@ -62,10 +63,11 @@ uint64_t a830Now(void) {return uint64_t(std::chrono::duration_cast<std::chrono::
 uint64_t a830NsToAbs(uint64_t ns) {return ns;}
 uint64_t a830AbsToNs(uint64_t abs) {return abs;}
 
-int a830AssertWait(void *event,uint64_t deadline,bool)
+int a830AssertWait(void *event,uint64_t deadline,bool,bool exact)
 {
     Waiter &w=self();
     std::lock_guard<std::mutex> g(lock());
+    gLastExact=exact;
     if(w.abort) {w.abort=false;w.waiting=false;w.result=A830WaitInterrupted;return A830WaitInterrupted;}
     w.event=event;w.deadline=deadline;w.waiting=true;w.result=A830WaitWaiting;
     return A830WaitWaiting;
@@ -271,4 +273,10 @@ uint64_t a830HostDelayed(void)
 {
     std::lock_guard<std::mutex> g(lock());
     return gDelayed;
+}
+
+bool a830HostLastExact(void)
+{
+    std::lock_guard<std::mutex> g(lock());
+    return gLastExact;
 }

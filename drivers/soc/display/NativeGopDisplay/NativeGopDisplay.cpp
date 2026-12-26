@@ -541,6 +541,7 @@ private:
     gopcompose::Slot fSlot;           // fCopyLock: the waiting job (its base and overlay retained)
     gopcompose::Busy fBusy;           // fCopyLock: the job the thread draws
     uint64_t fDoneSerial;             // fCopyLock: the last job done
+    uint64_t fCursorSerial = 0;       // fCopyLock: the newest swap whose cursor is on the panel before its frame
     uint64_t fWaitSerial;             // fCopyLock: the job the oldest swap in flight needs done (0: none waits)
     bool fCopyStop, fCopyThreadDone;
     uint64_t fCopiesSkipped;
@@ -688,7 +689,9 @@ private:
     uint64_t fReadOnlyPrepares = 0, fMapFailures = 0;
     uint64_t fRefreshSkipped, fInvalidateNs, fInvalidates;
     void findGpu();
-    IOReturn waitGpu(const Job &job, uint32_t *fence);
+    IOReturn waitGpu(Job &job, uint32_t *fence);
+    void showCursor(Job &job);
+    void presented(uint64_t content, bool latched, uint32_t what, uint64_t latchAbs);
     const OSSymbol *fDpuVsyncSymbol = nullptr;
     IOInterruptEventSource *fVsyncEvent = nullptr;
     bool fDpuVsyncRegistered = false;
@@ -2391,7 +2394,7 @@ void NativeGopDisplay::program_hardware_gated()
         if (released)
             reinterpret_cast<const OSObject *>(released)->release();
     if (wait) {
-        fInFlight.push({swap, swapID, waitSerial, mach_absolute_time()});
+        fInFlight.push({swap, swapID, waitSerial, mach_absolute_time(), job.kind == Job::kCursor && !job.ordered});
         __atomic_store_n(&fInFlightCount, fInFlight.count, __ATOMIC_RELEASE);
         fPipe.pending = true;
         at<IOMFBSwapIORequest *>(this, kCurrentSwap) = nullptr;
@@ -2498,7 +2501,7 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request
 }
 
 // On the work loop: a job swaps wait for is done (their read of the surfaces they take off the screen is over; in flip mode their state
-// is on the panel), or the panel woke. The swaps it covers complete in the order they were programmed, then the queue is taken again.
+// is on the panel), or the panel woke. The swaps it covers complete (InFlight has the order), then the queue is taken again.
 void NativeGopDisplay::jobDoneAction(OSObject *owner, IOInterruptEventSource *, int)
 {
     auto *display = static_cast<NativeGopDisplay *>(owner);
@@ -2521,7 +2524,7 @@ bool NativeGopDisplay::completeInFlight()
     for (;;) {
         decltype(fInFlight)::Entry e;
         IOLockLock(fCopyLock);
-        const bool popped = fInFlight.popDone(fDoneSerial, &e);
+        const bool popped = fInFlight.popDone(fDoneSerial, fCursorSerial, &e);
         IOLockUnlock(fCopyLock);
         if (!popped)
             break;
@@ -2820,15 +2823,20 @@ void NativeGopDisplay::countShown(const Job &job, bool latched, uint64_t latchAb
 {
     if (!job.content || job.content == fPresentedContent)
         return;
-    fPresentedContent = job.content;
+    fPresentedContent = job.newestContent();
+    presented(job.content, latched, (job.kind == Job::kFull ? 2u : 0u) | (job.overlayChanged ? 4u : 0u), latchAbs);
+}
+
+// what: kErhaiTraceShown's bits 1 and 2.
+void NativeGopDisplay::presented(uint64_t content, bool latched, uint32_t what, uint64_t latchAbs)
+{
     ++fPresented;
     if (!latchAbs) {
         const uint64_t hwVsyncAbs = __atomic_load_n(&fVsyncAbs, __ATOMIC_ACQUIRE);
         latchAbs = hwVsyncAbs ? hwVsyncAbs : mach_absolute_time();
     }
     __atomic_store_n(&fLastLatchAbs, latchAbs, __ATOMIC_RELEASE);
-    erhaiTrace(fTrace, kErhaiTraceShown, uint32_t(job.content),
-               (latched ? 1u : 0u) | (job.kind == Job::kFull ? 2u : 0u) | (job.overlayChanged ? 4u : 0u),
+    erhaiTrace(fTrace, kErhaiTraceShown, uint32_t(content), (latched ? 1u : 0u) | what,
                static_cast<uint32_t>(__atomic_load_n(&fCalibratedPeriodAbs, __ATOMIC_RELAXED)));
     if (latched) ++fPresentedFlips; else ++fPresentedCopies;
     setProperty("frames-shown", fPresented, 64);
@@ -2879,16 +2887,17 @@ void NativeGopDisplay::findGpu()
     GOPLOG("a frame's copy waits for %s to finish its surfaces\n", gpu->getName());
 }
 
-// The copy thread: until the GPU wrote what the job reads. A refresh does not wait: the frame it repeats was finished, or its retry
-// comes at the next tick. fence: the frame's last job, 0 when unknown.
-IOReturn NativeGopDisplay::waitGpu(const Job &job, uint32_t *fence)
+// The copy thread: until the GPU wrote what the job reads, the pointer moving on meanwhile (showCursor). A refresh does not wait: the
+// frame it repeats was finished, or its retry comes at the next tick. fence: the frame's last job, 0 when unknown.
+IOReturn NativeGopDisplay::waitGpu(Job &job, uint32_t *fence)
 {
     IOService *service = __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE);
     if (!service)
         return kIOReturnNotReady;
     const uint64_t start = mach_absolute_time();
-    uint64_t marginAbs = 0;
+    uint64_t marginAbs = 0, flushAbs = 0;
     nanoseconds_to_absolutetime(500000ULL, &marginAbs);
+    nanoseconds_to_absolutetime(1000000ULL, &flushAbs);   // a pending update is flushed 1 ms before the vblank: linux-sm8750 msm_atomic.c:270
     const uint64_t period = effectivePeriodAbs();
     uint32_t lit[2] = {};
     for (unsigned i = 0; i < 2; ++i)
@@ -2898,7 +2907,21 @@ IOReturn NativeGopDisplay::waitGpu(const Job &job, uint32_t *fence)
     GpuFrame frame = {{job.base, job.overlay}, job.refresh ? start : UINT64_MAX,
                       timed ? goprefresh::fenceDeadlineAbs(start, __atomic_load_n(&fVsyncAbs, __ATOMIC_ACQUIRE), period, marginAbs) : 0,
                       period, 0, 0};
-    const IOReturn status = service->callPlatformFunction(fGpuFrameSymbol, false, &frame, nullptr, nullptr, nullptr);
+    const bool moveCursor = !job.refresh && !job.ordered && !isExternal() && fHwCursor && fPanel.flipped;
+    IOReturn status;
+    for (;;) {
+        // A mode change can finish during the wait. Only the cursor follows the new rate, the GPU still sees the original target.
+        if (moveCursor)
+            frame.deadline = goprefresh::fenceDeadlineAbs(mach_absolute_time() + flushAbs, __atomic_load_n(&fVsyncAbs, __ATOMIC_ACQUIRE),
+                                                          effectivePeriodAbs(), flushAbs);
+        status = service->callPlatformFunction(fGpuFrameSymbol, false, &frame, nullptr, nullptr, nullptr);
+        if (!moveCursor || status != kIOReturnTimeout)
+            break;
+        // Skip if preempted past the target vblank so dpuFlip doesn't block copyLoop for a whole extra period.
+        if (mach_absolute_time() < frame.deadline + flushAbs)
+            showCursor(job);
+        frame.surfaces[1] = job.overlay;
+    }
     if (timed)
         __atomic_store_n(&gFrameTimed, false, __ATOMIC_RELEASE);
     *fence = frame.fence;
@@ -2913,6 +2936,48 @@ IOReturn NativeGopDisplay::waitGpu(const Job &job, uint32_t *fence)
     if (status == kIOReturnTimeout)
         fGpuUnfinished++;
     return status;
+}
+
+// The copy thread, shortly before a refresh while the GPU draws the job's frame: the newest cursor over the frame on the panel, and its
+// swaps complete. After a refusal, or a flip that did not latch in time, the job still has the cursor. While the panel shows the boot
+// framebuffer there is no frame to put it over: the pointer waits.
+void NativeGopDisplay::showCursor(Job &job)
+{
+    gopcompose::CursorTaken taken;
+    IOLockLock(fCopyLock);
+    if (fPanelPower.canPresent())
+        taken = gopcompose::takeCursor(fSlot, fBusy, job);
+    if (taken.shared && job.overlay)
+        reinterpret_cast<const OSObject *>(job.overlay)->retain();
+    IOLockUnlock(fCopyLock);
+    releaseJob(taken.dropped);
+    if (!taken.show)
+        return;
+    GpuFrame drawn = {{job.overlay, nullptr}, mach_absolute_time(), 0, 0, 0, 0};
+    if (fGpu->callPlatformFunction(fGpuFrameSymbol, false, &drawn, nullptr, nullptr, nullptr) == kIOReturnTimeout)
+        return;
+    IOSurface *cursor = static_cast<IOSurface *>(const_cast<void *>(job.overlay));
+    gopcompose::Overlay o;
+    overlayOf(cursor, job.x1, job.y1, &o);
+    const Rect onPanel = gopcompose::overlayOnPanel(o, uint32_t(fVideo.v_width), uint32_t(fVideo.v_height));
+    Sm8750DpuFlipRequest request{};
+    if (!dpuFlip(nullptr, &request, true, nullptr, true, cursor, &o, &onPanel))
+        return;
+    fFlips++;
+    fCursorJobs++;
+    fPanel.cursor = onPanel;
+    if (!onPanel.empty()) {
+        fCursorX = o.x;
+        fCursorY = o.y;
+    }
+    job.overlayChanged = false;
+    if (request.latched)
+        presented(job.newestContent(), true, 4u, request.latchTimeAbs);
+    IOLockLock(fCopyLock);
+    fCursorSerial = fBusy.cursor;
+    IOLockUnlock(fCopyLock);
+    if (fJobDone)
+        fJobDone->interruptOccurred(nullptr, nullptr, 0);
 }
 
 void NativeGopDisplay::copyThreadMain(void *owner, wait_result_t)

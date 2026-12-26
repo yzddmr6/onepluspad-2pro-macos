@@ -23,4 +23,6 @@ bool a830HostCallsIdle(unsigned timeout_ms);
 void a830HostShutdown(void);
 /* Total a830DelayUs microseconds requested (the top half's AHB fence poll). */
 uint64_t a830HostDelayed(void);
+/* Whether the most recent a830AssertWait requested exact (zero-leeway SYS_CRITICAL) wakeup. */
+bool a830HostLastExact(void);
 #endif

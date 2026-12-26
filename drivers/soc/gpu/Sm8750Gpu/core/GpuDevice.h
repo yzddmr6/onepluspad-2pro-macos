@@ -237,7 +237,7 @@ template<class Ready> IOReturn GpuDevice::sleep(uint32_t *waiting,const bool *cl
         const uint64_t now=a830Now();
         const uint64_t slice=!polled && !scheduler_.running()?UINT64_MAX:
             now+a830NsToAbs(uint64_t(polled?A830_FENCE_POLL_SLICE_US:A830_FENCE_WAIT_SLICE_US)*1000);
-        int result=a830AssertWait(waiting,slice<deadline?slice:deadline,closed!=nullptr);
+        int result=a830AssertWait(waiting,slice<deadline?slice:deadline,closed!=nullptr,deadline<slice && !closed);
         scheduler_.complete();
         const bool left=closed && __atomic_load_n(closed,__ATOMIC_ACQUIRE),done=ready();
         if(left || done || lost() || now>=deadline) {
