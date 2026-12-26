@@ -247,6 +247,31 @@ int main() {
         at = s.mark(); s.run(12000); assert(s.find(Pdo, 9000, at) < 0);
         s.run(8000); assert(s.find(Pdo, 9000, at) >= 0);
     }
+    { // A monitor at 99.5 % that cuts VBUS 0.75 s after every 9 V request and is back 1.1 s later (issue #785): it is
+      // asked again after 15 s, then 30 s, not at once. A plug that was out for longer starts over.
+        Sim s; s.f.battery.capacity = 9950; s.f.battery.mv = 4450;
+        s.f.port.pdos = 5; s.f.port.pdo[1] = fixed(9000, 3000); s.f.port.pdo[2] = fixed(12000, 3000);
+        s.f.port.pdo[3] = fixed(15000, 3000); s.f.port.pdo[4] = fixed(20000, 3000);
+        auto away = [&](uint64_t ms) {
+            s.f.usb.online = false; s.f.usb.vbusUV = 45000; s.run(ms, 100);
+            s.f.usb.online = true; s.f.usb.vbusUV = 5000000;
+        };
+        auto asked = [&](uint64_t within) {
+            const size_t at = s.mark();
+            const uint64_t from = s.now;
+            while (s.now < from + within && s.find(Pdo, 9000, at) < 0) s.tick(100);
+            return s.find(Pdo, 9000, at) < 0 ? ~0ull : s.now - from;
+        };
+        assert(asked(1000) < 1000);
+        for (uint64_t backoff : {15000, 30000}) {
+            s.run(750, 100); away(1100);
+            assert(asked(backoff - 2000) == ~0ull && s.m.online && s.m.supply.path == Supply::Base);
+            assert(asked(2000) < 2000);
+        }
+        s.run(750, 100); away(3000); assert(asked(1000) < 1000);
+        // 9 V came: the cut after it is a removal, and the next request does not wait.
+        s.f.usb.vbusUV = 9000000; s.run(1000, 100); away(1100); assert(asked(1000) < 1000);
+    }
     { // VBUS at or above 11 V: standby current, 5 V, then the saved limit.
         Sim s; s.raise(); const size_t at = s.mark();
         s.f.usb.vbusUV = 11500000; s.tick();

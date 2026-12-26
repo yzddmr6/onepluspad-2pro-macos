@@ -861,6 +861,7 @@ private:
         online = s.online;
         detaching = false;
         if (online) {
+            supply.plug(now);
             charging = {};
             chargeStarted = now;
             attachmentEnded = false;
@@ -873,7 +874,7 @@ private:
         lastCharge.durationMs += now - chargeStarted;
         if (!attachmentEnded) nextAttachment(now);
         attachmentEnded = true;
-        supply.unplug();
+        supply.unplug(now);
         if (cell.phase == Cell::Off) return false;
         releasing = true;
         releaseEnable = cell.phase != Cell::Full && !cell.overVoltage &&
