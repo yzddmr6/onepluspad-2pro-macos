@@ -638,12 +638,19 @@ private:
     h->barrier();
     const uint64_t at = h->dmaPhys() + Layout::kTrbs + 32 * phys;
     uint32_t v = 0;
-    ep[phys].busy = true;   // even a refused START may have read the TRB: owned until END or reset
+    ep[phys].busy = true;   // retain ownership until reset on CMDACT timeout
     ep[phys].posted = len;
     ep[phys].zlp = zlp;
     if (!cmd(phys, CMD_STARTTRANSFER, uint32_t(at >> 32), uint32_t(at), 0, &v)) {
       ++stats.startErrors;
-      endXfer(phys);
+      if (v && !(v & DEPCMD_CMDACT) && depcmdStatus(v)) {
+        // Confirmed DEPCMD rejection did not allocate a resource: release ownership without a stale ENDTRANSFER.
+        ep[phys].busy = false;
+        ep[phys].posted = 0;
+        ep[phys].zlp = false;
+        for (unsigned p = 0; p < kPorts; ++p)
+          if (phys == physOf(bulkEp(p), true)) inEnded[p] += len;
+      }
       return false;
     }
     ep[phys].resource = uint8_t(depcmdResource(v));
@@ -684,6 +691,7 @@ private:
   // SETUP_PENDING data stage and a bus reset in the middle of a transfer.
   void restartControl()
   {
+    if (wedged_) return;
     endXfer(0);
     endXfer(1);
     cmd(0, dwc3::CMD_SETSTALL, 0, 0, 0, nullptr);
