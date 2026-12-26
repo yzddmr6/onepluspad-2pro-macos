@@ -314,32 +314,42 @@ struct EncSettings {
     profileLevelName[sizeof(profileLevelName) - 1] = 0;
   }
 
+  // The frame size a level must allow: both standards also bound each side by sqrt(8 * the largest frame) (H.264 A.3.1, H.265 A.4.1).
+  static uint64_t levelFrame(uint64_t w, uint64_t h)
+  {
+    const uint64_t side = w > h ? w : h, square = (side * side + 7) / 8;
+    return w * h > square ? w * h : square;
+  }
+
   static uint32_t autoLevel(uint32_t w, uint32_t h, uint32_t fps)
   {
     // HFI_H264_LEVEL_* enums (Linux iris_hfi_gen2_defines.h) & ITU-T H.264 Table A-1:
     // L3.1=9, L4.0=11, L4.2=13, L5.1=15, L5.2=16 (MaxMBPS 2,073,600), L6.0=17 (4K120).
-    const uint64_t mbs = ((uint64_t(w) + 15) / 16) * ((uint64_t(h) + 15) / 16);
-    const uint64_t mbps = mbs * (fps ? fps : 30);
+    const uint64_t mw = (uint64_t(w) + 15) / 16, mh = (uint64_t(h) + 15) / 16;
+    const uint64_t mbps = mw * mh * (fps ? fps : 30);
+    const uint64_t mbs = levelFrame(mw, mh);
     if (mbs <= 3600 && mbps <= 108000) return 9;     // Level 3.1 (720p30)
     if (mbs <= 8192 && mbps <= 245760) return 11;    // Level 4.0 (1080p30)
     if (mbs <= 8704 && mbps <= 522240) return 13;    // Level 4.2 (1080p60)
     if (mbs <= 36864 && mbps <= 983040) return 15;   // Level 5.1 (4K30)
     if (mbs <= 36864 && mbps <= 2073600) return 16;  // Level 5.2 (4K60)
-    return 17;                                       // Level 6.0 (4K120)
+    return 17;                                       // Level 6.0 (4K120, 8K30)
   }
 
   static uint32_t autoHevcLevel(uint32_t w, uint32_t h, uint32_t fps)
   {
     // HFI HEVC level indices matching Sm8750VideoHEVC.h level():
-    // L3.1=4, L4.0=5, L4.1=6, L5.0=7, L5.1=8, L5.2=9.
-    const uint64_t px = uint64_t(w) * uint64_t(h);
-    const uint64_t pps = px * (fps ? fps : 30);
+    // L3.1=4, L4.0=5, L4.1=6, L5.0=7, L5.1=8, L5.2=9, L6.0=10, L6.1=11.
+    const uint64_t pps = uint64_t(w) * uint64_t(h) * (fps ? fps : 30);
+    const uint64_t px = levelFrame(w, h);
     if (px <= 983040ull && pps <= 33423360ull) return 4;   // Level 3.1 (720p30)
     if (px <= 2228224ull && pps <= 66846720ull) return 5;  // Level 4.0 (1080p30)
     if (px <= 2228224ull && pps <= 133693440ull) return 6; // Level 4.1 (1080p60)
     if (px <= 8912896ull && pps <= 267386880ull) return 7; // Level 5.0 (4K30)
     if (px <= 8912896ull && pps <= 534773760ull) return 8; // Level 5.1 (4K60)
-    return 9;                                              // Level 5.2
+    if (px <= 8912896ull && pps <= 1069547520ull) return 9;  // Level 5.2 (4K120)
+    if (px <= 35651584ull && pps <= 1069547520ull) return 10; // Level 6.0 (8K30)
+    return 11;                                             // Level 6.1 (8K60)
   }
 
   static bool parseHevcProfileLevel(const char *s, uint32_t &profile, uint32_t &level)
@@ -480,8 +490,7 @@ struct EncSettings {
       p.stage1 = true;
     } else if (!averageBitRate && qualityMilli >= 0) {
       p.rateControl = 2; // HFI_RC_CQ
-      // Above 1080p, CQ doubles BITSTREAM/BIN scratch; use Stage 1 so 4K CQ fits inside the 256 MiB arena.
-      p.stage1 = realTime || prioritizeSpeed || (uint64_t(width) * uint64_t(height) > 1920ull * 1080ull);
+      p.stage1 = realTime || prioritizeSpeed;
       // Map Quality 0.0..1.0 -> QP 46..18 linearly.
       const int32_t qp = 46 - (qualityMilli * 28) / 1000;
       const uint8_t q = uint8_t(qp < 18 ? 18 : qp > 46 ? 46 : qp);
@@ -507,7 +516,7 @@ struct EncSettings {
       uint32_t pr = 0, lv = 0;
       const bool ok = pv.asString(valRef, s, sizeof s) &&
                       (hevc ? parseHevcProfileLevel(s, pr, lv) : parseProfileLevel(s, pr, lv));
-      if (!ok) return -12902;
+      if (!ok || (hevc && pr == 2 && width && !session::EncGeometry::supports(width, height, 10))) return -12902;
       hfiProfile = pr;
       hfiLevel = lv;
       if (hevc) bitDepth = (pr == 2) ? 10u : 8u;
@@ -1403,11 +1412,7 @@ bool emitEemt(const uint8_t sessionUuid[16], uint64_t reqId, int64_t frameToken,
 // while enforcing the encoder's active-frame dimension envelope.
 inline bool validEncodeSurface(const vtcontract::Surface &s, uint32_t width, uint32_t height, uint32_t bitDepth = 8)
 {
-  (void)bitDepth;
-  return width >= session::EncGeometry::kMinWidth && height >= session::EncGeometry::kMinHeight &&
-         width <= session::EncGeometry::kMaxWidth && height <= session::EncGeometry::kMaxHeight &&
-         !((width | height) & 1u) &&
-         vtcontract::surface(s, width, height, s.format);
+  return session::EncGeometry::supports(width, height, bitDepth) && vtcontract::surface(s, width, height, s.format);
 }
 
 inline void copyPlaneRows(uint8_t *dst, uint32_t dstStride, const uint8_t *src, uint64_t srcStride,

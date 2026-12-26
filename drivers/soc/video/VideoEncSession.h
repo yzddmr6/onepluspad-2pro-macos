@@ -424,7 +424,7 @@ public:
   {
     if (stats.error) return stats.error;
     if (!stats.started) return kErrHfi;
-    for (unsigned i = 0; i < geom.inputSlots; ++i) {
+    for (unsigned i = 0; i < EncGeometry::kInputSlots; ++i) {
       if (inputBusy[i]) continue;
       const Buffer *b = layout.find(Raw, i);
       if (!b) return fail(kErrHfi);
@@ -439,12 +439,12 @@ public:
 
   void abortInput(uint32_t index)
   {
-    if (index < geom.inputSlots) inputBusy[index] = false;
+    if (index < EncGeometry::kInputSlots) inputBusy[index] = false;
   }
 
   bool anyInputBusy() const
   {
-    for (unsigned i = 0; i < geom.inputSlots; ++i)
+    for (unsigned i = 0; i < EncGeometry::kInputSlots; ++i)
       if (inputBusy[i]) return true;
     return false;
   }
@@ -455,7 +455,7 @@ public:
                   uint32_t dynamicBitrate = 0, int32_t dynamicGop = -1, uint32_t dynamicColorInfo = 0)
   {
     if (stats.error) return stats.error;
-    if (!stats.started || index >= geom.inputSlots || !inputBusy[index]) return fail(kErrHfi);
+    if (!stats.started || index >= EncGeometry::kInputSlots || !inputBusy[index]) return fail(kErrHfi);
     const Buffer *b = layout.find(Raw, index);
     if (!b || geom.raw > b->capacity) return fail(kErrHfi);
 
@@ -580,7 +580,7 @@ public:
         const uint32_t btype = w[0], idx = w[1], off = w[6], dlen = w[7], bflags = w[10];
         const uint64_t ts = uint64_t(w[8]) | (uint64_t(w[9]) << 32);
         if (btype == Raw && port == enc_hfi::kPortRaw) {
-          if (idx >= geom.inputSlots || !inputBusy[idx]) return fatalFail(kErrHfi, type, flags, port);
+          if (idx >= EncGeometry::kInputSlots || !inputBusy[idx]) return fatalFail(kErrHfi, type, flags, port);
           inputBusy[idx] = false;
           ++stats.rawDone;
           deadline = (pendingOutputs || anyInputBusy()) ? (o.hw.nowUs() + enc_hfi::kProgressTimeoutMs * 1000ull) : UINT64_MAX;

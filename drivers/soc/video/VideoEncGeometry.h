@@ -15,8 +15,8 @@ constexpr uint32_t Arp = 9;
 
 struct EncGeometry {
   static constexpr uint32_t kMinWidth = 128, kMinHeight = 128;
-  // DCI 4K (4096x2160) encode envelope (Linux iris_platform_sm8750.c / VPU 3.5 256 MiB arena).
-  static constexpr uint32_t kMaxWidth = 4096, kMaxHeight = 2160;
+  // P010 only: 4096x2176 either way round, stock media_codecs_sun_vendor.xml c2.qti.hevc.encoder.hdr. Linux has no P010 encoder.
+  static constexpr uint32_t kMaxSide10 = 4096, kMaxMbpf10 = 4096 * 2176 / 256;
   static constexpr unsigned kPipes = 4, kInputSlots = 4, kOutputSlots = 4;
   static constexpr unsigned kNumRef = 1, kNumRecon = kNumRef + 1;
   static constexpr uint32_t kArpBytes = 204800; // Linux iris_vpu_buffer.h HFI_BUFFER_ARP_ENC
@@ -24,7 +24,6 @@ struct EncGeometry {
 
   uint32_t width = 0, height = 0, codedWidth = 0, codedHeight = 0;
   uint32_t bitDepth = 8, stride = 0, scanlines = 0, uvOffset = 0;
-  unsigned inputSlots = kInputSlots;
   uint32_t raw = 0, bitstream = 0, arp = 0;
   uint32_t bin = 0, comv = 0, nonComv = 0, line = 0, dpb = 0;
   bool stage1 = false, cq = false, hevc = false;
@@ -32,13 +31,17 @@ struct EncGeometry {
   static constexpr uint64_t align(uint64_t x, uint64_t n) { return (x + n - 1) / n * n; }
   static constexpr uint64_t ceil(uint64_t x, uint64_t n) { return (x + n - 1) / n; }
 
+  static bool supports(uint32_t w, uint32_t h, uint32_t depth)
+  {
+    return w >= kMinWidth && h >= kMinHeight && caps::dimensionsSupported(w, h) &&
+           (depth == 8 || (w <= kMaxSide10 && h <= kMaxSide10 && ceil(w, 16) * ceil(h, 16) <= kMaxMbpf10));
+  }
+
   bool configure(uint32_t w, uint32_t h, bool lowLatencyStage1 = false,
                  bool constantQuality = false, bool isHevc = false, uint32_t depth = 8)
   {
     *this = EncGeometry{};
-    if (w < kMinWidth || h < kMinHeight || w > kMaxWidth || h > kMaxHeight || ((w | h) & 1) ||
-        (depth != 8 && !(depth == 10 && isHevc)))
-      return false;
+    if (!supports(w, h, depth) || (depth != 8 && !(depth == 10 && isHevc))) return false;
 
     const uint64_t lcu = isHevc ? 32 : 16;
     const uint64_t wc = align(w, lcu), hc = align(h, lcu);
@@ -134,7 +137,6 @@ struct EncGeometry {
     codedWidth = uint32_t(wc);
     codedHeight = uint32_t(hc);
     bitDepth = depth;
-    inputSlots = (depth == 10 && uint64_t(w) * uint64_t(h) > 1920ull * 1080ull) ? 2u : kInputSlots;
     stride = uint32_t(yStride);
     scanlines = uint32_t(yScan);
     uvOffset = uint32_t(yBytes);
@@ -153,8 +155,7 @@ struct EncGeometry {
   }
 };
 
-// Populate the shared SMMU Layout with 14 encoder slots (ARP + 5 internal + 4 RAW + 4 BITSTREAM),
-// bounded strictly inside the 256 MiB per-session ceiling (kAvcArenaBytes).
+// Populate the shared SMMU Layout with 14 encoder slots (ARP + 5 internal + 4 RAW + 4 BITSTREAM).
 inline bool populateEncLayout(Layout &layout, const EncGeometry &g)
 {
   if (!g.width || !g.height) return false;
@@ -173,13 +174,11 @@ inline bool populateEncLayout(Layout &layout, const EncGeometry &g)
   if (!layout.add(NonComv, 0, g.nonComv, 1)) return false;
   if (!layout.add(Line, 0, g.line, 1)) return false;
   if (!layout.add(Dpb, 0, g.dpb, 1)) return false;
-  for (unsigned i = 0; i < g.inputSlots; ++i)
+  for (unsigned i = 0; i < EncGeometry::kInputSlots; ++i)
     if (!layout.add(Raw, i, g.raw, 2)) return false;
   for (unsigned i = 0; i < EncGeometry::kOutputSlots; ++i)
     if (!layout.add(Bitstream, i, g.bitstream, 1)) return false;
-  const uint32_t span = layout.arenaBytes();
-  return layout.used == 6 + g.inputSlots + EncGeometry::kOutputSlots &&
-         span != 0 && span <= kAvcArenaBytes;
+  return layout.arenaBytes() != 0;
 }
 
 } // namespace session

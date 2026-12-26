@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors.
 // Host ASan+UBSan unit tests for SM8750 Iris VPU 3.5 H.264 encoder geometry,
-// 256 MiB SMMU arena layout, and scripted HFI Gen2 EncSession state machine.
+// SMMU arena layout, and scripted HFI Gen2 EncSession state machine.
 #include <cassert>
 #include <cstdarg>
 #include <cstdio>
@@ -27,8 +27,12 @@ void testGeometryAndArena()
   assert(!g.configure(128, 126));
   assert(!g.configure(129, 128));
   assert(!g.configure(128, 129));
-  assert(!g.configure(4098, 2160));
-  assert(!g.configure(4096, 2162));
+  // sm8750_data.inst_caps: 8192 a side and 8192x4352 macroblocks in any shape.
+  assert(g.configure(8192, 4352) && g.configure(4352, 8192) && g.configure(4480, 2520) && g.configure(2160, 3840));
+  assert(!g.configure(8194, 2160) && !g.configure(8192, 4354) && !g.configure(8192, 8192));
+  // P010: 4096x2176.
+  assert(g.configure(4096, 2176, false, false, true, 10) && g.configure(2176, 4096, false, false, true, 10));
+  assert(!g.configure(4098, 2160, false, false, true, 10) && !g.configure(4096, 2178, false, false, true, 10));
 
   struct Case {
     uint32_t w, h;
@@ -47,14 +51,17 @@ void testGeometryAndArena()
     {4096, 2160, false, false, 230},
     {4096, 2160, true, false, 196},
     {4096, 2160, true, true, 224},
+    {3840, 2160, false, true, 320},
+    {7680, 4320, false, false, 660},
+    {7680, 4320, true, false, 680},
+    {8192, 4352, false, true, 920},
+    {4352, 8192, false, true, 920},
   };
-  // Verify Arena ceiling enforcement: 4K Stage 2 + CQ exceeds 256 MiB and must be rejected.
-  assert(g.configure(3840, 2160, false, true));
-  { Layout over; assert(!populateEncLayout(over, g)); }
 
-  // Backing SMMU tables for the dynamic per-session arena up to 256 MiB (kAvcArenaBytes).
-  const unsigned arenaPages = kAvcArenaBytes / 4096;
-  const unsigned tablePages = vsmmu::tablePagesForRange(kIovaBase, uint64_t(kArenaBase) + kAvcArenaBytes);
+  // Backing SMMU tables for the largest session's arena.
+  constexpr uint32_t kLargest = 1024u << 20;
+  const unsigned arenaPages = kLargest / 4096;
+  const unsigned tablePages = vsmmu::tablePagesForRange(kIovaBase, uint64_t(kArenaBase) + kLargest);
   std::vector<uint64_t> tableMem(tablePages * 512, 0);
   std::vector<uint64_t> ucPages(vsmmu::kUcPages);
   std::vector<uint64_t> backingPages(arenaPages);
@@ -72,10 +79,8 @@ void testGeometryAndArena()
     Layout layout;
     assert(populateEncLayout(layout, g));
     assert(layout.used == 14);
-    assert(layout.bytes <= kAvcArenaBytes);
     assert(layout.bytes <= c.maxArenaMiB * 1024u * 1024u);
-    assert(layout.arenaBytes() >= layout.bytes && layout.arenaBytes() <= kAvcArenaBytes &&
-           (layout.arenaBytes() & 0x1fffffu) == 0);
+    assert(layout.arenaBytes() >= layout.bytes && (layout.arenaBytes() & 0x1fffffu) == 0);
 
     // Verify all 14 slots: ARP(0), BIN/COMV/NON_COMV/LINE/DPB(1), 4xRAW(2), 4xBS(1), 16 KiB aligned + guards.
     assert(layout.find(Arp, 0) && layout.find(Arp, 0)->port == 0 && layout.find(Arp, 0)->capacity == EncGeometry::kArpBytes);
@@ -94,71 +99,67 @@ void testGeometryAndArena()
       assert(!layout.mapped(guardPage));
     }
 
-    // Build real ARM64 stage-1 SMMU tables for the 4K8 VBR layout and walk every mapped/guard page.
-    if (c.w == 3840 && c.h == 2160 && !c.stage1 && !c.cq) {
+    // Build real ARM64 stage-1 SMMU tables for the 4K and largest layouts and walk every mapped/guard page.
+    if (c.w == 8192 || (c.w == 3840 && !c.stage1 && !c.cq)) {
       vsmmu::Tables t;
       t.cpu = tableMem.data();
       t.pa = tablePa;
       t.pageCount = tablePages;
       assert(vsmmu::build(t, ucPages.data(), vsmmu::kUcPages, scratchPa));
-      assert(buildArena(t, layout, backingPages.data(), kAvcArenaBytes));
+      assert(buildArena(t, layout, backingPages.data(), kLargest));
       const Buffer *arp = layout.find(Arp, 0);
       assert(vsmmu::walk(t, arp->iova()) == backingPages[arp->off / 4096]);
       const uint32_t arpGuard = arp->off + ((arp->capacity + 16383u) & ~16383u);
       assert(vsmmu::walk(t, kArenaBase + arpGuard) == 0);
     }
 
-    // Verify HEVC 8-bit Main (LCU=32) fits inside the same 256 MiB SMMU arena.
+    // HEVC 8-bit Main (LCU=32) within the same bound.
     assert(g.configure(c.w, c.h, c.stage1, c.cq, true));
     assert(g.hevc && g.codedWidth == ((c.w + 31u) & ~31u) && g.codedHeight == ((c.h + 31u) & ~31u));
     Layout hLayout;
     assert(populateEncLayout(hLayout, g));
-    assert(hLayout.used == 14 && hLayout.bytes <= kAvcArenaBytes &&
-           hLayout.arenaBytes() >= hLayout.bytes && hLayout.arenaBytes() <= kAvcArenaBytes &&
-           (hLayout.arenaBytes() & 0x1fffffu) == 0);
+    assert(hLayout.used == 14 && hLayout.bytes <= c.maxArenaMiB * 1024u * 1024u &&
+           hLayout.arenaBytes() >= hLayout.bytes && (hLayout.arenaBytes() & 0x1fffffu) == 0);
     if (c.w == 3840 && c.h == 2160 && !c.stage1 && !c.cq) {
       vsmmu::Tables t;
       t.cpu = tableMem.data(); t.pa = tablePa; t.pageCount = tablePages;
       assert(vsmmu::build(t, ucPages.data(), vsmmu::kUcPages, scratchPa));
-      assert(buildArena(t, hLayout, backingPages.data(), kAvcArenaBytes));
+      assert(buildArena(t, hLayout, backingPages.data(), kLargest));
       std::printf("enc_host: HEVC 4K8 S2 arena %.2f MiB (bin=%u comv=%u nonComv=%u line=%u dpb=%u)\n",
                   double(hLayout.bytes) / (1024.0 * 1024.0), g.bin, g.comv, g.nonComv, g.line, g.dpb);
     }
   }
-  assert(g.configure(3840, 2160, false, true, true));
-  { Layout over; assert(!populateEncLayout(over, g)); }
 
-  // HEVC 10-bit Main10 (P010 + TP10/QC10C DPB): 4K uses RAW=2 slots to fit inside the 256 MiB arena.
+  // HEVC 10-bit Main10 (P010 + TP10/QC10C DPB).
   assert(!g.configure(1920, 1080, false, false, false, 10)); // H.264 10-bit unsupported
-  const struct { uint32_t w, h; bool s1, cq; unsigned wantRaw; } cases10[] = {
-    {128, 128, false, false, 4},
-    {1280, 720, false, false, 4},
-    {1920, 1080, false, false, 4},
-    {3840, 2160, false, false, 2},
-    {3840, 2160, true, false, 2},
-    {3840, 2160, true, true, 2},
-    {4096, 2160, false, false, 2},
-    {4096, 2160, true, false, 2},
-    {4096, 2160, true, true, 2},
+  const struct { uint32_t w, h; bool s1, cq; } cases10[] = {
+    {128, 128, false, false},
+    {1280, 720, false, false},
+    {1920, 1080, false, false},
+    {3840, 2160, false, false},
+    {3840, 2160, true, false},
+    {3840, 2160, true, true},
+    {4096, 2160, false, false},
+    {4096, 2160, true, false},
+    {4096, 2160, true, true},
+    {4096, 2176, false, true},
   };
   for (const auto &c : cases10) {
     assert(g.configure(c.w, c.h, c.s1, c.cq, true, 10));
-    assert(g.hevc && g.bitDepth == 10 && g.inputSlots == c.wantRaw && g.stride == ((c.w * 2u + 255u) & ~255u));
+    assert(g.hevc && g.bitDepth == 10 && g.stride == ((c.w * 2u + 255u) & ~255u));
     Layout l10;
     assert(populateEncLayout(l10, g));
-    assert(l10.used == 6 + c.wantRaw + 4 && l10.bytes <= kAvcArenaBytes &&
-           l10.arenaBytes() >= l10.bytes && l10.arenaBytes() <= kAvcArenaBytes &&
-           (l10.arenaBytes() & 0x1fffffu) == 0);
+    assert(l10.used == 14 && l10.arenaBytes() >= l10.bytes && (l10.arenaBytes() & 0x1fffffu) == 0);
     if (c.w == 3840 && c.h == 2160 && !c.s1 && !c.cq) {
       vsmmu::Tables t;
       t.cpu = tableMem.data(); t.pa = tablePa; t.pageCount = tablePages;
       assert(vsmmu::build(t, ucPages.data(), vsmmu::kUcPages, scratchPa));
-      assert(buildArena(t, l10, backingPages.data(), kAvcArenaBytes));
-      std::printf("enc_host: HEVC10 4K10 S2 (RAW=%u) arena %.2f MiB (raw=%u bin=%u dpb=%u)\n",
-                  g.inputSlots, double(l10.bytes) / (1024.0 * 1024.0), g.raw, g.bin, g.dpb);
+      assert(buildArena(t, l10, backingPages.data(), kLargest));
+      std::printf("enc_host: HEVC10 4K10 S2 arena %.2f MiB (raw=%u bin=%u dpb=%u)\n",
+                  double(l10.bytes) / (1024.0 * 1024.0), g.raw, g.bin, g.dpb);
     }
   }
-  std::printf("enc_host: geometry & 256 MiB SMMU arena PASS (%zu AVC+HEVC + %zu HEVC10 configs)\n",
+  std::printf("enc_host: geometry & SMMU arena PASS (%zu AVC+HEVC + %zu HEVC10 configs)\n",
               sizeof(cases) / sizeof(cases[0]), sizeof(cases10) / sizeof(cases10[0]));
 }
 
@@ -546,7 +547,7 @@ void testScriptedHevc10Session()
   assert(g4k.configure(3840, 2160, false, false, true, 10));
   assert(g4k.bitstream == 7835648u && g4k.nonComv == 551168u && g4k.line == 1448448u && g4k.dpb == 67407872u);
   Layout l4k;
-  assert(populateEncLayout(l4k, g4k) && l4k.arenaBytes() <= kAvcArenaBytes);
+  assert(populateEncLayout(l4k, g4k));
 
   uint32_t idx = 0, cap = 0; uint8_t *dst = nullptr;
   assert(enc.acquireInput(idx, dst, cap) == 0);

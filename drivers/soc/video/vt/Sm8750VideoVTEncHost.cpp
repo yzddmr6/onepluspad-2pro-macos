@@ -922,10 +922,8 @@ int sm8750_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
   }
   case cc("esta"): {
     int32_t w = 0, ht = 0;
-    if (!paramWxh(m, n, cc(",vdi"), w, ht) || w < int32_t(sm8750video::session::EncGeometry::kMinWidth) ||
-        ht < int32_t(sm8750video::session::EncGeometry::kMinHeight) ||
-        w > int32_t(sm8750video::session::EncGeometry::kMaxWidth) ||
-        ht > int32_t(sm8750video::session::EncGeometry::kMaxHeight) || ((w | ht) & 1)) {
+    if (!paramWxh(m, n, cc(",vdi"), w, ht) ||
+        !sm8750video::session::EncGeometry::supports(uint32_t(w), uint32_t(ht), s->settings.bitDepth)) {
       sendStatus(*cb, h, kUnsupported);
       break;
     }

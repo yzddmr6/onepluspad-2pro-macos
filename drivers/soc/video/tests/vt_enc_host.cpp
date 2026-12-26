@@ -450,6 +450,11 @@ void testHevcSettingsAnnexBHvcCAndSbuf()
     assert(EncSettings::autoHevcLevel(1920, 1080, 30) == sm8750video::hevc::level(120));
     assert(EncSettings::autoHevcLevel(1920, 1080, 60) == sm8750video::hevc::level(123));
     assert(EncSettings::autoHevcLevel(3840, 2160, 30) == sm8750video::hevc::level(150));
+    assert(EncSettings::autoHevcLevel(3840, 2160, 120) == sm8750video::hevc::level(156));
+    assert(EncSettings::autoHevcLevel(4480, 2520, 30) == sm8750video::hevc::level(180));
+    assert(EncSettings::autoHevcLevel(7680, 4320, 30) == sm8750video::hevc::level(180));
+    assert(EncSettings::autoHevcLevel(7680, 4320, 60) == sm8750video::hevc::level(183));
+    assert(EncSettings::autoHevcLevel(8192, 256, 30) == sm8750video::hevc::level(150)); // 8192 > sqrt(8 * 2228224)
 
     auto setStr = [&](const char *k, const char *val) {
       Plist p; uint8_t b[256]; const uint32_t n = p.write(p.string(val), b, sizeof b);
@@ -466,10 +471,15 @@ void testHevcSettingsAnnexBHvcCAndSbuf()
            st.toHfiParams().level == sm8750video::hevc::level(153));
     assert(setStr("ProfileLevel", "HEVC_Main_4_1") == 0);
     assert(st.bitDepth == 8 && st.toHfiParams().profile == 0 && st.toHfiParams().level == sm8750video::hevc::level(123));
+    st.width = 7680; st.height = 4320;
+    assert(setStr("ProfileLevel", "HEVC_Main10_AutoLevel") == -12902 && st.bitDepth == 8);
+    assert(setStr("ProfileLevel", "HEVC_Main_AutoLevel") == 0);
     // Verify H.264 autoLevel (up to 6.0 for 4K120) and exact macOS SDK ProfileLevel acceptance/rejection.
     {
       assert(EncSettings::autoLevel(3840, 2160, 60) == 16);
       assert(EncSettings::autoLevel(3840, 2160, 120) == 17);
+      assert(EncSettings::autoLevel(7680, 4320, 30) == 17);
+      assert(EncSettings::autoLevel(4096, 128, 30) == 11); // 256 macroblocks > sqrt(8 * 3600)
       EncSettings avcSt; avcSt.width = 1920; avcSt.height = 1080; avcSt.fps = 30;
       auto setAvc = [&](const char *val) {
         Plist p; uint8_t b[256]; const uint32_t n = p.write(p.string(val), b, sizeof b);

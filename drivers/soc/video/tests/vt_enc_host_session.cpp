@@ -854,6 +854,40 @@ void testHardwareBusyFallback()
 
 } // namespace
 
+// The host answers esta with the pixel formats it takes (Epba), or refuses the size at once.
+void testFrameSizes()
+{
+  const struct { uint32_t w, h; bool ok; } sizes[] = {
+    {4480, 2520, true}, {2160, 3840, true}, {8192, 4352, true}, {8192, 4354, false}, {8194, 4320, false}, {126, 128, false},
+  };
+  for (const auto &size : sizes) {
+    host_stub::reset(false, false, false, false);
+    Transport t;
+    t.cb = HostCallbacks{&t, Transport::sendCb, host_stub::kClientTask, 5678};
+    const uint8_t uuid[16] = {3};
+    {
+      uint8_t buf[256]; Writer w(buf, sizeof buf); Plist p;
+      w.header(cc("+enc"), FlagRequest, uuid, 1);
+      w.plist(cc(",cid"), p, p.string(kHevcEncoderId));
+      assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+    }
+    uint8_t buf[128]; Writer w(buf, sizeof buf);
+    w.header(cc("esta"), FlagRequest, uuid, 2);
+    uint8_t dim[8]; put32(dim, size.w); put32(dim + 4, size.h);
+    w.raw(cc(",vdi"), cc("=wxh"), dim, 8);
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+    {
+      std::lock_guard<std::mutex> lk(t.mtx);
+      const auto &last = t.msgs.back().bytes;
+      Header h; int32_t err = 0;
+      assert(header(last.data(), uint32_t(last.size()), h));
+      assert(size.ok ? h.type == cc("Epba")
+                     : h.type == cc("esta") && paramS32(last.data(), uint32_t(last.size()), cc(",err"), err) && err == -12910);
+    }
+    sm8750_video_vtenc_destroy(&t.sessionSlot);
+  }
+}
+
 void testPipelinedTwoSlotWaitAndMixedRange(bool main10 = false)
 {
   host_stub::reset(false, false, false, main10);
@@ -1016,9 +1050,10 @@ int main()
   testPipelinedTwoSlotWaitAndMixedRange(false);
   testPipelinedTwoSlotWaitAndMixedRange(true);
   testHardwareBusyFallback();
+  testFrameSizes();
   testForeignSurfaceRefused();
   sm8750video::vtsurface::releaseSurfaceRoot();
   std::printf("vt_enc_host_session: ALL PASS (AVC+HEVC8+HEVC10 unfragmented + >16KiB fragmented + busy-fallback"
-              " + foreign surface refused)\n");
+              " + frame sizes + foreign surface refused)\n");
   return 0;
 }
