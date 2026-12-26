@@ -330,7 +330,9 @@ def apfs_tools(work, root):
     """Static arm64 mkapfs, apfsck (the pinned apfsprogs with apfs_vm.py's patches) and macho-inventory, for the
     on-tablet assembly in /opt/erhai/bin."""
     sysroot = work / 'build-sysroot'
-    flags = f'--sysroot={sysroot} -O2'
+    # Ubuntu cross GCC searches its own glibc before --sysroot, including startup objects and libc.a.
+    flags = (f'--sysroot={sysroot} -isystem {sysroot}/usr/include/aarch64-linux-gnu -isystem {sysroot}/usr/include '
+             f'-B{sysroot}/usr/lib/aarch64-linux-gnu/ -O2')
     out = root / 'opt/erhai/bin'
     out.mkdir(parents=True)
     for tool in ('mkapfs', 'apfsck'):
