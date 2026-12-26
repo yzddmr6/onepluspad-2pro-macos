@@ -695,7 +695,7 @@ run = "python3 drivers/soc/power/compile.py --header boards/erhai/board.toml $OU
 
 [[test]]
 name = "power-source"
-paths = ["drivers/soc/power/compile.py", "drivers/soc/power/ChargeBoard.h", "drivers/soc/power/PowerSource.cpp", "drivers/soc/power/PowerSource.h", "drivers/soc/power/PowerSourceMap.h", "drivers/soc/power/PowerValues.h", "drivers/soc/power/BatteryWire.h", "drivers/soc/power/Sm8750Power/ChargeContract.h", "drivers/soc/power/protocol/", "drivers/soc/power/tests/power-source/", "boards/erhai/board.toml"]
+paths = ["drivers/soc/power/compile.py", "drivers/soc/power/ChargeBoard.h", "drivers/soc/power/PowerSource.cpp", "drivers/soc/power/PowerSource.h", "drivers/soc/power/BatteryReadings.h", "drivers/soc/power/PowerSourceMap.h", "drivers/soc/power/PowerValues.h", "drivers/soc/power/BatteryWire.h", "drivers/soc/power/Sm8750Power/ChargeContract.h", "drivers/soc/power/protocol/", "drivers/soc/power/tests/power-source/", "boards/erhai/board.toml"]
 run = "python3 drivers/soc/power/compile.py --header boards/erhai/board.toml $OUT/ErhaiPowerBoard.h && c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power/tests/power-source -I$OUT -Idrivers/soc/power -Idrivers/soc/power/protocol -Idrivers/soc/power/Sm8750Power drivers/soc/power/tests/power-source/power_source.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
@@ -2066,3 +2066,14 @@ paths = [
   "tests/adt/test_cpu_topology.py",
 ]
 run = "PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests/adt/test_cpu_topology.py"
+
+[[test]]
+name = "hid-sensor-service"
+paths = ["drivers/common/hid/", "drivers/soc/thermal/", "drivers/soc/power/"]
+run = '''
+mkdir -p "$OUT/host/IOKit/hid" "$OUT/host/IOKit/hidevent" "$OUT/host/libkern/c++" "$OUT/host/kern"
+for h in IOKit/IOService.h IOKit/IOLib.h IOKit/IOTypes.h IOKit/hidevent/IOHIDEventService.h libkern/c++/OSObject.h libkern/c++/OSBoolean.h libkern/c++/OSNumber.h libkern/c++/OSString.h kern/clock.h; do
+  echo '#include "hid_sensor_fixture.h"' > "$OUT/host/$h"
+done
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/host" -Idrivers/common/hid -Idrivers/common/hid/tests -Idrivers/soc/thermal -Idrivers/soc/power drivers/common/hid/tests/hid_sensor_host.cpp -o "$OUT/t" && "$OUT/t"
+'''

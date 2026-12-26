@@ -26,6 +26,7 @@
 #include "ErhaiThermalConnectors.h"   // generated from board.toml [thermal] (board-header.py)
 #include "Governor.h"
 #include "ThermalEnvelope.h"
+#include "Sm8750ThermalHid.h"
 using namespace sm8750thermal;
 
 extern "C" {
@@ -207,6 +208,7 @@ class Sm8750Thermal : public IOService {
     IOWorkLoop *loop = nullptr;
     IOTimerEventSource *timer = nullptr;
     thread_call_t shutdownCall = nullptr;
+    Sm8750ThermalHidService *hid_[3]{};
     bool prepareHardware();
     void startPolling();
     void initScmi();
@@ -515,10 +517,8 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
     snprintf(name, sizeof(name), "cpu%u-cap-khz", d);
     setProperty(name, cap ? dom.levels[scmi::fastestAtMost(dom, cap)].khz : 0u, 32);
     snprintf(name, sizeof(name), "cpu%u-cooling-state", d); setProperty(name, coolingState, 32);
-    if (hottestDeciC[d] > -2049) {
-        snprintf(name, sizeof(name), "cpu%u-temp-deci-c", d);
-        setProperty(name, uint64_t(uint32_t(hottestDeciC[d])), 32);
-    }
+    if (hottestDeciC[d] > -2049)
+        setProperty(kCpuTempKeys[d], uint64_t(uint32_t(hottestDeciC[d])), 32);
     snprintf(name, sizeof(name), "cpu%u-boost-samples", d); setProperty(name, boostSamples[d], 64);
     snprintf(name, sizeof(name), "cpu%u-level-changes", d);
     setProperty(name, __atomic_load_n(&schedState.levelChanges[d], __ATOMIC_RELAXED), 64);
@@ -636,7 +636,7 @@ void Sm8750Thermal::poll() {
     gpuVote.update(gpuCap, gpuCap, gpuCeiling, adreno830_dcvs_park_if_above);
     setProperty("gpu-cooling-state", gpuState, 32);
     setProperty("gpu-ceiling-khz", gpuCap, 32);
-    if (hottestDeciC[2] > -2049) setProperty("gpu-temp-deci-c", uint64_t(uint32_t(hottestDeciC[2])), 32);
+    if (hottestDeciC[2] > -2049) setProperty(kGpuTempKey, uint64_t(uint32_t(hottestDeciC[2])), 32);
     const int peakCpu = hottestDeciC[0] > hottestDeciC[1] ? hottestDeciC[0] : hottestDeciC[1];
     setProperty("cpu-input-boosts", __atomic_load_n(&schedState.inputBoosts, __ATOMIC_RELAXED), 64);
     publishThermalPressure(zones.stage(), speedPct, peakCpu);
@@ -745,6 +745,8 @@ void Sm8750Thermal::startPolling() {
     IOLog("Sm8750Thermal: XO conversion %s\n", adcReady ? "available" : "unavailable");
     timer->setTimeoutMS(1);
     registerService();
+    if (!sm8750_hid::start(this, hid_, kThermalHidSensors, readHid, this, "Sm8750Thermal"))
+        IOLog("Sm8750Thermal: HID sensor publication incomplete\n");
 }
 #include "ThermalServiceStart.inc"
 
@@ -765,6 +767,7 @@ IOReturn Sm8750Thermal::callPlatformFunction(const OSSymbol *functionName, bool 
 }
 
 void Sm8750Thermal::stop(IOService *provider) {
+    sm8750_hid::stop(hid_, "Sm8750Thermal");
     if (taskDemand) unregisterPerfcontrol();
     if (__atomic_exchange_n(&attached, false, __ATOMIC_ACQ_REL)) {
         timer->cancelTimeout();

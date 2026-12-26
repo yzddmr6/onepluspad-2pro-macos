@@ -4,6 +4,7 @@
 #include "BatteryWire.h"
 #include "ChargeContract.h"
 #include "PowerSourceMap.h"
+#include "BatteryReadings.h"
 namespace erhaipower {
 bool publish(IOService *owner, const PbmState &battery, const Sm8750ChargeContract &contract,
              const ChargeView &view, uint64_t now);

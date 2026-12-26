@@ -15,6 +15,7 @@
 #include "UsbcWake.h"
 #include <Sm8750PowerContract.h>
 #include "ErhaiGauge.h"
+#include "ErhaiPowerHid.h"
 #include "Sm8750TlmmPins.h"
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSNumber.h>
@@ -1033,8 +1034,10 @@ extern "C" bool erhai_power_set_smc_charge_limit(unsigned percent, uint8_t flags
 
 class ErhaiPower : public IOService {
     OSDeclareDefaultStructors(ErhaiPower)
+    ErhaiPowerHidService *hid_[3]{};
 public:
     void stop(IOService *provider) override {
+        sm8750_hid::stop(hid_, "ErhaiPower");
         // The worker returns to 5 V and drops its sleep assertion on its next decision.
         __atomic_store_n(&erhaipower::pdStop, true, __ATOMIC_RELAXED);
         IOService::stop(provider);
@@ -1059,7 +1062,10 @@ public:
         return kIOReturnSuccess;
     }
     bool start(IOService *provider) override {
-        return IOService::start(provider) && erhaipower::start(this);
+        if (!IOService::start(provider) || !erhaipower::start(this)) return false;
+        if (!sm8750_hid::start(this, hid_, erhaipower::kBatteryHidSensors, erhaipower::readBatteryHid, nullptr, "ErhaiPower"))
+            IOLog("ErhaiPower: HID sensor publication incomplete\n");
+        return true;
     }
 };
 OSDefineMetaClassAndStructors(ErhaiPower, IOService)

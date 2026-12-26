@@ -6,6 +6,7 @@
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSString.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
@@ -14,6 +15,8 @@
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSSymbol.h>
 #include <pexpert/pexpert.h>
+
+namespace erhaipower { static IOLock *propertyLock; }
 
 // macOS 27.3's powerd reads the battery per pack and per bank: the pack's BatteryData, then each AppleSmartBatteryBank child's
 // (_readPackAndBankBatteryData, every 250 ms while a bank is missing). This pack is one bank.
@@ -144,7 +147,32 @@ public:
         property("PowerTelemetryData", telemetry);
         telemetry->release();
     }
+    void drop(const char *name) {
+        const OSSymbol *key = OSSymbol::withCString(name);
+        if (!key) return;
+        properties->removeObject(key);
+        removeProperty(key);
+        OSSafeReleaseNULL(key);
+    }
+    void staleReadings() {
+        static const char *const top[] = {erhaipower::kBatteryTemperatureKey, erhaipower::kBatteryCurrentKey,
+                                          erhaipower::kBatteryVoltageKey, erhaipower::kBatteryAmperageKey};
+        for (const char *key : top) drop(key);
+        const OSSymbol *dataKey = OSSymbol::withCString("BatteryData");
+        OSDictionary *data = dataKey ? OSDynamicCast(OSDictionary, properties->getObject(dataKey)) : nullptr;
+        OSDictionary *copy = data ? OSDictionary::withDictionary(data) : nullptr; OSSafeReleaseNULL(dataKey);
+        if (!copy) { drop("BatteryData"); if (pack) pack->removeProperty("BatteryData"); if (bank) bank->removeProperty("BatteryData"); return; }
+        static const char *const nested[] = {erhaipower::kBatteryTemperatureKey, erhaipower::kBatteryVirtualTemperatureKey,
+                                              erhaipower::kBatteryCurrentKey, erhaipower::kBatteryVoltageKey, erhaipower::kBatteryAverageCurrentKey};
+        for (const char *key : nested) { const OSSymbol *s = OSSymbol::withCString(key); if (s) copy->removeObject(s); OSSafeReleaseNULL(s); }
+        property("BatteryData", copy); setProperty("BatteryData", copy);
+        if (pack) pack->setProperty("BatteryData", copy);
+        if (bank) bank->setProperty("BatteryData", copy);
+        copy->release();
+    }
     bool apply(const PbmState &b, const Sm8750ChargeContract &c, const erhaipower::ChargeView &view, uint64_t now) {
+        IOLock *const lock = erhaipower::propertyLock;
+        if (lock) IOLockLock(lock);
         bool newPack = false;
         const int32_t *v = b.value;
         auto p = erhaipower::mapPower(b, c, view, now);
@@ -178,12 +206,12 @@ public:
         setMaxCapacity(100);
         setVoltage(v[PbmVoltage] / 1000);
         setAmperage((int)(net / 1000));
-        number("InstantAmperage", net / 1000);
-        number("Temperature", v[PbmTemperature]);
+        number(erhaipower::kBatteryCurrentKey, net / 1000);
+        number(erhaipower::kBatteryTemperatureKey, v[PbmTemperature]);
         if (OSDictionary *batteryData = OSDictionary::withCapacity(17)) {
-            telemetryNumber(batteryData, "Temperature", (int64_t)v[PbmTemperature]);
-            telemetryNumber(batteryData, "VirtualTemperature", (int64_t)v[PbmTemperature]);
-            adapterNumber(batteryData, "Voltage", (uint32_t)p.voltageMv);
+            telemetryNumber(batteryData, erhaipower::kBatteryTemperatureKey, (int64_t)v[PbmTemperature]);
+            telemetryNumber(batteryData, erhaipower::kBatteryVirtualTemperatureKey, (int64_t)v[PbmTemperature]);
+            adapterNumber(batteryData, erhaipower::kBatteryVoltageKey, (uint32_t)p.voltageMv);
             adapterNumber(batteryData, "StateOfCharge", (uint32_t)p.percent);
             adapterNumber(batteryData, "DesignCapacity", (uint32_t)p.designMah);
             adapterNumber(batteryData, "FullChargeCapacity", (uint32_t)p.fullMah);
@@ -193,8 +221,8 @@ public:
             adapterNumber(batteryData, "AppleRawCurrentCapacity", (uint32_t)p.rawMah);
             adapterNumber(batteryData, "AppleRawMaxCapacity", (uint32_t)p.fullMah);
             adapterNumber(batteryData, "AvgTimeToEmpty", p.toEmpty);
-            telemetryNumber(batteryData, "AverageCurrent", (int64_t)p.amperageMa);
-            telemetryNumber(batteryData, "InstantAmperage", (int64_t)p.amperageMa);
+            telemetryNumber(batteryData, erhaipower::kBatteryAverageCurrentKey, (int64_t)p.amperageMa);
+            telemetryNumber(batteryData, erhaipower::kBatteryCurrentKey, (int64_t)p.amperageMa);
             adapterNumber(batteryData, "FullyCharged", p.full ? 1u : 0u);
             if (packCycles.known) adapterNumber(batteryData, "CycleCount", packCycles.count);
             if (packSerial) batteryData->setObject("Serial", packSerial);
@@ -248,6 +276,7 @@ public:
         updatedCharging = charging;
         updatedPercent = p.percent;
         reported = r;
+        if (lock) IOLockUnlock(lock);
         // As AppleSmartBattery does on every poll at the critical level: IOPMrootDomain drops the repeats.
         if (r.critical)
             if (IOPMrootDomain *root = getPMRootDomain()) root->receivePowerNotification(kIOPMPowerEmergency);
@@ -260,11 +289,15 @@ public:
         updateStatus();
     }
     void stale() {
+        IOLock *const lock = erhaipower::propertyLock;
+        if (lock) IOLockLock(lock);
         updated = 0;
+        staleReadings();
         property("TelemetryValid", kOSBooleanFalse);
         chargeReason(0);
         adapter({});
         powerTelemetry({});
+        if (lock) IOLockUnlock(lock);
         updateStatus();
     }
 };
@@ -273,17 +306,39 @@ OSDefineMetaClassAndStructors(AppleSmartBattery, IOPMPowerSource)
 namespace erhaipower {
 static AppleSmartBattery *published;
 
-void invalidate() { if (published) published->stale(); }
+bool batteryReading(ReadingField field, int32_t *value) {
+    if (!value || unsigned(field) > ReadingVoltage) return false;
+    AppleSmartBattery *battery = __atomic_load_n(&published, __ATOMIC_ACQUIRE);
+    IOLock *lock = battery ? propertyLock : nullptr;
+    if (!lock) return false;
+    const OSSymbol *key = OSSymbol::withCString(batteryReadingKey(field));
+    if (!key) return false;
+    IOLockLock(lock);
+    OSObject *object = battery->getPSProperty(key);
+    OSNumber *number = OSDynamicCast(OSNumber, object);
+    const bool ok = number != nullptr;
+    if (ok) *value = int32_t(number->unsigned32BitValue());
+    IOLockUnlock(lock);
+    OSSafeReleaseNULL(key);
+    return ok;
+}
+
+void invalidate() {
+    AppleSmartBattery *battery = __atomic_load_n(&published, __ATOMIC_ACQUIRE);
+    if (battery) battery->stale();
+}
 
 bool publish(IOService *owner, const PbmState &b, const Sm8750ChargeContract &c, const ChargeView &view, uint64_t now) {
     const int fields[] = {PbmStatus, PbmPresent, PbmCapacity, PbmVoltage, PbmCurrent, PbmTemperature,
                           PbmChargeCounter, PbmDesign, PbmFull, PbmUsbOnline};
     for (int field : fields) if (!pagani_bm_has(&b, field)) return false;
     if (!mapPower(b, c, view, now).valid) return false;
-    if (published) {
-        const bool newPack = published->apply(b, c, view, now);
-        if (newPack) published->registerPack();
-        published->update(now);
+    if (!propertyLock && !(propertyLock = IOLockAlloc())) return false;
+    AppleSmartBattery *current = __atomic_load_n(&published, __ATOMIC_ACQUIRE);
+    if (current) {
+        const bool newPack = current->apply(b, c, view, now);
+        if (newPack) current->registerPack();
+        current->update(now);
         return true;
     }
     AppleSmartBattery *battery = OSTypeAlloc(AppleSmartBattery);
@@ -293,7 +348,7 @@ bool publish(IOService *owner, const PbmState &b, const Sm8750ChargeContract &c,
     const bool newPack = battery->apply(b, c, view, now);
     if (newPack) battery->registerPack();
     battery->update(now);
-    published = battery;
+    __atomic_store_n(&published, battery, __ATOMIC_RELEASE);
     battery->registerService();
     return true;
 }

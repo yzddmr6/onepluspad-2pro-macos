@@ -14,6 +14,12 @@
 #define OSDynamicCast(type, value) dynamic_cast<type *>(value)
 #define OSSafeReleaseNULL(value) do { if ((value) != nullptr) (value)->release(); (value) = nullptr; } while (0)
 
+struct IOLock {};
+inline IOLock *IOLockAlloc() { return new IOLock(); }
+inline void IOLockFree(IOLock *lock) { delete lock; }
+inline void IOLockLock(IOLock *) {}
+inline void IOLockUnlock(IOLock *) {}
+
 class OSObject {
 public:
     mutable unsigned refs = 1;
@@ -45,6 +51,7 @@ public:
     OSNumber(uint64_t value, unsigned bits) : value_(value), bits_(bits) {}
     static OSNumber *withNumber(uint64_t value, unsigned bits) { return new OSNumber(value, bits); }
     uint64_t unsigned64BitValue() const { return value_; }
+    uint32_t unsigned32BitValue() const { return uint32_t(value_); }
     unsigned numberOfBits() const { return bits_; }
     uint64_t value() const { return value_; }
     unsigned bits() const { return bits_; }
@@ -85,6 +92,11 @@ class OSDictionary : public OSObject {
     std::map<std::string, OSObject *> items_;
 public:
     static OSDictionary *withCapacity(unsigned) { return new OSDictionary(); }
+    static OSDictionary *withDictionary(const OSDictionary *other) {
+        OSDictionary *copy = new OSDictionary();
+        for (const auto &item : other->items_) copy->setObject(item.first.c_str(), item.second);
+        return copy;
+    }
     bool setObject(const char *key, OSObject *value) {
         if (!key || !value) return false;
         auto found = items_.find(key);
@@ -103,6 +115,12 @@ public:
     OSObject *getObject(const OSSymbol *key) const {
         return key ? getObject(key->string().c_str()) : nullptr;
     }
+    void removeObject(const char *key) {
+        auto found = items_.find(key ? key : "");
+        if (found != items_.end()) { found->second->release(); items_.erase(found); }
+    }
+    void removeObject(const OSSymbol *key) { if (key) removeObject(key->string().c_str()); }
+    const std::map<std::string, OSObject *> &items() const { return items_; }
     ~OSDictionary() override {
         for (auto &item : items_) item.second->release();
     }
@@ -111,10 +129,11 @@ public:
 class IOService : public OSObject {
     std::map<std::string, OSObject *> properties_;
 public:
+    std::vector<IOService *> children;
     bool registered_ = false;
     virtual bool init() { return true; }
     virtual void free() {}
-    bool attach(IOService *) { return true; }
+    bool attach(IOService *provider) { if (provider) provider->children.push_back(this); return true; }
     void registerService(unsigned = 0) { registered_ = true; }
     bool setProperty(const char *key, OSObject *value) {
         if (!key || !value) return false;
@@ -130,30 +149,35 @@ public:
         number->release();
         return ok;
     }
+    OSObject *copyProperty(const char *key) const {
+        auto found = properties_.find(key ? key : "");
+        if (found == properties_.end()) return nullptr;
+        found->second->retain();
+        return found->second;
+    }
+    void removeProperty(const char *key) {
+        auto found = properties_.find(key ? key : "");
+        if (found != properties_.end()) { found->second->release(); properties_.erase(found); }
+    }
+    void removeProperty(const OSSymbol *key) { if (key) removeProperty(key->string().c_str()); }
     ~IOService() override {
         for (auto &property : properties_) property.second->release();
     }
 };
 
 class IOPMPowerSource : public IOService {
-    std::map<std::string, OSObject *> psProperties_;
+protected:
+    OSDictionary *properties = OSDictionary::withCapacity(0);
     bool charging_ = false;
 public:
     unsigned statusUpdates = 0;
-    ~IOPMPowerSource() override {
-        for (auto &property : psProperties_) property.second->release();
-    }
+    ~IOPMPowerSource() override { properties->release(); }
     void setPSProperty(const OSSymbol *key, OSObject *value) {
         assert(key && value);
-        auto found = psProperties_.find(key->string());
-        if (found != psProperties_.end()) found->second->release();
-        value->retain();
-        psProperties_[key->string()] = value;
+        properties->setObject(key, value);
     }
-    OSObject *psProperty(const char *key) const {
-        auto found = psProperties_.find(key ? key : "");
-        return found == psProperties_.end() ? nullptr : found->second;
-    }
+    OSObject *getPSProperty(const OSSymbol *key) { return properties->getObject(key); }
+    OSObject *psProperty(const char *key) const { return properties->getObject(key); }
     void setBatteryInstalled(bool) {}
     void setExternalConnected(bool) {}
     void setExternalChargeCapable(bool) {}
@@ -163,11 +187,26 @@ public:
     void setAtCriticalLevel(bool) {}
     void setCurrentCapacity(unsigned) {}
     void setMaxCapacity(unsigned) {}
-    void setVoltage(int) {}
-    void setAmperage(int) {}
+    void setVoltage(int mv) {
+        OSNumber *n = OSNumber::withNumber(uint64_t(uint32_t(mv)), 32);
+        const OSSymbol *key = OSSymbol::withCString("Voltage");
+        if (n && key) setPSProperty(key, n);
+        if (key) key->release();
+        if (n) n->release();
+    }
+    void setAmperage(int ma) {
+        OSNumber *n = OSNumber::withNumber(uint64_t(int64_t(ma)), 32);
+        const OSSymbol *key = OSSymbol::withCString("Amperage");
+        if (n && key) setPSProperty(key, n);
+        if (key) key->release();
+        if (n) n->release();
+    }
     void setCycleCount(int) {}
     void setTimeRemaining(int) {}
-    void updateStatus() { ++statusUpdates; }
+    void updateStatus() {
+        for (const auto &item : properties->items()) setProperty(item.first.c_str(), item.second);
+        ++statusUpdates;
+    }
 };
 
 class IOPMrootDomain : public OSObject {

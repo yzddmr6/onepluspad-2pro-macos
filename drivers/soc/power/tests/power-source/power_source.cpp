@@ -21,6 +21,7 @@ static PbmState makeBattery(int32_t vbatUv, int32_t currentUa, bool online) {
     set(PbmChargeCounter, 9840000);
     set(PbmDesign, 12140000);
     set(PbmFull, 12000000);
+    set(PbmCycles, 0);
     set(PbmUsbOnline, online ? 1 : 0);
     set(PbmUsbVoltage, 5000000);
     set(PbmUsbCurrent, 1500000);
@@ -55,6 +56,25 @@ int main() {
     const OSBoolean *full = dynamic_cast<const OSBoolean *>(published->psProperty("FullyCharged"));
     assert(full && full->getValue() == false);
     checkReason(0x01000000u);
+    assert(published->children.size() == 1);
+    auto *pack = dynamic_cast<AppleSmartBatteryPack *>(published->children[0]);
+    assert(pack && pack->children.size() == 1);
+    auto *bank = dynamic_cast<AppleSmartBatteryBank *>(pack->children[0]);
+    assert(bank);
+    OSNumber *alias = dynamic_cast<OSNumber *>(published->copyProperty("Amperage"));
+    assert(alias && alias->bits() == 32); alias->release();
+    {
+        int32_t v = 0;
+        assert(batteryReading(ReadingVoltage, &v) && v == 4000);
+        assert(batteryReading(ReadingCurrent, &v) && v == 1500);
+        assert(batteryReading(ReadingTemperature, &v) && v == 3120);
+        OSNumber *n = dynamic_cast<OSNumber *>(published->copyProperty("Voltage"));
+        assert(n && n->bits() == 32 && int32_t(n->unsigned32BitValue()) == 4000); n->release();
+        n = dynamic_cast<OSNumber *>(published->copyProperty("InstantAmperage"));
+        assert(n && n->bits() == 32 && int32_t(n->unsigned32BitValue()) == 1500); n->release();
+        n = dynamic_cast<OSNumber *>(published->copyProperty("Temperature"));
+        assert(n && n->bits() == 32 && int32_t(n->unsigned32BitValue()) == 3120); n->release();
+    }
 
     view.limitHeld = false;
     assert(publish(&owner, battery, contract, view, 10000));
@@ -68,6 +88,29 @@ int main() {
     const OSBoolean *valid = dynamic_cast<const OSBoolean *>(published->psProperty("TelemetryValid"));
     assert(valid && valid->getValue() == false);
     checkReason(0);
+    {
+        int32_t v = 0;
+        assert(!batteryReading(ReadingVoltage, &v) && !batteryReading(ReadingCurrent, &v) && !batteryReading(ReadingTemperature, &v));
+        assert(published->copyProperty("Temperature") == nullptr);
+        assert(published->copyProperty("InstantAmperage") == nullptr);
+        assert(published->copyProperty("Voltage") == nullptr);
+        assert(published->copyProperty("Amperage") == nullptr);
+        auto checkData = [](IOService *service) {
+            OSDictionary *data = dynamic_cast<OSDictionary *>(service->copyProperty("BatteryData"));
+            assert(data);
+            assert(data->getObject("Temperature") == nullptr && data->getObject("VirtualTemperature") == nullptr);
+            assert(data->getObject("InstantAmperage") == nullptr && data->getObject("AverageCurrent") == nullptr);
+            assert(data->getObject("Voltage") == nullptr);
+            assert(data->getObject("StateOfCharge") && data->getObject("DesignCapacity") && data->getObject("FullChargeCapacity"));
+            assert(data->getObject("MaxCapacity") && data->getObject("RemainingCapacity") && data->getObject("NominalChargeCapacity"));
+            assert(data->getObject("AppleRawCurrentCapacity") && data->getObject("AppleRawMaxCapacity"));
+            assert(data->getObject("AvgTimeToEmpty") && data->getObject("FullyCharged") && data->getObject("Serial"));
+            data->release();
+        };
+        checkData(published);
+        checkData(pack);
+        checkData(bank);
+    }
 
     PbmState offline = makeBattery(4000000, 1500000, false);
     view.online = false;
@@ -182,6 +225,20 @@ int main() {
     valid = dynamic_cast<const OSBoolean *>(published->psProperty("TelemetryValid"));
     assert(valid && valid->getValue() == true && published->statusUpdates == staleBase + 2);
 
-    puts("PowerSource: ChargerData NotChargingReason is 64-bit, resets on release/stale, and announces at bounded rate");
+    {
+        PbmState cold = makeBattery(4000000, 1500000, false);
+        cold.value[PbmTemperature] = -500;
+        view.online = false;
+        view.limitHeld = false;
+        assert(publish(&owner, cold, contract, view, 102300));
+        int32_t v = 0;
+        assert(batteryReading(ReadingTemperature, &v) && v == -500);
+        assert(batteryReading(ReadingCurrent, &v) && v == -1500);
+        OSNumber *n = dynamic_cast<OSNumber *>(published->copyProperty("Temperature"));
+        assert(n && n->bits() == 32 && int32_t(n->unsigned32BitValue()) == -500); n->release();
+        n = dynamic_cast<OSNumber *>(published->copyProperty("InstantAmperage"));
+        assert(n && n->bits() == 32 && int32_t(n->unsigned32BitValue()) == -1500); n->release();
+    }
+    puts("PowerSource: battery HID readings, 32-bit signed values and stale invalidation agree with published properties");
     return 0;
 }
