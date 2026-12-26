@@ -405,6 +405,9 @@ class TabletInstaller(main.Installer):
         self.need_room(root, [size - part.stat().st_size if part.is_file() else size])
         module['download'](url, image, module['Progress'](arrived, 'download', size), check)
         image.unlink()
+        if sha256:
+            runpy.run_path(str(main.MEMORY_RULES))['check_installer_ramoops'](
+                self.path('/sys/firmware/fdt'), staged / 'erhai.dtb')
         self.start_env(root, env_directory(version, (staged / 'cmdline').read_text()), staged)
 
     def start_env(self, root, directory, staged=None):

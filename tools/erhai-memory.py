@@ -73,24 +73,57 @@ def pairs(data):
     return [[a, a+n] for a, n in struct.iter_unpack('>QQ', data) if n]
 
 
-def extract(path):
-    dt, retained = nodes(path.read_bytes())
-    for node in ('', '/reserved-memory'):
-        if any(int.from_bytes(dt[node][key], 'big') != 2 for key in ('#address-cells', '#size-cells')):
-            raise ValueError('Expected two address and two size cells')
+def check_cells(prop):
+    if any(int.from_bytes(prop[key], 'big') != 2 for key in ('#address-cells', '#size-cells')):
+        raise ValueError('Expected two address and two size cells')
+
+
+def ddr_banks(dt):
     banks = []
     for k, v in dt['/ddr-regions'].items():
         if re.fullmatch(r'region[0-9]+', k):
             banks.extend(pairs(v[:16]))
-    banks.sort()
+    return sorted(banks)
+
+
+def enabled(prop):
+    return prop.get('status', b'okay\0').rstrip(b'\0') in (b'ok', b'okay')
+
+
+def reservations(dt):
+    for path, prop in dt.items():
+        if path.startswith('/reserved-memory/') and path.count('/') == 2 and 'reg' in prop and enabled(prop):
+            yield prop
+
+
+def check_installer_ramoops(live, target):
+    # LinuxFdtTransplant.h takes DDR from ABL but keeps the new installer's reserved-memory.
+    dt, _ = nodes(target.read_bytes())
+    ranges = []
+    for prop in reservations(dt):
+        if b'ramoops' in prop.get('compatible', b'').split(b'\0'):
+            check_cells(dt['/reserved-memory'])
+            ranges.extend(pairs(prop['reg']))
+    if not ranges:
+        return
+    abl, _ = nodes(live.read_bytes())
+    if subtract(ranges, ddr_banks(abl)):
+        raise ValueError("The new installer's ramoops reservation extends outside this tablet's DDR")
+
+
+def extract(path):
+    dt, retained = nodes(path.read_bytes())
+    for node in ('', '/reserved-memory'):
+        check_cells(dt[node])
+    banks = ddr_banks(dt)
     hlos = []
     for path, prop in dt.items():
-        if prop.get('status', b'okay\0').rstrip(b'\0') not in (b'ok', b'okay'):
+        if not enabled(prop):
             continue
         if path.count('/') == 1 and prop.get('device_type') == b'memory\0':
             hlos.extend(pairs(prop['reg']))
-        if path.startswith('/reserved-memory/') and path.count('/') == 2 and 'reg' in prop:
-            retained.extend(pairs(prop['reg']))
+    for prop in reservations(dt):
+        retained.extend(pairs(prop['reg']))
     layout = physical_layout(banks, hlos, retained)
     return {name: layout[name] for name in ('banks', 'granted', 'reserved')}
 

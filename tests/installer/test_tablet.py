@@ -13,6 +13,7 @@ import runpy
 import shlex
 import shutil
 import socket
+import struct
 import sys
 import tempfile
 import threading
@@ -64,8 +65,8 @@ OWN_DIR = tablet.DIR + '/0.16.0-a1a1a1a1'
 
 def released_env(image):
     """The environment in a release's IMAGE (b'installer-vX.Y.Z')."""
-    return {name: image + b' ' + name.encode() for name in tablet.ENV[:3]} | dict(
-        cmdline=b'erhai.installer=1 erhai.initrd_sha256=' + host.sha(image).encode())
+    return {'Image': image + b' Image', 'initramfs.img': image + b' initramfs.img', 'erhai.dtb': host.fdt(reserved=None),
+            'cmdline': b'erhai.installer=1 erhai.initrd_sha256=' + host.sha(image).encode()}
 
 
 class Stop(Exception):
@@ -1768,6 +1769,37 @@ class SelfUpdate(unittest.TestCase):
                 mock.patch.object(shutil, 'rmtree', removed):
             self.update(t, release)
         self.assertEqual(order[:order.index('remove') + 1], [*tablet.ENV, 'sync', Path(main.MENU).name, 'sync', 'remove'])
+
+    def test_the_new_installers_ramoops_must_fit_the_live_ddr_banks(self):
+        low = (0x80000000, 0x100000000)
+        eight = [low, (0x880000000, 0xa00000000)]
+        twelve = [low, (0x880000000, 0xb00000000)]
+        adjacent = [low, (0x880000000, 0x9fff80000), (0x9fff80000, 0xb00000000)]
+        split = [low, (0x880000000, 0x9fff80000), (0x9fff90000, 0xb00000000)]
+        release = Release('0.17.0')
+        for banks, address, status, fits in (
+                (eight, 0xafff00000, b'okay', False), (eight, 0x9fff80000, b'ok', False),
+                (split, 0x9fff00000, b'okay', False), (eight, 0xafff00000, b'disabled', True),
+                (eight, 0x9fff00000, b'okay', True), (twelve, 0xafff00000, b'okay', True),
+                (adjacent, 0x9fff00000, b'okay', True)):
+            t = self.tablet()
+            (t.root / 'sys/firmware/fdt').write_bytes(host.fdt(banks, banks))
+            prop = {'reg': struct.pack('>QQ', address, 0x100000), 'status': status + b'\0',
+                    'compatible': b'vendor,log\0ramoops\0'}
+            other = {'reg': struct.pack('>QQ', 0xc00000000, 0x100000), 'compatible': b'other-ramoops\0'}
+            target = host.fdt(reserved=[('other@c00000000', other), (f'log@{address:x}', prop)])
+            files = released_env(release.image) | {'erhai.dtb': target}
+            before = t.esp()
+            with self.subTest(banks=banks, address=hex(address), status=status), \
+                    mock.patch(__name__ + '.released_env', return_value=files):
+                if fits:
+                    self.update(t, release)
+                    self.assertEqual(self.started(t)[1], files)
+                else:
+                    with self.assertRaisesRegex(ValueError, 'ramoops.*DDR'):
+                        self.update(t, release)
+                    self.assertEqual(t.esp(), before)
+                    self.assertEqual(t.events, [])
 
     def test_an_image_that_is_not_the_released_one_changes_nothing(self):
         t = self.tablet()

@@ -211,7 +211,7 @@ ANDROID_SOC0 = dict(hw_platform=b'MTP\n', platform_subtype=b'Unknown\n', platfor
                     platform_version=b'65536\n', revision=b'2.0\n', soc_id=b'639\n')
 
 
-def fdt(banks, granted):
+def fdt(banks=(), granted=(), reserved=()):
     """A flattened device tree holding what tools/erhai-memory.py reads: two-cell address and size, the DDR regions
     and the memory ABL grants."""
     strings, body, offsets = bytearray(), bytearray(), {}
@@ -229,10 +229,20 @@ def fdt(banks, granted):
             child()
         body.extend(struct.pack('>I', 2))
 
-    node('', {'#address-cells': cells, '#size-cells': cells},
-         lambda: node('ddr-regions', {f'region{i}': pairs([row]) for i, row in enumerate(banks)}),
-         lambda: node('memory@80000000', {'device_type': b'memory\0', 'reg': pairs(granted)}),
-         lambda: node('reserved-memory', {'#address-cells': cells, '#size-cells': cells, 'ranges': b''}))
+    def reservations():
+        for name, props in reserved:
+            node(name, props)
+
+    def children():
+        if banks:
+            node('ddr-regions', {f'region{i}': pairs([row]) for i, row in enumerate(banks)})
+        if granted:
+            node('memory@80000000', {'device_type': b'memory\0', 'reg': pairs(granted)})
+        if reserved is not None:
+            node('reserved-memory', {'#address-cells': cells, '#size-cells': cells, 'ranges': b''},
+                 reservations)
+
+    node('', {'#address-cells': cells, '#size-cells': cells}, children)
     body.extend(struct.pack('>I', 9))
     start = 40 + 16
     return (struct.pack('>10I', 0xD00DFEED, start + len(body) + len(strings), start, start + len(body), 40, 17, 16, 0,
