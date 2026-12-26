@@ -103,6 +103,11 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 '''
 
 [[test]]
+name = "volume-hud"
+paths = ["userland/volume-hud/"]
+run = 'make -C userland/volume-hud check OUT="$OUT"'
+
+[[test]]
 name = "input-buttons"
 paths = ["drivers/soc/input/", "drivers/common/include/", "boards/erhai/board.toml"]
 run = '''
