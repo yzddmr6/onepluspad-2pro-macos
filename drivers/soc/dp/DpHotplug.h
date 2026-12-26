@@ -51,10 +51,9 @@ class DpHotplug {
       return status_;
     }
     const bool active = status_ == DpHotplugStatus::Active;
-    if (status_ != DpHotplugStatus::Disconnected && pinLanes_ == pinLanes && (!irq || (active && settled(io))) &&
-        (!active || pick(modes_) == mode_))
-      return status_;
-    return restart(io, pinLanes);
+    const bool stands = pinLanes_ == pinLanes && (!irq || (active && settled(io)));
+    if (status_ != DpHotplugStatus::Disconnected && stands && (!active || pick(modes_) == mode_)) return status_;
+    return restart(io, pinLanes, active && stands);
   }
 
   // The mode the next hpd() streams, and later ones for as long as the sink stays and offers it.
@@ -101,12 +100,14 @@ class DpHotplug {
   }
 
   template <typename Io>
-  DpHotplugStatus restart(Io &io, unsigned pinLanes)
+  DpHotplugStatus restart(Io &io, unsigned pinLanes, bool sameSink)
   {
+    EdidInfo edid;
+    if (sameSink) edid = edid_;   // only the mode changes: a dock that is busy with its output may not answer for it now
     disconnect(io);
     pinLanes_ = pinLanes;
     if (!validDpLaneCount(pinLanes)) return status_ = DpHotplugStatus::InvalidPinLanes;
-    status_ = activate(io);
+    status_ = activate(io, edid);
     if (status_ != DpHotplugStatus::Active) io.teardown();
     return status_;
   }
@@ -152,7 +153,7 @@ class DpHotplug {
   }
 
   template <typename Io>
-  DpHotplugStatus activate(Io &io)
+  DpHotplugStatus activate(Io &io, EdidInfo &edid)
   {
     DpReceiverCaps caps;
     DpAuxStatus aux;
@@ -163,9 +164,10 @@ class DpHotplug {
       if (!dpSinkCount(count, caps.revision)) return DpHotplugStatus::NoSink;   // with several, the branch shows the one stream
     }
 
-    EdidInfo edid;
-    const DpHotplugStatus read = readDisplay(io, edid);
-    if (read != DpHotplugStatus::Active) return read;
+    if (!edid.modeCount) {
+      const DpHotplugStatus read = readDisplay(io, edid);
+      if (read != DpHotplugStatus::Active) return read;
+    }
     const DpTrainResult training = dp_train_detail::trainWithCaps(io, pinLanes_, caps);
     if (training.status != DpTrainStatus::Trained) return DpHotplugStatus::TrainFailed;
 
