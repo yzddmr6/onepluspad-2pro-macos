@@ -10,8 +10,8 @@
 #import <unistd.h>
 #import <crt_externs.h>
 
-// A primary or mirrored external display can be provisioned for its next
-// connection. Only an awake secondary in an extended desktop can be toggled.
+// The built-in panel must be available while the external head is off.
+// Either display can be main: the child's AppOnly changes end on exit.
 static CGDirectDisplayID display(BOOL reload) {
     CGDirectDisplayID ids[2], ext = 0;
     uint32_t n = 0, count = 0;
@@ -19,7 +19,7 @@ static CGDirectDisplayID display(BOOL reload) {
         CGGetOnlineDisplayList(2, ids, &n) || count != n || (reload && n != 2)) return 0;
     for (unsigned i = 0; i < n; ++i) {
         if (reload && (!CGDisplayIsActive(ids[i]) || CGDisplayIsInMirrorSet(ids[i]) ||
-                       CGDisplayIsAsleep(ids[i]) || !!CGDisplayIsBuiltin(ids[i]) != !!CGDisplayIsMain(ids[i]))) return 0;
+                       CGDisplayIsAsleep(ids[i]))) return 0;
         if (!CGDisplayIsBuiltin(ids[i])) {
             if (ext || CGDisplayIsAsleep(ids[i])) return 0;
             ext = ids[i];

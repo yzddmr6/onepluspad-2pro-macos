@@ -1070,11 +1070,13 @@ run = "python3 -m unittest tests/build/test_desktop_collection.py"
 
 [[test]]
 name = "external-hidpi-profile"
-paths = ["userland/external-hidpi/", "tests/image/external_hidpi.m"]
+paths = ["userland/external-hidpi/", "tests/image/external_hidpi.m", "tests/image/external_reload.m"]
 run = '''
 if [ "$(uname -s)" = Darwin ]; then
   xcrun clang -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fobjc-arc -framework Foundation -Iuserland/external-hidpi tests/image/external_hidpi.m -o "$OUT/t"
   "$OUT/t"
+  xcrun clang -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fobjc-arc -framework Foundation -framework CoreGraphics -framework IOKit -Iuserland/external-hidpi tests/image/external_reload.m -o "$OUT/reload"
+  "$OUT/reload"
 else
   echo 'external-hidpi-profile requires macOS Foundation'
 fi
