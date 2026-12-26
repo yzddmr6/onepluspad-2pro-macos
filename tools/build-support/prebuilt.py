@@ -229,7 +229,7 @@ def _host_tools_valid(directory, identity):
     return True
 
 
-def build_host_tools(output, inputs, build):
+def build_host_tools(output, inputs, build, *, guest_work=None):
     """Build static mkapfs, apfsck, macho-inventory, and stripped apfs-<release>.ko inside the pinned container."""
     dest = output / 'prebuilt-host-tools'
     identity = _host_tools_identity()
@@ -253,7 +253,7 @@ def build_host_tools(output, inputs, build):
             archive = inputs / (name + '-' + pin['commit'][:8] + '.tar.gz')
             if archive.is_file():
                 os.environ[pin['archive_env']] = str(archive)
-        guest_root = volumes_mod['prepare_guest'](work, inputs, tools_lock['guest'], need_headers=True)
+        guest_root = volumes_mod['prepare_guest'](guest_work or work, inputs, tools_lock['guest'], need_headers=True)
         os.environ['APFS_GUEST_ROOT'] = str(guest_root)
         apfs_tools = apfs_vm.Tools(work)
         apfsprogs_src = apfs_tools.source('apfsprogs')

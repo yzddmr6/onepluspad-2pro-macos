@@ -13,7 +13,7 @@
 | --- | --- | --- |
 | 本地编译 | 不编译。启动固件、内核、驱动目标文件、用户态组件和 APFS 工具取自 Release 的预构建包 | 全部组件在本地编译 |
 | 仍在本地做 | 从 Apple 下载系统文件，链接内核集合，组装系统盘，扫描生成信任缓存，打包启动载荷和安装包 | 同左 |
-| 需要 | 见[构建用的电脑](#构建用的电脑) | 另需 Docker、Xcode SDK、KDK 和编译工具，见[源码构建](#源码构建) |
+| 需要 | 见[构建用的电脑](#构建用的电脑) | 另需 Docker、Xcode SDK 和 KDK，见[源码构建](#源码构建) |
 | 输出目录空间 | 35 GiB | 75 GiB，另加 Docker 所在文件系统 8 GiB |
 
 只有 `bundle` 目标接受 `--prebuilt` 和 `--from-source`；其他目标都从源码构建。
@@ -615,7 +615,6 @@ python3 tools/install restore-android --serial SERIAL \
 | `host: Python package cryptography not found` | 缺 Python cryptography | 装 `python3-cryptography` |
 | `host: /dev/kvm is missing or not readable and writable by this user` | KVM 不可用 | 在 BIOS 里打开虚拟化（Intel VT-x 或 AMD-V），运行 `sudo usermod -aG kvm $USER`，重新登录 |
 | `input: … missing from …`、`host: docker not found`、`the Docker daemon is not usable` | 这是源码构建才要的 SDK、KDK 和 Docker | 多半是漏了 `--prebuilt auto`；确实要源码构建见[源码构建](#源码构建) |
-| `host: the C compiler finds no C library headers`、`host: libelf.so.1 not found` | 源码构建缺少编译工具 | 装 `libc6-dev`、`libelf1t64`，或改用 `--prebuilt auto` |
 | `disk: … has N GiB free; this build needs about M GiB` | 输出目录空间不够 | 腾出空间，或把 `--output` 换到空间足够的盘 |
 | `project: pins/kernel-build.lock.toml [container] image must end in …` | 源码被改过，和锁文件不一致 | 用未修改的发布版源码 |
 | `Build outside the source repository to keep Apple and stock files local` | `--output` 在源码目录里 | 换到源码目录之外 |
@@ -721,7 +720,7 @@ python3 tools/install restore-android --serial SERIAL \
 在[构建用的电脑](#构建用的电脑)的要求之外，还需要：
 
 - Docker，当前用户能使用（在 `docker` 组里）。编译器都在构建容器 `erhai-macos-build` 里运行。它是普通的非特权容器，CPU 限额按主机可用核数设置；设置 `ERHAI_PULL_IMAGE=1` 时从 GHCR 拉取锁定的镜像，否则用 `tools/build-support/Dockerfile` 在本地构建；
-- 编译工具：Ubuntu 24.04 上运行 `sudo apt install git patch tar xz-utils cpio dpkg zstd file make gcc libc6-dev gcc-13 busybox-static qemu-system-x86 mtools libelf1t64 python3-cryptography liblzfse1 docker.io`；
+- 在 Ubuntu 24.04 上安装主机工具可运行 `sudo apt install git patch tar xz-utils cpio dpkg zstd file busybox-static qemu-system-x86 mtools python3-cryptography liblzfse1 docker.io`。
 - 空间：输出目录 75 GiB，Docker 所在的文件系统 8 GiB，`--inputs` 里的 SDK 和 KDK 另算。
 
 并行度默认是主机可用的 CPU 核数，用环境变量 `ERHAI_BUILD_JOBS` 可以改。

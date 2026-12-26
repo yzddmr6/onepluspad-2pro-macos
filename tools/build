@@ -1139,15 +1139,11 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
             tools = output / 'desktop/volumes/tools'
             if tools.is_dir() and not (inventory_dir / 'tools').exists():
                 (inventory_dir / 'tools').symlink_to(tools.resolve(), target_is_directory=True)
-            if not os.environ.get('APFS_PREBUILT_DIR'):
-                container_image(inputs, inventory_dir)
-            scanner = trust_gate.prepare_scanner(inventory_dir)
             root_inv = output / 'desktop/volumes/root-inventory.json'
             same_root = root_inv.is_file() and trust_gate.root_matches(json.loads(root_inv.read_text()), root_image)
-            inventory = trust_gate.scan(
-                root_image, data, inventory_dir, scanner,
-                root_inventory=root_inv if same_root else None,
-                project_image=project)
+            volumes = runpy.run_path(str(REPO / 'tools/build-support/volumes.py'))
+            inventory = volumes['scan_inventory'](inventory_dir, inputs, root_image, data, project,
+                                                  root_inv if same_root else None)
         # The kernel mounts as root the volume with this UUID; Apple's System volume UUID changes with every macOS build.
         layout = json.loads((root_image.parent / 'disk.json').read_text())
         system = next(v for v in layout['main']['volumes'] if v['role'] == 1)

@@ -13,7 +13,7 @@ This page is for developers: the computer route (building a bundle on a computer
 | --- | --- | --- |
 | Local compilation | None. Boot firmware, kernel, driver objects, userland components and APFS tools come from the Release's prebuilt archives | Every component is compiled locally |
 | Still done locally | Downloading Apple's system files, linking the kernel collection, assembling the system disk, scanning for the trust cache, packing the boot payload and the bundle | As on the left |
-| Needs | See [Build computer](#build-computer) | In addition Docker, the Xcode SDKs, the KDK and compilers; see [Source build](#source-build) |
+| Needs | See [Build computer](#build-computer) | See [Source build](#source-build) for Docker, the Xcode SDKs and the KDK |
 | Output directory space | 35 GiB | 75 GiB, plus 8 GiB on Docker's file system |
 
 Only the `bundle` target accepts `--prebuilt` and `--from-source`; every other target builds from source.
@@ -615,7 +615,6 @@ When the installer fails after starting the RAM installer environment (a preview
 | `host: Python package cryptography not found` | Python cryptography is missing | Install `python3-cryptography` |
 | `host: /dev/kvm is missing or not readable and writable by this user` | KVM is not usable | Enable virtualization (Intel VT-x or AMD-V) in the firmware settings, run `sudo usermod -aG kvm $USER` and log in again |
 | `input: … missing from …`, `host: docker not found`, `the Docker daemon is not usable` | These are the SDKs, KDK and Docker of a source build | Most likely `--prebuilt auto` is missing; for a real source build see [Source build](#source-build) |
-| `host: the C compiler finds no C library headers`, `host: libelf.so.1 not found` | A source build lacks compiler pieces | Install `libc6-dev` and `libelf1t64`, or use `--prebuilt auto` |
 | `disk: … has N GiB free; this build needs about M GiB` | Not enough space for the output directory | Free space, or move `--output` to a larger disk |
 | `project: pins/kernel-build.lock.toml [container] image must end in …` | The source was modified and no longer matches the lock file | Use an unmodified release checkout |
 | `Build outside the source repository to keep Apple and stock files local` | `--output` is inside the source directory | Move it outside |
@@ -721,7 +720,7 @@ When the installer fails after starting the RAM installer environment (a preview
 On top of the [build computer](#build-computer) requirements:
 
 - Docker, usable by the current user (in the `docker` group). Every compiler runs in the build container `erhai-macos-build`, an ordinary unprivileged container whose CPU limit follows the host's available CPUs; with `ERHAI_PULL_IMAGE=1` the pinned image is pulled from GHCR, otherwise it is built locally from `tools/build-support/Dockerfile`;
-- compilers and tools: on Ubuntu 24.04, `sudo apt install git patch tar xz-utils cpio dpkg zstd file make gcc libc6-dev gcc-13 busybox-static qemu-system-x86 mtools libelf1t64 python3-cryptography liblzfse1 docker.io`;
+- on Ubuntu 24.04, install the host tools with `sudo apt install git patch tar xz-utils cpio dpkg zstd file busybox-static qemu-system-x86 mtools python3-cryptography liblzfse1 docker.io`.
 - space: 75 GiB for the output directory and 8 GiB on Docker's file system, plus the SDKs and KDK in `--inputs`.
 
 Parallelism defaults to the host's available CPUs; the environment variable `ERHAI_BUILD_JOBS` changes it.
