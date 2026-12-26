@@ -109,7 +109,7 @@ Not available:
 Known limitations:
 
 - The system does not update data in the background during sleep (Power Nap on a Mac): the tablet wakes only when you press the power key, open the keyboard cover or plug in a charger, or at a time scheduled by an app or `pmset`.
-- An external display runs at up to 4K at 60 Hz, not 4K at 120 Hz. The tablet has a single USB-C port: a display, peripherals and charging at once take a powered dock.
+- An external display runs at up to 5K at 60 Hz; modes that need display stream compression (DSC) are not offered. The tablet has a single USB-C port: a display, peripherals and charging at once take a powered dock.
 - When you connect from the tablet to another Mac with Screen Sharing, choose Standard: High Performance uses 4:4:4 video, this chip decodes 4:2:0 only, and the picture stays black.
 - Applications that ask for low-latency rate control cannot create an H.264 encoder, so their screen sharing shows no picture: macOS offers this to Apple's own encoders only.
 - The 8 GB RAM version is not supported.

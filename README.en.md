@@ -77,7 +77,7 @@ All captured on the tablet; click one to enlarge it.
 | 🟡 | Stylus | Writing with pressure and tilt; attach it once on [first use](docs/FAQ.en.md#what-if-the-stylus-does-not-write) and it connects by itself from then on; a stylus whose model is not recognised needs its type set in the terminal; charges the stylus while it is attached to the tablet |
 | ✅ | Keyboard cover | Command on both sides of the space bar, Option outside it ([Left Alt+C to copy, Left Alt+V to paste](docs/FAQ.en.md#how-do-i-copy-and-paste-on-the-official-keyboard-cover)), the magnifier key as 🌐 when pressed and fn when held, media keys, Caps Lock indicator and trackpad. Once you accept the connection request shown after attaching it, it goes on working over Bluetooth when taken off |
 | ✅ | Trackpad | The keyboard cover's trackpad works as a native trackpad: tap, drag, secondary click, scrolling with momentum, zoom; three or four fingers switch desktops and open Mission Control; adjustable in the Trackpad pane of System Settings |
-| ✅ | External displays | Picture over a USB-C cable or a dock, extended or mirrored, up to 4K at 60 Hz and 1440p at 144 Hz; with the keyboard cover closed and power connected, only the external display is used; sound through the display |
+| ✅ | External displays | Picture over a USB-C cable or a dock, extended or mirrored, up to 5K at 60 Hz and 1440p at 144 Hz; with the keyboard cover closed and power connected, only the external display is used; sound through the display |
 
 ### Network and peripherals
 
