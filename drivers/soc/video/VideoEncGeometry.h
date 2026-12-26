@@ -96,39 +96,19 @@ struct EncGeometry {
     const uint64_t v2t = (((maxDim + 3) >> 2) << 4) + 256;
     const uint64_t v2l = (((2 * maxDim + 3) >> 2) << 5) + 64;
     const uint64_t vpssLine = align((v4l + v2l) * 8 + (v4t + v2t) * 2 + ((wc + 1) << 3) + (hc << 3) * 4, 256);
-    // Iris v3.3/v3.5 AVC 8-bit line stores (linux-sm8750 iris_vpu_buffer.c,
-    // hfi_buffer_line_enc_base). Each store has its own alignment before summation.
+    // hfi_buffer_line_enc_base; each store has its own alignment before summation.
+    const bool ten = depth == 10;
     const uint64_t aPipe = 256ull << (kPipes - 1);
-    const uint64_t lineData = align(8 * wc + 1024, 256) + 2 * align(4 * wc + 512, 256);
-    const uint64_t leftCtrl = align(80 * mbh + 512, 512) * kPipes;
-    const uint64_t leftRecon = align(2 * hc + 256, aPipe);
-    const uint64_t leftMetaY = align(256 + 64 * (hc / 64), 256) * kPipes;
-    const uint64_t leftMetaUv = align(256 + 64 * (hc / 32), 256) * kPipes;
-    const uint64_t leftFe = align(256 + 64 * mbh, aPipe) * kPipes;
-    const uint64_t topFe = align(256 + 16 * mbw, 256);
-    const uint64_t avcBaseLine = 2 * align(wc, 256) + lineData + leftCtrl + leftRecon +
-      leftMetaY + leftMetaUv + align(2 * wc, 256) + leftFe + 2 * topFe + align(16 * (wc / 32), 256);
-    const uint64_t baseLine = isHevc
-      ? align((wc / 32) * 32, 256) + align((wc / 32) * 16, 256) +
-        align((wc / 32) * 128, 256) * 2 + align((wc / 32) * 256, 256) * 2 +
-        align((hc / 32) * 128, 256) * kPipes + align((hc / 32) * 32, 256) * kPipes +
-        align((hc / 32) * 64, 256) * kPipes + align(wc * 4, 256) * 4
-      : avcBaseLine;
-    // 10-bit LINE buffer (Linux iris_vpu_buffer.c hfi_buffer_line_enc_vpu33, is_ten_bit=true):
-    // 1080p10 requires 998,144 B (vs 980,224 B 8-bit) and 4K10 requires 1,448,448 B.
-    const uint64_t tenBitBaseLine =
-      align(10 * wc + 1024, 256) + align((10 * wc + 1024) >> 1, 256) * 2 +
-      align(align(((hc + 32) / 32) * 4 * 16 + 512, 512) * kPipes, 256) +
-      align(2 * 2 * hc + 256, aPipe) +
-      align(64 * (wc >> 5), 256) +
-      align(256 + 64 * (hc / 32), 256) * kPipes +
-      align(256 + 64 * (hc / 16), 256) * kPipes +
-      align(3 * wc, 256) +
-      align(wc, 256) * 2 +
-      align(256 + 64 * (hc >> 4), aPipe) * kPipes +
-      align(256 + 16 * (wc >> 4), 256) +
-      align(16 * (wc >> 5), 256);
-    const uint64_t lineBytes = (depth == 10 ? tenBitBaseLine : baseLine) + vpssLine;
+    const uint64_t lineData = align((ten ? 10 : 8) * wc + 1024, 256) + 2 * align((ten ? 5 : 4) * wc + 512, 256);
+    const uint64_t leftCtrl = align((isHevc ? (hc + 32) / 32 * 64 : 80 * mbh) + 512, 512) * kPipes;
+    const uint64_t leftRecon = align((ten ? 4 : 2) * hc + 256, aPipe);
+    const uint64_t leftMetaY = align(256 + 64 * (hc / (ten ? 32 : 64)), 256) * kPipes;
+    const uint64_t leftMetaUv = align(256 + 64 * (hc / (ten ? 16 : 32)), 256) * kPipes;
+    const uint64_t leftFe = align(256 + 64 * (hc / 16), aPipe) * kPipes;
+    const uint64_t topSde = align(256 + 16 * (wc / 16), 256);
+    const uint64_t topFe = isHevc ? align(64 * (wc / 32), 256) : topSde;
+    const uint64_t lineBytes = vpssLine + 2 * align(wc, 256) + lineData + leftCtrl + leftRecon + topFe + leftMetaY + leftMetaUv +
+      align((ten ? 3 : 2) * wc, 256) + leftFe + topSde + align(16 * (wc / 32), 256);
 
     // DPB / SCRATCH_2 reconstructed reference pool (Linux iris_vpu_buffer.c hfi_buffer_scratch2_enc).
     // 10-bit uses TP10 UBWC stride/32-aligned heights and matched Y/C metadata planes:

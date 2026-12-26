@@ -537,7 +537,10 @@ void testScriptedHevc10Session()
   // Verify exact SM8750 Iris VPU 3.5 10-bit BITSTREAM, NON_COMV (+8192 B HDR10 LUT), LINE & DPB sizing.
   EncGeometry g1080_8, g1080, g4k;
   assert(g1080_8.configure(1920, 1080, false, false, true, 8));
-  assert(g1080_8.nonComv == 345600u);
+  assert(g1080_8.nonComv == 345600u && g1080_8.line == 973824u);
+  // hfi_buffer_line_enc_vpu33 for small and upright HEVC frames.
+  assert(g1080_8.configure(640, 480, false, false, true, 8) && g1080_8.line == 695040u);
+  assert(g1080_8.configure(1080, 1920, false, false, true, 8) && g1080_8.line == 998400u);
   assert(g1080.configure(1920, 1080, false, false, true, 10));
   assert(g1080.bitstream == 1961984u && g1080.nonComv == 353792u && g1080.line == 998144u && g1080.dpb == 16879616u);
   assert(g4k.configure(3840, 2160, false, false, true, 10));
