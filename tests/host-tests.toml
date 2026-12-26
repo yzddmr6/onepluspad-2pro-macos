@@ -997,7 +997,7 @@ run = "python3 tests/image/test_seed_settings.py"
 
 [[test]]
 name = "tablet-assembly"
-paths = ["tests/image/test_tablet_assembly.py", "image/apfs_vm.py", "image/system_disk.py", "image/build_volumes.py", "image/trust_gate.py", "tools/build-support/tablet.py", "tools/build-support/prebuilt.py", "tools/build"]
+paths = ["tests/image/test_tablet_assembly.py", "image/apfs_vm.py", "image/system_disk.py", "image/build_volumes.py", "image/trust_gate.py", "tools/build-support/tablet.py", "tools/build-support/prebuilt.py", "tools/fetch-inputs.py", "tools/build"]
 run = "python3 tests/image/test_tablet_assembly.py"
 
 [[test]]

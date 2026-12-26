@@ -15,6 +15,7 @@ import types
 import unittest
 from unittest import mock
 import urllib.error
+import zlib
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'image'))
@@ -200,16 +201,19 @@ class MemberDownload(unittest.TestCase):
     CHUNK, CHUNKS, RETRIES = 4096, 10, 3
     clock = types.SimpleNamespace(monotonic=time.monotonic, sleep=lambda seconds: time.sleep(0.01))   # no retry back-off
 
-    def setUp(self):
-        self.content = bytes(range(256)) * (self.CHUNK * self.CHUNKS // 256 - 3)   # the last chunk short
+    def serve(self, method, data):
         name = b'm.bin'
-        header = b'PK\x03\x04' + bytes(4) + (0).to_bytes(2, 'little') + bytes(16) + len(name).to_bytes(2, 'little') + bytes(2)
-        self.ipsw = header + name + self.content
-        crc = __import__('zlib').crc32(self.content)
-        self.member = dict(file='m.bin', path='m.bin', header=0, method=0, compressed=len(self.content),
+        header = b'PK\x03\x04' + bytes(4) + method.to_bytes(2, 'little') + bytes(16) + len(name).to_bytes(2, 'little') + bytes(2)
+        self.ipsw = header + name + data
+        crc = zlib.crc32(self.content)
+        self.member = dict(file='m.bin', path='m.bin', header=0, method=method, compressed=len(data),
                            bytes=len(self.content), crc32=f'{crc:08x}', sha256=hashlib.sha256(self.content).hexdigest())
         self.source = dict(url='test.ipsw', bytes=len(self.ipsw))
         self.data_at = len(header) + len(name)
+
+    def setUp(self):
+        self.content = bytes(range(256)) * (self.CHUNK * self.CHUNKS // 256 - 3)   # the last chunk short
+        self.serve(0, self.content)
         self.requested, self.failed, self.fail_from = [], [], None
         self.failure, self.failures = OSError('connection reset'), self.RETRIES
         folder = tempfile.TemporaryDirectory()
@@ -346,6 +350,21 @@ class MemberDownload(unittest.TestCase):
         self.assertEqual(self.download().read_bytes(), self.content)
         self.assertEqual(sorted(self.requested), list(range(self.CHUNKS)))
 
+    def test_a_member_that_cannot_inflate_is_fetched_again(self):
+        compressed = zlib.compress(self.content, wbits=-15)
+        self.serve(8, compressed)
+        other = self.directory / 'other.part'
+        other.write_bytes(self.content)
+        (self.directory / 'm.bin.part').write_bytes(bytes(len(compressed)))
+        (self.directory / 'm.bin.part.json').write_text(json.dumps(dict(
+            path='m.bin', chunk=self.CHUNK, bytes=len(compressed), start=self.data_at, done=[0])))
+        with self.assertRaisesRegex(FETCH['Failed'], r'm\.bin'):
+            self.download()
+        self.assertEqual(self.requested, [])
+        self.assertEqual(list(self.directory.iterdir()), [other])
+        self.assertEqual(other.read_bytes(), self.content)
+        self.assertEqual(self.download().read_bytes(), self.content)
+        self.assertEqual(self.requested, [0])
 
     def test_a_resumed_member_that_fails_its_pin_starts_afresh(self):
         self.fail_from = 6
