@@ -722,17 +722,12 @@ class Flipper {
     hw.wr(path.flushPa(), mask);
     hw.barrier();
     afterFlush();
-    Latch l = waitFlushed(beforeSeq, mask);
+    // A new base may be covering a cursor hide that has yet to latch.
+    Latch l = waitFlushed(beforeSeq, mask | pendingFlushMask);
     l.waited = true;
     vsyncOff();
     if (l.ok) {
-      if (baseNext) current = *baseNext;
-      if (curNext && curFlush) {
-        cursorCurrent = cursorProgrammed;
-        cursorCurrent.dirtyPixels = false;
-      }
-      unlatched = false;
-      pendingFlushMask = 0;
+      acceptLatch();
     } else {
       unlatched = true;
       pendingFlushMask |= mask;
@@ -765,6 +760,12 @@ class Flipper {
   {
     const uint32_t mask = pendingFlushMask ? pendingFlushMask : path.flushMask;
     if (!unlatched || (hw.rd(path.flushPa()) & mask)) return;
+    acceptLatch();
+    ++st.lateLatches;
+  }
+  // All outstanding flush bits have cleared, including any left from an earlier timeout.
+  void acceptLatch()
+  {
     unlatched = false;
     pendingFlushMask = 0;
     if (programmedValid) current = programmed;
@@ -781,7 +782,6 @@ class Flipper {
     } else if (cursorProgrammedValid && !cursorProgrammed.visible()) {
       cursorSlots.shown = -1;
     }
-    ++st.lateLatches;
   }
   // Linux dpu_encoder_underrun_callback: counted and told, the frame stays.
   void noteUnderrun(uint32_t bits, const char *where)
@@ -1247,6 +1247,8 @@ class Flipper {
     const uint64_t t0 = hw.nowUs();
     r.latchUs = r.workUs = 0;
     if (state != State::ready || !cursorReady || slots.shown < 0) return refuse(r, kSm8750DpuFlipOff);
+    // A cursor-only update cannot replace a flip that settle() still sees in flight.
+    if (unlatched) return refuse(r, kSm8750DpuFlipLatch);
     PreparedCursor pc{};
     const uint32_t curErr = prepareCursor(r.cursor, pc, true);
     if (curErr != kSm8750DpuFlipShown) return refuse(r, curErr);
@@ -1269,8 +1271,6 @@ class Flipper {
       return refuse(r, kSm8750DpuFlipLatch);
     }
     if (const uint32_t u = underruns()) noteUnderrun(u, "at a cursor flip");
-    cursorSlots.shown = pc.slot;
-    cursorSlots.pending = -1;
     r.latched = 1;
     r.latchTimeAbs = l.latchTimeAbs;
     r.latchSeq = l.latchSeq;
@@ -1368,6 +1368,7 @@ class Flipper {
     const bool curNewProgram = pc.apply && (!cursorProgrammedValid || !cursorProgrammed.sameGeometry(pc.target) ||
                                             cursorSlots.pending >= 0);
     const bool curNeedsWait = pc.apply && (curNewProgram || !cursorCurrent.sameGeometry(pc.target));
+    if (!baseChanged && curNeedsWait && unlatched) return refuse(r, kSm8750DpuFlipLatch);
     if (!baseChanged && !curNeedsWait) {
       ++st.reshows;
       st.recordCleanShown(action);
@@ -1391,15 +1392,7 @@ class Flipper {
     }
     if (const uint32_t u = underruns()) noteUnderrun(u, "at a flip");
     noteDecodeErrors();
-    if (baseChanged) {
-      slots.shown = s;
-      slots.pending = -1;
-    }
-    if (curNewProgram) {
-      cursorSlots.shown = pc.slot;
-      cursorSlots.pending = -1;
-      ++st.cursorFlips;
-    }
+    if (curNewProgram) ++st.cursorFlips;
     if (l.waited) {
       r.latched = 1;
       r.latchTimeAbs = l.latchTimeAbs;
@@ -1447,8 +1440,6 @@ class Flipper {
       r.result = kSm8750DpuFlipLatch;
       return r.result;
     }
-    if (!baseBoot) slots.shown = slots.pending = -1;
-    if (!curHidden) cursorSlots.shown = cursorSlots.pending = -1;
     r.latched = 1;
     r.latchTimeAbs = l.latchTimeAbs;
     r.latchSeq = l.latchSeq;
