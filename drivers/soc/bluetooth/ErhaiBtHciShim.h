@@ -262,10 +262,11 @@ struct ErhaiBtHciShim {
   }
 
   // bluetoothd of macOS 27.3 has no enhanced synchronous command. It expects a controller that codes the air side
-  // itself - CVSD, or mSBC once 0xfdd0 07 04 enabled it for the link - and exchanges 16-bit linear PCM (Voice_Setting
-  // 0x0060) over HCI. A legacy command cannot ask WCN7860 for that: it names neither mSBC nor the data path. Rewrites the
-  // one in txBuf, with the values of Linux net/bluetooth/hci_conn.c hci_enhanced_setup_sync; Data_Path 0 is HCI, whose
-  // Transport_Unit_Size is 0 (Core Spec Vol 4 Part E 7.1.45, 7.1.46).
+  // itself - CVSD, or mSBC once 0xfdd0 07 04 or 0xfd02 enabled it for the link - and exchanges 16-bit linear PCM over
+  // HCI. It sets an mSBC link up with Voice_Setting 0x0063, transparent on the air, which on other links means a codec of
+  // the host (AAC-ELD, LC3), and accepts one with air coding 0. A legacy command cannot ask WCN7860 for that: it names
+  // neither mSBC nor the data path. Rewrites the one in txBuf, with the values of Linux net/bluetooth/hci_conn.c
+  // hci_enhanced_setup_sync; Data_Path 0 is HCI, whose Transport_Unit_Size is 0 (Core Spec Vol 4 Part E 7.1.45, 7.1.46).
   void enhanceScoCmd(uint16_t opcode)
   {
     const bool accept = opcode == 0x0429u;
@@ -283,7 +284,10 @@ struct ErhaiBtHciShim {
       if (accept ? wbsHandle != kNoHandle : wbsHandle == handle) coding = {0x05u, 0x04u, 32000u};
       else coding = {0x02u, 0x04u, 16000u};
       break;
-    case 0x03u: coding = {0x03u, 0x03u, 8000u}; break;
+    case 0x03u:
+      if (!accept && wbsHandle == handle) coding = {0x05u, 0x04u, 32000u};
+      else coding = {0x03u, 0x03u, 8000u};
+      break;
     default:    return;                     // u-law and A-law air coding: no enhanced equivalent in hci_conn.c
     }
 

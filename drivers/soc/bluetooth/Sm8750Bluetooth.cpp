@@ -1074,7 +1074,7 @@ void Sm8750Bluetooth::linkEvent(const uint8_t *ev, size_t bytes)
     what = "voice link complete";
     status = ev[2];
     handle = le16(ev + 3) & 0xfffu;
-    extra = ev[18];   // Air_Mode: 2 CVSD, 3 transparent, which is what mSBC is on the air
+    extra = ev[18];   // Air_Mode: 2 CVSD, 3 transparent, 5 mSBC
   }
   if (what && (ev[0] == 0x2c || ++fLinkEventsLogged <= 32))
     note("bt-lemask1: %s status=%02x handle=%03x %s=%u", what, status, handle,
