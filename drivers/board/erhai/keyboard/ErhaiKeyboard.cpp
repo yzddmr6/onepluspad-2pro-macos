@@ -103,7 +103,7 @@ static volatile uint32_t sleepWant, sleepDone;
 static volatile int32_t attachSim = -1;
 static struct sysctl_oid gOidAttachSim{}, gOidInject{};
 static bool gAttachSimRegistered = false;
-struct InjectFrame { uint8_t cmd, data[8]; };
+struct InjectFrame { uint8_t bytes[erhaible::Decoder::reportSize]; };
 static IOLock *gInjectLock = nullptr;
 static InjectFrame gInjectRing[8]{};
 static unsigned gInjectHead = 0, gInjectTail = 0, gInjected = 0;
@@ -139,14 +139,14 @@ int sysctlKeyboardInject(struct sysctl_oid *, void *, int, struct sysctl_req *re
     int err = SYSCTL_OUT(req, out, strlen(out) + 1);
     if (err || !req->newptr) return err;
     if (!online) return ENODEV;
-    if (req->newlen == 0 || req->newlen > 64) return EINVAL;
-    char buf[65]{};
+    char buf[96]{};
+    if (req->newlen == 0 || req->newlen >= sizeof(buf)) return EINVAL;
     err = SYSCTL_IN(req, buf, req->newlen);
     if (err) return err;
     size_t len = req->newlen;
     while (len && buf[len - 1] == '\0') --len;
     InjectFrame item{};
-    if (!erhaiwire::parseInjectReport(buf, len, item.cmd, item.data)) return EINVAL;
+    if (!erhaiwire::parseInjectReport(buf, len, item.bytes)) return EINVAL;
     IOLockLock(gInjectLock);
     if (gInjectTail - gInjectHead >= 8) { IOLockUnlock(gInjectLock); return EAGAIN; }
     gInjectRing[gInjectTail++ % 8] = item;
@@ -562,10 +562,8 @@ bool deliverTouch(const erhaiwire::Contacts &last, const erhaiwire::Contacts &no
     auto *h = devices[1];
     if (!h) return false;
     if (now.occupied()) { sm8750_cpu_input_boost(); sm8750_gpu_input_boost(); }
-    const uint64_t nowMs = erhaiuart::milliseconds();
-    const uint64_t elapsed = session.touchClock.next(nowMs >= session.touchEpoch ? nowMs - session.touchEpoch : 0);
     erhaimt::InputReport r;
-    r.encode(last, now, surface, elapsed);
+    r.encode(last, now, surface, session.touchClock.next(erhaiuart::milliseconds() - session.touchEpoch));
     h->input->setLength(r.length);
     if (h->input->writeBytes(0, r.bytes, r.length) != r.length ||
         h->handleReport(h->input) != kIOReturnSuccess) {
@@ -616,8 +614,15 @@ void sendKeys() {
         IOLockUnlock(gInjectLock);
     }
 }
-bool touchPacket(const uint8_t *d,unsigned n) {
-    return devices[1]->pad.raw.update(d,n,[](const erhaiwire::Contacts &next){devices[1]->pad.publish(next,deliverTouch);});
+void bleTouch(const uint8_t *report) {
+    auto next=bleDecoder;
+    if (!next.update(report,erhaible::Decoder::reportSize)) { releaseTouch(); return; }
+    session.touchClock.sampled(erhaiuart::milliseconds()-session.touchEpoch,next.scanSince(bleDecoder));
+    auto &pad=devices[1]->pad;
+    erhaiwire::Contacts lift;
+    if (next.releaseReplaced(bleDecoder,lift)) pad.publish(lift,deliverTouch);
+    pad.publish(next.state,deliverTouch);
+    bleDecoder=next;
 }
 void drainInject() {
     if(!gInjectLock) return;
@@ -628,9 +633,9 @@ void drainInject() {
         item=gInjectRing[gInjectHead++%8];
         IOLockUnlock(gInjectLock);
         if(!session.online) continue;
-        if(item.cmd==1){++session.keyPackets;session.keys.keyboard(item.data);sendKeys();}
-        else if(item.cmd==2){++session.keyPackets;session.keys.consumer(item.data);sendKeys();}
-        else if(item.cmd==3 && touchEnabled())touchPacket(item.data,7);
+        if(item.bytes[0]==1){++session.keyPackets;session.keys.keyboard(item.bytes+1);sendKeys();}
+        else if(item.bytes[0]==2){++session.keyPackets;session.keys.consumer(item.bytes+1);sendKeys();}
+        else if(touchEnabled())bleTouch(item.bytes);
         IOLockLock(gInjectLock);
         ++gInjected;
         IOLockUnlock(gInjectLock);
@@ -749,14 +754,7 @@ void serviceBle(bool allow) {
         if (!ready) break;
         if (!session.inUse && erhaible::typed(r.bytes)) publishKeyboardInUse(true);
         if (erhaible::applyKeys(session.keys,r.bytes)) { sendKeys(); continue; }
-        if (!touchEnabled()) continue;
-        auto next=bleDecoder;
-        if (!next.update(r.bytes,sizeof(r.bytes))) { releaseTouch(); continue; }
-        auto &pad=devices[1]->pad;
-        erhaiwire::Contacts lift;
-        if (next.releaseReplaced(bleDecoder,lift)) pad.publish(lift,deliverTouch);
-        pad.publish(next.state,deliverTouch);
-        bleDecoder=next;
+        if (touchEnabled()) bleTouch(r.bytes);
     }
 }
 
@@ -852,7 +850,10 @@ void frame(const uint8_t *f) {
         sendKeys();
     } else if(cmd==3) {
         if (!touchEnabled()) {++session.touchOffline; return;}
-        if (touchPacket(d, n)) {
+        auto publish = [](const erhaiwire::Contacts &next) {
+            devices[1]->pad.publish(next, deliverTouch);
+        };
+        if (devices[1]->pad.raw.update(d, n, publish)) {
             ++session.touchPackets;
             session.lastTouchRx = session.lastRx;
             session.touchRxErr = false;
