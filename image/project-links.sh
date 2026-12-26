@@ -27,7 +27,7 @@ while IFS="$tab" read -r old new; do
     fi
 done < "$list"
 # A link to a program that a newer image no longer has.
-for entry in "$root"/usr/local/bin/* "$root"/Applications/* "$root/Library/Input Methods"/*; do
+for entry in "$root"/usr/local/bin/* "$root"/Applications/* "$root/Library/Input Methods"/* "$root/Library/Audio/Plug-Ins/HAL"/*; do
     [ -L "$entry" ] || continue
     target=$(/usr/bin/readlink "$entry")
     case $target in

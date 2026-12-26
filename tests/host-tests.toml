@@ -2066,3 +2066,33 @@ paths = [
   "tests/adt/test_cpu_topology.py",
 ]
 run = "PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests/adt/test_cpu_topology.py"
+
+[[test]]
+name = "aop-audio-plugin"
+paths = [
+  "userland/aop-audio-plugin/",
+  "tools/build-support/utilities.py",
+  "tools/build-support/desktop.py",
+  "boards/erhai/board.toml",
+]
+run = '''
+cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/aop-audio-plugin userland/aop-audio-plugin/tests/aop_ring_host.c -lm -o "$OUT/t"
+"$OUT/t"
+python3 - << 'PY'
+import runpy, tempfile
+from pathlib import Path
+b = runpy.run_path('userland/aop-audio-plugin/build.py')
+plist = b['info_plist']()
+assert plist['AudioServerPlugIn_IOKitUserClients'] == ['IOAudio2DeviceUserClient', 'Sm8750AudioUserClient']
+assert plist['CFPlugInFactories'] == {b['FACTORY_UUID']: 'ErhaiAOPAudioPluginFactory'}
+assert plist['CFPlugInTypes'] == {b['PLUGIN_TYPE_UUID']: [b['FACTORY_UUID']]}
+d = runpy.run_path('tools/build-support/desktop.py')
+with tempfile.TemporaryDirectory() as td:
+    src = Path(td) / 'dummy'
+    src.write_bytes(b'ok')
+    files = [{'source': str(src), 'path': 'Library/Audio/Plug-Ins/HAL/ErhaiAOPAudioPlugin.driver/Contents/MacOS/ErhaiAOPAudioPlugin', 'volume': 'Project', 'mode': 0o755}]
+    listing = d['relocate'](files, Path(td))
+    assert files[0]['path'] == 'opt/erhai/Audio/Plug-Ins/HAL/ErhaiAOPAudioPlugin.driver/Contents/MacOS/ErhaiAOPAudioPlugin'
+    assert 'Library/Audio/Plug-Ins/HAL/ErhaiAOPAudioPlugin.driver\topt/erhai/Audio/Plug-Ins/HAL/ErhaiAOPAudioPlugin.driver\n' in listing.read_text()
+PY
+'''

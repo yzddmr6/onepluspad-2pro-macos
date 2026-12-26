@@ -44,6 +44,7 @@ RELOCATED = (
     ('Library/PrivilegedHelperTools/', 'opt/erhai/libexec/', False),
     ('Applications/', 'opt/erhai/Applications/', True),
     ('Library/Input Methods/', 'opt/erhai/Applications/', True),
+    ('Library/Audio/Plug-Ins/HAL/', 'opt/erhai/Audio/Plug-Ins/HAL/', True),
     ('Library/LaunchDaemons/', 'System/Library/LaunchDaemons/', False),
     ('Library/LaunchAgents/', 'System/Library/LaunchAgents/', False),
     ('Library/Displays/', 'opt/erhai/share/Displays/', True),
@@ -56,6 +57,7 @@ DRIVER_UTILITIES = {
     'Sm8750Torch': ('usr/local/bin/erhai-torch',),
     'ErhaiKeyboard': ('usr/local/libexec/erhai-cover', 'Library/LaunchAgents/org.erhai.cover.plist'),
     'ErhaiPenCharger': ('usr/local/bin/erhai-pen', 'Applications/ErhaiPen.app/', 'Library/LaunchAgents/org.erhai.pen.plist'),
+    'ErhaiAudio': ('Library/Audio/Plug-Ins/HAL/ErhaiAOPAudioPlugin.driver/',),
 }
 
 
@@ -78,7 +80,7 @@ def relocate(files, work):
                 if link:
                     # An application is one entry, its bundle. It cannot be a mount of its own: the system takes the root of a mount
                     # for a volume, not for an application.
-                    parts = old.count('/') + 1 if new == 'opt/erhai/Applications/' else None
+                    parts = old.count('/') + 1 if new in ('opt/erhai/Applications/', 'opt/erhai/Audio/Plug-Ins/HAL/') else None
                     head = '/'.join(item['path'].split('/')[:parts])
                     links[head] = new + head[len(old):]
                 item['path'] = target

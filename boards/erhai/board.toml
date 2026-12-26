@@ -66,6 +66,15 @@ fdr-product-type = "Mac17,11"
 # MobileGestalt_copy_productTypeDescForAnalytics_obj (apsd client-cert provisioning) and OSAnalytics modelCode read /product/sub-product-type.
 sub-product-type = "Mac17,11"
 
+[adt.product.audio.u32]
+# libMobileGestalt reads /product/audio/{supports-always-listening,supports-barge-in,acoustic-id}:
+# - supports-always-listening / supports-barge-in unlock CoreSpeechFoundation CSHasAOP / CSIsASMacWithAOP and AVVCAggregateDevice.
+# - acoustic-id = 44 selects /System/Library/Audio/Tunings/AID44/AVVC/aid44_mic_voice_recognition.dspg
+#   ("InputDSP_2mic_2refs_16KHz": 2 mics + 2 speaker refs, matching erhai VA TX0 2ch mic + 2ch Speaker tap).
+supports-always-listening = 1
+supports-barge-in = 1
+acoustic-id = 44
+
 [usb.repeater]
 # Linux sm8750-erhai.dts: amplitude, disconnect threshold, squelch, pre-emphasis.
 # RES_FSDIF (0x52) has no board override and retains its inherited value.
