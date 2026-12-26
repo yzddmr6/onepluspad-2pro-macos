@@ -268,6 +268,53 @@ class Builtins(unittest.TestCase):
         got, = self.evaluate('%r0 = call float @air.pow.f32(float %x0, float %x1)', [F, F], [F], [list(c) for c in zip(*rows)], 'declare float @air.pow.f32(float, float)')
         self.assertEqual(got, [x ** y for x, y in rows])
 
+    def assertBits(self, name, inputs, output, rows, expected, width):
+        args = ', '.join(f'{t} %x{i}' for i, t in enumerate(inputs))
+        decls = f'declare {output} @air.{name}({", ".join(inputs)})'
+        got, = self.evaluate(f'%r0 = call {output} @air.{name}({args})', inputs, [output], [list(c) for c in zip(*rows)], decls)
+        fmt_f, fmt_u = ('<f', '<I') if width == 32 else ('<e', '<H')
+        for row, actual, want in zip(rows, got, expected):
+            if math.isnan(want):
+                self.assertTrue(math.isnan(actual), f'{name}{row}: want NaN, got {actual}')
+            else:
+                got_bits = struct.unpack(fmt_u, struct.pack(fmt_f, actual))[0]
+                want_bits = struct.unpack(fmt_u, struct.pack(fmt_f, want))[0]
+                self.assertEqual(got_bits, want_bits, f'{name}{row}: got {actual!r} ({got_bits:#x}), want {want!r} ({want_bits:#x})')
+
+    def test_power_signed_zero_bits(self):
+        """Odd powers and odd roots of -0.0 preserve the sign bit without breaking even/fractional cases."""
+        pow_rows = [
+            (-0.0, 3.0), (-0.0, -3.0), (0.0, 3.0), (0.0, -3.0),
+            (-0.0, 2.0), (-0.0, -2.0), (-0.0, 0.5), (-0.0, -0.5),
+            (-0.0, 0.0), (-0.0, -0.0), (-2.0, 0.5), (-2.0, 0.0),
+            (-1.0, 3.0), (-1.0, 2.0),
+        ]
+        pow_want = [
+            -0.0, -inf, 0.0, inf,
+            0.0, inf, 0.0, inf,
+            1.0, 1.0, nan, 1.0,
+            -1.0, 1.0,
+        ]
+        with self.subTest('pow.f32'):
+            self.assertBits('pow.f32', [F, F], F,
+                            pow_rows + [(-2.0, 3.0), (-2.0, 2.0), (-0.0, nan), (nan, 3.0), (nan, 0.0)],
+                            pow_want + [-8.0, 4.0, nan, nan, 1.0], 32)
+        for name, kind, width in (('fast_pow.f32', F, 32), ('pow.f16', H, 16)):
+            with self.subTest(name):
+                self.assertBits(name, [kind, kind], kind, pow_rows, pow_want, width)
+
+        pown_rows = [(-0.0, 3), (-0.0, -3), (0.0, 3), (0.0, -3), (-0.0, 2), (-0.0, -2), (-0.0, 0), (-1.0, 3), (-1.0, 2)]
+        pown_want = [-0.0, -inf, 0.0, inf, 0.0, inf, 1.0, -1.0, 1.0]
+        for name, kind, width, big_odd in (('pown.f32', F, 32, 16777217), ('pown.f16', H, 16, 2049)):
+            with self.subTest(name):
+                self.assertBits(name, [kind, I], kind, pown_rows + [(-1.0, big_odd)], pown_want + [-1.0], width)
+
+        rootn_rows = [(-0.0, 3), (-0.0, -3), (0.0, 3), (0.0, -3), (-0.0, 2), (-0.0, -2), (-4.0, 2), (0.0, 0), (1.0, 0), (-1.0, 0)]
+        rootn_want = [-0.0, -inf, 0.0, inf, 0.0, inf, nan, nan, nan, nan]
+        for name, kind, width in (('rootn.f32', F, 32), ('rootn.f16', H, 16)):
+            with self.subTest(name):
+                self.assertBits(name, [kind, I], kind, rootn_rows, rootn_want, width)
+
     def test_of_infinity(self):
         for name, pairs in {'sin': {inf: nan}, 'cos': {-inf: nan}, 'exp': {inf: inf, -inf: 0.0, nan: nan, 100.0: inf, -200.0: 0.0}, 'exp10': {39.0: inf, inf: inf}, 'sinpi': {inf: nan, 3.0: 0.0}, 'sqrt': {inf: inf, -1.0: nan, 0.0: 0.0}}.items():
             got, = self.evaluate(f'%r0 = call float @air.{name}.f32(float %x0)', [F], [F], [list(pairs)], f'declare float @air.{name}.f32(float)')

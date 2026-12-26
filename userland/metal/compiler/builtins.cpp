@@ -156,21 +156,24 @@ nir_def *sineOfHalfTurns(nir_builder *b, nir_def *x) {
 }
 nir_def *slope(nir_builder *b, const precise::Wave &wave) { return nir_fdiv(b, wave.sine, wave.cosine); }
 nir_def *cosineOfHalfTurns(nir_builder *b, nir_def *x) { return nir_fsin(b, nir_fmul_imm(b, nir_fsub_imm(b, 0.5, nir_fabs(b, withinTurn(b, x))), M_PI)); }
-// The magnitude's power, with the sign of an odd integral power of a negative base.
+// The magnitude's power, preserving the sign bit (including -0.0) for odd integral powers.
 nir_def *power(nir_builder *b, nir_def *x, nir_def *y, nir_def *magnitude) {
     nir_def *whole = nir_feq(b, y, nir_ftrunc(b, y)), *half = nir_fmul_imm(b, y, 0.5), *odd = nir_iand(b, whole, nir_fneu(b, half, nir_ftrunc(b, half)));
-    nir_def *negative = nir_bcsel(b, odd, nir_fneg(b, magnitude), nir_bcsel(b, whole, magnitude, like(b, x, NAN)));
-    nir_def *result = nir_bcsel(b, nir_flt_imm(b, x, 0), negative, magnitude);
+    nir_def *signedMag = nir_bcsel(b, odd, nir_copysign(b, magnitude, x), magnitude);
+    nir_def *result = nir_bcsel(b, nir_iand(b, nir_flt_imm(b, x, 0), nir_inot(b, whole)), like(b, x, NAN), signedMag);
     return nir_bcsel(b, nir_feq_imm(b, y, 0), like(b, x, 1), result);
 }
 nir_def *integralPower(nir_builder *b, nir_def *x, nir_def *n) {
-    nir_def *y = nir_i2fN(b, n, x->bit_size);
-    return power(b, x, y, nir_fpow(b, nir_fabs(b, x), y));
+    nir_def *y = nir_i2fN(b, n, x->bit_size), *magnitude = nir_fpow(b, nir_fabs(b, x), y);
+    nir_def *odd = nir_i2b(b, nir_iand_imm(b, n, 1));
+    return nir_bcsel(b, nir_ieq_imm(b, n, 0), like(b, x, 1), nir_bcsel(b, odd, nir_copysign(b, magnitude, x), magnitude));
 }
 nir_def *root(nir_builder *b, nir_def *x, nir_def *n) {
     nir_def *magnitude = nir_fpow(b, nir_fabs(b, x), nir_frcp(b, nir_i2fN(b, n, x->bit_size)));
-    nir_def *negative = nir_bcsel(b, nir_i2b(b, nir_iand_imm(b, n, 1)), nir_fneg(b, magnitude), like(b, x, NAN));
-    return nir_bcsel(b, nir_flt_imm(b, x, 0), negative, magnitude);
+    nir_def *odd = nir_i2b(b, nir_iand_imm(b, n, 1));
+    nir_def *signedMag = nir_bcsel(b, odd, nir_copysign(b, magnitude, x), magnitude);
+    nir_def *invalid = nir_ior(b, nir_ieq_imm(b, n, 0), nir_iand(b, nir_flt_imm(b, x, 0), nir_inot(b, odd)));
+    return nir_bcsel(b, invalid, like(b, x, NAN), signedMag);
 }
 nir_def *hypotenuse(nir_builder *b, nir_def *x, nir_def *y) {              // scaled, so that no square overflows
     nir_def *greater = nir_fmax(b, nir_fabs(b, x), nir_fabs(b, y)), *slope = nir_fdiv(b, nir_fmin(b, nir_fabs(b, x), nir_fabs(b, y)), greater);
