@@ -56,6 +56,9 @@ def main():
                for step in (m, *({'tap': label} for label in labels))]
     feed = [
         first['welcome'], {'tap': 'English'}, {'tap': '中文'}, {'tap': '开始'},
+        dict(welcome_installed, installed=dict(welcome_installed['installed'],
+                                               boot=dict(systems=['macos', 'linux', 'android'], default='macos'))),
+        {'tap': '默认系统'}, {'tap': 'macOS'}, {'tap': 'Ubuntu'}, {'tap': 'Android'},
         welcome_installed, {'tap': '检查新版本'},
         *(step for m, label in zip(checks, ('正在检查新版本…', '当前已是最新版本 (0.14.0)',
                                             '无法检查更新：<urlopen error [Errno 101] Network unreachable>'))
@@ -111,6 +114,7 @@ def main():
     got = [json.loads(line) for line in run.stdout.splitlines()]
     want = [
         {'action': 'lang', 'value': 'en'}, {'action': 'lang', 'value': 'zh'}, {'action': 'mode', 'value': 'install'},
+        {'action': 'default_system', 'value': 'linux'}, {'action': 'default_system', 'value': 'android'},
         {'action': 'check_update'},
         {'action': 'mode', 'value': 'reinstall-macos'},
         *({'action': 'layout', 'id': 'android-linux-macos', 'region': 'en_US', 'sizes': {'android': android, 'linux': linux}}

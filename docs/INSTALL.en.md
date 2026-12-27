@@ -203,7 +203,9 @@ For a new version that brings another macOS version, "Update to N" also replaces
 
 Multi-boot layouts show the UniXNU boot menu at power-on and start the default system (macOS after installation) after a 5-second countdown. Tap an entry to start it, or move with the volume keys and select with the power key; the menu also has "Install and update", `Restart`, `Power off` and `Fastboot`. The macOS-only layout boots straight into macOS; hold a volume key while powering on to open the menu.
 
-In Ubuntu, `boot-switch list` shows the entries and `sudo boot-switch default macos|linux|android` changes the default. The countdown is `timeout` in the `[boot]` section of `EFI/UniXNU/unixnu.toml` on the ESP (seconds, 0 for none); to change it, mount `/dev/disk/by-partlabel/macos_esp` in Ubuntu and edit the file. Updates keep it. macOS cannot see this partition, so on a layout without Ubuntu the default and the countdown cannot be changed after installation: choose in the menu at each boot, or use `boot-switch next` below.
+To change the default, open “Install and update” from the boot menu. Under “This tablet” → “Default system”, the current choice is highlighted. Tap another system to save it. This row appears after installation when the boot menu detects at least two available systems.
+
+In Ubuntu, `boot-switch list` shows the entries and `sudo boot-switch default macos|linux|android` changes the default. The countdown is `timeout` in the `[boot]` section of `EFI/UniXNU/unixnu.toml` on the ESP (seconds, 0 for none); to change it, mount `/dev/disk/by-partlabel/macos_esp` in Ubuntu and edit the file. Updates keep it. macOS cannot access the ESP, so changing the countdown still requires Ubuntu.
 
 ### Switching from a running system
 

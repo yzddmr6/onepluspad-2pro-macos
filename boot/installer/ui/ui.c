@@ -32,7 +32,7 @@
 
 enum {
     S_HEADER, S_FOOTER, S_HERO, S_PROJECT_VERSION, S_START, S_OTHER_LANG, S_THIS_TABLET, S_MODEL,
-    S_PRODUCT, S_MEMORY, S_SYSTEMS, S_NONE, S_BATTERY, S_PLUGGED, S_UNFINISHED,
+    S_PRODUCT, S_MEMORY, S_SYSTEMS, S_DEFAULT_SYSTEM, S_NONE, S_BATTERY, S_PLUGGED, S_UNFINISHED,
     S_MAINTAIN, S_INSTALLED, S_THIS_RELEASE, S_LAYOUT_TITLE, S_RESIZE,
     S_RESIZE_TITLE, S_RESIZE_NOTE, S_RANGE, S_REST, S_REGION, S_CONTINUE, S_BACK, S_WIFI_TITLE,
     S_ACCOUNT, S_USER, S_REPEAT, S_DEFAULT, S_PUBLIC, S_RESERVED, S_BAD_USER, S_BAD_PASSWORD,
@@ -58,6 +58,7 @@ static const char *const STR[S_COUNT][2] = {
     [S_PRODUCT] = { "一加平板 2 Pro", "OnePlus Pad 2 Pro" },
     [S_MEMORY] = { "内存与存储", "Memory and storage" },
     [S_SYSTEMS] = { "现有系统", "Installed systems" },
+    [S_DEFAULT_SYSTEM] = { "默认系统", "Default system" },
     [S_NONE] = { "无", "None" },
     [S_BATTERY] = { "电量", "Battery" },
     [S_PLUGGED] = { "已接电源", "power connected" },
@@ -443,6 +444,11 @@ static void battery_text(const cJSON *m, char *out, size_t size)
     snprintf(out, size, "%s%s%s", value, plugged ? " · " : "", plugged ? T(S_PLUGGED) : "");
 }
 
+static void on_default_system(lv_event_t *e)
+{
+    send_action("default_system", "value", lv_event_get_user_data(e), NULL, NULL);
+}
+
 static void build_welcome(const cJSON *m)
 {
     char a[256], b[256];
@@ -531,6 +537,26 @@ static void build_welcome(const cJSON *m)
     hline(card, 1112);
     battery_text(dev, a, sizeof a);
     device_row(card, T(S_BATTERY), a, C_FG);
+
+    const cJSON *boot = cJSON_GetObjectItemCaseSensitive(installed, "boot");
+    const cJSON *choices = cJSON_GetObjectItemCaseSensitive(boot, "systems");
+    const char *current = jstr(boot, "default");
+    int count = cJSON_GetArraySize(choices);
+    if (current && count > 1) {
+        hline(card, 1112);
+        lv_obj_t *group = stack(card, LV_FLEX_FLOW_COLUMN, 24);
+        lv_obj_set_style_pad_top(group, 32, 0);
+        text(group, T(S_DEFAULT_SYSTEM), F44, C_MUTED, 0);
+        lv_obj_t *row = stack(group, LV_FLEX_FLOW_ROW, 24);
+        const cJSON *it;
+        cJSON_ArrayForEach(it, choices) {
+            if (!cJSON_IsString(it))
+                continue;
+            int selected = !strcmp(current, it->valuestring);
+            button(row, (1112 - (count - 1) * 24) / count, 130, name_of(SYSTEM_NAMES, it->valuestring),
+                   selected, selected ? NULL : on_default_system, it->valuestring);
+        }
+    }
 }
 
 /* ---- layouts ---- */

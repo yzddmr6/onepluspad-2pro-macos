@@ -203,7 +203,9 @@ macOS 版本不变时，“更新到 N”只下载内核集合要用的那一个
 
 多系统布局开机显示 UniXNU 启动菜单，倒计时 5 秒后进默认系统（装好时是 macOS）。点一下就启动那一项，也可以用音量键移动、电源键确认；菜单里还有“安装与更新”、`Restart`、`Power off` 和 `Fastboot`。只装 macOS 的布局开机直接进 macOS，开机时按住音量键可以打开菜单。
 
-在 Ubuntu 里可以用 `boot-switch list` 查看、用 `sudo boot-switch default macos|linux|android` 修改默认系统。倒计时是 ESP 上 `EFI/UniXNU/unixnu.toml` 里 `[boot]` 段的 `timeout`（秒，0 为不停留），要改就在 Ubuntu 里挂载 `/dev/disk/by-partlabel/macos_esp` 后编辑；更新会保留这个文件。macOS 看不到这个分区，所以没有 Ubuntu 的布局装好后不能改默认系统和倒计时，只能每次开机在菜单里选，或用下面的 `boot-switch next`。
+要改默认系统，从启动菜单进入「安装与更新」，在「这台平板」的「默认系统」一栏点选其他系统即可保存。当前默认项会高亮显示。安装完成且启动菜单检测到至少两个可用系统时才显示这一栏。
+
+在 Ubuntu 里可以用 `boot-switch list` 查看、用 `sudo boot-switch default macos|linux|android` 修改默认系统。倒计时是 ESP 上 `EFI/UniXNU/unixnu.toml` 里 `[boot]` 段的 `timeout`（秒，0 为不停留），要改就在 Ubuntu 里挂载 `/dev/disk/by-partlabel/macos_esp` 后编辑；更新会保留这个文件。macOS 看不到这个分区，改倒计时仍需 Ubuntu。
 
 ### 在系统里切换
 

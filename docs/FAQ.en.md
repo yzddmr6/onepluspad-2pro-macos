@@ -119,7 +119,7 @@ Known limitations:
 - When you connect from the tablet to another Mac with Screen Sharing, choose Standard: High Performance uses 4:4:4 video, this chip decodes 4:2:0 only, and the picture stays black.
 - Applications that ask for low-latency rate control cannot create an H.264 encoder, so their screen sharing shows no picture: macOS offers this to Apple's own encoders only.
 - The 8 GB RAM version is not supported.
-- On multi-boot layouts without Ubuntu, the boot menu's default system and countdown cannot be changed after installation; see [Boot menu](INSTALL.en.md#boot-menu).
+- Without Ubuntu, you can change the default system under “Install and update” but cannot change the countdown. See [Boot menu](INSTALL.en.md#boot-menu).
 - Apps cannot create `SecureEnclave` keys that ask for the password or biometrics at every use; creating one fails with an error. Keys without such a condition can be created and are protected by software, see [security](../SECURITY.en.md).
 
 ## Do AirDrop and Handoff work while signed in to an Apple Account

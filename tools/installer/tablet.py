@@ -297,7 +297,8 @@ class TabletInstaller(main.Installer):
                 try:
                     menu = (root / main.MENU).read_text()
                     found['debug'] = main.menu_config.debug_channel(menu)
-                    found['systems'] = main.menu_config.parse_unixnu_toml(menu)['systems']
+                    parsed = main.menu_config.parse_unixnu_toml(menu)
+                    found['systems'], found['default'] = parsed['systems'], parsed['default']
                 except (OSError, ValueError):
                     pass   # none, or one edited into something the boot menu does not read either
                 if 'backup' in found:
@@ -306,6 +307,36 @@ class TabletInstaller(main.Installer):
                 return found
         except RuntimeError:
             return {}
+
+    def boot_choices(self, esp, systems):
+        # The menu checks boot files too: a Linux partition alone can still be empty.
+        # boot/stage0/handoff.h: STAGE0_OS_* bits in a big-endian FDT cell.
+        bits = {'android': 1 << 1, 'macos': 1 << 2, 'linux': 1 << 3}
+        try:
+            raw = self.path('/proc/device-tree/chosen/erhai,installed-os').read_bytes()
+        except OSError:
+            return None
+        if len(raw) != 4:
+            return None
+        mask = int.from_bytes(raw, 'big')
+        choices = [s for s in esp.get('systems', ()) if s in systems and mask & bits[s]]
+        if len(choices) > 1:
+            # BootHandoff.h: boot_filter_installed_indices selects the first remaining entry.
+            return dict(systems=choices, default=esp['default'] if esp['default'] in choices else choices[0])
+
+    def set_default_system(self, system):
+        self.check_power()
+        try:
+            with self.esp(write=True) as root:
+                menu = root / main.MENU
+                updated = main.menu_config.set_default_system(menu.read_bytes().decode(), system)
+                # put_bytes verifies its destination. Keep the live menu until that check passes.
+                candidate = main.MENU + '.tmp'
+                self.put_bytes(root, candidate, updated.encode())
+                (root / candidate).replace(menu)
+        finally:
+            self.esp_checked = False
+            self.channel.run('blockdev --setro ' + CFG['disk'])
 
     @staticmethod
     def inspect_boot(path):
