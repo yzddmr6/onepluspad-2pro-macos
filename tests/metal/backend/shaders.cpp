@@ -227,12 +227,14 @@ int main(int, char **arguments) {
     };
     for (const auto &together : shaders) {
         nir_shader *stages[MESA_SHADER_STAGES] = {};
+        const char *names[MESA_SHADER_STAGES] = {};
         tu_shader_key keys[MESA_SHADER_STAGES] = {};
         tu_shader *compiled[MESA_SHADER_STAGES] = {};
         VkPipelineCreationFeedback feedback[MESA_SHADER_STAGES] = {};
         for (const auto &[name, nir] : together) {
             const mesa_shader_stage stage = nir->info.stage;
             stages[stage] = nir;
+            names[stage] = name;
             if (stage == MESA_SHADER_FRAGMENT) {
                 keys[stage].dynamic_renderpass = true;
                 keys[stage].read_only_input_attachments = uint16_t(~BITFIELD_MASK(TU_DYN_INPUT_ATT_OFFSET + MAX_RTS));
@@ -242,18 +244,19 @@ int main(int, char **arguments) {
         }
         if (tu_compile_nir(&compiler, stages, keys, &layout, nullptr, false, compiled, nullptr, feedback) != VK_SUCCESS)
             return 1;
-        for (const auto &[name, nir] : together) {
-            tu_shader *shader = compiled[nir->info.stage];
+        for (unsigned stage = 0; stage < MESA_SHADER_STAGES; stage++) {
+            if (!names[stage]) continue;
+            tu_shader *shader = compiled[stage];
             blob code;
             blob_init(&code);
             tu_shader_write(shader, &code);
-            FILE *file = fopen((std::string(arguments[1]) + "/" + name).c_str(), "wb");
+            FILE *file = fopen((std::string(arguments[1]) + "/" + names[stage]).c_str(), "wb");
             fwrite(code.data, 1, code.size, file);
             fclose(file);
             const ir3_info &result = shader->variant->info;
-            printf("%s: %zu bytes, %u instructions\n", name, code.size, result.instrs_count);
+            printf("%s: %zu bytes, %u instructions\n", names[stage], code.size, result.instrs_count);
             if (result.stp_count || result.ldp_count) {
-                printf("%s: keeps registers in memory, %u stores and %u loads\n", name, result.stp_count, result.ldp_count);
+                printf("%s: keeps registers in memory, %u stores and %u loads\n", names[stage], result.stp_count, result.ldp_count);
                 return 1;
             }
         }
