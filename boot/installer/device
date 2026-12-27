@@ -62,6 +62,13 @@ boot-info)
         printf '%s ' "$name"; blockdev --getsize64 "$path"
         sha256sum "$path"
     done
+    # Not written by the installer, and the table of some model may lack one: the tablet's own fastboot (issue 841).
+    for name in abl_a abl_b engineering_cdt_a engineering_cdt_b; do
+        path="/dev/disk/by-partlabel/$name"
+        [ -e "$path" ] || { printf '%s missing\n' "$name"; continue; }
+        printf '%s ' "$name"; blockdev --getsize64 "$path"
+        sha256sum "$path"
+    done
     ;;
 android-archive)
     mkdir -p /run/linux

@@ -195,8 +195,13 @@ class FakeShell(LocalSerial):
             return (f'MODEL=OnePlus Pad 2 Pro\nCMDLINE={words_}\nSECTOR=4096\nTABLE\n' + host.captured(t.table) +
                     '\nMOUNTS\nproc /proc proc rw 0 0\n' + mounted)
         if command == 'installer-device boot-info':
-            return '\n'.join(f'{n} {len(self.read(n))}\n{host.sha(self.read(n))}  /dev/disk/by-partlabel/{n}'
-                             for n in main.TRIPLET)
+            lines = [f'{n} {len(self.read(n))}\n{host.sha(self.read(n))}  /dev/disk/by-partlabel/{n}' for n in main.TRIPLET]
+            for n in main.BOOTLOADER:
+                if (t.root / 'dev/disk/by-partlabel' / n).is_file():
+                    lines.append(f'{n} {len(self.read(n))}\n{host.sha(self.read(n))}  /dev/disk/by-partlabel/{n}')
+                else:
+                    lines.append(f'{n} missing')
+            return '\n'.join(lines)
         if command == 'installer-device android-archive':
             raise RuntimeError(f'mount: mounting {CFG["disk"]}16 on /run/linux failed: Invalid argument')
         if command == 'installer-device sensors':
@@ -308,7 +313,7 @@ class FakeShell(LocalSerial):
 
     def read(self, name):
         name = name.removeprefix('/dev/disk/by-partlabel/')
-        if name in main.TRIPLET:
+        if name in main.TRIPLET + main.BOOTLOADER:
             return (self.root / 'dev/disk/by-partlabel' / name).read_bytes()
         return self.path(name).read_bytes()
 
@@ -867,6 +872,31 @@ class TabletFlows(unittest.TestCase):
     def backup(self, t):
         return {name: host.sha(data) for name, data in self.esp_files(t).items() if name.startswith(tablet.BACKUP)}
 
+    def test_the_bootloader_partitions_are_kept_with_the_backup(self):
+        """abl and engineering_cdt, which the installer never writes, are copied as they are and listed in the record."""
+        for with_b in (True, False):
+            with self.subTest(bootloader_b_present=with_b):
+                t = self.tablet(name=f'bootloader-{with_b}')
+                own = {}
+                for name in main.BOOTLOADER:
+                    if not with_b and name.endswith('_b'):
+                        continue
+                    own[name] = f'bootloader {name}'.encode()
+                    (t.root / 'dev/disk/by-partlabel' / name).write_bytes(own[name])
+                app = self.installer(t, 'install', 'android-macos')
+                self.stop_after(app, 'flash:macos_nvram')
+                self.run_installer(self.installer(t, 'install', 'android-macos', run=1))
+                files = self.esp_files(t)
+                record = json.loads(files[tablet.BACKUP + '/backup.json'])
+                for name, data in own.items():
+                    self.assertEqual(files[f'{tablet.BACKUP}/bootloader/{name}.img'], data)
+                    self.assertEqual(record['bootloader'][name], {'bytes': len(data), 'sha256': host.sha(data)})
+                for name in main.BOOTLOADER:
+                    if name not in own:
+                        self.assertNotIn(f'{tablet.BACKUP}/bootloader/{name}.img', files)
+                        self.assertIsNone(record['bootloader'][name])
+                self.assertEqual(set(record['current']), set(main.TRIPLET))
+
     def test_a_later_installation_keeps_the_first_backup(self):
         first, _ = self.install('android-macos', self.tablet(name='first'))
         for stop in (None, 'flash:macos_nvram'):
@@ -876,6 +906,26 @@ class TabletFlows(unittest.TestCase):
                 self.stop_after(app, stop) if stop else self.run_installer(app)
                 self.run_installer(self.installer(t, 'install', 'macos', run=1))
                 self.assertEqual(self.backup(t), self.backup(first))
+
+    def test_a_backup_made_before_the_bootloader_was_kept_gets_it_on_reinstall(self):
+        """The first backup stays as it was; the bootloader partitions this run reads are added beside it."""
+        t, _ = self.install('android-macos', self.tablet(name='older'))
+        store = t.root / 'espfs' / f'sda{t.table.part("macos_esp").number}'
+        kept = {name: data for name, data in self.esp_files(t).items() if name.startswith(tablet.BACKUP)}
+        for name in main.BOOTLOADER:
+            (t.root / 'dev/disk/by-partlabel' / name).write_bytes(f'bootloader {name}'.encode())
+        self.run_installer(self.installer(t, 'reinstall-macos', 'android-macos', run=1))
+        files = self.esp_files(t)
+        record = json.loads(files[tablet.BACKUP + '/backup.json'])
+        for name, data in kept.items():
+            if name != tablet.BACKUP + '/backup.json':
+                self.assertEqual(files[name], data)
+        for name in main.BOOTLOADER:
+            data = f'bootloader {name}'.encode()
+            self.assertEqual(files[f'{tablet.BACKUP}/bootloader/{name}.img'], data)
+            self.assertEqual(record['bootloader'][name], {'bytes': len(data), 'sha256': host.sha(data)})
+        for key in ('serial', 'disk_guid', 'table_sha256', 'gpt_sha256', 'current', 'android', 'android_source'):
+            self.assertEqual(record[key], json.loads(kept[tablet.BACKUP + '/backup.json'])[key])
 
     def test_a_full_install_keeps_the_tablets_debug_channel(self):
         t, _ = self.install('android-linux-macos')
@@ -976,6 +1026,28 @@ class TabletFlows(unittest.TestCase):
         self.assertEqual(self.boot_a(t), boot)
         self.assertEqual([e for e in t.events if e[0] in ('flash', 'erase', 'assemble', 'format', 'table')], [])
         self.assertIn(('mark-boot', 'macos_esp'), t.events)
+
+    def test_an_update_adds_the_bootloader_to_a_backup_made_before_it_was_kept(self):
+        """The first backup stays as it was; the bootloader partitions are added beside it, and nothing else changes."""
+        t, _ = self.install('android-macos', self.tablet(name='older'))
+        kept = {name: data for name, data in self.esp_files(t).items() if name.startswith(tablet.BACKUP)}
+        # The backup the tablet came with: no bootloader directory and no record of one.
+        self.assertNotIn(tablet.BACKUP + '/bootloader/abl_a.img', kept)
+        for name in main.BOOTLOADER:
+            (t.root / 'dev/disk/by-partlabel' / name).write_bytes(f'bootloader {name}'.encode())
+        self.run_installer(self.installer(t, 'update'))
+        files = self.esp_files(t)
+        record = json.loads(files[tablet.BACKUP + '/backup.json'])
+        for name, data in kept.items():
+            if name != tablet.BACKUP + '/backup.json':
+                self.assertEqual(files[name], data)
+        for name in main.BOOTLOADER:
+            data = f'bootloader {name}'.encode()
+            self.assertEqual(files[f'{tablet.BACKUP}/bootloader/{name}.img'], data)
+            self.assertEqual(record['bootloader'][name], {'bytes': len(data), 'sha256': host.sha(data)})
+        before = json.loads(kept[tablet.BACKUP + '/backup.json'])
+        for key in ('serial', 'disk_guid', 'table_sha256', 'gpt_sha256', 'current', 'android', 'android_source'):
+            self.assertEqual(record[key], before[key])
 
     def test_the_fat_is_repaired_once_before_the_first_write(self):
         t, _ = self.install('android-macos')

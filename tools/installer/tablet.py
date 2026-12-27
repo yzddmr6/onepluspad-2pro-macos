@@ -420,6 +420,9 @@ class TabletInstaller(main.Installer):
         """Keep the first backup an installation made on this tablet: the one restore-android goes back to. A fresh ESP gets
         back the one it held."""
         if (root / BACKUP / 'backup.json').is_file():
+            # A backup from before the bootloader partitions were kept gets them, and nothing else of it changes.
+            if not (root / BACKUP / 'bootloader').is_dir():
+                self.put_bootloader(root)
             return
         first = self.work / 'esp-backup'
         source = first if first.is_dir() else self.work / 'backup'
@@ -429,6 +432,25 @@ class TabletInstaller(main.Installer):
                     main.digest(path) == main.digest(source / 'android' / path.name):
                 continue
             self.put(root, f'{BACKUP}/{rel}', path)
+
+    def put_bootloader(self, root):
+        """The bootloader partitions this run read, beside a backup that was made without them."""
+        record = json.loads((root / BACKUP / 'backup.json').read_text())
+        kept = {}
+        for name, identity in self.boot_info().items():
+            if name not in main.BOOTLOADER:
+                continue
+            staged = self.work / 'staged-bootloader' / (name + '.img')
+            staged.parent.mkdir(exist_ok=True)
+            self.channel.download('/dev/disk/by-partlabel/' + name, staged)
+            need(staged.stat().st_size == identity['bytes'] and main.digest(staged) == identity['sha256'],
+                 f'Incomplete {name} backup; refusing writes')
+            self.put(root, f'{BACKUP}/bootloader/{name}.img', staged)
+            kept[name] = identity
+        for name in main.BOOTLOADER:
+            kept.setdefault(name, None)
+        record['bootloader'] = kept
+        self.put_bytes(root, f'{BACKUP}/backup.json', json.dumps(record, indent=2).encode() + b'\n')
 
     def load_backup(self):
         """The ESP's backup, copied into work/esp-backup: (directory, record)."""
@@ -835,6 +857,10 @@ class TabletInstaller(main.Installer):
             self.events.step('boot')
         if not self.inspect_boot(self.work / 'live-boot_a.img')[0]:
             self.write_boot(False)
+        # An update writes the ESP too: a backup from before the bootloader partitions were kept gets them here as well.
+        with self.esp(write=True) as root:
+            if (root / BACKUP / 'backup.json').is_file() and not (root / BACKUP / 'bootloader').is_dir():
+                self.put_bootloader(root)
         super().update()
 
     def downloads(self):

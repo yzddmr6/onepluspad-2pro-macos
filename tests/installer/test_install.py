@@ -290,9 +290,12 @@ class FakeSerial:
             'init_boot_a': sealed_boot(b'init_boot_a', AUX_BYTES),
             'vendor_boot_a': sealed_boot(b'vendor_boot_a', AUX_BYTES),
         }
+        self.live.update({name: f'bootloader {name}'.encode() for name in main.BOOTLOADER})
         for n in main.TRIPLET:
             self.files['/dev/disk/by-partlabel/' + n] = self.live[n]
             self.files['/run/linux/var/lib/erhai/switch/android/' + n.removesuffix('_a') + '.img'] = self.live[n]
+        for n in main.BOOTLOADER:
+            self.files['/dev/disk/by-partlabel/' + n] = self.live[n]
         self.files['/run/esp/EFI/DARWIN/BOOT.BIN'] = b'old payload'
         self.files['/run/esp/EFI/DARWIN/VERSION'] = json.dumps(version).encode()
         self.files['/run/esp/EFI/UniXNU/UniXNU.efi'] = b'old unixnu efi'
@@ -323,7 +326,11 @@ class FakeSerial:
         if command == 'installer-device inspect':
             return self.inspect()
         if command == 'installer-device boot-info':
-            return '\n'.join(f'{n} {len(v)}\n{sha(v)}  /dev/disk/by-partlabel/{n}' for n, v in self.live.items())
+            present = {n for n in main.BOOTLOADER if '/dev/disk/by-partlabel/' + n in self.files}
+            lines = [f'{n} {len(v)}\n{sha(v)}  /dev/disk/by-partlabel/{n}' for n, v in self.live.items()
+                     if n not in main.BOOTLOADER or n in present]
+            lines += [f'{n} missing' for n in main.BOOTLOADER if n not in present]
+            return '\n'.join(lines)
         if command == 'installer-device version':
             return json.dumps(self.version)
         if command == 'installer-device android-archive':
@@ -1612,6 +1619,24 @@ class Acceptance(unittest.TestCase):
         self.assertFalse(self.writes(app))
         self.assertFalse(app.work.exists())
 
+    def test_bootloader_partitions_are_kept_with_the_backup(self):
+        """abl and engineering_cdt are copied as they are, and the table without one is not stopped."""
+        app = self.app(apply=True, layout='android-macos', table=stock_table())
+        del app.channel.live['engineering_cdt_b'], app.channel.files['/dev/disk/by-partlabel/engineering_cdt_b']
+        self.run_app(app)
+        backup = app.work / 'backup'
+        record = json.loads((backup / 'backup.json').read_text())
+        for name in main.BOOTLOADER:
+            if name == 'engineering_cdt_b':
+                self.assertIsNone(record['bootloader'][name])
+                self.assertFalse((backup / 'bootloader' / (name + '.img')).exists())
+                continue
+            data = app.channel.live[name]
+            self.assertEqual((backup / 'bootloader' / (name + '.img')).read_bytes(), data)
+            self.assertEqual(record['bootloader'][name], {'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()})
+        self.assertEqual(set(record['current']), set(main.TRIPLET))
+        self.assertFalse(any(c.startswith('FLASH ' + name) for name in main.BOOTLOADER for c in app.channel.commands))
+
     def test_stock_backup_without_hard_links(self):
         app = self.app(apply=True, layout='android-macos', table=stock_table())
         originals = dict(app.channel.live)
@@ -1621,6 +1646,8 @@ class Acceptance(unittest.TestCase):
         record = json.loads((backup / 'backup.json').read_text())
         self.assertEqual(record['android_source'], 'current-stock-layout')
         for name, data in originals.items():
+            if name not in main.TRIPLET:
+                continue
             current = backup / 'current' / (name + '.img')
             android = backup / 'android' / (name + '.img')
             self.assertFalse(current.samefile(android))

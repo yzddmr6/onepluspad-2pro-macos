@@ -58,6 +58,8 @@ sys.path.insert(0, str(REPO / 'image'))
 import system_disk  # noqa: E402
 
 TRIPLET = ('boot_a', 'init_boot_a', 'vendor_boot_a')
+# Kept beside it, only to be read back: a tablet upgraded past its fastboot has nothing else of its own to return to.
+BOOTLOADER = ('abl_a', 'abl_b', 'engineering_cdt_a', 'engineering_cdt_b')
 MENU = 'EFI/UniXNU/unixnu.toml'
 MEMORY_RULES = REPO / 'tools/erhai-memory.py'
 HOOK_TOOL = REPO / 'tools/boot-hook.py'
@@ -270,6 +272,14 @@ class Installer:
             sha = re.search(r'^([a-f0-9]{64})\s+/dev/disk/by-partlabel/' + name + r'$', text, re.M)
             need(size and sha, f'Missing full-partition identity for {name}')
             result[name] = {'bytes': int(size[1]), 'sha256': sha[1]}
+        for name in BOOTLOADER:
+            # Not in the table of every model: said so, and then there is nothing to keep.
+            if re.search(r'^' + name + r' missing$', text, re.M):
+                continue
+            size = re.search(r'^' + name + r' (\d+)$', text, re.M)
+            sha = re.search(r'^([a-f0-9]{64})\s+/dev/disk/by-partlabel/' + name + r'$', text, re.M)
+            need(size and sha, f'Missing full-partition identity for {name}')
+            result[name] = {'bytes': int(size[1]), 'sha256': sha[1]}
         return result
 
     def backup(self, info):
@@ -289,6 +299,19 @@ class Installer:
             self.channel.download('/dev/disk/by-partlabel/' + name, path)
             need(path.stat().st_size == info[name]['bytes'] and digest(path) == info[name]['sha256'],
                  f'Incomplete {name} backup; refusing writes')
+        bootloader = backup / 'bootloader'
+        bootloader.mkdir()
+        bootloader_info = {}
+        for name in BOOTLOADER:
+            # Not in the table of every model: said so by boot-info, and then there is nothing to keep.
+            if name not in info:
+                bootloader_info[name] = None
+                continue
+            path = bootloader / (name + '.img')
+            self.channel.download('/dev/disk/by-partlabel/' + name, path)
+            need(path.stat().st_size == info[name]['bytes'] and digest(path) == info[name]['sha256'],
+                 f'Incomplete {name} backup; refusing writes')
+            bootloader_info[name] = info[name]
         android = backup / 'android'
         android.mkdir()
         android_info = {}
@@ -314,7 +337,8 @@ class Installer:
                 need(android_info[name] == info[name], f'Incomplete original {name} backup; refusing writes')
         save_json(backup / 'backup.json', dict(serial=self.args.serial, disk_guid=self.table.guid,
                   table_sha256=digest(backup / 'table.txt'), gpt_sha256=digest(backup / 'gpt.bin'),
-                  current=info, android=android_info, android_source=source))
+                  current={name: info[name] for name in TRIPLET}, android=android_info, android_source=source,
+                  bootloader=bootloader_info))
         return backup
 
     def no_android_backup(self, current, android):
