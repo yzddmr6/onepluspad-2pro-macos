@@ -147,6 +147,25 @@ static void testSystemKeyboard() {
     for (const Step &step : sequence) assert(erhai_osk_switches(&last, step.wanted, step.enabled) == step.switches);
 }
 
+static void testScreenshotGate() {
+    ErhaiScreenshotTracker t = {false, 0};
+    // Initial attach records a non-zero baseline (e.g. chords pressed at the login window) without firing.
+    assert(!erhai_osk_takes_screenshot(&t, 4, true) && t.known && t.seen == 4);
+    // Unchanged property notifications (other properties on ErhaiButtons) never fire.
+    assert(!erhai_osk_takes_screenshot(&t, 4, true) && t.seen == 4);
+    // Increment on an active, unlocked, awake desktop fires once.
+    assert(erhai_osk_takes_screenshot(&t, 5, true) && t.seen == 5);
+    assert(!erhai_osk_takes_screenshot(&t, 5, true));
+    // Increments while locked, off-console or display-asleep are consumed and never replayed after unlock/wake.
+    assert(!erhai_osk_takes_screenshot(&t, 6, false) && t.seen == 6);
+    assert(!erhai_osk_takes_screenshot(&t, 6, true) && t.seen == 6);
+    // Next real press after unlock fires again; reset clears baseline across service termination.
+    assert(erhai_osk_takes_screenshot(&t, 7, true) && t.seen == 7);
+    erhai_osk_reset_screenshots(&t);
+    assert(!t.known && t.seen == 0);
+    assert(!erhai_osk_takes_screenshot(&t, 7, true) && t.known && t.seen == 7);
+}
+
 int main() {
     testDeviceClassification();
     testLetters();
@@ -154,6 +173,7 @@ int main() {
     testStart();
     testTouchApp();
     testSystemKeyboard();
+    testScreenshotGate();
     std::puts("osk policy PASS");
     return 0;
 }

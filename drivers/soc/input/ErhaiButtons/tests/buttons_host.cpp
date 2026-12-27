@@ -7,6 +7,7 @@
 #include "Sm8750SpmiObserver.h"
 #include "Buttons.h"
 #include "HidReports.h"
+#include "KeyCombo.h"
 #include "PowerKey.h"
 #include <cstdio>
 #include <map>
@@ -212,19 +213,38 @@ struct KeyRun {
   struct Ask { uint64_t at; uint32_t heldMs; };
   std::vector<std::pair<uint64_t, uint8_t>> reports;   // (ms, report) at each change, a pulse as two entries
   std::vector<Ask> asks;
+  std::vector<uint64_t> screenshots;
   Debounce d;
+  KeyCombo c;
   PowerKey k;
   uint8_t sent = 0;
   bool policyThere = true, policyTakes = true;
   uint8_t mask = kKeysAll;
+  void reset()
+  {
+    d = Debounce();
+    c.reset();
+    k.reset();
+  }
   void sample(uint8_t raw, uint64_t t)
   {
     const uint8_t down = d.update(true, raw, t);
-    const bool power = down & kKeyPower;
-    const bool hold = k.starts(power) && (mask & kKeyPower) && policyThere;
+    const bool policyReady = (mask & kKeyPower) && policyThere;
+    const ComboStep combo = c.update(uint8_t(down & mask), policyReady, t);
+    if (combo.takePower) k.reset();
+    const bool power = combo.keys & kKeyPower;
+    const bool hold = k.starts(power) && policyReady;
     uint32_t held = 0;
     const PowerStep step = k.update(power, hold, t, &held);
-    const uint8_t report = k.report(down, mask);
+    const uint8_t report = k.report(combo.keys, mask);
+    if (combo.pulseNear && (mask & kKeyNearVolume)) {
+      const uint8_t pulsed = uint8_t(report | kKeyNearVolume);
+      if (pulsed != sent) {
+        reports.push_back({t, pulsed});
+        sent = pulsed;
+      }
+    }
+    if (combo.screenshot) screenshots.push_back(t);
     if (step == PowerStep::ask) {
       asks.push_back({t, held});
       if (!policyTakes) {
@@ -382,6 +402,129 @@ static void testDescriptor()
   CHECK(deviceInfo(Kind::buttons).descriptor == kButtonsDescriptor && deviceInfo(Kind::buttons).descriptorBytes == sizeof kButtonsDescriptor);
 }
 
+static void testKeyCombo()
+{
+  // Helper: drive raw intervals of power, near (kKeyVolumeUp) and far (kKeyVolumeDown) through KeyRun at 10 ms ticks.
+  struct Span { uint64_t from, to; };
+  auto runChord = [](Span pwr, Span near, Span far = {0, 0}, uint64_t until = 4000, bool policy = true) {
+    KeyRun r;
+    r.policyThere = policy;
+    for (uint64_t t = 0; t < until; t += kPollMs) {
+      uint8_t raw = 0;
+      if (t >= pwr.from && t < pwr.to) raw |= kKeyPower;
+      if (t >= near.from && t < near.to) raw |= kKeyNearVolume;
+      if (t >= far.from && t < far.to) raw |= kKeyFarVolume;
+      r.sample(raw, t);
+    }
+    return r;
+  };
+
+  {   // simultaneous, near-first within 150 ms, and power-first within 150 ms (including exact 150 ms boundary)
+    for (int delta : {-150, -60, -10, 0, 10, 60, 150}) {
+      const uint64_t pwrAt = 1000, nearAt = uint64_t(int64_t(pwrAt) + delta);
+      const KeyRun r = runChord({pwrAt, pwrAt + 220}, {nearAt, nearAt + 220});
+      CHECK(r.screenshots.size() == 1 && r.c.screenshots() == 1);
+      CHECK(r.reports.empty());   // no volume report, no power HID report
+      CHECK(r.asks.empty());      // Sm8750Policy is not asked: releasing power does not sleep
+    }
+  }
+  {   // outside the 150 ms window (160 ms either order): no screenshot; volume and power act independently
+    const KeyRun nearFirst = runChord({1160, 1360}, {1000, 1360});
+    CHECK(nearFirst.screenshots.empty());
+    CHECK(nearFirst.asks.size() == 1);
+    CHECK(nearFirst.reports.size() == 2 && nearFirst.reports[0].second == kKeyNearVolume && nearFirst.reports[1].second == 0 &&
+          nearFirst.reports[0].first == 1040 + kCombineKeyDelayMs);
+
+    const KeyRun powerFirst = runChord({1000, 1360}, {1160, 1360});
+    CHECK(powerFirst.screenshots.empty());
+    CHECK(powerFirst.asks.size() == 1);
+    // Once power's 150 ms window expired, the near key at 1160 ms is not delayed (debounces at 1200 ms).
+    CHECK(powerFirst.reports.size() == 2 && powerFirst.reports[0].second == kKeyNearVolume && powerFirst.reports[1].second == 0 &&
+          powerFirst.reports[0].first == 1200);
+  }
+  {   // near key alone: early release (< 150 ms) emits a single volume down+up pulse at release; hold (>= 150 ms) stays down
+    const KeyRun tap = runChord({0, 0}, {1000, 1090});   // debounced 1040..1130 (90 ms < 150 ms)
+    CHECK(tap.screenshots.empty() && tap.asks.empty());
+    CHECK(tap.reports.size() == 2 && tap.reports[0].second == kKeyNearVolume && tap.reports[1].second == 0 &&
+          tap.reports[0].first == 1130 && tap.reports[1].first == 1130);
+
+    const KeyRun hold = runChord({0, 0}, {1000, 1800});   // debounced 1040..1840 (800 ms >= 150 ms)
+    CHECK(hold.screenshots.empty() && hold.asks.empty());
+    CHECK(hold.reports.size() == 2 && hold.reports[0].second == kKeyNearVolume && hold.reports[1].second == 0 &&
+          hold.reports[0].first == 1040 + kCombineKeyDelayMs && hold.reports[1].first == 1840);
+  }
+  {   // near key released before power goes down (disjoint presses within 150 ms): near pulses, power sleeps, no screenshot
+    const KeyRun disjoint = runChord({1120, 1320}, {1000, 1080});
+    CHECK(disjoint.screenshots.empty());
+    CHECK(disjoint.asks.size() == 1);
+    CHECK(disjoint.reports.size() == 2 && disjoint.reports[0].second == kKeyNearVolume && disjoint.reports[1].second == 0);
+  }
+  {   // far volume key (kKeyVolumeDown): zero delay on its own, never pairs with power, and cancels three-key presses
+    const KeyRun farTap = runChord({0, 0}, {0, 0}, {1000, 1090});
+    CHECK(farTap.screenshots.empty());
+    CHECK(farTap.reports.size() == 2 && farTap.reports[0].first == 1040 && farTap.reports[0].second == kKeyFarVolume &&
+          farTap.reports[1].first == 1130 && farTap.reports[1].second == 0);
+
+    const KeyRun powerAndFar = runChord({1000, 1220}, {0, 0}, {1020, 1220});
+    CHECK(powerAndFar.screenshots.empty() && powerAndFar.asks.size() == 1);
+    CHECK(powerAndFar.reports.size() == 2 && powerAndFar.reports[0].first == 1060 && powerAndFar.reports[0].second == kKeyFarVolume);
+
+    // Three keys pressed together in every arrival order: never triggers screenshot.
+    for (const auto &tri : std::vector<std::tuple<uint64_t, uint64_t, uint64_t>>{
+             {1000, 1000, 1000}, {1000, 1030, 1060}, {1030, 1000, 1060}, {1060, 1030, 1000}, {1000, 1060, 1030}}) {
+      const auto [p, n, f] = tri;
+      const KeyRun r = runChord({p, 1400}, {n, 1400}, {f, 1400});
+      CHECK(r.screenshots.empty());
+    }
+  }
+  {   // long press (>= 1500 ms) of power + near: does not trigger screenshot, preserves macOS power long-press at 1500 ms
+    const KeyRun longChord = runChord({1000, 3200}, {1040, 3200}, {0, 0}, 5000);
+    CHECK(longChord.screenshots.empty() && longChord.asks.empty());
+    CHECK(longChord.k.longPresses() == 1);
+    CHECK(longChord.reports.size() == 2 && longChord.reports[0].second == kKeyPower && longChord.reports[1].second == 0);
+  }
+  {   // re-arming requires both keys released: tapping near again while power stays held fires no second screenshot;
+      // releasing both and pressing again fires the second screenshot
+    KeyRun r;
+    for (uint64_t t = 0; t < 5000; t += kPollMs) {
+      uint8_t raw = 0;
+      if ((t >= 500 && t < 1500) || (t >= 2000 && t < 2250)) raw |= kKeyPower;
+      if ((t >= 520 && t < 750) || (t >= 950 && t < 1200) || (t >= 2020 && t < 2250)) raw |= kKeyNearVolume;
+      r.sample(raw, t);
+    }
+    CHECK(r.screenshots.size() == 2 && r.reports.empty() && r.asks.empty() &&
+          r.screenshots[0] >= 750 + kDebounceMs && r.screenshots[0] <= 750 + kDebounceMs + kPollMs &&
+          r.screenshots[1] >= 2250 + kDebounceMs && r.screenshots[1] <= 2250 + kDebounceMs + kPollMs);
+  }
+  {   // system sleep / session reset while a chord or near-wait is unfinished clears it without screenshot or volume pulse
+    KeyRun pendingChord;
+    for (uint64_t t = 0; t < 1200; t += kPollMs)
+      pendingChord.sample(t >= 1000 ? kScreenshotKeys : 0, t);
+    CHECK(pendingChord.screenshots.empty() && pendingChord.reports.empty());
+    pendingChord.reset();
+    for (uint64_t t = 1200; t < 2000; t += kPollMs) pendingChord.sample(0, t);
+    CHECK(pendingChord.screenshots.empty() && pendingChord.reports.empty() && pendingChord.asks.empty());
+
+    KeyRun pendingNear;
+    for (uint64_t t = 0; t < 1100; t += kPollMs)
+      pendingNear.sample(t >= 1000 ? kKeyNearVolume : 0, t);   // 60 ms debounced (< 150 ms)
+    pendingNear.reset();
+    for (uint64_t t = 1100; t < 2000; t += kPollMs) pendingNear.sample(0, t);
+    CHECK(pendingNear.screenshots.empty() && pendingNear.reports.empty());
+  }
+  {   // without Sm8750Policy (sm8750-policy=0): both keys pass straight through to HID in either press order, no screenshot
+    const KeyRun nearFirst = runChord({1060, 1260}, {1000, 1260}, {0, 0}, 3000, false);
+    CHECK(nearFirst.screenshots.empty() && nearFirst.asks.empty());
+    CHECK(nearFirst.reports.size() == 3 && nearFirst.reports[0].first == 1040 && nearFirst.reports[0].second == kKeyNearVolume &&
+          nearFirst.reports[1].first == 1100 && nearFirst.reports[1].second == kScreenshotKeys && nearFirst.reports[2].second == 0);
+
+    const KeyRun powerFirst = runChord({1000, 1260}, {1060, 1260}, {0, 0}, 3000, false);
+    CHECK(powerFirst.screenshots.empty() && powerFirst.asks.empty());
+    CHECK(powerFirst.reports.size() == 3 && powerFirst.reports[0].first == 1040 && powerFirst.reports[0].second == kKeyPower &&
+          powerFirst.reports[1].first == 1100 && powerFirst.reports[1].second == kScreenshotKeys && powerFirst.reports[2].second == 0);
+  }
+}
+
 int main()
 {
   testSpmi();
@@ -389,6 +532,7 @@ int main()
   testDebounce();
   testWaits();
   testPowerKey();
+  testKeyCombo();
   testDescriptor();
   if (failures) {
     std::printf("buttons_host: %d failure(s)\n", failures);

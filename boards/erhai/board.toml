@@ -522,6 +522,7 @@ ldo_ppids = [0x14e, 0x1cf, 0x841, 0x8c2]
 
 [input]
 # Linux sm8750-erhai.dts: PON KPDPWR (power) + RESIN (volume up), PM8550 GPIO6 (volume down).
+# Chassis layout (#813, #816): volume up (HidReports.h kKeyVolumeUp = 0x02) sits adjacent to the power key.
 pon_ppid = 0x013
 pon_power_bit = 0x80
 pon_vol_up_bit = 0x40
@@ -529,6 +530,7 @@ pon_vol_down_bit = 0x00
 gpio_ppid = 0x18d
 gpio_vol_down_bit = 0x01
 gpio_vol_up_bit = 0x00
+near_volume_bit = 0x02
 
 [touch]
 # Linux sm8750-erhai.dts nt36536@0: the SE4 pins (MISO, MOSI, CLK, CS), driven as GPIO, spi-max-frequency and the interrupt.

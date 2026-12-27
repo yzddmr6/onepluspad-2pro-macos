@@ -127,6 +127,32 @@ static inline bool erhai_osk_switches(enum ErhaiOskState *last, enum ErhaiOskSta
     return wanted == ERHAI_OSK_ON ? !enabled : wanted == ERHAI_OSK_OFF && enabled && changed;
 }
 
+#define ERHAI_BUTTONS_SERVICE_CLASS "ErhaiButtons"
+#define ERHAI_BUTTONS_SCREENSHOTS_KEY "erhai-buttons-screenshots"
+
+typedef struct {
+    bool known;     // false until the counter has been read once on service attach
+    uint32_t seen;  // last counter value observed from ErhaiButtons
+} ErhaiScreenshotTracker;
+
+static inline void erhai_osk_reset_screenshots(ErhaiScreenshotTracker *tracker) {
+    tracker->known = false;
+    tracker->seen = 0;
+}
+
+// Advance TRACKER to COUNT and decide whether to post the screenshot shortcut now. The initial attach only records the
+// baseline, and any increment while at the login window, locked, off-console or with the display asleep is consumed and
+// never replayed after unlock or wake.
+static inline bool erhai_osk_takes_screenshot(ErhaiScreenshotTracker *tracker,
+                                              uint32_t count,
+                                              bool activeUnlockedDesktop) {
+    const bool first = !tracker->known;
+    const uint32_t prev = tracker->seen;
+    tracker->known = true;
+    tracker->seen = count;
+    return !first && count != prev && activeUnlockedDesktop;
+}
+
 #ifdef __cplusplus
 }
 #endif

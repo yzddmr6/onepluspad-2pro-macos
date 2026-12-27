@@ -87,6 +87,11 @@ static io_service_t gCoverService = 0;
 static io_object_t gCoverInterest = 0;
 static bool gCoverInUse = false, gCoverKnown = false;
 
+static io_iterator_t gButtonsMatchIter = 0;
+static io_service_t gButtonsService = 0;
+static io_object_t gButtonsInterest = 0;
+static ErhaiScreenshotTracker gScreenshots = {false, 0};
+
 static io_iterator_t gHidMatchIter = 0;
 static io_iterator_t gHidTermIter = 0;
 enum { kMaxExternalKeyboards = 32 };
@@ -422,6 +427,82 @@ static void readLocked(void) {
     gLocked = [session[@"CGSSessionScreenIsLocked"] boolValue];
 }
 
+static bool activeUnlockedDesktop(void) {
+    if (atLoginWindow()) return false;
+    NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+    if (!session || [session[@"CGSSessionScreenIsLocked"] boolValue]) return false;
+    if (![session[(__bridge NSString *)kCGSessionOnConsoleKey] boolValue]) return false;
+    const CGDirectDisplayID mainDisplay = CGMainDisplayID();
+    return mainDisplay != kCGNullDirectDisplay && CGDisplayIsOnline(mainDisplay) && !CGDisplayIsAsleep(mainDisplay);
+}
+
+static void postScreenshotShortcut(void) {
+    if (!CGPreflightPostEventAccess()) {
+        note("post-event access unavailable; dropping screenshot shortcut");
+        return;
+    }
+    CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStatePrivate);
+    CGEventRef down = CGEventCreateKeyboardEvent(source, (CGKeyCode)kVK_ANSI_3, true);
+    CGEventRef up = CGEventCreateKeyboardEvent(source, (CGKeyCode)kVK_ANSI_3, false);
+    if (down && up) {
+        const CGEventFlags flags = kCGEventFlagMaskCommand | kCGEventFlagMaskShift;
+        CGEventSetFlags(down, flags);
+        CGEventSetFlags(up, flags);
+        CGEventPost(kCGHIDEventTap, down);
+        CGEventPost(kCGHIDEventTap, up);
+        note("posted screenshot shortcut (Shift+Command+3)");
+    } else {
+        note("failed to create screenshot keyboard event");
+    }
+    if (down) CFRelease(down);
+    if (up) CFRelease(up);
+    if (source) CFRelease(source);
+}
+
+static void buttonsInterestCallback(void *ctx, io_service_t service, natural_t messageType, void *argument) {
+    (void)ctx;
+    (void)argument;
+    if (messageType == kIOMessageServiceIsTerminated) {
+        note("%s terminated", ERHAI_BUTTONS_SERVICE_CLASS);
+        if (gButtonsInterest) IOObjectRelease(gButtonsInterest);
+        if (gButtonsService) IOObjectRelease(gButtonsService);
+        gButtonsInterest = 0;
+        gButtonsService = 0;
+        erhai_osk_reset_screenshots(&gScreenshots);
+        return;
+    }
+    if (messageType == kIOMessageServicePropertyChange) {
+        uint32_t count = 0;
+        if (!readUint32Property(service, CFSTR(ERHAI_BUTTONS_SCREENSHOTS_KEY), &count)) return;
+        const bool advanced = gScreenshots.known && count != gScreenshots.seen;
+        const bool allowed = gRunning && advanced && activeUnlockedDesktop();
+        if (erhai_osk_takes_screenshot(&gScreenshots, count, allowed)) {
+            postScreenshotShortcut();
+        }
+    }
+}
+
+static void drainButtonsIterator(io_iterator_t iterator) {
+    for (io_service_t s; (s = IOIteratorNext(iterator));) {
+        if (gButtonsService) {
+            IOObjectRelease(s);
+            continue;
+        }
+        gButtonsService = s;
+        IOServiceAddInterestNotification(gPort, s, kIOGeneralInterest, buttonsInterestCallback, NULL, &gButtonsInterest);
+        uint32_t count = 0;
+        if (readUint32Property(s, CFSTR(ERHAI_BUTTONS_SCREENSHOTS_KEY), &count)) {
+            (void)erhai_osk_takes_screenshot(&gScreenshots, count, false);
+        }
+        note("watching %s (%s=%u)", ERHAI_BUTTONS_SERVICE_CLASS, ERHAI_BUTTONS_SCREENSHOTS_KEY, gScreenshots.seen);
+    }
+}
+
+static void buttonsMatchedCallback(void *ctx, io_iterator_t iterator) {
+    (void)ctx;
+    drainButtonsIterator(iterator);
+}
+
 static void drainCoverIterator(io_iterator_t iterator, bool notifyReconcile) {
     bool foundNew = false;
     for (io_service_t s; (s = IOIteratorNext(iterator));) {
@@ -522,6 +603,15 @@ static void scanSnapshot(bool verboseProbe) {
                    (gUa.switchControlEnabled && gUa.switchControlEnabled()) ? 1 : 0);
         }
         printf("  cover: %s %s=%d\n", coverFound ? "found" : "absent", COVER_IN_USE_KEY, gCoverInUse ? 1 : 0);
+        io_service_t buttons = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(ERHAI_BUTTONS_SERVICE_CLASS));
+        uint32_t screenshots = 0;
+        if (buttons) {
+            readUint32Property(buttons, CFSTR(ERHAI_BUTTONS_SCREENSHOTS_KEY), &screenshots);
+            IOObjectRelease(buttons);
+        }
+        printf("  buttons: %s %s=%u post-event=%d\n",
+               buttons ? "found" : "absent", ERHAI_BUTTONS_SCREENSHOTS_KEY, screenshots,
+               CGPreflightPostEventAccess() ? 1 : 0);
         printf("  keyboard HID devices:\n");
     }
 
@@ -604,6 +694,12 @@ int main(int argc, char **argv) {
                                              IOServiceNameMatching(COVER_SERVICE),
                                              coverMatchedCallback, NULL, &gCoverMatchIter) == KERN_SUCCESS) {
             drainCoverIterator(gCoverMatchIter, false);
+        }
+        if (!atLoginWindow() &&
+            IOServiceAddMatchingNotification(gPort, kIOFirstMatchNotification,
+                                             IOServiceMatching(ERHAI_BUTTONS_SERVICE_CLASS),
+                                             buttonsMatchedCallback, NULL, &gButtonsMatchIter) == KERN_SUCCESS) {
+            drainButtonsIterator(gButtonsMatchIter);
         }
         if (IOServiceAddMatchingNotification(gPort, kIOFirstMatchNotification,
                                              IOServiceMatching("IOHIDDevice"),

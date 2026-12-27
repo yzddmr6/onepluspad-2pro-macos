@@ -35,14 +35,18 @@ def build(work):
                           for v in ('-framework', f)), '-lobjc', '-lSystem'], check=True)
         target.chmod(0o755)
 
-    def sign(target, entitlement, *options):
+    def sign(target, entitlements, *options):
         rights = work / f'{target.name}.entitlements.plist'
-        rights.write_bytes(plistlib.dumps({entitlement: True}))
+        rights.write_bytes(plistlib.dumps(entitlements))
         subprocess.run([signer, 'sign', '--config-file', '/dev/null', *options, '--entitlements-xml-file', rights, target], check=True)
 
     agent = root / 'usr/local/libexec/erhai-osk'
     link('erhai-osk', agent, 'AppKit')
-    sign(agent, 'com.apple.private.accessibility.visuals', '--binary-identifier', 'org.erhai.osk')
+    # The image's own programs are the system's to TCC: grant event posting in the signature for the screenshot shortcut.
+    sign(agent, {
+        'com.apple.private.accessibility.visuals': True,
+        'com.apple.private.tcc.allow': ['kTCCServicePostEvent'],
+    }, '--binary-identifier', 'org.erhai.osk')
     launch = root / 'Library/LaunchAgents/org.erhai.osk.plist'
     launch.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(source / launch.name, launch)
@@ -61,7 +65,7 @@ def build(work):
         strings = app / f'Contents/Resources/{language}.lproj/InfoPlist.strings'
         strings.parent.mkdir(parents=True)
         strings.write_bytes(plistlib.dumps({'CFBundleDisplayName': title, 'CFBundleName': title}))
-    sign(app, 'com.apple.developer.hid.virtual.device')
+    sign(app, {'com.apple.developer.hid.virtual.device': True})
 
 
 if __name__ == '__main__':

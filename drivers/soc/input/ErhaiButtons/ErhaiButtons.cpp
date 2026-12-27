@@ -15,6 +15,7 @@
 #include <LogLine.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/hid/IOHIDDevice.h>
 #include <libkern/c++/OSString.h>
@@ -28,6 +29,7 @@
 #include "Sm8750SpmiObserver.h"
 #include "Buttons.h"
 #include "HidReports.h"
+#include "KeyCombo.h"
 #include "PowerKey.h"
 #include "Sm8750PmicIrq.h"
 #include <Sm8750PowerContract.h>
@@ -202,7 +204,8 @@ class ErhaiButtons : public IOService {
   uint8_t fDown = 0, fSent = 0, fPon = 0, fGpio = 0;
   uint64_t fSamples = 0, fStartMs = 0;
   uint32_t fReadErrors = 0, fEdges = 0, fReports = 0, fSendErrors = 0;
-  // the power key with Sm8750Policy (PowerKey.h)
+  // screenshot chord (KeyCombo.h) and the power key with Sm8750Policy (PowerKey.h)
+  KeyCombo fCombo;
   PowerKey fPower;
   IOService *fPolicy = nullptr;   // Sm8750Policy, looked up at each power key press until found, then kept
   uint32_t fPolicyTaken = 0, fPolicyPassed = 0;
@@ -245,6 +248,7 @@ bool ErhaiButtons::start(IOService *provider)
   if (!IOService::start(provider)) return false;
   note("start: erhai-buttons=%u: power, vol-, vol+ over SPMI, on the PMIC's interrupts, debounce %u ms", gArgs.level, kDebounceMs);
   setProperty("erhai-buttons", gArgs.level, 32);
+  setProperty("erhai-buttons-screenshots", 0ull, 32);
   if (!probeKeys() || !publishButtons()) {
     setProperty("erhai-buttons-stage", uint64_t(uint32_t(erhai_buttons_stage)), 32);
     return true;   // stays attached and does nothing more
@@ -457,6 +461,7 @@ void ErhaiButtons::keyThread(void *self, wait_result_t)
     const uint32_t seen = input->fWake.now();
     if (input->park()) {   // woken from a system sleep: the keys read afresh, as at start
       input->fFilter = Debounce();
+      input->fCombo.reset();
       input->fPower.reset();
       input->fInterrupt = input->arm();
       note("wake %u: the keys are read afresh (a key down now is reported only after it has been up once)", input->fSleeps);
@@ -502,7 +507,9 @@ bool ErhaiButtons::sample()
   } else if (++fReadErrors <= 5 || fReadErrors % 1000 == 0) {
     note("read error %u: %s %s (status %08x); counted as all keys up", fReadErrors, which, resultName(result), status);
   }
-  const uint8_t down = fFilter.update(valid, valid ? decodeKeys(pon, gpio) : 0, nowMs());
+  const uint64_t at = nowMs();
+  const uint8_t wasDown = fDown;
+  const uint8_t down = fFilter.update(valid, valid ? decodeKeys(pon, gpio) : 0, at);
   if (const uint8_t changed = down ^ fDown) {
     fDown = down;
     for (uint8_t bit = 1; bit & kKeysAll; bit = uint8_t(bit << 1)) {
@@ -512,14 +519,23 @@ bool ErhaiButtons::sample()
         note("key %s %s (PON [10] %02x, GPIO6 [10] %02x)", keyName(bit), down & bit ? "down" : "up", fPon, fGpio);
     }
   }
+  if (down && !wasDown && !fPolicy) (void)policy();
+  const bool policyReady = fPolicy != nullptr;
+  const ComboStep combo = fCombo.update(down, policyReady, at);
+  if (combo.takePower) fPower.reset();
   // The power key (PowerKey.h): with Sm8750Policy there at the press it is held back; a short press is Sm8750Policy's to take.
-  const bool power = down & kKeyPower;
-  const bool hold = fPower.starts(power) && policy();
+  const bool power = combo.keys & kKeyPower;
+  const bool hold = fPower.starts(power) && policyReady;
   uint32_t heldMs = 0;
-  const uint64_t at = nowMs();
   const uint32_t longs = fPower.longPresses();
   const PowerStep step = fPower.update(power, hold, at, &heldMs);
-  const uint8_t report = fPower.report(down, kKeysAll);
+  const uint8_t report = fPower.report(combo.keys, kKeysAll);
+  if (combo.pulseNear) send(uint8_t(report | kKeyNearVolume));
+  if (combo.screenshot) {
+    setProperty("erhai-buttons-screenshots", uint64_t(fCombo.screenshots()), 32);
+    messageClients(kIOMessageServicePropertyChange, const_cast<char *>("erhai-buttons-screenshots"));
+    note("screenshot chord %u", fCombo.screenshots());
+  }
   if (step == PowerStep::ask) askPolicy(heldMs, report);
   else if (fPower.longPresses() != longs)
     note("power key: held %u ms: a long press, macOS's (HID Power usage down now, up at the release)", kLongPressMs);
