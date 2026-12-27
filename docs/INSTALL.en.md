@@ -116,7 +116,7 @@ These are the defaults, and a clean installation can change them. On the tablet,
 | `init_boot_a`, `vendor_boot_a` | Not written. Layouts with Android require them to be stock, or the installation is refused |
 | Stock bootloaders and firmware (xbl, abl, tz, hyp, aop, devcfg, uefi), Android system partitions, slot B, vbmeta, persist and calibration partitions, dtbo, recovery, misc | Not written |
 
-Before writing, the installer backs up the partition table and slot A's `boot_a`, `init_boot_a` and `vendor_boot_a` to `EFI/erhai-installer/backup/` on the ESP; "Restore Android" uses it. Later installations keep the first backup.
+Before writing, the installer backs up the partition table and slot A's `boot_a`, `init_boot_a` and `vendor_boot_a` to `EFI/erhai-installer/backup/` on the ESP; "Restore Android" uses it. Any `abl_a`, `abl_b`, `engineering_cdt_a` and `engineering_cdt_b` partitions in the partition table are also backed up read-only in `bootloader/` there (in `backup/bootloader/` under `--work` when installing from a computer). Later installations keep the first backup.
 
 ### Power loss or reset midway
 

@@ -47,9 +47,16 @@ if grep -q 'androidboot\.' /proc/cmdline; then
 else
     tr -d '\000' </proc/device-tree/chosen/erhai,abl-bootargs >/run/erhai/abl-cmdline 2>/dev/null || :
 fi
-# Storage and the USB controller probe asynchronously. There is no installed
-# root, filesystem repair, swap activation or automatic storage mount.
+# Storage and the USB controller probe asynchronously (drivers/scsi/sd.c:4440); wait for every
+# TYPE_DISK (type 0, include/scsi/scsi_proto.h) unit's add_disk_final() scan (block/genhd.c:410-413).
 has_partitions() {
+    for d in /sys/bus/scsi/devices/*; do
+        [ -f "$d/type" ] && [ "$(cat "$d/type")" = 0 ] || continue
+        for b in "$d"/block/*; do
+            [ -d "$b" ] || return 1
+            [ "$(cat "$b/size")" = 0 ] || blockdev --getsize64 "/dev/${b##*/}" >/dev/null 2>&1 || return 1
+        done
+    done
     for name; do grep -qsx "PARTNAME=$name" /sys/class/block/*/uevent || return 1; done
 }
 i=0

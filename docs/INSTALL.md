@@ -116,7 +116,7 @@ macOS 一栏是系统盘的大小；另有 1 GiB 的 `macos_esp` 和 8 MiB 的 `
 | `init_boot_a`、`vendor_boot_a` | 不写。含 Android 的布局要求它们是原厂内容，否则拒绝安装 |
 | 原厂引导程序和固件（xbl、abl、tz、hyp、aop、devcfg、uefi）、Android 系统分区、B 槽、vbmeta、persist 和校准分区、dtbo、recovery、misc | 不写 |
 
-写盘之前，安装器把分区表和 A 槽的 `boot_a`、`init_boot_a`、`vendor_boot_a` 备份到 ESP 的 `EFI/erhai-installer/backup/`，“恢复 Android”用它。以后再安装时保留第一次的备份。
+写盘之前，安装器把分区表和 A 槽的 `boot_a`、`init_boot_a`、`vendor_boot_a` 备份到 ESP 的 `EFI/erhai-installer/backup/`，“恢复 Android”用它；分区表里有的 `abl_a`、`abl_b`、`engineering_cdt_a`、`engineering_cdt_b` 也只读存进其中的 `bootloader/`（用电脑安装时在 `--work` 的 `backup/bootloader/`）。以后再安装时保留第一次的备份。
 
 ### 中途断电或复位
 

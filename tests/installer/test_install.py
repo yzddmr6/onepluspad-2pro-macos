@@ -278,6 +278,12 @@ def esp_stat(path):
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
 
 
+BOOTLOADER_FIXTURE = {
+    name: (f'stock-bootloader-{name}:'.encode() + bytes(range(256)) * 16)[:4096]
+    for name in ('abl_a', 'abl_b', 'engineering_cdt_a', 'engineering_cdt_b')
+}
+
+
 class FakeSerial:
     def __init__(self, table, android_boot, version=None, fail_backup=False):
         self.table = table
@@ -293,6 +299,8 @@ class FakeSerial:
         for n in main.TRIPLET:
             self.files['/dev/disk/by-partlabel/' + n] = self.live[n]
             self.files['/run/linux/var/lib/erhai/switch/android/' + n.removesuffix('_a') + '.img'] = self.live[n]
+        for n, blob in BOOTLOADER_FIXTURE.items():
+            self.files['/dev/disk/by-partlabel/' + n] = blob
         self.files['/run/esp/EFI/DARWIN/BOOT.BIN'] = b'old payload'
         self.files['/run/esp/EFI/DARWIN/VERSION'] = json.dumps(version).encode()
         self.files['/run/esp/EFI/UniXNU/UniXNU.efi'] = b'old unixnu efi'
@@ -323,7 +331,15 @@ class FakeSerial:
         if command == 'installer-device inspect':
             return self.inspect()
         if command == 'installer-device boot-info':
-            return '\n'.join(f'{n} {len(v)}\n{sha(v)}  /dev/disk/by-partlabel/{n}' for n, v in self.live.items())
+            lines = [f'{n} {len(v)}\n{sha(v)}  /dev/disk/by-partlabel/{n}' for n, v in self.live.items()]
+            for n in BOOTLOADER_FIXTURE:
+                path = '/dev/disk/by-partlabel/' + n
+                if path in self.files:
+                    v = self.files[path]
+                    lines.append(f'{n} {len(v)}\n{sha(v)}  /dev/disk/by-partlabel/{n}')
+                else:
+                    lines.append(f'{n} missing')
+            return '\n'.join(lines)
         if command == 'installer-device version':
             return json.dumps(self.version)
         if command == 'installer-device android-archive':
@@ -399,7 +415,8 @@ class FakeSerial:
         print('SERIAL base64 ' + remote + ' -> ' + str(local))
         name = remote.removeprefix('/dev/disk/by-partlabel/')
         data = self.live[name] if name in self.live else self.files[remote]
-        Path(local).write_bytes(data[:-1] if self.fail_backup and 'boot_a' in remote else data)
+        bad = ('boot_a' in remote) if self.fail_backup is True else (self.fail_backup and name == self.fail_backup)
+        Path(local).write_bytes(data[:-1] if bad else data)
 
     def upload(self, local, remote):
         self.commands.append('UPLOAD ' + remote)
@@ -1685,6 +1702,177 @@ class Acceptance(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Incomplete boot_a backup'):
             self.run_app(app)
         self.assertFalse(self.writes(app))
+
+    def test_device_boot_info_reports_present_and_missing_bootloader(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'board').write_text('DISK=disk\n')
+            dev = root / 'dev'
+            labels = dev / 'disk/by-partlabel'
+            labels.mkdir(parents=True)
+            fakebin = root / 'fakebin'
+            fakebin.mkdir()
+            (fakebin / 'blockdev').write_text(
+                '#!/bin/sh\n'
+                '[ "$1" = "--getsize64" ] && [ -e "$2" ] || exit 1\n'
+                'wc -c <"$2" | tr -d " "\n'
+            )
+            real_sha = shutil.which('sha256sum')
+            (fakebin / 'sha256sum').write_text(
+                f'#!/bin/sh\n'
+                f'set -e\n'
+                f'sum=$({shlex.quote(real_sha)} <"$1" | awk "{{print \\$1}}")\n'
+                f'printf "%s  /dev/disk/by-partlabel/%s\\n" "$sum" "${{1##*/}}"\n'
+            )
+            for tool in ('blockdev', 'sha256sum'):
+                (fakebin / tool).chmod(0o755)
+            fake_env = {**os.environ, 'PATH': f'{fakebin}:{os.environ["PATH"]}'}
+
+            parts = {
+                'boot_a': b'boot-a-image',
+                'init_boot_a': b'init-boot-a',
+                'vendor_boot_a': b'vendor-boot-a',
+                **BOOTLOADER_FIXTURE,
+            }
+            sysblock = root / 'sysblock'
+            sysblock.mkdir()
+            uevents = {}
+            for idx, (name, blob) in enumerate(parts.items(), 1):
+                node = dev / f'sde{idx}'
+                node.write_bytes(blob)
+                (labels / name).symlink_to(node)
+                (sysblock / f'sde{idx}').mkdir()
+                uevents[name] = sysblock / f'sde{idx}/uevent'
+                uevents[name].write_text(f'DEVNAME=sde{idx}\nPARTNAME={name}\n')
+
+            script = (
+                (REPO / 'boot/installer/device').read_text()
+                .replace('/etc/installer-board', str(root / 'board'))
+                .replace('/dev/disk/by-partlabel', str(labels))
+                .replace('/sys/class/block', str(sysblock))
+            )
+
+            def run_boot_info():
+                return subprocess.run(['sh', '-c', script, 'installer-device', 'boot-info'],
+                                      cwd=root, capture_output=True, text=True, env=fake_env)
+
+            res = run_boot_info()
+            self.assertEqual(res.returncode, 0, res.stderr)
+            probe = main.Installer.__new__(main.Installer)
+            probe.channel = argparse.Namespace(run=lambda cmd: res.stdout.strip())
+            parsed = probe.boot_info()
+            self.assertEqual(set(parsed), set(parts))
+            for name, blob in parts.items():
+                self.assertEqual(parsed[name], {'bytes': len(blob), 'sha256': sha(blob)})
+
+            # A partition still present in /sys/class/block/*/uevent without a by-partlabel link must fail non-zero.
+            (labels / 'engineering_cdt_b').unlink()
+            res_desync = run_boot_info()
+            self.assertNotEqual(res_desync.returncode, 0)
+            self.assertIn('engineering_cdt_b', res_desync.stderr)
+
+            # An absent optional bootloader partition (neither in sysfs nor by-partlabel) reports `<name> missing`.
+            uevents['engineering_cdt_b'].unlink()
+            res_missing = run_boot_info()
+            self.assertEqual(res_missing.returncode, 0, res_missing.stderr)
+            self.assertIn('engineering_cdt_b missing', res_missing.stdout.splitlines())
+            probe.channel = argparse.Namespace(run=lambda cmd: res_missing.stdout.strip())
+            parsed_missing = probe.boot_info()
+            self.assertIsNone(parsed_missing['engineering_cdt_b'])
+            self.assertEqual(parsed_missing['abl_a'], {'bytes': len(parts['abl_a']), 'sha256': sha(parts['abl_a'])})
+
+            # A dangling symlink is a broken device node, not an absent GPT entry: must fail non-zero.
+            (labels / 'abl_a').unlink()
+            (labels / 'abl_a').symlink_to(dev / 'nonexistent-node')
+            self.assertNotEqual(run_boot_info().returncode, 0)
+
+            # Conflicting lines or a missing required TRIPLET partition must be refused by boot_info().
+            for bad_out in (res_missing.stdout.strip() + '\nengineering_cdt_b 4\n' + '0' * 64 +
+                            '  /dev/disk/by-partlabel/engineering_cdt_b',
+                            re.sub(r'^boot_a .*$\n^[0-9a-f]{64}  /dev/disk/by-partlabel/boot_a$',
+                                   'boot_a missing', res_missing.stdout.strip(), flags=re.M)):
+                probe.channel = argparse.Namespace(run=lambda cmd, out=bad_out: out)
+                with self.assertRaises(ValueError):
+                    probe.boot_info()
+
+    def test_bootloader_backup_missing_and_never_written(self):
+        bootloader_names = ('abl_a', 'abl_b', 'engineering_cdt_a', 'engineering_cdt_b')
+        self.log = io.StringIO()
+        preview_app = self.app(layout='android-macos', table=stock_table())
+        self.run_app(preview_app)
+        self.assertFalse(self.writes(preview_app))
+        for name in bootloader_names:
+            self.assertIn(f'when /dev/disk/by-partlabel/{name} exists: download /dev/disk/by-partlabel/{name} -> '
+                          f'{preview_app.work / "backup/bootloader" / (name + ".img")}', self.log.getvalue())
+
+        app = self.app(apply=True, layout='android-macos', table=stock_table())
+        self.run_app(app)
+        backup = app.work / 'backup'
+        record = json.loads((backup / 'backup.json').read_text())
+        self.assertEqual(set(record['current']), set(main.TRIPLET))
+        self.assertEqual(set(record['android']), set(main.TRIPLET))
+        self.assertEqual(set(record['bootloader']), set(bootloader_names))
+        for name in bootloader_names:
+            img = backup / 'bootloader' / (name + '.img')
+            self.assertTrue(img.is_file())
+            self.assertEqual(img.read_bytes(), BOOTLOADER_FIXTURE[name])
+            self.assertEqual(record['bootloader'][name],
+                             {'bytes': len(BOOTLOADER_FIXTURE[name]), 'sha256': sha(BOOTLOADER_FIXTURE[name])})
+        touched = {cmd[-2] for cmd in app.fb.commands if 'flash' in cmd} | {cmd[1] for cmd in app.fb.commands if cmd[:1] == ('erase',)}
+        self.assertFalse(touched & set(bootloader_names))
+
+        restore = self.app(action='restore-android', apply=True, table=app.channel.table)
+        restore.args.backup = backup
+        self.run_app(restore)
+        restore_touched = ({cmd[-2] for cmd in restore.fb.commands if 'flash' in cmd} |
+                           {cmd[1] for cmd in restore.fb.commands if cmd[:1] == ('erase',)})
+        self.assertFalse(restore_touched & set(bootloader_names))
+
+        # Single missing partition and all-four missing partitions continue and record None.
+        for missing_set in (('engineering_cdt_b',), bootloader_names):
+            with self.subTest(missing=missing_set):
+                sub = self.app(apply=True, layout='macos', table=stock_table())
+                sub.args.work = sub.work = self.root / ('missing-' + '-'.join(missing_set))
+                for name in missing_set:
+                    del sub.channel.files['/dev/disk/by-partlabel/' + name]
+                self.run_app(sub)
+                sub_record = json.loads((sub.work / 'backup/backup.json').read_text())
+                for name in bootloader_names:
+                    img = sub.work / 'backup/bootloader' / (name + '.img')
+                    if name in missing_set:
+                        self.assertIsNone(sub_record['bootloader'][name])
+                        self.assertFalse(img.exists())
+                    else:
+                        self.assertEqual(img.read_bytes(), BOOTLOADER_FIXTURE[name])
+                if missing_set == bootloader_names:
+                    self.assertFalse((sub.work / 'backup/bootloader').exists())
+
+    def test_bootloader_backup_mismatch_refuses_writes(self):
+        # Truncated transfer of abl_a.
+        short = self.app(apply=True, layout='macos', table=stock_table(), fail='abl_a')
+        short.args.work = short.work = self.root / 'short-abl'
+        with self.assertRaisesRegex(ValueError, 'Incomplete abl_a backup; refusing writes'):
+            self.run_app(short)
+        self.assertFalse((short.work / 'backup/backup.json').exists())
+        self.assertFalse(self.writes(short))
+
+        # Same-size byte corruption of engineering_cdt_a between boot-info and download.
+        corrupt = self.app(apply=True, layout='macos', table=stock_table())
+        corrupt.args.work = corrupt.work = self.root / 'corrupt-cdt'
+        orig_download = corrupt.channel.download
+
+        def flip_cdt(remote, local):
+            orig_download(remote, local)
+            if remote.endswith('/engineering_cdt_a'):
+                raw = bytearray(Path(local).read_bytes())
+                raw[0] ^= 0xFF
+                Path(local).write_bytes(raw)
+
+        corrupt.channel.download = flip_cdt
+        with self.assertRaisesRegex(ValueError, 'Incomplete engineering_cdt_a backup; refusing writes'):
+            self.run_app(corrupt)
+        self.assertFalse((corrupt.work / 'backup/backup.json').exists())
+        self.assertFalse(self.writes(corrupt))
 
     def test_default_install_and_update_read_only(self):
         for layout in LAYOUTS:

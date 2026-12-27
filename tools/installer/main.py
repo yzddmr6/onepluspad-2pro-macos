@@ -58,6 +58,7 @@ sys.path.insert(0, str(REPO / 'image'))
 import system_disk  # noqa: E402
 
 TRIPLET = ('boot_a', 'init_boot_a', 'vendor_boot_a')
+BOOTLOADER = ('abl_a', 'abl_b', 'engineering_cdt_a', 'engineering_cdt_b')
 MENU = 'EFI/UniXNU/unixnu.toml'
 MEMORY_RULES = REPO / 'tools/erhai-memory.py'
 HOOK_TOOL = REPO / 'tools/boot-hook.py'
@@ -265,10 +266,15 @@ class Installer:
     def boot_info(self):
         text = self.channel.run('installer-device boot-info')
         result = {}
-        for name in TRIPLET:
+        for name in (*TRIPLET, *BOOTLOADER):
+            missing = re.search(r'^' + name + r' missing$', text, re.M)
             size = re.search(r'^' + name + r' (\d+)$', text, re.M)
             sha = re.search(r'^([a-f0-9]{64})\s+/dev/disk/by-partlabel/' + name + r'$', text, re.M)
-            need(size and sha, f'Missing full-partition identity for {name}')
+            if name in BOOTLOADER and missing:
+                need(not size and not sha, f'Conflicting boot-info output for {name}')
+                result[name] = None
+                continue
+            need(size and sha and not missing, f'Missing full-partition identity for {name}')
             result[name] = {'bytes': int(size[1]), 'sha256': sha[1]}
         return result
 
@@ -282,13 +288,21 @@ class Installer:
         need(digest(backup / 'gpt.bin') == self.channel.run('sha256sum /run/gpt.bin').split()[0],
              'GPT backup transfer mismatch; refusing writes')
         (backup / 'table.txt').write_text(self.raw)
+        current_info = {name: info[name] for name in TRIPLET}
+        bootloader_info = {name: info[name] for name in BOOTLOADER}
+        missing = [name for name, entry in bootloader_info.items() if entry is None]
+        if missing:
+            print('Partition table has no ' + ', '.join(missing) + '; recorded in backup.json', flush=True)
         current = backup / 'current'
-        current.mkdir()
-        for name in TRIPLET:
-            path = current / (name + '.img')
-            self.channel.download('/dev/disk/by-partlabel/' + name, path)
-            need(path.stat().st_size == info[name]['bytes'] and digest(path) == info[name]['sha256'],
-                 f'Incomplete {name} backup; refusing writes')
+        for directory, entries in ((current, current_info), (backup / 'bootloader', bootloader_info)):
+            for name, entry in entries.items():
+                if entry is None:
+                    continue
+                directory.mkdir(exist_ok=True)
+                path = directory / (name + '.img')
+                self.channel.download('/dev/disk/by-partlabel/' + name, path)
+                need(path.stat().st_size == entry['bytes'] and digest(path) == entry['sha256'],
+                     f'Incomplete {name} backup; refusing writes')
         android = backup / 'android'
         android.mkdir()
         android_info = {}
@@ -296,14 +310,14 @@ class Installer:
             source = 'host-archive'
             for name in TRIPLET:
                 original = self.args.android_backup / (name + '.img')
-                need(original.is_file() and original.stat().st_size == info[name]['bytes'],
+                need(original.is_file() and original.stat().st_size == current_info[name]['bytes'],
                      f'Supply a full original {name}.img in --android-backup')
                 shutil.copyfile(original, android / original.name)
         elif self.existing == 'stock':
             self.check_original_boot((current / 'boot_a.img').read_bytes())
             source = 'current-stock-layout'
             self.copy_current(current, android)
-        elif any(p.name == 'linux_rootfs' for p in self.table.parts) and self.fetch_switch_archive(android, info):
+        elif any(p.name == 'linux_rootfs' for p in self.table.parts) and self.fetch_switch_archive(android, current_info):
             source = 'erhai-switch-android-archive'
         else:
             source = self.no_android_backup(current, android)
@@ -311,10 +325,10 @@ class Installer:
             path = android / (name + '.img')
             android_info[name] = {'bytes': path.stat().st_size, 'sha256': digest(path)}
             if source == 'current-stock-layout':
-                need(android_info[name] == info[name], f'Incomplete original {name} backup; refusing writes')
+                need(android_info[name] == current_info[name], f'Incomplete original {name} backup; refusing writes')
         save_json(backup / 'backup.json', dict(serial=self.args.serial, disk_guid=self.table.guid,
                   table_sha256=digest(backup / 'table.txt'), gpt_sha256=digest(backup / 'gpt.bin'),
-                  current=info, android=android_info, android_source=source))
+                  current=current_info, android=android_info, android_source=source, bootloader=bootloader_info))
         return backup
 
     def no_android_backup(self, current, android):
@@ -515,6 +529,9 @@ class Installer:
         for name in TRIPLET:
             self.preview('download /dev/disk/by-partlabel/' + name + ' -> ' +
                          str(self.work / 'backup/current' / (name + '.img')))
+        for name in BOOTLOADER:
+            self.preview(f'when /dev/disk/by-partlabel/{name} exists: download /dev/disk/by-partlabel/{name} -> ' +
+                         str(self.work / 'backup/bootloader' / (name + '.img')))
         if self.args.android_backup:
             self.preview('copy original host Android triplet -> ' + str(self.work / 'backup/android'))
         elif self.existing == 'stock':

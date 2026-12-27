@@ -62,6 +62,19 @@ boot-info)
         printf '%s ' "$name"; blockdev --getsize64 "$path"
         sha256sum "$path"
     done
+    for name in abl_a abl_b engineering_cdt_a engineering_cdt_b; do
+        path="/dev/disk/by-partlabel/$name"
+        if [ ! -e "$path" ] && [ ! -L "$path" ]; then
+            if grep -qsx "PARTNAME=$name" /sys/class/block/*/uevent; then
+                echo "/dev/disk/by-partlabel/$name is missing" >&2
+                exit 1
+            fi
+            printf '%s missing\n' "$name"
+            continue
+        fi
+        printf '%s ' "$name"; blockdev --getsize64 "$path"
+        sha256sum "$path"
+    done
     ;;
 android-archive)
     mkdir -p /run/linux

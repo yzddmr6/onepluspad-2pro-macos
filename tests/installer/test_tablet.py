@@ -100,7 +100,8 @@ class Tablet:
         (self.root / 'proc/meminfo').write_text('MemTotal:       11706016 kB\n')
         (self.root / 'sys/firmware/fdt').write_bytes(host.FDT_12)
         self.power(80, False)
-        for name, data in [('boot_a', boot), ('init_boot_a', aux[0]), ('vendor_boot_a', aux[1])]:
+        for name, data in [('boot_a', boot), ('init_boot_a', aux[0]), ('vendor_boot_a', aux[1]),
+                           *((n, host.BOOTLOADER_FIXTURE[n]) for n in host.BOOTLOADER_FIXTURE)]:
             (self.root / 'dev/disk/by-partlabel' / name).write_bytes(data)
         for number in range(1, 129):
             (self.root / f'{CFG["disk"]}{number}'.lstrip('/')).symlink_to(f'../sda{number}')
@@ -138,7 +139,9 @@ class Tablet:
             if p.name in ('macos_esp', 'macos_nvram', MACOS_NAME, 'linux_rootfs', 'linux_data'):
                 with device.open('ab') as stream:
                     stream.truncate(min(p.size, 64 << 20))
-        for name in main.TRIPLET:
+        for name in (*main.TRIPLET, *host.BOOTLOADER_FIXTURE):
+            if not (self.root / 'dev/disk/by-partlabel' / name).is_file():
+                continue
             node = block / name
             node.mkdir()
             number = BOOT_PARTN.get(name)
@@ -195,8 +198,15 @@ class FakeShell(LocalSerial):
             return (f'MODEL=OnePlus Pad 2 Pro\nCMDLINE={words_}\nSECTOR=4096\nTABLE\n' + host.captured(t.table) +
                     '\nMOUNTS\nproc /proc proc rw 0 0\n' + mounted)
         if command == 'installer-device boot-info':
-            return '\n'.join(f'{n} {len(self.read(n))}\n{host.sha(self.read(n))}  /dev/disk/by-partlabel/{n}'
-                             for n in main.TRIPLET)
+            lines = [f'{n} {len(self.read(n))}\n{host.sha(self.read(n))}  /dev/disk/by-partlabel/{n}'
+                     for n in main.TRIPLET]
+            for n in host.BOOTLOADER_FIXTURE:
+                if (self.root / 'dev/disk/by-partlabel' / n).is_file():
+                    blob = self.read(n)
+                    lines.append(f'{n} {len(blob)}\n{host.sha(blob)}  /dev/disk/by-partlabel/{n}')
+                else:
+                    lines.append(f'{n} missing')
+            return '\n'.join(lines)
         if command == 'installer-device android-archive':
             raise RuntimeError(f'mount: mounting {CFG["disk"]}16 on /run/linux failed: Invalid argument')
         if command == 'installer-device sensors':
@@ -308,7 +318,7 @@ class FakeShell(LocalSerial):
 
     def read(self, name):
         name = name.removeprefix('/dev/disk/by-partlabel/')
-        if name in main.TRIPLET:
+        if name in (*main.TRIPLET, *host.BOOTLOADER_FIXTURE):
             return (self.root / 'dev/disk/by-partlabel' / name).read_bytes()
         return self.path(name).read_bytes()
 
@@ -533,7 +543,9 @@ class TabletFlows(unittest.TestCase):
         files = self.esp_files(t)
         for rel in ('EFI/DARWIN/BOOT.BIN', 'EFI/DARWIN/VERSION', 'EFI/UniXNU/UniXNU.efi', main.identity.FILE,
                     'EFI/DARWIN/erhai-sensors.pack', main.MENU, tablet.BACKUP + '/backup.json',
-                    tablet.BACKUP + '/android/boot_a.img', *(f'{OWN_DIR}/{name}' for name in tablet.ENV)):
+                    tablet.BACKUP + '/android/boot_a.img',
+                    *(f'{tablet.BACKUP}/bootloader/{name}.img' for name in host.BOOTLOADER_FIXTURE),
+                    *(f'{OWN_DIR}/{name}' for name in tablet.ENV)):
             self.assertIn(rel, files)
         self.assertNotIn(tablet.STATE, files)
         main.identity.unpack(files[main.identity.FILE])
@@ -544,6 +556,10 @@ class TabletFlows(unittest.TestCase):
         self.assertIn(json.loads(files[tablet.BACKUP + '/backup.json'])['android_source'],
                       ('current-stock-layout', 'host-archive'))
         self.assertEqual(files[tablet.BACKUP + '/android/boot_a.img'], self.android_boot)
+        record = json.loads(files[tablet.BACKUP + '/backup.json'])
+        for name, expected in host.BOOTLOADER_FIXTURE.items():
+            self.assertEqual(files[f'{tablet.BACKUP}/bootloader/{name}.img'], expected)
+            self.assertEqual(record['bootloader'][name], {'bytes': len(expected), 'sha256': host.sha(expected)})
         boot = self.boot_a(t)
         hooked = HOOK['inspect_hooked_boot'](boot)
         self.assertIsNotNone(hooked)
@@ -876,6 +892,182 @@ class TabletFlows(unittest.TestCase):
                 self.stop_after(app, stop) if stop else self.run_installer(app)
                 self.run_installer(self.installer(t, 'install', 'macos', run=1))
                 self.assertEqual(self.backup(t), self.backup(first))
+
+    def test_bootloader_missing_partition_and_corrupted_read_on_tablet(self):
+        t = self.tablet(name='missing-cdt')
+        (t.root / 'dev/disk/by-partlabel/engineering_cdt_b').unlink()
+        t.sysfs()
+        self.run_installer(self.installer(t, 'install', 'macos'))
+        files = self.esp_files(t)
+        record = json.loads(files[tablet.BACKUP + '/backup.json'])
+        self.assertIsNone(record['bootloader']['engineering_cdt_b'])
+        self.assertNotIn(tablet.BACKUP + '/bootloader/engineering_cdt_b.img', files)
+        for name in ('abl_a', 'abl_b', 'engineering_cdt_a'):
+            self.assertEqual(files[f'{tablet.BACKUP}/bootloader/{name}.img'], host.BOOTLOADER_FIXTURE[name])
+
+        bad = self.tablet(name='corrupt-abl')
+        app = self.installer(bad, 'install', 'macos')
+        orig_run = app.channel.run
+
+        def tamper_after_boot_info(command, *args, **kwargs):
+            out = orig_run(command, *args, **kwargs)
+            if command == 'installer-device boot-info':
+                (bad.root / 'dev/disk/by-partlabel/abl_b').write_bytes(b'short')
+            return out
+
+        app.channel.run = tamper_after_boot_info
+        with self.assertRaisesRegex(ValueError, 'Incomplete abl_b backup; refusing writes'), \
+                contextlib.redirect_stdout(self.log):
+            app.run()
+        self.assertEqual(self.tablet_writes(bad), [])
+        self.assertEqual(bad.events, [])
+
+    def test_later_installs_keep_first_bootloader_backup_and_restore_never_writes_it(self):
+        t, _ = self.install('android-macos', self.tablet(name='keep-bl'))
+        first_backup = self.backup(t)
+        updated_abl = b'upgraded-abl-a'.ljust(4096, b'\xaa')
+        (t.root / 'dev/disk/by-partlabel/abl_a').write_bytes(updated_abl)
+        self.run_installer(self.installer(t, 'reinstall-macos', None, run=1))
+        self.assertEqual(self.backup(t), first_backup)
+        self.run_installer(self.installer(t, 'install', 'macos', run=2))
+        self.assertEqual(self.backup(t), first_backup)
+        self.assertEqual(self.esp_files(t)[tablet.BACKUP + '/bootloader/abl_a.img'], host.BOOTLOADER_FIXTURE['abl_a'])
+
+        t.events.clear()
+        self.run_installer(self.installer(t, 'restore-android', run=3))
+        self.assertFalse(set(self.tablet_writes(t)) & set(host.BOOTLOADER_FIXTURE))
+        self.assertEqual((t.root / 'dev/disk/by-partlabel/abl_a').read_bytes(), updated_abl)
+
+        # When an earlier reinstall-macos had no Android backup (android_source: None), subsequent reinstall-macos and
+        # clean install runs preserve its first bootloader backup and adopt a later-recovered Android triplet into it.
+        no_android, _ = self.install('android-linux-macos', self.tablet(name='no-android-first'))
+        store = no_android.root / 'espfs' / f'sda{no_android.table.part("macos_esp").number}'
+        shutil.rmtree(store / tablet.DIR)
+        self.run_installer(self.installer(no_android, 'reinstall-macos', None, run=1))
+        saved_without_android = self.backup(no_android)
+        self.assertIsNone(json.loads(self.esp_files(no_android)[tablet.BACKUP + '/backup.json'])['android_source'])
+        (no_android.root / 'dev/disk/by-partlabel/abl_a').write_bytes(updated_abl)
+        self.run_installer(self.installer(no_android, 'reinstall-macos', None, run=2))
+        self.assertEqual(self.backup(no_android), saved_without_android)
+        self.run_installer(self.installer(no_android, 'install', 'macos', run=3))
+        self.assertEqual(self.backup(no_android), saved_without_android)
+        self.assertEqual(self.esp_files(no_android)[tablet.BACKUP + '/bootloader/abl_a.img'],
+                         host.BOOTLOADER_FIXTURE['abl_a'])
+
+        # Both reinstall-macos (existing ESP) and clean install (formatted ESP) write the adopted Android triplet.
+        raw_without_android = {name: data for name, data in self.esp_files(no_android).items()
+                               if name.startswith(tablet.BACKUP + '/')}
+        for run_no, mode, layout in ((4, 'reinstall-macos', None), (5, 'install', 'macos')):
+            with self.subTest(adopt_mode=mode):
+                shutil.rmtree(store / tablet.BACKUP)
+                for rel, blob in raw_without_android.items():
+                    dst = store / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    dst.write_bytes(blob)
+                (no_android.root / 'dev/disk/by-partlabel/boot_a').write_bytes(self.android_boot)
+                adopt_app = self.installer(no_android, mode, layout, run=run_no)
+                self.run_installer(adopt_app)
+                files = self.esp_files(no_android)
+                merged_record = json.loads(files[tablet.BACKUP + '/backup.json'])
+                self.assertEqual(files[tablet.BACKUP + '/bootloader/abl_a.img'], host.BOOTLOADER_FIXTURE['abl_a'])
+                self.assertEqual(merged_record['bootloader']['abl_a']['sha256'],
+                                 host.sha(host.BOOTLOADER_FIXTURE['abl_a']))
+                self.assertEqual(files[tablet.BACKUP + '/android/boot_a.img'], self.android_boot)
+                self.assertNotIn(tablet.BACKUP + '/current/init_boot_a.img', files)
+                self.assertIn('restore-android', adopt_app.modes())
+
+        # Any corrupt, foreign or tampered ESP backup fails cleanly before any disk write instead of silently wiping it.
+        good_backup = {name: data for name, data in self.esp_files(no_android).items()
+                       if name.startswith(tablet.BACKUP + '/')}
+        good_record = json.loads(good_backup[tablet.BACKUP + '/backup.json'])
+
+        # An ESP backup written by an earlier release (no 'bootloader' key yet), even with an orphaned *.NEW beside it,
+        # succeeds on both reinstall-macos and clean install, adopts live bootloader/, and drops *.NEW from the ESP.
+        legacy_record = {k: v for k, v in good_record.items() if k != 'bootloader'}
+        for offset, (mode, layout) in enumerate((('reinstall-macos', None), ('install', 'macos'))):
+            with self.subTest(legacy_adopt=mode):
+                current_store = no_android.root / 'espfs' / f'sda{no_android.table.part("macos_esp").number}'
+                shutil.rmtree(current_store / tablet.BACKUP)
+                for rel, blob in good_backup.items():
+                    if '/bootloader/' in rel:
+                        continue
+                    dst = current_store / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    dst.write_bytes(blob)
+                (current_store / tablet.BACKUP / 'backup.json').write_text(json.dumps(legacy_record))
+                (current_store / tablet.BACKUP / 'bootloader').mkdir(parents=True, exist_ok=True)
+                (current_store / tablet.BACKUP / 'bootloader/abl_a.img.NEW').write_bytes(b'orphan')
+                self.run_installer(self.installer(no_android, mode, layout, run=50 + offset))
+                files = self.esp_files(no_android)
+                adopted_record = json.loads(files[tablet.BACKUP + '/backup.json'])
+                self.assertEqual(files[tablet.BACKUP + '/bootloader/abl_a.img'], updated_abl)
+                self.assertEqual(adopted_record['bootloader']['abl_a']['sha256'], host.sha(updated_abl))
+                self.assertEqual(files[tablet.BACKUP + '/android/boot_a.img'], self.android_boot)
+                self.assertFalse([k for k in files if k.endswith('.NEW')])
+
+        for idx, (mutate, pattern) in enumerate((
+            (lambda root: (root / 'backup.json').write_text('{'), 'ESP backup record is damaged'),
+            (lambda root: (root / 'backup.json').write_text('{}'), 'ESP backup record is damaged'),
+            (lambda root: (root / 'backup.json').write_text(json.dumps(dict(good_record, bootloader=None))),
+             'ESP backup record is damaged'),
+            (lambda root: (root / 'backup.json').write_text(json.dumps(dict(good_record, disk_guid='FOREIGN'))),
+             'ESP backup belongs to a different tablet or disk'),
+            (lambda root: (root / 'bootloader/abl_a.img').write_bytes(b'tampered'),
+             'ESP backup bootloader/abl_a differs from saved record'),
+        ), 6):
+            for offset, (mode, layout) in enumerate((('reinstall-macos', None), ('install', 'macos'))):
+                with self.subTest(bad_case=idx, mode=mode):
+                    current_store = no_android.root / 'espfs' / f'sda{no_android.table.part("macos_esp").number}'
+                    shutil.rmtree(current_store / tablet.BACKUP)
+                    for rel, blob in good_backup.items():
+                        dst = current_store / rel
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        dst.write_bytes(blob)
+                    mutate(current_store / tablet.BACKUP)
+                    no_android.events.clear()
+                    bad_app = self.installer(no_android, mode, layout, run=idx * 10 + offset)
+                    with self.assertRaisesRegex(ValueError, pattern), contextlib.redirect_stdout(self.log):
+                        bad_app.run()
+                    self.assertEqual(self.tablet_writes(no_android), [])
+
+    def test_esp_backup_need_room_counts_bootloader_and_recovers_partial_copy(self):
+        t = self.tablet(name='room-check')
+        for name in host.BOOTLOADER_FIXTURE:
+            (t.root / 'dev/disk/by-partlabel' / name).write_bytes(bytes([0x5A]) * (1 << 20))
+        t.sysfs()
+        app = self.installer(t, 'install', 'macos')
+        with contextlib.redirect_stdout(self.log):
+            app.connect()
+            backup_dir = app.prepare_backup({})
+        esp_root = self.dir / 'mock-esp'
+        for d in ('EFI/DARWIN', 'EFI/UniXNU', tablet.DIR):
+            (esp_root / d).mkdir(parents=True, exist_ok=True)
+        non_bl_blocks = sum(-(-p.stat().st_size // 4096) for p in backup_dir.rglob('*')
+                            if p.is_file() and 'bootloader' not in p.parts and 'current' not in p.parts)
+        # Enough room for TRIPLET + metadata, but short once the 4 MiB bootloader images are counted.
+        with mock.patch.object(tablet.os, 'statvfs',
+                               lambda path: types.SimpleNamespace(f_frsize=4096, f_bavail=non_bl_blocks + 10)), \
+                self.assertRaisesRegex(ValueError, 'The installer backup takes .* MiB on macos_esp, which has .* MiB free'):
+            app.esp_backup(esp_root)
+        self.assertFalse((esp_root / tablet.BACKUP / 'backup.json').exists())
+
+        # Partial copy with orphaned .NEW, an already-verified file, and lun4-gpt sector backup fits within 1 GiB ESP.
+        (esp_root / tablet.BACKUP / 'bootloader').mkdir(parents=True, exist_ok=True)
+        (esp_root / tablet.BACKUP / 'bootloader/abl_a.img.NEW').write_bytes(b'orphan')
+        (esp_root / tablet.BACKUP / 'lun4-gpt').mkdir(parents=True, exist_ok=True)
+        (esp_root / tablet.BACKUP / 'lun4-gpt/sector-1.bin').write_bytes(b'gpt-sector')
+        (esp_root / tablet.BACKUP / 'android').mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(backup_dir / 'android/boot_a.img', esp_root / tablet.BACKUP / 'android/boot_a.img')
+        put_order = []
+        orig_put = app.put
+        app.put = lambda root, rel, source: (put_order.append(rel), orig_put(root, rel, source))[1]
+        with mock.patch.object(tablet.os, 'statvfs',
+                               lambda path: types.SimpleNamespace(f_frsize=4096, f_bavail=(1 << 30) // 4096)):
+            app.esp_backup(esp_root)
+        self.assertFalse((esp_root / tablet.BACKUP / 'bootloader/abl_a.img.NEW').exists())
+        self.assertEqual((esp_root / tablet.BACKUP / 'lun4-gpt/sector-1.bin').read_bytes(), b'gpt-sector')
+        self.assertNotIn(f'{tablet.BACKUP}/android/boot_a.img', put_order)
+        self.assertEqual(put_order[-1], f'{tablet.BACKUP}/backup.json')
 
     def test_a_full_install_keeps_the_tablets_debug_channel(self):
         t, _ = self.install('android-linux-macos')

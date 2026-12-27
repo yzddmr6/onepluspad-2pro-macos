@@ -230,32 +230,74 @@ class TransportTest(unittest.TestCase):
             root = Path(directory)
             (root / 'dev/disk/by-partlabel').mkdir(parents=True)
             (root / 'udc/a600000.usb').mkdir(parents=True)
+            (root / 'ready').mkdir()
+            (root / 'scsi/host0').mkdir(parents=True)
+            (root / 'scsi/0:0:0:49488').mkdir()
+            (root / 'scsi/0:0:0:49488/type').write_text('30\n')
+            (root / 'scsi/0:0:0:9/block/sdz').mkdir(parents=True)
+            (root / 'scsi/0:0:0:9/type').write_text('0\n')
+            (root / 'scsi/0:0:0:9/block/sdz/size').write_text('0\n')
 
-            def disk(name, *partitions):
-                (root / 'block' / name).mkdir(parents=True)
-                (root / 'block' / name / 'uevent').write_text(f'DEVNAME={name}\nDEVTYPE=disk\n')
+            def add_part(base, name, number, label):
+                node = base / f'{name}{number}'
+                node.mkdir(parents=True)
+                (node / 'uevent').write_text(f'DEVNAME={name}{number}\nPARTN={number}\nPARTNAME={label}\n')
+
+            def disk(unit, name, *partitions, block_base=None, scsi_block=True, ready=True):
+                target = (root / 'block') if block_base is None else block_base
+                (target / name).mkdir(parents=True)
+                (target / name / 'uevent').write_text(f'DEVNAME={name}\nDEVTYPE=disk\n')
+                (root / 'scsi' / unit).mkdir(parents=True, exist_ok=True)
+                (root / 'scsi' / unit / 'type').write_text('0\n')
+                if scsi_block:
+                    (root / 'scsi' / unit / 'block' / name).mkdir(parents=True)
+                    (root / 'scsi' / unit / 'block' / name / 'size').write_text('1024\n')
+                if ready:
+                    (root / 'ready' / name).touch()
                 for number, label in partitions:
-                    node = root / 'block' / f'{name}{number}'
-                    node.mkdir()
-                    (node / 'uevent').write_text(f'DEVNAME={name}{number}\nPARTN={number}\nPARTNAME={label}\n')
-            # A small unit of the UFS and a USB disk answered first; the one with the boot partitions is still being probed.
-            disk('sda', (1, 'ALIGN_TO_128K_1'))
-            disk('sdb', (1, 'Ventoy'))
-            disk('sdc', (2, 'persist'), (14, 'super'), (15, 'userdata'), (16, 'macos_esp'))
-            disk('late', (12, 'boot_a'), (20, 'init_boot_a'), (30, 'vendor_boot_a'))
-            block, late = root / 'block', root / 'late'
-            late.mkdir()
-            for node in block.glob('late*'):
-                node.rename(late / node.name)
-            script = (f'sleep() {{ mv {shlex.quote(str(late))}/* {shlex.quote(str(block))}/; }}\n'
-                      f'DISK={root}{board["disk"]}\n' +
-                      init.replace('/sys/class/block', str(block)).replace('/sys/class/udc', f'{root}/udc')
-                      .replace(' /dev/disk', f' {root}/dev/disk').replace('"/dev/disk', f'"{root}/dev/disk'))
+                    add_part(target, name, number, label)
+
+            # LUN 0..1 and a USB disk finished first; LUN 4 has registered slot-A boot partitions but has not finished
+            # add_disk_final() (abl_b still pending), and LUN 3 (engineering_cdt_a) has not attached its gendisk yet.
+            disk('0:0:0:1', 'sda', (1, 'ALIGN_TO_128K_1'))
+            disk('1:0:0:0', 'sdb', (1, 'Ventoy'))
+            disk('0:0:0:0', 'sdc', (2, 'persist'), (14, 'super'), (15, 'userdata'), (16, 'macos_esp'))
+            disk('0:0:0:4', 'late', (12, 'boot_a'), (20, 'init_boot_a'), (30, 'vendor_boot_a'), (35, 'abl_a'), ready=False)
+            (root / 'scsi/0:0:0:3').mkdir(parents=True)
+            (root / 'scsi/0:0:0:3/type').write_text('0\n')
+
+            step1, step2 = root / 'step1', root / 'step2'
+            add_part(step1, 'late', 55, 'abl_b')
+            disk('0:0:0:3', 'sdd', (6, 'engineering_cdt_a'), block_base=step2, scsi_block=False, ready=False)
+            (root / 'step2-scsi/sdd').mkdir(parents=True)
+            (root / 'step2-scsi/sdd/size').write_text('1024\n')
+
+            block = root / 'block'
+            script = (
+                f'READY={shlex.quote(str(root / "ready"))}\n'
+                'tick=0\n'
+                'blockdev() { [ "$1" = "--getsize64" ] && [ -f "$READY/${2#/dev/}" ]; }\n'
+                'sleep() {\n'
+                '    tick=$((tick + 1))\n'
+                f'    if [ "$tick" = 1 ]; then mv {shlex.quote(str(step1))}/* {shlex.quote(str(block))}/; : >"$READY/late"; fi\n'
+                f'    if [ "$tick" = 2 ]; then mkdir -p {shlex.quote(str(root / "scsi/0:0:0:3/block"))}; '
+                f'mv {shlex.quote(str(root / "step2-scsi"))}/* {shlex.quote(str(root / "scsi/0:0:0:3/block"))}/; '
+                f'mv {shlex.quote(str(step2))}/* {shlex.quote(str(block))}/; : >"$READY/sdd"; fi\n'
+                '}\n'
+                f'DISK={root}{board["disk"]}\n'
+                + init.replace('/sys/bus/scsi/devices', f'{root}/scsi')
+                      .replace('/sys/class/block', str(block))
+                      .replace('/sys/class/udc', f'{root}/udc')
+                      .replace(' /dev/disk', f' {root}/dev/disk')
+                      .replace('"/dev/disk', f'"{root}/dev/disk')
+            )
             subprocess.run(['sh', '-c', script], check=True)
             self.assertEqual(os.readlink(f'{root}{board["disk"]}'), '/dev/sdc')
             self.assertEqual(os.readlink(f'{root}{board["disk"]}16'), '/dev/sdc16')
-            self.assertEqual({p.name: os.readlink(p) for p in (root / 'dev/disk/by-partlabel').glob('*boot_a')},
-                             {'boot_a': '/dev/late12', 'init_boot_a': '/dev/late20', 'vendor_boot_a': '/dev/late30'})
+            wanted = {'boot_a', 'init_boot_a', 'vendor_boot_a', 'abl_a', 'abl_b', 'engineering_cdt_a'}
+            self.assertEqual({p.name: os.readlink(p) for p in (root / 'dev/disk/by-partlabel').iterdir() if p.name in wanted},
+                             {'boot_a': '/dev/late12', 'init_boot_a': '/dev/late20', 'vendor_boot_a': '/dev/late30',
+                              'abl_a': '/dev/late35', 'abl_b': '/dev/late55', 'engineering_cdt_a': '/dev/sdd6'})
 
     def test_init_keeps_pid1_alive_across_tty_hangup(self):
         init_src = (REPO / 'boot/installer/init').read_text()
