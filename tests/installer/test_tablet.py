@@ -2125,6 +2125,30 @@ class SelfUpdate(unittest.TestCase):
         self.assertEqual((shown['screen'], shown['update_check']['state']), ('welcome', 'up_to_date'))
         self.assertEqual(self.press(server, action='back')['screen'], 'welcome')
 
+    def test_the_network_can_be_changed_before_a_check(self):
+        """From the welcome screen, another network or proxy is chosen even when the tablet is online, and the check
+        follows the network it gets."""
+        for online in (False, True):
+            with self.subTest(online=online):
+                server = self.server(lambda: None, online=online)
+                server.release_check = 0
+
+                def check():
+                    server.release_check += 1
+                    return None
+                server.latest_release = check
+                self.press(server, action='check_update')   # online: checks at once; offline: asks for a network
+                before = server.release_check if online else 0
+                self.assertEqual(self.press(server, action='change_network')['screen'], 'wifi')
+                self.assertEqual(server.release_check, before)   # choosing the network itself checks nothing
+                with mock.patch.dict(os.environ), mock.patch.object(socket, 'create_connection'):
+                    shown = self.press(server, action='wifi_connect', ssid='home', psk='right', proxy='10.0.0.1:8080')
+                    self.assertTrue(os.environ['https_proxy'].endswith('10.0.0.1:8080'))
+                # The connection's answer waits for the check it starts, so the check has run by now.
+                self.assertEqual((shown['screen'], shown['update_check']['state']), ('welcome', 'up_to_date'))
+                self.assertEqual(server.release_check, before + 1)
+                self.assertEqual(self.press(server, action='back')['screen'], 'welcome')
+
 
 if __name__ == '__main__':
     unittest.main()

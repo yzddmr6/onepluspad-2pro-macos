@@ -53,7 +53,7 @@ The tablet installer downloads by itself: this release's prebuilt archives and `
 - use a network that reaches GitHub, for example one with a proxy configured on the router, or a hotspot shared by a computer or phone that runs a proxy;
 - or run a proxy app on a computer or phone with LAN connections allowed, and enter its address and port (for example `192.168.1.10:7890`) under "HTTP proxy (optional)" on the installer's Wi‑Fi screen; every download of the session goes through it. Only HTTP proxies are supported; the HTTP or mixed port of most proxy apps works.
 
-Both can still be changed during the download: "Change network or proxy" on the progress screen goes back to the Wi‑Fi screen.
+Both can be changed before an update check as well: "Change network or proxy" on the welcome screen goes back to the Wi‑Fi screen, and the check runs again once a network is chosen. They can still be changed during the download: "Change network or proxy" on the progress screen goes back to the Wi‑Fi screen.
 
 When the network provides no DNS server, the Wi‑Fi screen says so. An HTTP proxy entered by IP address resolves names itself, and the tablet needs no DNS then.
 

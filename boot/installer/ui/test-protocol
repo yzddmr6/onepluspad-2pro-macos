@@ -61,6 +61,7 @@ def main():
         {'tap': '默认系统'}, {'tap': '点选即保存'}, {'tap': 'macOS'}, {'tap': 'Ubuntu'}, {'tap': 'Android'},
         dict(welcome_installed, installed=dict(welcome_installed['installed'], boot=dict(boot, default='android', saved=True))),
         {'tap': '已保存'}, {'tap': '立即重启'},
+        welcome_installed, {'tap': '更换网络或代理'},
         welcome_installed, {'tap': '检查新版本'},
         *(step for m, label in zip(checks, ('正在检查新版本…', '当前已是最新版本 (0.14.0)',
                                             '无法检查更新：<urlopen error [Errno 101] Network unreachable>'))
@@ -117,7 +118,7 @@ def main():
     want = [
         {'action': 'lang', 'value': 'en'}, {'action': 'lang', 'value': 'zh'}, {'action': 'mode', 'value': 'install'},
         {'action': 'default_system', 'value': 'linux'}, {'action': 'default_system', 'value': 'android'}, {'action': 'reboot'},
-        {'action': 'check_update'},
+        {'action': 'change_network'}, {'action': 'check_update'},
         {'action': 'mode', 'value': 'reinstall-macos'},
         *({'action': 'layout', 'id': 'android-linux-macos', 'region': 'en_US', 'sizes': {'android': android, 'linux': linux}}
           for android, linux in ((16, 221), (120, 99), (120, 274))), {'action': 'back'},
