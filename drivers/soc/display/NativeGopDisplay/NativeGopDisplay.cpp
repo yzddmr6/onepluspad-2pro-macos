@@ -159,7 +159,6 @@ static constexpr size_t kHardwarePowered = 8660;
 static constexpr size_t kVsyncClients = 0x2078;
 // 27.0.1's kSwapInfoHeld (+7634) is AppleParavirtDisplay's own field in the family's tail padding (no family function touches it,
 // and a NativeGopDisplay never writes it: always 0 there); in 27.3's larger instance that place is the family's. Not read: never held.
-static constexpr size_t kSwapInfoTime = 264;
 static constexpr size_t kHardwareStarted = 140;
 // IOMFBSwapIORequest
 static constexpr size_t kSwapLayers = 1144;
@@ -687,6 +686,11 @@ private:
     IOInterruptEventSource *fVsyncEvent = nullptr;
     bool fDpuVsyncRegistered = false;
     bool fHwVsyncLive = false;
+#if NATIVE_GOP_IOMFB_ABI == 2
+    // We dispatch VBL ourselves, bypassing IOMobileFramebufferLegacy::note_vbl_ISR. Like that ISR,
+    // sample get_current_absolute_time at the edge for FrameInfo, independently of VSync subscribers.
+    uint64_t fFrameVblCont = 0;
+#endif
     volatile uint64_t fVsyncAbs = 0;
     volatile uint64_t fVsyncPrevAbs = 0;
     volatile uint64_t fVsyncSeq = 0;
@@ -1244,6 +1248,9 @@ void NativeGopDisplay::plug_gated(const Sm8750DpDisplay &display)
         setExternalMode_gated(mode);
         if (!createDisplayAttributes())
             return;
+#if NATIVE_GOP_IOMFB_ABI == 2
+        __atomic_store_n(&fFrameVblCont, 0ull, __ATOMIC_RELEASE);
+#endif
         fPlugged = true;
         hotPlug_notify(1);
         GOPLOG("external display: %s %s plugged in, %u modes, %ux%u at %u Hz\n", display.vendor, display.name, display.count,
@@ -1387,6 +1394,9 @@ void NativeGopDisplay::vblFired(OSObject *owner, IOTimerEventSource *)
             display->fVBLLateMaxNs = late;
     }
     if (!display->fHwVsyncLive) {
+#if NATIVE_GOP_IOMFB_ABI == 2
+        __atomic_store_n(&display->fFrameVblCont, display->get_current_absolute_time(), __ATOMIC_RELEASE);
+#endif
         display->dispatchVsyncNotify(now, display->effectivePeriodAbs());
         display->recordVblankEdge(now, display->fTickRuns);
     }
@@ -1773,6 +1783,9 @@ void NativeGopDisplay::dpuVsyncDisable()
 void NativeGopDisplay::vsyncIrqCallback(void *context, uint64_t tsAbs, uint64_t seq)
 {
     auto *self = static_cast<NativeGopDisplay *>(context);
+#if NATIVE_GOP_IOMFB_ABI == 2
+    __atomic_store_n(&self->fFrameVblCont, self->get_current_absolute_time(), __ATOMIC_RELEASE);
+#endif
     const uint64_t prev = __atomic_load_n(&self->fVsyncAbs, __ATOMIC_RELAXED);
     uint32_t deltaUs = 0;
     if (prev && tsAbs > prev) {
@@ -2076,6 +2089,9 @@ IOReturn NativeGopDisplay::do_power_state_change_gated()
     }
     if (on == fDisplayOn)
         return kIOReturnSuccess;
+#if NATIVE_GOP_IOMFB_ABI == 2
+    __atomic_store_n(&fFrameVblCont, 0ull, __ATOMIC_RELEASE);
+#endif
     fDisplayOn = on;
     __atomic_store_n(&at<uint32_t>(this, kHardwarePowered), uint32_t(on), __ATOMIC_RELEASE);
     GOPLOG("%sdisplay %s\n", isExternal() ? "external " : "", on ? "on" : "off");
@@ -4382,14 +4398,18 @@ IOReturn NativeGopDisplay::notify_swap_done_gated(unsigned int swapID, ::SwapInf
         return kIOReturnUnsupported;
     }
 #if NATIVE_GOP_IOMFB_ABI == 2
+    const uint64_t presentation = fDisplayOn && (!isExternal() || fPlugged)
+        ? __atomic_load_n(&fFrameVblCont, __ATOMIC_ACQUIRE) : 0;
     if (swapID) {
         const uint64_t shownAbs = fPendingRelbufAbs ? fPendingRelbufAbs : mach_absolute_time();
         (void)iomfbRelbufInfoDispatch(this, swapID, shownAbs, shownAbs);
     }
+#else
+    const uint64_t presentation = at<uint64_t>(this, kSwapInfoTime);
 #endif
     fPendingRelbufAbs = 0;
     SwapInfo *info = &fSwapInfo[fSwapInfoWrite];
-    *info = {swapID, {at<uint64_t>(this, kSwapInfoTime), 0, at<uint64_t>(swap, kSwapInfoA), at<uint32_t>(swap, kSwapInfoB), 0}};
+    *info = {swapID, {presentation, 0, at<uint64_t>(swap, kSwapInfoA), at<uint32_t>(swap, kSwapInfoB), 0}};
     if (swapInfoHeld(this)) {
         fSwapInfoWrite = (fSwapInfoWrite + 1) % kSwapInfoRing;
         return kIOReturnSuccess;
