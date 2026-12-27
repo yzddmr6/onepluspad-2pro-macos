@@ -52,3 +52,4 @@
 0054-ir3-Keep-the-end-block-of-a-shader-that-never-ends.patch
 0055-ir3-Allocate-registers-for-loops-of-one-block.patch
 0056-ir3-Keep-liveness-and-next-uses-only-for-what-is-liv.patch
+0057-tu-autotune-Do-not-charge-pixel-bandwidth-for-UBWC-c.patch

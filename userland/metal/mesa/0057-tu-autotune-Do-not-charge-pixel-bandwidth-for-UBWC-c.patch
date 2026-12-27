@@ -1,0 +1,122 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wuyi-levard <1681252+wuyi-levard@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 12:00:00 +0800
+Subject: [PATCH] tu/autotune: Do not charge pixel bandwidth for UBWC fast-clears
+
+On A7xx/A8xx GPUs with generic clear (has_generic_clear), a renderpass
+LOAD_OP_CLEAR in SYSMEM executes BLIT_EVENT_CLEAR (FD_CCU_RESOLVE), which
+performs a UBWC flag-buffer fast-clear when the bound attachment view has
+UBWC enabled rather than writing att->cpp bytes per pixel to DRAM.
+
+tu_render_pass_bandwidth_config() still charges att->cpp to
+sysmem_bandwidth_per_pixel for every cleared attachment. For single-draw
+non-blending Clear+Store passes on UBWC targets (such as QuartzCore's
+emit_large_brim 2239x1441 RG16Uint passes in #410), this inflated SYSMEM
+bandwidth to 2*cpp and caused both may_prefer_gmem and bandwidth_algo to
+lock the pass into GMEM (2x1 tiling + full store), regressing GPU time by
+2.4x avg (5.7x tail) on Adreno 830 compared to SYSMEM.
+
+Discount att->cpp from the autotuner's effective sysmem_bandwidth_per_pixel
+for cleared attachments whose bound view uses UBWC on has_generic_clear
+GPUs, leaving multi-draw, blending, transient/no-store, MSAA, and linear
+clear passes unchanged.
+---
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -1024,6 +1024,46 @@
+    }
+ };
+ 
++/* On GPUs with generic clear (A7xx+), a SYSMEM renderpass clear uses
++ * BLIT_EVENT_CLEAR (FD_CCU_RESOLVE), which performs a UBWC flag-buffer
++ * fast-clear rather than writing att->cpp bytes per pixel when the bound
++ * attachment view has UBWC enabled.
++ */
++static uint32_t
++effective_sysmem_bandwidth_per_pixel(const struct tu_device *device,
++                                     const struct tu_cmd_state *cmd_state,
++                                     const struct tu_render_pass *pass)
++{
++   uint32_t bw = pass->sysmem_bandwidth_per_pixel;
++   if (!device->physical_device->info->props.has_generic_clear || !cmd_state->attachments)
++      return bw;
++
++   for (uint32_t i = 0; i < pass->attachment_count; i++) {
++      const struct tu_render_pass_attachment *att = &pass->attachments[i];
++      if (!att->clear_mask)
++         continue;
++
++      const struct tu_image_view *iview = cmd_state->attachments[i];
++      if (!iview)
++         continue;
++
++      bool ubwc;
++      if (att->format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
++         ubwc = (!(att->clear_mask & VK_IMAGE_ASPECT_DEPTH_BIT) ||
++                 tu_image_view_fdl_view(iview, false)->ubwc_enabled) &&
++                (!(att->clear_mask & VK_IMAGE_ASPECT_STENCIL_BIT) ||
++                 tu_image_view_fdl_view(iview, true)->ubwc_enabled);
++      } else {
++         ubwc = tu_image_view_fdl_view(iview, false)->ubwc_enabled;
++      }
++
++      if (ubwc)
++         bw -= att->cpp;
++   }
++
++   return bw;
++}
++
+ /* All historical state pertaining to a uniquely identified RP. This integrates data from RP entries, accumulating
+  * metrics over the long-term and providing autotune algorithms using the data.
+  */
+@@ -1061,7 +1101,8 @@
+                                    const struct tu_cmd_state *cmd_state,
+                                    const struct tu_render_pass *pass,
+                                    const struct tu_framebuffer *framebuffer,
+-                                   const struct tu_render_pass_state *rp_state)
++                                   const struct tu_render_pass_state *rp_state,
++                                   uint32_t sysmem_bandwidth_per_pixel)
+       {
+          uint32_t pass_pixel_count = 0;
+          if (cmd_state->per_layer_render_area) {
+@@ -1075,7 +1116,7 @@
+                extent.width * extent.height * MAX2(cmd_state->pass->num_views, cmd_state->framebuffer->layers);
+          }
+ 
+-         uint64_t sysmem_bandwidth = static_cast<uint64_t>(pass->sysmem_bandwidth_per_pixel) * pass_pixel_count;
++         uint64_t sysmem_bandwidth = static_cast<uint64_t>(sysmem_bandwidth_per_pixel) * pass_pixel_count;
+          uint64_t gmem_bandwidth = static_cast<uint64_t>(pass->gmem_bandwidth_per_pixel) * pass_pixel_count;
+ 
+          uint64_t total_draw_call_bandwidth = 0;
+@@ -1111,7 +1152,7 @@
+             history.hash, rp_state->drawcall_count, render_mode_str(mode), mean_samples,
+             static_cast<float>(rp_state->drawcall_bandwidth_per_sample_sum) / rp_state->drawcall_count,
+             total_draw_call_bandwidth,
+-            extent.width, extent.height, pass->sysmem_bandwidth_per_pixel, pass->gmem_bandwidth_per_pixel,
++            extent.width, extent.height, sysmem_bandwidth_per_pixel, pass->gmem_bandwidth_per_pixel,
+             sysmem_bandwidth, gmem_bandwidth);
+ 
+          return mode;
+@@ -1907,9 +1948,10 @@
+     * A compositor's passes are all this small and most of what it renders. Those that could win in GMEM, by
+     * bandwidth_algo's own inequality with every draw covering the pass once, are worth tuning.
+     */
++   const uint32_t sysmem_bandwidth_per_pixel = effective_sysmem_bandwidth_per_pixel(device, cmd_state, pass);
+    const uint64_t draw_bandwidth = rp_state->drawcall_bandwidth_per_sample_sum;
+    const bool may_prefer_gmem = rp_state->drawcall_count > 0 &&
+-                                (pass->sysmem_bandwidth_per_pixel + draw_bandwidth) * 10 >
++                                (sysmem_bandwidth_per_pixel + draw_bandwidth) * 10 >
+                                    uint64_t(pass->gmem_bandwidth_per_pixel) * 11 + draw_bandwidth;
+    bool ignore_small_rp = !config.test(mod_flag::TUNE_SMALL) && rp_state->drawcall_count < 5 && !may_prefer_gmem &&
+                           (!latency_info || !latency_info->seen_latency_spike);
+@@ -1999,7 +2041,8 @@
+       return history.profiled.get_optimal_mode(history);
+ 
+    if (config.is_enabled(algorithm::BANDWIDTH))
+-      return history.bandwidth.get_optimal_mode(history, cmd_state, pass, framebuffer, rp_state);
++      return history.bandwidth.get_optimal_mode(history, cmd_state, pass, framebuffer, rp_state,
++                                                sysmem_bandwidth_per_pixel);
+ 
+    return default_mode;
+ }

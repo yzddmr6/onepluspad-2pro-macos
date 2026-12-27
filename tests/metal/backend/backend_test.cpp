@@ -459,7 +459,7 @@ static void theHeapMovesUnderCommandsBeingRecorded(Queue *queue) {
 
 struct Seen {
     std::vector<uint32_t> primMode;                    // GRAS_SC_CNTL.SINGLE_PRIM_MODE at each draw
-    unsigned sysmemOnly = 0, tiles = 0, draws = 0;
+    unsigned sysmemOnly = 0, tiles = 0, draws = 0, samples = 0;
 };
 
 static Seen look(const fake::Job &job) {
@@ -475,6 +475,8 @@ static Seen look(const fake::Job &job) {
             seen.sysmemOnly++;
         } else if (packet.opcode == CP_SET_MARKER && (packet.payload[0] & A8XX_CP_SET_MARKER_0_MODE__MASK) == RM6_BIN_RENDER_START) {
             seen.tiles++;
+        } else if (packet.opcode == CP_EVENT_WRITE && (packet.payload[0] & CP_EVENT_WRITE_0_EVENT__MASK) == ZPASS_DONE) {
+            seen.samples++;
         }
     });
     streams.run(job);
@@ -1094,6 +1096,51 @@ static void onlyTilesOfTheRenderAreaAreDrawn(Queue *queue) {
     CHECK(all > 2 && corner && corner <= all / 2);
     vkDestroyPipeline(device->handle, pipeline, nullptr);
     destroy(target);
+}
+
+// On A8xx with generic clear, clearing a UBWC attachment in SYSMEM fast-clears its flag buffer rather than writing cpp bytes per pixel.
+// A single non-blending Clear+Store draw should stay in SYSMEM without entering GMEM tuning, while multi-draw, no-store, blending, or
+// linear clears still tune for GMEM.
+static void aSingleDrawClearingACompressedTargetStaysInSysmem(Queue *queue) {
+    const Picture compressed = picture(1024, 1024);
+    Picture linear{};
+    {
+        const VkImageCreateInfo info = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_B8G8R8A8_UNORM,
+            .extent = {1024, 1024, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_LINEAR, .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT};
+        CHECK(vkCreateImage(device->handle, &info, nullptr, &linear.image) == VK_SUCCESS);
+        VkMemoryRequirements needs;
+        vkGetImageMemoryRequirements(device->handle, linear.image, &needs);
+        linear.memory = allocation(needs.size, Storage::Private, needs.alignment);
+        CHECK(vkBindImageMemory(device->handle, linear.image, linear.memory.memory, linear.memory.offset) == VK_SUCCESS);
+        const VkImageViewCreateInfo view = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = linear.image,
+                                            .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = VK_FORMAT_B8G8R8A8_UNORM,
+                                            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        CHECK(vkCreateImageView(device->handle, &view, nullptr, &linear.view) == VK_SUCCESS);
+    }
+    VkPipeline plain = graphics("fragment0", false), blended = graphics("fragment0", true);
+    auto pass = [&](const Picture &target, VkPipeline pipeline, unsigned draws, VkAttachmentStoreOp store) {
+        VkCommandBuffer buffer = commands();
+        beginPass(buffer, target, {{0, 0}, {1024, 1024}}, 0, VK_ATTACHMENT_LOAD_OP_CLEAR, store);
+        for (unsigned i = 0; i < draws; i++)
+            draw(buffer, pipeline, {1024, 1024}, i);
+        vkCmdEndRendering(buffer);
+        CHECK(run(queue, buffer));
+        const Seen seen = look(fake::jobs.back());
+        recycle(device, buffer);
+        return seen;
+    };
+    const Seen single = pass(compressed, plain, 1, VK_ATTACHMENT_STORE_OP_STORE);
+    CHECK(!single.tiles && !single.samples);
+    CHECK(pass(compressed, plain, 2, VK_ATTACHMENT_STORE_OP_STORE).samples > 0);
+    CHECK(pass(compressed, blended, 1, VK_ATTACHMENT_STORE_OP_STORE).samples > 0);
+    CHECK(pass(compressed, plain, 1, VK_ATTACHMENT_STORE_OP_DONT_CARE).samples > 0);
+    CHECK(pass(linear, plain, 1, VK_ATTACHMENT_STORE_OP_STORE).samples > 0);
+    vkDestroyPipeline(device->handle, plain, nullptr);
+    vkDestroyPipeline(device->handle, blended, nullptr);
+    destroy(linear);
+    destroy(compressed);
 }
 
 // ---- depth and stencil
@@ -2097,6 +2144,7 @@ int main(int, char **arguments) {
     memorylessMemoryGetsItsPagesOnce(queue);
     aBarrierForVertexFunctionsLeavesTileMemory(queue);
     onlyTilesOfTheRenderAreaAreDrawn(queue);
+    aSingleDrawClearingACompressedTargetStaysInSysmem(queue);
     depthAndStencilMayBeTwoPictures(queue);
     aLargerStencilKeepsItsEdges(queue);
     memorylessStencilTakesNoMemory(queue);
