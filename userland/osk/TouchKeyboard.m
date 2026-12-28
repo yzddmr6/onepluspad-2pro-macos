@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The desktop's on-screen keyboard. The system runs it as an input method of the palette kind, which works beside the user's own
-// input method and hears whenever the focus enters or leaves a client: it rises where text can go, and types as a HID keyboard.
+// input method and hears whenever the focus enters or leaves a client: a recent finger contact allows it to rise. It types as a HID keyboard.
 // Whether there is a real keyboard, and the login window and lock screen, are erhai-osk's business.
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
@@ -10,6 +10,7 @@
 #import <QuartzCore/QuartzCore.h>
 #include <mach/mach_time.h>
 #include "TouchKeys.h"
+#include "TouchIntent.h"
 
 // From one field to the next the focus leaves and enters, up to 0.26 s apart on this tablet: the keyboard waits that long to lower.
 static const NSTimeInterval kNextField = 0.3;
@@ -190,7 +191,8 @@ static Keyboard *keyboard;
 @implementation Keyboard {
     IMKServer *server;
     IOHIDUserDeviceRef device;
-    id elsewhere;
+    id elsewhere, mouseMonitor;
+    TouchIntent intent;
     TouchState state;
     NSTimeInterval since[kTouchKeyCount];
     BOOL capsLock;
@@ -240,7 +242,25 @@ static Keyboard *keyboard;
     [self listen:@"com.apple.screenIsLocked" with:@selector(lock)];
     [self listen:@"com.apple.screenIsUnlocked" with:@selector(unlock)];
     [self relabel];
-    elsewhere = [NSEvent addBackgroundTouchMonitorWithHandler:^{ [self touchedElsewhere]; }];
+    elsewhere = [NSEvent addBackgroundTouchMonitorWithHandler:^{
+        dispatch_async(dispatch_get_main_queue(), ^{ [self touchedElsewhere]; });
+    }];
+    mouseMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:
+        (NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown)
+        handler:^(NSEvent *event) {
+            // NSEventSubtypeTouch (NSEvent.h) marks the mouse-down AppKit
+            // synthesizes from a finger on a touch-sensitive surface.
+            const BOOL fromTouch = event.subtype == NSEventSubtypeTouch;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (fromTouch) {
+                    // Tapping the already focused field sends no activateServer:.
+                    if (intent_touch(&self->intent, self->focus && self->takesText)) [self settleAfter:0];
+                } else {
+                    intent_mouse(&self->intent);
+                    if (self->choice == kNoChoice && self->shown) [self settleAfter:0];
+                }
+            });
+        }];
     server = [[IMKServer alloc] initWithName:@TOUCH_KEYBOARD_ID "_Connection" bundleIdentifier:@TOUCH_KEYBOARD_ID];
     return self;
 }
@@ -366,55 +386,69 @@ static Keyboard *keyboard;
 }
 
 - (void)enter:(id)controller client:(id<IMKTextInput>)client {
-    focus = controller;
     // The client is still busy with the focus change it reports.
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (self->focus != controller) return;
+        self->focus = controller;
         // Without a field in the focus the length is INT_MAX. The Finder's icons take text too, to select a file by its name.
         self->takesText = client.length != INT_MAX &&
                           ![client.validAttributesForMarkedText containsObject:@"__NSUsesFloatingInputWindow"];
         self->caret = NSZeroRect;
         [client attributesForCharacterIndex:0 lineHeightRectangle:&self->caret];
+        intent_focus(&self->intent, self->takesText);
         self->choice = kNoChoice;
         [self settleAfter:0];
     });
 }
 
 - (void)leave:(id)controller {
-    // The next client may enter before this one leaves.
-    if (focus != controller) return;
-    focus = nil;
-    takesText = NO;
-    caret = NSZeroRect;
-    [self settleAfter:kNextField];
+    // The next client may enter before this one leaves; keep a finger contact
+    // so a tap on the next field can still raise the panel.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self->focus != controller) return;
+        self->intent.allowed = false;
+        self->focus = nil;
+        self->takesText = NO;
+        self->caret = NSZeroRect;
+        [self settleAfter:kNextField];
+    });
 }
 
 - (void)toggle {
-    choice = shown ? kLower : kRaise;
-    [self settleAfter:0];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        intent_cancel(&self->intent);
+        self->choice = self->shown ? kLower : kRaise;
+        [self settleAfter:0];
+    });
 }
 
 - (void)lock {
-    locked = YES;
-    [self letGo];
-    [self settleAfter:0];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        intent_cancel(&self->intent);
+        self->locked = YES;
+        [self letGo];
+        [self settleAfter:0];
+    });
 }
 
 - (void)unlock {
-    locked = NO;
-    [self settleAfter:0];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self->locked = NO;
+        [self settleAfter:0];
+    });
 }
 
 - (void)screenChanged {
-    [self letGo];
-    [self settleAfter:0];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self letGo];
+        [self settleAfter:0];
+    });
 }
 
 - (void)settleAfter:(NSTimeInterval)delay {
     NSScreen *screen = nil;
     for (NSScreen *s in NSScreen.screens)
         if (CGDisplayIsBuiltin([s.deviceDescription[@"NSScreenNumber"] unsignedIntValue])) screen = s;
-    const BOOL raise = screen && !locked && (choice == kNoChoice ? takesText : choice == kRaise);
+    const BOOL raise = screen && intent_show(&intent, takesText, locked, choice == kRaise, choice == kLower);
     if (raise) {
         NSRect place = screen.frame;
         place.size.height = touch_height((float)place.size.width, (float)place.size.height);

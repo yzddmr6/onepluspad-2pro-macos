@@ -975,6 +975,11 @@ paths = ["userland/osk/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all userland/osk/tests/touch_keys.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "osk-touch-intent"
+paths = ["userland/osk/"]
+run = "cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/osk userland/osk/tests/touch_intent.c -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "thermald-notify-map"
 paths = ["userland/thermald/"]
 run = "cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/thermald userland/thermald/tests/thermal_notify_map.c -o $OUT/t && $OUT/t"
