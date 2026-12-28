@@ -25,6 +25,7 @@
 #pragma once
 #include <stdint.h>
 #include <string.h>
+#include "../SwapChainTimeline.h"
 
 namespace gopcompose {
 
@@ -334,18 +335,85 @@ inline DirtyRegion dirtyRegion(bool valid, const uint32_t *words, uint32_t panel
 // even when the swap after it moves only the cursor; also the first swap, and a number that goes back). Spurious gaps (a cancelled
 // swap) only cost a whole composition.
 struct SwapSequence {
+  static constexpr uint32_t kWindow = gopswap::SwapChainTimeline::kOutstanding;
+  static_assert(kWindow == sizeof(uint64_t) * 8);
   bool have = false, gap = true;
-  uint32_t last = 0;
-  void next(uint32_t id)   // every programmed swap, in order
+  uint32_t contiguous = 0;   // highest swapID whose holes at or below it are accounted for
+  uint64_t ahead = 0;        // bit k: swap (k + 1) non-zero ID steps above contiguous already seen
+  uint64_t behind = 0;       // bit k: swap (k + 1) non-zero ID steps below contiguous was skipped unseen
+  static constexpr uint32_t stepId(uint32_t x) { return x + 1 ? x + 1 : 1u; }
+  static constexpr uint32_t stepsAfter(uint32_t a, uint32_t b) { return (a - b) - (a < b ? 1u : 0u); }
+  void drain()
   {
-    if (!have || id != last + 1) gap = true;
-    have = true;
-    last = id;
+    while (ahead & 1) {
+      contiguous = stepId(contiguous);
+      ahead >>= 1;
+      behind <<= 1;
+    }
   }
-  bool takeGap()           // a new frame: whether a swap went missing since the last frame (then it is whole)
+  void next(uint32_t id)   // every programmed swap, in arrival order
   {
-    const bool g = gap;
+    if (!id) {
+      gap = true;
+      return;
+    }
+    if (!have) {
+      have = true;
+      gap = true;
+      contiguous = id;
+      ahead = 0;
+      behind = 0;
+      return;
+    }
+    if (!gopswap::seqAfter(id, contiguous)) {
+      if (id != contiguous) {
+        const uint32_t back = stepsAfter(contiguous, id);
+        if (back <= kWindow && ((behind >> (back - 1)) & 1)) {
+          behind &= ~(1ull << (back - 1));
+          return;
+        }
+      }
+      gap = true;
+      return;
+    }
+    const uint32_t s = stepsAfter(id, contiguous);
+    if (s <= kWindow) {
+      const uint64_t bit = 1ull << (s - 1);
+      if (ahead & bit) gap = true;
+      ahead |= bit;
+      drain();
+    } else {
+      gap = true;
+      contiguous = id;
+      ahead = 0;
+      behind = 0;
+    }
+  }
+  bool takeGap(uint32_t frameId)   // a new frame: whether any swap at or below frameId went missing since the last baseline
+  {
+    if (!frameId) {
+      const bool g = gap || ahead != 0;
+      gap = false;
+      ahead = 0;
+      behind = 0;
+      return g;
+    }
+    const bool g = gap || gopswap::seqAfter(frameId, contiguous);
     gap = false;
+    if (gopswap::seqAfter(frameId, contiguous)) {
+      const uint32_t s = stepsAfter(frameId, contiguous);
+      if (s <= kWindow) {
+        behind <<= 1;   // old contiguous was seen
+        for (uint32_t k = 1; k < s; k++)
+          behind = (behind << 1) | (((ahead >> (k - 1)) & 1) ? 0ull : 1ull);
+        ahead = s < kWindow ? (ahead >> s) : 0;
+      } else {
+        ahead = 0;
+        behind = 0;
+      }
+      contiguous = frameId;
+      drain();
+    }
     return g;
   }
 };
@@ -389,6 +457,7 @@ inline AuditPoints auditPoints(uint32_t &state, uint32_t panelWidth, uint32_t pa
 struct SwapLayers {
   BaseGeometry geometry;
   uint32_t mask = 0;
+  uint32_t id = 0;         // IOMFBSwapIORequest swapID (0: untracked)
   const void *surface[kLayers] = {};
   BaseGeometry cursor;     // layer 1's
   DirtyRegion dirty;
@@ -396,6 +465,7 @@ struct SwapLayers {
 struct LayerState {
   BaseGeometry geometry;   // what each layer shows
   const void *surface[kLayers] = {};
+  uint32_t layerId[kLayers] = {};   // newest swapID applied per layer (0: none)
   BaseGeometry cursor;     // layer 1's
 };
 struct LayerChange {
@@ -403,14 +473,24 @@ struct LayerChange {
   bool baseOff = false;     // layer 0 was turned off: the panel shows black under the overlay
   bool overlay = false;     // layer 1 was shown, moved, given another image or hidden
   bool other = false;       // layer 2 or 3 is part of the swap (not composited: no position is known for them)
+  uint32_t superseded = 0;  // mask bits skipped because a newer swapID already updated those layers
   const void *taken[kLayers] = {};      // the surface each layer takes on (the state's new references)
   const void *released[kLayers] = {};   // the surface each layer gives up: off the screen once the swap completes
 };
+inline bool layerSuperseded(const LayerState &state, unsigned layer, uint32_t id)
+{
+  return id && layer < kLayers && state.layerId[layer] && !gopswap::seqAfter(id, state.layerId[layer]);
+}
 inline LayerChange applySwap(LayerState &state, const SwapLayers &swap)
 {
   LayerChange c;
   for (unsigned i = 0; i < kLayers; i++) {
     if (!(swap.mask >> i & 1)) continue;
+    if (layerSuperseded(state, i, swap.id)) {
+      c.superseded |= 1u << i;
+      continue;
+    }
+    if (swap.id) state.layerId[i] = swap.id;
     const void *next = swap.surface[i], *previous = state.surface[i];
     if (next != previous) {
       c.taken[i] = next;
@@ -550,6 +630,7 @@ struct InFlight {
     uint64_t serial = 0;
     uint64_t start = 0;
     bool cursor = false;   // a kCursor job that is not ordered
+    bool superseded = false; // every active layer bit on the swap was superseded
   };
   Entry entry[N];
   unsigned first = 0, count = 0;

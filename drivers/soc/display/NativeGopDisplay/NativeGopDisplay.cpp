@@ -168,6 +168,17 @@ static constexpr size_t kSwapDropReasons = 1164;
 static constexpr size_t kSwapInfoA = 1072;
 static constexpr size_t kSwapAcceptedTime = 1080;
 static constexpr size_t kSwapInfoB = 1136;
+// 27.3 IOMobileFramebufferLegacy::surface_complete (0xfffffe000ac37b70, 0xfffffe000ac37bbc), abort_swap_gated
+// (0xfffffe000ac31060, 0xfffffe000ac31078), swap_complete_gated (0xfffffe000ac31bd4..0xfffffe000ac31cfc) and
+// updateDisplayedDataFromPendingSwap_gated (0xfffffe000ac38804..0xfffffe000ac3884c).
+static constexpr size_t kDisplayedSubtitleRegions = 6925;
+static constexpr size_t kDisplayedSubtitleBytes = 105;
+static constexpr size_t kDisplayedSubtitleCount = 7144;
+static constexpr size_t kCompletedSwapTail = 8636;
+static constexpr size_t kCompletedSwapTailBytes = 12;
+static constexpr size_t kSwapLayerCompleted = 548;
+static constexpr size_t kSwapAborted = 1738;
+static constexpr size_t kSwapInFence = 3304;
 static constexpr size_t kSwapMainSurface = 3336;
 static constexpr unsigned kSwapLayerCount = gopcompose::kLayers;
 static constexpr size_t kSwapDirtyRegion = 417;
@@ -253,6 +264,12 @@ static inline bool swapInfoHeld(void *display)
 // Kernel interfaces of the collection's kexts with no header here.
 void iomfbUpdateSwapInfoState(IOMobileFramebufferLegacy *, IOMFBSwapIORequest *, uint32_t)
     __asm("__ZN25IOMobileFramebufferLegacy28update_swap_info_state_gatedEP18IOMFBSwapIORequest24IOMFBSwapCompletionState");
+#if NATIVE_GOP_IOMFB_ABI == 2
+class IOFence;
+void ioFenceComplete(IOFence *, IOReturn) __asm("__ZN7IOFence8completeEi");
+IOReturn iomfbSwapComplete(IOMobileFramebufferLegacy *, bool)
+    __asm("__ZN25IOMobileFramebufferLegacy19swap_complete_gatedEb");
+#endif
 // 27.3 IOMobileFramebufferLegacy::setDisplayRefreshProperties() (0xfffffe000ac329d0, exported, called by no family code): it calls
 // the virtual get_timing_attributes_gated and publishes the six words as the dictionary IOMFBDisplayRefresh (displayMinRefreshInterval,
 // ...MachTime, displayMaxRefreshInterval, ...MachTime, displayRefreshStep, ...MachTime); true when published.
@@ -399,6 +416,7 @@ private:
     bool readFramebuffer();
     bool clean_queue_gated();
     void program_hardware_gated();
+    void completeCurrentSwap_gated(bool allLayersSuperseded);
     bool completeInFlight();
     struct FrameStats;
     void sampleRow(const uint32_t *line, const uint8_t *source, unsigned pixelBytes, uint64_t y, uint64_t width, uint64_t height,
@@ -545,6 +563,9 @@ private:
     uint32_t fCursorMode;             // native-gop-display-cursor: 0 layer 1 not drawn, 1 its glyph rectangle, 2 the whole surface
     IOInterruptEventSource *fJobDone; // the copy thread -> the work loop: the job a swap waits for is done
     gopcompose::InFlight<IOMFBSwapIORequest, 16> fInFlight;   // the work loop's; its readers are fCopyLock's
+#if NATIVE_GOP_IOMFB_ABI == 2
+    uint32_t fNewestCompletedSwap = 0;
+#endif
     uint32_t fInFlightCount;          // fInFlight's count, read off the work loop
     volatile bool fLastFlipped;       // the job the swap waited for was flipped (flip mode)
     bool fFrameCovered;               // copy thread: the last frame's copy waited for its fence and saw it retired
@@ -1186,6 +1207,7 @@ void NativeGopDisplay::releaseLayers()
             reinterpret_cast<const OSObject *>(surface)->release();
         surface = nullptr;
     }
+    fPipe.layers = {};
 }
 
 bool NativeGopDisplay::displayPortFound(void *target, void *, IOService *service, IONotifier *)
@@ -1398,24 +1420,8 @@ bool NativeGopDisplay::clean_queue_gated()
 {
     if (at<IOMFBSwapIORequest *>(this, kCurrentSwap) || !at<IOMFBSwapIORequest *>(this, kSwapQueueFirst))
         return false;
-    uint32_t queued[32];
-    unsigned count = 0;
-    for (IOMFBSwapIORequest *it = at<IOMFBSwapIORequest *>(this, kSwapQueueFirst); it && count < 32; it = at<IOMFBSwapIORequest *>(it, kSwapNext))
-        queued[count++] = at<uint32_t>(it, kSwapID);
-    const bool obsolete = dropObsoleteSwaps_gated();
-    if (!obsolete) {
-        dropNoOpSwaps_gated();
-        dropAbortedSwaps_gated(false);
-        dropDummySwaps_gated();
-    }
-    for (unsigned i = 0; i < count; i++) {   // what the family dropped from its queue finished
-        bool kept = false;
-        for (IOMFBSwapIORequest *it = at<IOMFBSwapIORequest *>(this, kSwapQueueFirst); it && !kept; it = at<IOMFBSwapIORequest *>(it, kSwapNext))
-            kept = at<uint32_t>(it, kSwapID) == queued[i];
-        if (!kept)
-            finishSwap(queued[i]);
-    }
-    return !obsolete && at<IOMFBSwapIORequest *>(this, kSwapQueueFirst) != nullptr;
+    dropAbortedSwaps_gated(false);
+    return at<IOMFBSwapIORequest *>(this, kSwapQueueFirst) != nullptr;
 }
 
 // AppleParavirtDisplay::swap_begin_gated: the family calls it when a swap is submitted, the VBL timer every refresh.
@@ -2276,6 +2282,7 @@ void NativeGopDisplay::program_hardware_gated()
             fFenceWaitMaxNs = waited;
     }
     gopcompose::SwapLayers layers;
+    layers.id = swapID;
     layers.mask = at<uint8_t>(swap, kSwapLayers) & ((1u << kSwapLayerCount) - 1);
     for (unsigned layer = 0; layer < kSwapLayerCount; layer++)
         layers.surface[layer] = (layers.mask >> layer & 1) ? at<IOSurface *>(swap, kSwapMainSurface + 8 * layer) : nullptr;
@@ -2284,7 +2291,7 @@ void NativeGopDisplay::program_hardware_gated()
     if ((layers.mask & 1) && layers.surface[0])
         layers.geometry = layerGeometry(swap, 0);
     fSequence.next(swapID);
-    if ((layers.mask & 1) && layers.surface[0]) {   // a new frame: what of it changed, if the swap says (unaligned words)
+    if ((layers.mask & 1) && layers.surface[0] && !gopcompose::layerSuperseded(fPipe.layers, 0, swapID)) {   // a new frame: what of it changed, if the swap says (unaligned words)
         uint32_t dirty[4];
         memcpy(dirty, reinterpret_cast<const uint8_t *>(swap) + kSwapDirtyRegion, sizeof(dirty));
         const bool valid = at<uint8_t>(swap, kSwapDirtyValid) & 1;
@@ -2306,7 +2313,7 @@ void NativeGopDisplay::program_hardware_gated()
         }
         fLastShape = shape;
         // A swap that never reached this driver since the last frame (dropped, aborted, cancelled) took its change along: whole.
-        if (fSequence.takeGap() && layers.dirty.known && fFrames) {
+        if (fSequence.takeGap(swapID) && layers.dirty.known && fFrames) {
             layers.dirty.known = false;
             if (++fSwapGaps <= 4 || fSwapGaps % 100 == 0)
                 GOPLOG("damage: swap %u does not follow the last one programmed (%llu such gaps): its frame is composed whole\n", swapID,
@@ -2333,6 +2340,27 @@ void NativeGopDisplay::program_hardware_gated()
     findGpu();
     gopcompose::LayerChange change;
     Job job = fPipe.swapJob(layers, fFlipMode, &change);
+    bool swapSuperseded = false;
+#if NATIVE_GOP_IOMFB_ABI == 2
+    if (change.superseded) {
+        for (unsigned layer = 0; layer < kSwapLayerCount; layer++) {
+            if (!(change.superseded >> layer & 1))
+                continue;
+            at<uint8_t>(swap, kSwapLayerCompleted + layer) = 1;
+            if (IOFence *&fence = at<IOFence *>(swap, kSwapInFence + 8 * layer)) {
+                ioFenceComplete(fence, kIOReturnSuccess);
+                reinterpret_cast<OSObject *>(fence)->release();
+                fence = nullptr;
+            }
+            if (IOSurface *&surface = at<IOSurface *>(swap, kSwapMainSurface + 8 * layer)) {
+                reinterpret_cast<OSObject *>(surface)->release();
+                surface = nullptr;
+            }
+        }
+        at<uint32_t>(swap, kSwapLayers) &= ~change.superseded;
+        swapSuperseded = (at<uint32_t>(swap, kSwapLayers) & ((1u << kSwapLayerCount) - 1)) == 0;
+    }
+#endif
     if (fRefreshPolicy == gopcompose::kRefreshOff)
         fPipe.refreshLeft = 0;
     erhaiTrace(fTrace, kErhaiTraceSwapProgram, swapID, 0, uint32_t(job.content));
@@ -2385,13 +2413,13 @@ void NativeGopDisplay::program_hardware_gated()
         if (released)
             reinterpret_cast<const OSObject *>(released)->release();
     if (wait) {
-        fInFlight.push({swap, swapID, waitSerial, mach_absolute_time(), job.kind == Job::kCursor && !job.ordered});
+        fInFlight.push({swap, swapID, waitSerial, mach_absolute_time(), job.kind == Job::kCursor && !job.ordered, swapSuperseded});
         __atomic_store_n(&fInFlightCount, fInFlight.count, __ATOMIC_RELEASE);
         fPipe.pending = true;
         at<IOMFBSwapIORequest *>(this, kCurrentSwap) = nullptr;
         return;
     }
-    swap_complete_gated();
+    completeCurrentSwap_gated(swapSuperseded);
 }
 
 void NativeGopDisplay::setFlippedSurface(IOSurface *surface, const gopcompose::BaseGeometry &geometry)
@@ -2516,6 +2544,42 @@ void NativeGopDisplay::jobDoneAction(OSObject *owner, IOInterruptEventSource *, 
         display->swap_begin_gated();
 }
 
+void NativeGopDisplay::completeCurrentSwap_gated(bool allLayersSuperseded)
+{
+#if NATIVE_GOP_IOMFB_ABI == 2
+    IOMFBSwapIORequest *swap = at<IOMFBSwapIORequest *>(this, kCurrentSwap);
+    const uint32_t swapID = swap ? at<uint32_t>(swap, kSwapID) : 0;
+    const bool older = swapID && fNewestCompletedSwap && !gopswap::seqAfter(swapID, fNewestCompletedSwap);
+    if (swapID && !older)
+        fNewestCompletedSwap = swapID;
+    uint8_t savedSubtitles[kDisplayedSubtitleBytes];
+    uint32_t savedSubtitleCount = 0;
+    uint8_t savedTail[kCompletedSwapTailBytes];
+    if (older || allLayersSuperseded) {
+        if (swap)
+            at<uint8_t>(swap, kSwapAborted) = 1;
+        memcpy(savedTail, reinterpret_cast<const uint8_t *>(this) + kCompletedSwapTail, sizeof(savedTail));
+    }
+    if (older && !allLayersSuperseded) {
+        memcpy(savedSubtitles, reinterpret_cast<const uint8_t *>(this) + kDisplayedSubtitleRegions, sizeof(savedSubtitles));
+        savedSubtitleCount = at<uint32_t>(this, kDisplayedSubtitleCount);
+    }
+    if (allLayersSuperseded)
+        iomfbSwapComplete(this, false);
+    else
+        swap_complete_gated();
+    if (older || allLayersSuperseded)
+        memcpy(reinterpret_cast<uint8_t *>(this) + kCompletedSwapTail, savedTail, sizeof(savedTail));
+    if (older && !allLayersSuperseded) {
+        memcpy(reinterpret_cast<uint8_t *>(this) + kDisplayedSubtitleRegions, savedSubtitles, sizeof(savedSubtitles));
+        at<uint32_t>(this, kDisplayedSubtitleCount) = savedSubtitleCount;
+    }
+#else
+    (void)allLayersSuperseded;
+    swap_complete_gated();
+#endif
+}
+
 bool NativeGopDisplay::completeInFlight()
 {
     bool completed = false;
@@ -2535,7 +2599,7 @@ bool NativeGopDisplay::completeInFlight()
             fDeferMaxNs = waited;
         fPendingRelbufAbs = __atomic_load_n(&fLastLatchAbs, __ATOMIC_ACQUIRE);
         at<IOMFBSwapIORequest *>(this, kCurrentSwap) = e.swap;
-        swap_complete_gated();
+        completeCurrentSwap_gated(e.superseded);
         fPendingRelbufAbs = 0;
         IOLockLock(fCopyLock);
         fWaitSerial = fInFlight.empty() ? 0 : fInFlight.front().serial;

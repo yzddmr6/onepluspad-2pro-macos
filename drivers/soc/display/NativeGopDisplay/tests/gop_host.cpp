@@ -501,6 +501,136 @@ static void testLayers()
   applySwap(s, w);
   ch = applySwap(s, w);
   CHECK(ch.base && !ch.taken[0] && !ch.released[0]);
+
+  // #817: per-layer swapID ordering when immediate cursor swaps overtake earlier frame+cursor swaps.
+  {
+    Pipeline p;
+    LayerChange lc;
+    // Initial desktop + hardware arrow cursor (swap 99).
+    SwapLayers s99;
+    s99.id = 99;
+    s99.mask = 0x3;
+    s99.surface[0] = A;
+    s99.surface[1] = K;
+    s99.cursor.destination.x = 100;
+    s99.cursor.destination.y = 200;
+    Job j99 = p.swapJob(s99, true, &lc);
+    CHECK(j99.kind == Job::kFull && j99.overlay == K && lc.superseded == 0);
+
+    // 1) Async SID=0 cursor disable (swap 101) arrives before swap 100 (desktop B + stale arrow K).
+    SwapLayers s101;
+    s101.id = 101;
+    s101.mask = 0x2;
+    s101.surface[1] = nullptr;
+    Job j101 = p.swapJob(s101, true, &lc);
+    CHECK(j101.kind == Job::kCursor && j101.overlay == nullptr && lc.released[1] == K && lc.superseded == 0);
+
+    SwapLayers s100;
+    s100.id = 100;
+    s100.mask = 0x3;
+    s100.surface[0] = B;
+    s100.surface[1] = K;
+    s100.cursor.destination.x = 105;
+    s100.cursor.destination.y = 205;
+    Job j100 = p.swapJob(s100, true, &lc);
+    CHECK(j100.kind == Job::kFull && j100.base == B && j100.overlay == nullptr);
+    CHECK(lc.superseded == 0x2 && !lc.overlay && !lc.taken[1] && !lc.released[1] && p.layers.surface[1] == nullptr);
+
+    // Subsequent software-cursor desktop swap (mask=0x1) keeps hardware layer 1 hidden.
+    SwapLayers s102;
+    s102.id = 102;
+    s102.mask = 0x1;
+    s102.surface[0] = C;
+    Job j102 = p.swapJob(s102, true, &lc);
+    CHECK(j102.kind == Job::kFull && j102.overlay == nullptr && lc.superseded == 0);
+
+    // 2) Cursor shape switch (K2 I-beam at 400,300 in swap 104) before late swap 103 (desktop A + stale arrow K at 380,290).
+    SwapLayers s104;
+    s104.id = 104;
+    s104.mask = 0x2;
+    s104.surface[1] = K2;
+    s104.cursor.destination.x = 400;
+    s104.cursor.destination.y = 300;
+    Job j104 = p.swapJob(s104, true, &lc);
+    CHECK(j104.kind == Job::kCursor && j104.overlay == K2 && lc.taken[1] == K2 && lc.superseded == 0);
+
+    SwapLayers s103;
+    s103.id = 103;
+    s103.mask = 0x3;
+    s103.surface[0] = A;
+    s103.surface[1] = K;
+    s103.cursor.destination.x = 380;
+    s103.cursor.destination.y = 290;
+    Job j103 = p.swapJob(s103, true, &lc);
+    CHECK(j103.kind == Job::kFull && j103.base == A && j103.overlay == K2);
+    CHECK(lc.superseded == 0x2 && !lc.overlay && !lc.taken[1] && !lc.released[1]);
+    CHECK(p.layers.cursor.destination.x == 400 && p.layers.cursor.destination.y == 300);
+
+    // 3) Same-surface out-of-order cursor move: swap 106 moves K2 to (500,510) before late swap 105 with K2 at (410,310).
+    SwapLayers s106;
+    s106.id = 106;
+    s106.mask = 0x2;
+    s106.surface[1] = K2;
+    s106.cursor.destination.x = 500;
+    s106.cursor.destination.y = 510;
+    Job j106 = p.swapJob(s106, true, &lc);
+    CHECK(j106.kind == Job::kCursor && j106.cursor.destination.x == 500 && !lc.taken[1] && !lc.released[1]);
+
+    SwapLayers s105;
+    s105.id = 105;
+    s105.mask = 0x3;
+    s105.surface[0] = B;
+    s105.surface[1] = K2;
+    s105.cursor.destination.x = 410;
+    s105.cursor.destination.y = 310;
+    Job j105 = p.swapJob(s105, true, &lc);
+    CHECK(j105.kind == Job::kFull && j105.base == B && j105.overlay == K2);
+    CHECK(lc.superseded == 0x2 && !lc.overlay && !lc.taken[1] && !lc.released[1]);
+    CHECK(p.layers.cursor.destination.x == 500 && p.layers.cursor.destination.y == 510);
+
+    // 4) Reverse partial superseding: swap 108 updates layer 0 only (C); late swap 107 (mask=0x3, stale A + newer cursor hide)
+    //    must drop stale layer 0 (superseded==0x1) while still applying layer 1's hide (107 > 106).
+    SwapLayers s108;
+    s108.id = 108;
+    s108.mask = 0x1;
+    s108.surface[0] = C;
+    CHECK(p.swapJob(s108, true, &lc).kind == Job::kFull && lc.superseded == 0);
+
+    SwapLayers s107;
+    s107.id = 107;
+    s107.mask = 0x3;
+    s107.surface[0] = A;
+    s107.surface[1] = nullptr;
+    CHECK(layerSuperseded(p.layers, 0, 107) && !layerSuperseded(p.layers, 1, 107));
+    Job j107 = p.swapJob(s107, true, &lc);
+    CHECK(j107.kind == Job::kCursor && j107.base == C && j107.overlay == nullptr);
+    CHECK(lc.superseded == 0x1 && !lc.base && !lc.taken[0] && !lc.released[0] && lc.overlay && lc.released[1] == K2);
+
+    // 5) Pure single-layer superseded swap produces Job::kNone with superseded==0x2.
+    SwapLayers s106b;
+    s106b.id = 106;
+    s106b.mask = 0x2;
+    s106b.surface[1] = K;
+    Job jNone = p.swapJob(s106b, true, &lc);
+    CHECK(jNone.kind == Job::kNone && lc.superseded == 0x2 && !lc.overlay && !lc.taken[1] && !lc.released[1] && !p.layers.surface[1]);
+
+    // 6) IOMobileFramebufferLegacy swap_start_gated wraparound (UINT32_MAX -> 1, skipping 0).
+    Pipeline pw;
+    SwapLayers sw1;
+    sw1.id = 0xfffffffeu;
+    sw1.mask = 0x2;
+    sw1.surface[1] = K;
+    CHECK(pw.swapJob(sw1, true, &lc).kind == Job::kCursor && lc.superseded == 0);
+    sw1.id = 0xffffffffu;
+    sw1.surface[1] = K2;
+    CHECK(pw.swapJob(sw1, true, &lc).kind == Job::kCursor && pw.layers.surface[1] == K2 && lc.superseded == 0);
+    sw1.id = 1u;
+    sw1.surface[1] = nullptr;
+    CHECK(pw.swapJob(sw1, true, &lc).kind == Job::kCursor && pw.layers.surface[1] == nullptr && lc.superseded == 0);
+    sw1.id = 0xffffffffu; // late pre-wrap swap must be rejected after wrap to 1
+    sw1.surface[1] = K;
+    CHECK(pw.swapJob(sw1, true, &lc).kind == Job::kNone && lc.superseded == 0x2 && pw.layers.surface[1] == nullptr);
+  }
 }
 
 // --------------------------------------------------------------------------------------------------------------------- jobs
@@ -1071,18 +1201,79 @@ static void testDamage()
   // the swap numbers: the first frame, a gap (even one a cursor swap hides), a number that goes back
   SwapSequence seq;
   seq.next(5);
-  CHECK(seq.takeGap() && !seq.takeGap());
+  CHECK(seq.takeGap(5) && !seq.takeGap(5));
   seq.next(6);
-  CHECK(!seq.takeGap());
+  CHECK(!seq.takeGap(6));
   seq.next(8);   // 7 never came (a cursor swap or a frame: unknown)
   seq.next(9);
-  CHECK(seq.takeGap() && !seq.takeGap());
+  CHECK(seq.takeGap(9) && !seq.takeGap(9));
   seq.next(9);   // back or repeated
-  CHECK(seq.takeGap());
+  CHECK(seq.takeGap(9));
   seq.next(10);
   seq.next(0xffffffffu);
   seq.next(0);   // wraps
-  CHECK(seq.takeGap());
+  CHECK(seq.takeGap(0));
+  {
+    // Normal cursor overtake (99 frame -> 101 cursor -> 100 frame -> 102 frame): zero missing swaps, no false whole-panel copy.
+    SwapSequence ooo;
+    ooo.next(99);
+    CHECK(ooo.takeGap(99));
+    ooo.next(101);
+    ooo.next(100);
+    CHECK(!ooo.takeGap(100));
+    ooo.next(102);
+    CHECK(!ooo.takeGap(102));
+
+    // Missing frame 101 above an out-of-order late frame 100 (99 frame -> 102 cursor -> 100 frame -> 103 frame -> 104 frame):
+    // frame 100 followed 99 directly (!takeGap(100)), while 101 is still remembered as missing and forces frame 103 whole.
+    SwapSequence hole;
+    hole.next(99);
+    CHECK(hole.takeGap(99));
+    hole.next(102);
+    hole.next(100);
+    CHECK(!hole.takeGap(100));
+    hole.next(103);
+    CHECK(hole.takeGap(103));
+    hole.next(104);
+    CHECK(!hole.takeGap(104));
+
+    // Missing 99 AND missing 101 across an out-of-order late frame 100 (98 -> 102 cursor -> 100 frame -> 103 frame -> 104 frame):
+    // takeGap(100) is true for missing 99, and takeGap(103) must still be true for missing 101 above 100.
+    SwapSequence twoHoles;
+    twoHoles.next(98);
+    CHECK(twoHoles.takeGap(98));
+    twoHoles.next(102);
+    twoHoles.next(100);
+    CHECK(twoHoles.takeGap(100));
+    twoHoles.next(103);
+    CHECK(twoHoles.takeGap(103));
+    twoHoles.next(104);
+    CHECK(!twoHoles.takeGap(104));
+
+    // Late swap arriving below an already whole-composed baseline (99 -> 101 whole -> 100 late cursor/superseded -> 102):
+    // 100 was the single expected unseen swap below 101, so frame 102 must not take a spurious full-panel copy; a second duplicate
+    // 100 is not an unseen hole and must flag a gap.
+    SwapSequence lateBelow;
+    lateBelow.next(99);
+    CHECK(lateBelow.takeGap(99));
+    lateBelow.next(101);
+    CHECK(lateBelow.takeGap(101));
+    lateBelow.next(100);
+    lateBelow.next(102);
+    CHECK(!lateBelow.takeGap(102));
+    lateBelow.next(100);
+    lateBelow.next(103);
+    CHECK(lateBelow.takeGap(103));
+
+    // IOMobileFramebufferLegacy UINT32_MAX -> 1 wraparound without missing swaps causes no false gap.
+    SwapSequence wrap;
+    wrap.next(0xfffffffeu);
+    CHECK(wrap.takeGap(0xfffffffeu));
+    wrap.next(0xffffffffu);
+    CHECK(!wrap.takeGap(0xffffffffu));
+    wrap.next(1u);
+    CHECK(!wrap.takeGap(1u));
+  }
   // the damage verdict and the idle tick
   CHECK(damageAllowed(true, true, false) && !damageAllowed(false, true, false) && !damageAllowed(true, false, false) &&
         !damageAllowed(true, true, true));
@@ -1138,6 +1329,9 @@ struct Config {
   // layers; 2, in two swaps
   int handover = 0;
   bool priorityCursor = false;   // the family puts cursor-only swaps at the head of its queue (queue_move_entry_gated)
+  bool startBeforeSubmit = false; // swap_start assigns swapID before frame encoding; async cursor hide can submit first (#817)
+  bool familyDropNoOp = false;    // pre-fix bug model: dropNoOpSwaps_gated compares queue head against lagging DisplayedData
+  bool rapidRehide = false;       // #817 Root Cause 2: SID=0 hide arrives while cursor-enabling swap is still in flight
 };
 struct Result {
   unsigned torn = 0, garbage = 0, idleChecks = 0, idleMismatches = 0, timeouts = 0, frames = 0, swaps = 0, deferred = 0;
@@ -1150,6 +1344,7 @@ struct Result {
   int64_t damageArea = 0, copiedArea = 0;   // pixels composed by damage copies / by every frame's composition
   unsigned overtakes = 0, repeats = 0;   // cursor flips while a frame waits, those that showed no newer swap
   unsigned wrongPointers = 0;            // two pointers on the panel, or none
+  unsigned doublePointers = 0;           // hardware cursor on layer 1 simultaneously with software cursor in layer 0 (#817)
   unsigned staleCursors = 0;             // flips to a cursor surface WindowServer has back
   int64_t pointerGap = 0;                // the longest time a cursor swap waited to be shown, once the pointer is on the panel
   bool finalMatches = false;
@@ -1329,7 +1524,7 @@ private:
       lastUse[s.id] = now;
       s.claimed = true;
       const int frame = ++frameNumber;
-      s.pointer = cfg.handover && frame / 4 % 2;
+      s.pointer = (cfg.rapidRehide && frame > 8) ? true : (cfg.handover && frame / 4 % 2);
       const int64_t start = std::max(now, gpuBusyUntil), end = start + cfg.gpuMin + int64_t(random() % (cfg.gpuMax - cfg.gpuMin + 1));
       gpuBusyUntil = end;
       const uint32_t fence = ++submitted;
@@ -1369,13 +1564,34 @@ private:
         retired = std::max(retired, fence);
         wakeFence();
       });
+      const uint32_t startedId = cfg.startBeforeSubmit ? swapStart() : 0;
+      // #817: while frame N (still in HW cursor mode, mask=0x3) is encoding between swap_start and swap_submit, Caller 2
+      // hits a non-bitmap cursor (Dock divider / border), submits SID=0 (layer 1 = nullptr) at now + 100, and switches to SW cursor.
+      const bool asyncDisable = cfg.startBeforeSubmit && !s.pointer && !pointerDrawn && (frame % 4 == 3);
+      if (asyncDisable) {
+        at(now + 100, [this] {
+          pointerDrawn = true;
+          SwapLayers hide;
+          hide.mask = 2;
+          hide.surface[1] = nullptr;
+          submit(hide);
+        });
+      }
       // the swap goes when the command buffer is scheduled, before the GPU finished it
-      at(now + 200, [this, &s, dirty] {
+      at(now + 200, [this, &s, dirty, startedId, asyncDisable] {
         s.claimed = false;
         SwapLayers l;
         l.mask = 1;
         l.surface[0] = &s;
         l.dirty = dirty;
+        if (asyncDisable) {
+          l.mask = 3;
+          l.surface[1] = &surfaces[cfg.buffers + cursorImage];
+          l.cursor.destination.x = cursorX;
+          l.cursor.destination.y = cursorY;
+          submit(l, startedId);
+          return;
+        }
         const bool change = cfg.handover && s.pointer != pointerDrawn;
         pointerDrawn = s.pointer;
         SwapLayers c;
@@ -1390,8 +1606,17 @@ private:
           l.cursor.destination.y = c.cursor.destination.y;
         }
         if (change && cfg.handover == 2 && pointerDrawn) submit(c);
-        submit(l);
+        submit(l, startedId);
         if (change && cfg.handover == 2 && !pointerDrawn) submit(c);
+        if (cfg.rapidRehide && change && !pointerDrawn) {
+          at(now + 1500, [this] {
+            pointerDrawn = true;
+            SwapLayers hide;
+            hide.mask = 2;
+            hide.surface[1] = nullptr;
+            submit(hide);
+          });
+        }
       });
       result.frames++;
     }
@@ -1428,12 +1653,16 @@ private:
     at(now + 8000, [this] {wsCursor();});
   }
   // ---------------------------------------------------------------- the family
-  void submit(const SwapLayers &l)
+  uint32_t swapStart()
   {
-    const FamilySwap swap{l, ++nextId};
+    ++nextId;
+    return nextId ? nextId : ++nextId;
+  }
+  void submit(const SwapLayers &l, uint32_t id = 0)
+  {
+    const FamilySwap swap{l, id ? id : swapStart()};
     result.swaps++;
-    // dropObsoleteSwaps_gated, as far as it matters here: a frame that a newer frame replaces before the driver takes it is never
-    // shown, and its number never reaches the driver
+    // A frame aborted or dropped before reaching the driver: its swapID is missing, testing SwapSequence's gap detection
     if (cfg.dropOneIn && l.mask == 1) {
       if (held) {
         held = false;
@@ -1472,6 +1701,13 @@ private:
   {
     framesThisCall = 0;
     while (!inFlight.full() && !queue.empty()) {
+      if (cfg.familyDropNoOp && queue.front().layers.mask == 2 && queue.front().layers.surface[1] == shown.surface[1] &&
+          (!shown.surface[1] || (queue.front().layers.cursor.destination.x == shown.cursor.destination.x &&
+                                 queue.front().layers.cursor.destination.y == shown.cursor.destination.y))) {
+        queue.pop_front();
+        result.familyDrops++;
+        continue;
+      }
       current = queue.front();
       queue.pop_front();
       program();
@@ -1502,13 +1738,16 @@ private:
   }
   void program()
   {
+    current.layers.id = current.id;
     sequence.next(current.id);   // program_hardware_gated: a frame after a gap in the numbers is whole
-    if ((current.layers.mask & 1) && current.layers.surface[0] && sequence.takeGap() && current.layers.dirty.known && cfg.gapGuard) {
+    if ((current.layers.mask & 1) && current.layers.surface[0] && !layerSuperseded(pipe.layers, 0, current.id) &&
+        sequence.takeGap(current.id) && current.layers.dirty.known && cfg.gapGuard) {
       current.layers.dirty.known = false;
       result.gaps++;
     }
     LayerChange change;
     const Job job = pipe.swapJob(current.layers, cfg.flipMode, &change);
+    current.layers.mask &= ~change.superseded;
     const uint64_t ownJob = job.kind != Job::kNone ? job.serial : 0;
     if (change.base) framesThisCall++;
     if (change.overlay) unshown.push_back({ownJob, now});
@@ -1704,6 +1943,7 @@ private:
           if (cfg.hwCursor) {
             flipCursor(job);
             if (cfg.handover && pointerSeen && surf(flippedSurface).pointer == bool(flippedCursor)) result.wrongPointers++;
+            if (cfg.handover && surf(flippedSurface).pointer && flippedCursor) result.doublePointers++;
           }
           result.flips++;
           cost = 300;
@@ -1711,6 +1951,7 @@ private:
       }
       if (!flipped && plan.count) {
         Surface *base = job.base ? &surf(job.base) : nullptr;
+        if (cfg.handover && !job.refresh && base && base->pointer && cursor && !on.empty()) result.doublePointers++;
         cost = plan.full ? cfg.fullCopy : cfg.cursorCopy;
         if (plan.damage) cost = std::max(cfg.cursorCopy, cfg.fullCopy * planArea(plan) / int64_t(kW * kH));
         unsigned reads = 0;
@@ -1919,6 +2160,43 @@ static void testSimulation()
         std::printf("sim slow GPU, DPU cursor, handover %d: %u frames, %u cursor flips while one waited, a cursor swap waited at most "
                     "%lld us, %u behind\n", handover, r.frames, r.overtakes, (long long)r.pointerGap, r.behind);
     }
+  // #817: a desktop+cursor swap started before an async SID=0 cursor-disable swap submits afterwards; the stale hardware cursor
+  // from the earlier swapID must not come back over the software-cursor frames that follow, nor break damage tracking.
+  for (unsigned seed = 1; seed <= 6; seed++)
+    for (int flip = 0; flip < 2; flip++) {
+      Config c;
+      c.seed = seed;
+      c.flipMode = flip;
+      c.hwCursor = flip;
+      c.damageMode = !flip;
+      c.dirty = flip ? 0 : 1;
+      c.handover = 1;
+      c.priorityCursor = true;
+      c.startBeforeSubmit = true;
+      c.frameMin = c.frameMax = 8333;
+      c.gpuMin = 1000;
+      c.gpuMax = 6000;
+      const Result r = World(c).run();
+      CHECK(r.torn == 0 && r.garbage == 0 && r.earlyCompletions == 0 && r.stalled == 0 && r.staleCursors == 0);
+      CHECK(r.doublePointers == 0 && r.auditTrips == 0 && r.idleMismatches == 0 && r.finalMatches);
+    }
+  // #817 Root Cause 2: if clean_queue_gated runs dropNoOpSwaps_gated against lagging DisplayedData (shown) while an earlier
+  // cursor-enabling swap is still in flight (shown.surface[1] == nullptr), a queued SID=0 cursor-hide swap is dropped as a
+  // no-op and leaves a double cursor; without dropNoOpSwaps_gated, doublePointers stays 0.
+  for (unsigned seed = 1; seed <= 6; seed++) {
+    Config c;
+    c.seed = seed;
+    c.flipMode = c.hwCursor = true;
+    c.handover = 1;
+    c.rapidRehide = true;
+    c.frameMin = c.frameMax = 8333;
+    c.gpuMin = c.gpuMax = 12000;
+    const Result clean = World(c).run();
+    CHECK(clean.doublePointers == 0 && clean.idleMismatches == 0 && clean.finalMatches);
+    c.familyDropNoOp = true;
+    const Result buggy = World(c).run();
+    CHECK(buggy.familyDrops > 0 && buggy.doublePointers > 0);
+  }
   // Screenshots while every refresh brings a new frame: nobody draws into the surface one reads, and the flips go on.
   for (unsigned seed = 1; seed <= 6; seed++)
     for (unsigned buffers : {2u, 3u}) {
