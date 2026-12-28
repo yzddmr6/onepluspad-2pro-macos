@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Uses the pinned upstream A830PowerFakes.h register/scheduler model.
+#include <utility>
 #include "GpuDesk.h"
 #include "ErhaiGpuInputs.h"
 #include "A830Suspend.h"
+#include "A830Governor.h"
 #include "Adreno830OppMax.h"
 #include "../../thermal/ThermalEnvelope.h"
 
@@ -38,6 +40,120 @@ struct GovernedDesk {
     }
     Desk &settled(const Desk::Load &load) {desk.run(&load,1000);desk.count();desk.run(&load,5000);return desk;}
 };
+
+// Frame completions and 16 ms DCVS ticks run on independent clocks.
+struct GovernorCadence {
+    static constexpr uint64_t Period=8333333,Window=16000000;
+    A830Governor governor;
+    uint64_t since=100000000,next=116000000;
+
+    uint32_t window(uint32_t busy=0,uint32_t khz=400000)
+    {
+        governor.window(next,khz,busy);
+        next+=Window;
+        return governor.khz();
+    }
+    void frame(uint64_t gap,bool tight=false)
+    {
+        since+=gap;
+        const uint64_t done=since+1000000;
+        while(next<=done) {
+            governor.window(next,400000,0);
+            next+=Window;
+        }
+        governor.frame(tight?1000000:400000,1100000,since,done,tight?done+1:since+Period,Period);
+    }
+    explicit GovernorCadence(unsigned apartFrames=8)
+    {
+        for(unsigned i=0;i<apartFrames;++i) {
+            frame(2*Period);
+            window();
+        }
+    }
+};
+
+static void testGovernorCadenceHysteresis()
+{
+    constexpr uint64_t period=GovernorCadence::Period;
+    constexpr uint32_t slowWork=400000*400/450,targetWork=400000*400/750;
+
+    for(unsigned closeFrames=1;closeFrames<=3;++closeFrames) {
+        GovernorCadence video;
+        for(unsigned i=0;i<closeFrames;++i) {
+            video.frame(period,true);
+            CHECK(video.governor.khz()<=slowWork);
+            CHECK(video.window(400)==slowWork);
+        }
+    }
+
+    GovernorCadence video;
+    const uint64_t closeStart=video.since;
+    for(unsigned i=0;i<3;++i) {
+        video.frame(period,true);
+        CHECK(video.governor.khz()<=slowWork);
+        CHECK(video.window(400)==slowWork);
+    }
+    CHECK(video.since-closeStart==3*period);
+    for(unsigned i=0;i<6;++i)video.window();
+    video.frame(period,true);
+    CHECK(video.since-closeStart==4*period); // +33,333,332 ns: close frame four exits unhurried mode.
+    CHECK(video.window(400)>=832000); // frame four publishes its tight deadline and clears unhurried_.
+    for(unsigned i=0;i<6;++i)video.window();
+    CHECK(video.window(400)==targetWork); // the retained frame vote has expired; work uses BusyTarget.
+    video.frame(period,true);
+    CHECK(video.window()>=832000); // the fifth close frame still meets 120 Hz independently.
+
+    GovernorCadence mutation;
+    const uint64_t mutationCloseStart=mutation.since;
+    for(unsigned i=0;i<3;++i) {
+        mutation.frame(period,true);
+        mutation.window(400,600000);
+    }
+    mutation.frame(period,true);
+    CHECK(mutation.since-mutationCloseStart==4*period);
+    CHECK(mutation.window(400,600000)>=832000); // close frame four clears unhurried_ before the work vote.
+
+    // Seven apart frames after the reset stay hurried. Six 16 ms work windows
+    // then flush every earlier vote, so either mutation raises this above 400000.
+    for(unsigned i=0;i<7;++i) {
+        mutation.frame(2*period);
+        mutation.window(400,600000);
+    }
+    for(unsigned i=0;i<6;++i)
+        mutation.window(400,600000);
+    CHECK(mutation.governor.khz()<400000);
+
+    // The eighth apart frame is the exact point at which BusySlow returns.
+    mutation.frame(2*period,true);
+    CHECK(mutation.window(400)>=832000);
+    mutation.frame(2*period,true);
+    for(unsigned i=0;i<6;++i)mutation.window();
+    CHECK(mutation.window(400,600000)>=500000);
+}
+
+static void testGovernorWindowGate()
+{
+    constexpr uint64_t apart=2*GovernorCadence::Period;
+    for(unsigned busy:{500u,599u,800u}) {
+        GovernorCadence video;
+        video.window(busy);
+        CHECK(video.governor.khz()==400000*busy/750);
+        video.frame(apart,true);
+        CHECK(video.window()>=832000);
+    }
+
+    // H.264 window-lag rows: frame eight reaches SlowFrames before window() publishes it.
+    for(auto [before,after]:{std::pair{115u,186u},std::pair{94u,124u}}) {
+        GovernorCadence video(7);
+        video.frame(apart,true);
+        CHECK(video.window(before)>=832000); // slow_ reached eight, but unhurried_ was false at this window.
+        for(unsigned i=0;i<6;++i)video.window();
+        video.frame(apart,true);
+        video.window(after); // frame eight is low immediately after unhurried_ publishes.
+        for(unsigned i=0;i<6;++i)video.window();
+        CHECK(video.window(after)==400000*after/450); // the next work-only window uses BusySlow.
+    }
+}
 
 static void testDisplayedFrames()
 {
@@ -381,6 +497,8 @@ int main()
     testSuspendFailures();
     testSlumberAfterFailure();
     testThermalVoteRounding();
+    testGovernorCadenceHysteresis();
+    testGovernorWindowGate();
     testDisplayedFrames();
     testIdleAndResume();
     testIdleRace();
