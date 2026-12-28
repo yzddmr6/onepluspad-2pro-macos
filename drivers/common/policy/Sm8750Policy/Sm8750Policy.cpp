@@ -33,7 +33,7 @@
 // Answers (platform functions on this service, any thread):
 //   "sm8750-policy-power-key"     param1 = the press in ms (ErhaiButtons, on the release of a short press): kIOReturnSuccess when
 //                                consumed (sleep now, or a display wake), kIOReturnUnsupported: send macOS the HID Power usage
-//   "sm8750-policy-keyboard-wake" param1 = bool *: ErhaiKeyboard may arm its gpio95 latch for a system sleep (0062 bit 16);
+//   "sm8750-policy-keyboard-wake" param1 = bool *: a key of the cover may end a system sleep (0062 bit 16);
 //                                param2 = bool *: gpio95 may wake the display now
 // Properties: sm8750-policy, -close (sleep/lock/none), -profile, -gpu-khz, -keyboard-wake, -keyboard-latch, -lpm, -changes, each
 // change a kIOMessageServicePropertyChange. sysctl machdep.sm8750_policy: the state, decisions and counters.

@@ -96,7 +96,7 @@ struct View {
   const char *profileWhy = "";
   uint32_t gpuKhz = 0;           // the ceiling wanted (0: none)
   bool keyboardWake = false;     // gpio95 may wake the display now
-  bool keyboardLatch = false;    // ErhaiKeyboard may arm the gpio95 latch for a system sleep (0062 bit 16)
+  bool keyboardLatch = false;    // a key of the cover may end a system sleep (0062 bit 16): ErhaiKeyboard keeps its supply on
 };
 
 inline View view(const Config &c, const Inputs &in, bool seenOpen)
