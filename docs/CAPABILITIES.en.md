@@ -168,5 +168,5 @@ Video is 4:2:0 and progressive in both directions. The chip has no VP9 or AV1 en
 
 - **Charge limit**: 55%–100%. At the limit an original charger powers the tablet directly and the battery rests.
 - **Battery protection**: voltage and current follow the cell's temperature in seven steps, with no charging when it is too cold or too hot, and the final voltage falls with the number of cycles.
-- **What wakes the tablet**: the power key, opening the keyboard cover, plugging in a charger, and a scheduled time.
+- **What wakes the tablet**: the power key, opening the keyboard cover, pressing a key on it, plugging in a charger, and a scheduled time.
 - **Asleep**: Wi‑Fi is off and reconnects by itself afterwards; Bluetooth pairings and connections are kept.

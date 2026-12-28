@@ -90,6 +90,14 @@ class BoardDirectory(unittest.TestCase):
                      'sm8750-sleep-kbd-gpio'):
             self.assertNotIn(name, arguments)
 
+    def test_a_key_wakes_only_a_board_that_can_tell_an_open_cover(self):
+        toml = self.board / 'board.toml'
+        bare = toml.read_text()
+        hall = 'hall_gpio = 97\nlid_enabled = true\n'
+        for keys, wake in ((hall, 0x7), ('kbd_gpio = 96\n', 0x5), (hall + 'kbd_gpio = 96\n', 0x17)):
+            toml.write_text(f'{bare}\n[sleep]\n{keys}')
+            self.assertIn(f'sm8750-sleep-wake={wake:#x}', self.probe()['arguments'])
+
     def test_a_stage_0_that_resets_to_the_bootloader_is_another_one(self):
         found = self.probe()
         self.assertEqual(found['stage0 flags'], '-DSTAGE0_REBOOT_PPID=0x71u -DSTAGE0_REBOOT_OFFSET=0x48u '
