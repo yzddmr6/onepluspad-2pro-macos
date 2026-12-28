@@ -65,7 +65,10 @@ inline int pixelBufferAttributes(vtwire::Plist &p, uint32_t width, uint32_t heig
   int keys[8] = {p.string("Width"), p.string("Height"), p.string("PixelFormatType"),
                  p.string("BytesPerRowAlignment"), p.string("PlaneAlignment"), p.string("IOSurfaceProperties"), 0, 0};
   // CoreVideo allocates the larger of this and the size it computes from the planes.
-  const int allocKey = p.string("IOSurfaceAllocSize"), allocSize = p.integer(a.allocationBytes);
+  // With PlaneAlignment = 4096, CoreVideo places plane 0 at offset a.planeAlignment, so include
+  // that prefix page or non-page-multiple pictures (e.g. 852x480, 1920x1090) leave (size - p0Off)
+  // short of a full last page and fail zeroCopyPlan() with "partial-last-frame".
+  const int allocKey = p.string("IOSurfaceAllocSize"), allocSize = p.integer(int64_t(a.planeAlignment) + a.allocationBytes);
   const int iosurface = p.dict(&allocKey, &allocSize, 1);
   int values[8] = {p.integer(width), p.integer(height), p.array(&fmt, 1),
                    p.integer(a.bytesPerRowAlignment), p.integer(a.planeAlignment), iosurface, 0, 0};
