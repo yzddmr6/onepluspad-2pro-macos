@@ -180,3 +180,4 @@ local/vm-show-user-space-one-page-size.patch
 local/vm-end-what-programs-map-on-a-page-of-theirs.patch
 local/ubc-read-zeros-after-a-file-s-end-in-the-process-s-last-page.patch
 local/vm-keep-copies-between-maps-to-the-pages-of-each.patch
+local/arm64-wake-when-a-key-of-the-keyboard-cover-is-pressed.patch
