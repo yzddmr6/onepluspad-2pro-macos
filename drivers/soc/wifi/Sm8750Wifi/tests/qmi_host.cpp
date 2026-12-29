@@ -1386,7 +1386,7 @@ static void testClient()
   // The configuration and the mode.
   CHECK(h.firmware.iniSeen && h.firmware.cfgSeen && h.firmware.ready);
   CHECK(h.firmware.pipes == kCePipeCount && h.firmware.services == kCeServiceCount);
-  CHECK(h.firmware.shadow.size() == h.client.shadowCount && h.client.shadowCount == kShadowRegisters);
+  CHECK(h.firmware.shadow.size() == h.client.shadowCount && h.client.shadowCount == kShadowPlannedCount);
   CHECK(h.firmware.mode == kFirmwareModeNormal);
   CHECK(h.client.unexpected == 0 && h.sendRefusals == 0);
   CHECK(h.client.requests == h.client.responses);
@@ -1675,19 +1675,42 @@ static void testShadowList()
 {
   uint32_t list[kShadowRegisters] = {};
   const unsigned n = shadowList(list, kShadowRegisters, kShadowRingsPlanned, kShadowRingsPlannedCount);
-  CHECK(n == kShadowRegisters);                       // the chip has 40 of them: the list fills up
+  CHECK(n == kShadowPlannedCount);                     // 29 non-CE + 7 host CE = 36 <= 40 (no truncation)
+  CHECK(n <= kShadowRegisters);
   CHECK(list[0] == kUnitReo + kReo1RingHp + kShadowHpToTp);        // a destination ring shadows its tail pointer
   CHECK(list[1] == kUnitReo + kReo2RingHp + kShadowHpToTp);
   CHECK(list[7] == kUnitReo + kReo1RingHp + 7 * (kReo2RingHp - kReo1RingHp) + kShadowHpToTp);
   CHECK(list[8] == kUnitReo + kReoSw0RingHp + kShadowHpToTp);
   CHECK(list[9] == kUnitReo + kSw2ReoHp);                          // a source ring shadows its head pointer
+  // Every host-owned CE ring (pipes 0..4) and every DP ring must appear in the list, all with shadow offsets < 0xfe0.
+  auto contains = [&](uint32_t target) {
+    for (unsigned i = 0; i < n; ++i)
+      if (list[i] == target) return true;
+    return false;
+  };
+  CHECK(contains(kUnitCe0Src + 0 * kCeUnitStride + kCeR2Hp));
+  CHECK(contains(kUnitCe0Dst + 1 * kCeUnitStride + kCeR2Hp));
+  CHECK(contains(kUnitCe0Dst + 1 * kCeUnitStride + kCeStatusR2Hp + kShadowHpToTp));
+  CHECK(contains(kUnitCe0Dst + 2 * kCeUnitStride + kCeR2Hp));
+  CHECK(contains(kUnitCe0Dst + 2 * kCeUnitStride + kCeStatusR2Hp + kShadowHpToTp));
+  CHECK(contains(kUnitCe0Src + 3 * kCeUnitStride + kCeR2Hp));
+  CHECK(contains(kUnitCe0Src + 4 * kCeUnitStride + kCeR2Hp));
+  CHECK(contains(kDpTcl1R2));
+  CHECK(contains(kDpWbm2Sw0R2 + kShadowHpToTp));
+  CHECK(contains(kDpReo2Sw1R2 + kShadowHpToTp));
+  CHECK(contains(kDpReo2Sw0R2 + kShadowHpToTp));
+  CHECK(contains(kDpWbm2Sw0R2 + 3 * kDpWbm2SwR2Stride + kShadowHpToTp));
+  CHECK(contains(kDpIdleLinkR2));
+  CHECK(contains(kDpSw2Wbm0R2));
+  CHECK(kShadowBase + 4u * (n - 1u) < 0xfe0u);
   // A smaller capacity stops the list where it runs out, and a ring list of none gives none.
   uint32_t few[4] = {};
   CHECK(shadowList(few, 4, kShadowRingsPlanned, kShadowRingsPlannedCount) == 4);
   CHECK(shadowList(list, kShadowRegisters, kShadowRingsPlanned, 0) == 0);
-  // Never more than the chip's own count, whatever the capacity says.
+  // Never more than the chip's own 40-register cap, whatever the capacity or input count says.
+  const ShadowRing overflow[] = {{kUnitReo + kReo1RingHp, 4, kShadowMax, false}};
   uint32_t many[kShadowMax] = {};
-  CHECK(shadowList(many, kShadowMax, kShadowRingsPlanned, kShadowRingsPlannedCount) == kShadowRegisters);
+  CHECK(shadowList(many, kShadowMax, overflow, 1) == kShadowRegisters);
 }
 
 // ===================================================================================== the 32-bit window for stream 0x1401

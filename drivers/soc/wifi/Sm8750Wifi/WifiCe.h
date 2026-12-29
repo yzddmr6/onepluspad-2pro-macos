@@ -39,6 +39,7 @@ struct CeRing {
   uint64_t bus = 0;
   uint32_t entries = 0, words = 0;        // descriptors in the ring, 32-bit words per descriptor
   uint32_t r0 = 0, r2 = 0;                // the chip's register blocks of this ring
+  uint32_t shadow = 0;                    // BAR0 shadow register offset (< 0xfe0), or 0 for direct R2 access
   uint32_t ringId = 0;
   uint32_t ours = 0;                      // our own pointer: the next slot we write (producer) or read (the status ring)
   uint32_t taken = 0;                     // producer rings: the next slot whose completion we have not taken yet
@@ -75,6 +76,7 @@ struct Ce {
   CePipe pipes[kCeHostPipeCount];
   CeBuffer tx[kCeSendBuffers];
   uint32_t pointerCount = 0;
+  uint32_t shadowed = 0;
   // counters and the last thing seen, for the log
   uint32_t sent = 0, received = 0, completions = 0, posted = 0, refused = 0, dropped = 0, bytesIn = 0, bytesOut = 0;
   uint32_t writes = 0;
@@ -247,6 +249,37 @@ inline bool cePlan(Ce &ce, Arena &arena, uint32_t pipeMask = kCePipeMaskLevel6)
   return true;
 }
 
+// Lookup the BAR0 shadow register offset (kShadowBase + 4 * idx, < 0xfe0) assigned to `targetReg`
+// (linux-sm8750@e87020348141 ath12k/wifi7/hal.h:18-23, wifi7/hal.c:422-458). Returns 0 if unshadowed.
+inline uint32_t shadowRegFor(const uint32_t *regs, uint32_t count, uint32_t targetReg)
+{
+  if (!regs || !count) return 0;
+  if (count > kShadowRegisters) count = kShadowRegisters;
+  for (uint32_t i = 0; i < count; ++i)
+    if (regs[i] == targetReg) return kShadowBase + 4u * i;
+  return 0;
+}
+
+// Bind host-owned CE ring HP/TP pointers to their BAR0 shadow registers. Returns how many rings bound.
+inline uint32_t ceBindShadow(Ce &ce, const uint32_t *regs, uint32_t count)
+{
+  uint32_t bound = 0;
+  for (CePipe &pipe : ce.pipes) {
+    if (pipe.hasSrc) {
+      pipe.src.shadow = shadowRegFor(regs, count, pipe.src.r2);
+      if (pipe.src.shadow) ++bound;
+    }
+    if (pipe.hasDst) {
+      pipe.dst.shadow = shadowRegFor(regs, count, pipe.dst.r2);
+      if (pipe.dst.shadow) ++bound;
+      pipe.status.shadow = shadowRegFor(regs, count, pipe.status.r2 + kShadowHpToTp);
+      if (pipe.status.shadow) ++bound;
+    }
+  }
+  ce.shadowed = bound;
+  return bound;
+}
+
 // The rings' registers, through the window. The destination ring also carries the largest buffer the chip may fill.
 inline void ceProgram(Ce &ce, const ChipIo &io, uint64_t msiAddress)
 {
@@ -289,7 +322,7 @@ inline unsigned cePostRx(Ce &ce, const ChipIo &io, unsigned index)
   }
   if (posted) {
     dmaMb();
-    chipWrite(ce, io, pipe.dst.r2, pointerOf(pipe.dst, pipe.dst.ours));
+    chipWrite(ce, io, pipe.dst.shadow ? pipe.dst.shadow : pipe.dst.r2, pointerOf(pipe.dst, pipe.dst.ours));
     ce.posted += posted;
   }
   return posted;
@@ -336,7 +369,7 @@ inline bool ceSend(Ce &ce, const ChipIo &io, unsigned index, unsigned buffer, ui
   out.length = length;
   pipe.src.ours = (pipe.src.ours + 1) % pipe.src.entries;
   dmaWmb();
-  chipWrite(ce, io, pipe.src.r2, pointerOf(pipe.src, pipe.src.ours));
+  chipWrite(ce, io, pipe.src.shadow ? pipe.src.shadow : pipe.src.r2, pointerOf(pipe.src, pipe.src.ours));
   ++ce.sent;
   ce.bytesOut += length;
   return true;
@@ -401,7 +434,7 @@ inline unsigned cePoll(Ce &ce, const ChipIo &io, Deliver deliver)
     if (moved) {
       // UMAC DST ring MMIO tail write requires mb() (dsb sy), matching WifiDp.h publishTail and ath12k/hal.c:563.
       mb();
-      chipWrite(ce, io, pipe.status.r2 + 4, pointerOf(pipe.status, pipe.status.ours));
+      chipWrite(ce, io, pipe.status.shadow ? pipe.status.shadow : pipe.status.r2 + 4, pointerOf(pipe.status, pipe.status.ours));
     }
   }
   return seen;

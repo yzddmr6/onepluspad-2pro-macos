@@ -136,8 +136,9 @@ inline unsigned shadowList(uint32_t *out, unsigned capacity, const ShadowRing *r
       out[n++] = rings[i].base + rings[i].stride * r + (rings[i].destination ? kShadowHpToTp : 0);
   return n;
 }
-// The rings level 6 plans to create, as the chip's register map has them (WifiHw.h). Level 5 sends this list only with
-// sm8750-wifi-shadow=1: until level 6 creates the rings, a shadow register stands for nothing.
+// The rings levels 6-8 create, matching linux-sm8750@e87020348141 ath12k/hal.c:673-694 (29 non-CE UMAC rings,
+// wifi7/hal_wcn7850.c:635-757, wifi7/hal_qcc2072.c:433-451) followed by the 7 host-owned CE rings of kCeHostPipes
+// (ath12k/ce.c:595-608, wifi7/ce.c:574-648): 36 entries total, fitting inside kShadowRegisters (40, BAR0 + 0x8fc..0x988).
 constexpr ShadowRing kShadowRingsPlanned[] = {
   {kUnitReo + kReo1RingHp, kReo2RingHp - kReo1RingHp, 8, true},    // the receive reorder's destination rings
   {kUnitReo + kReoSw0RingHp, 0, 1, true},                          // its exception ring
@@ -150,11 +151,16 @@ constexpr ShadowRing kShadowRingsPlanned[] = {
   {kUnitWbm + kWbmIdleLinkHp, 0, 1, false},
   {kUnitWbm + kWbmSwReleaseHp, 0, 1, false},
   {kUnitWbm + kWbm0ReleaseHp, kWbm1ReleaseHp - kWbm0ReleaseHp, 8, true},
-  {kUnitCe0Src + kCeDstRingHp, kUnitCe1Src - kUnitCe0Src, kCePipeCount, false},
-  {kUnitCe0Dst + kCeDstRingHp, kUnitCe1Dst - kUnitCe0Dst, kCePipeCount, false},
-  {kUnitCe0Dst + kCeDstStatusRingHp, kUnitCe1Dst - kUnitCe0Dst, kCePipeCount, true},
+  {kUnitCe0Src + 0 * kCeUnitStride + kCeDstRingHp, 0, 1, false},       // CE0 SRC (pipe 0, control out)
+  {kUnitCe0Dst + 1 * kCeUnitStride + kCeDstRingHp, 0, 1, false},       // CE1 DST (pipe 1, HTT in)
+  {kUnitCe0Dst + 1 * kCeUnitStride + kCeDstStatusRingHp, 0, 1, true},  // CE1 DST status
+  {kUnitCe0Dst + 2 * kCeUnitStride + kCeDstRingHp, 0, 1, false},       // CE2 DST (pipe 2, WMI/HTC in)
+  {kUnitCe0Dst + 2 * kCeUnitStride + kCeDstStatusRingHp, 0, 1, true},  // CE2 DST status
+  {kUnitCe0Src + 3 * kCeUnitStride + kCeDstRingHp, 0, 1, false},       // CE3 SRC (pipe 3, WMI out)
+  {kUnitCe0Src + 4 * kCeUnitStride + kCeDstRingHp, 0, 1, false},       // CE4 SRC (pipe 4, HTT out)
 };
 constexpr unsigned kShadowRingsPlannedCount = sizeof kShadowRingsPlanned / sizeof kShadowRingsPlanned[0];
+constexpr uint32_t kShadowPlannedCount = 36;
 
 // ------------------------------------------------------------------------------------------------------------- the client
 struct WlfwMemRegion {

@@ -6,6 +6,7 @@
 // sent (every field of its descriptor) and its completion, and the transmit side's limits.
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. dp_host.cpp -o /tmp/dp_host && /tmp/dp_host
 #include "WifiDp.h"
+#include "WifiWlfw.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1052,6 +1053,119 @@ int main()
     CHECK(httRefillReturn(rx, 0, rx.refillBus[0]) && !dpTrafficPending(dp) && dpWaitsForRoom(dp));
     *burstRefill.tail = burstRefill.ours * burstRefill.entryWords;
     CHECK(dpTrafficPending(dp) && dpPoll(dp, io, deliver) == 0 && !dpTrafficPending(dp) && !dpWaitsForRoom(dp));
+  }
+
+  // ---- shadow register routing: all runtime DP doorbells hit BAR0 shadow offsets (< 0xfe0), never UMAC R2
+  {
+    uint32_t shadow[kShadowRegisters] = {};
+    const unsigned shadowCount = shadowList(shadow, kShadowRegisters, kShadowRingsPlanned, kShadowRingsPlannedCount);
+    CHECK(shadowCount == kShadowPlannedCount);
+
+    struct ShadowChip {
+      Chip chip;
+      const uint32_t *map = nullptr;
+      uint32_t mapCount = 0;
+      std::vector<uint32_t> runtimeWrites;
+      bool trackRuntime = false;
+      static uint32_t read(void *ctx, uint32_t address)
+      {
+        return chipRead(&static_cast<ShadowChip *>(ctx)->chip, address);
+      }
+      static void write(void *ctx, uint32_t address, uint32_t value)
+      {
+        auto &s = *static_cast<ShadowChip *>(ctx);
+        if (s.trackRuntime) s.runtimeWrites.push_back(address);
+        if (address >= kShadowBase && address < kShadowBase + 4u * s.mapCount && ((address - kShadowBase) & 3u) == 0) {
+          const uint32_t idx = (address - kShadowBase) / 4u;
+          chipWrite(&s.chip, s.map[idx], value);
+          return;
+        }
+        chipWrite(&s.chip, address, value);
+      }
+    } sc;
+    sc.map = shadow;
+    sc.mapCount = shadowCount;
+    const ChipIo sio{&sc, &ShadowChip::read, &ShadowChip::write};
+
+    Arena sArena;
+    std::memset(window, 0, bytes);
+    arenaInit(sArena, window, 0x20000000ull, bytes);
+    HttRx sRx;
+    CHECK(httPlan(sRx, sArena, true));
+    httFill(sRx);
+    Dp sDp;
+    CHECK(dpPlan(sDp, sArena, &sRx));
+    CHECK(dpBindShadow(sDp, shadow, shadowCount) == 7);
+    for (const CeRing *r : {&sDp.tcl, &sDp.txComp, &sDp.reo, &sDp.reoExc, &sDp.rel3, &sDp.idle, &sDp.linkReturn})
+      CHECK(r->shadow >= kShadowBase && r->shadow < 0xfe0u);
+
+    dpProgramBlocks(sDp, sio, kMsiAddress, kDpBlockIdle - 1, [](uint32_t) {});
+    sc.trackRuntime = true;
+    dpProgramBlocks(sDp, sio, kMsiAddress, kDpBlockIdle, [](uint32_t) {});
+    sc.trackRuntime = false;
+    bool idleShadowHit = false;
+    for (uint32_t addr : sc.runtimeWrites)
+      if (addr == sDp.idle.shadow) idleShadowHit = true;
+    CHECK(idleShadowHit);
+    sc.runtimeWrites.clear();
+
+    dpProgramBlocks(sDp, sio, kMsiAddress, kDpBlocks - 1, [](uint32_t) {});
+    dpTxSetup(sDp, sio, 0, 0, 0, 0);
+
+    sc.trackRuntime = true;
+    // TX stage + flush -> TCL shadow HP
+    const auto frame = ethFrame(0x0800, 60, 0x11);
+    CHECK(dpStageTx(sDp, frame.data(), uint32_t(frame.size())));
+    dpFlushTx(sDp, sio);
+    // TX completion -> WBM2SW0 shadow TP
+    {
+      uint8_t *e = sDp.txComp.va;
+      put32(e, uint32_t(sDp.tx[0].bus));
+      put32(e + 4, (uint32_t(sDp.tx[0].bus >> 32) & 0xffu) | (kDpRbmSw0 << 8) | (0u << 12));
+      put32(e + 8, kDpRelSrcTqm);
+      *sDp.txComp.theirs = sDp.txComp.words;
+    }
+    CHECK(dpReapTx(sDp, sio) == 1);
+    // RX REO2SW1 -> shadow TP
+    fillRx(sRx, 0, frame, 0);
+    reoEntry(sDp, 0, sRx.refillBus[0], 0, uint32_t(frame.size()));
+    *sDp.reo.theirs = sDp.reo.words;
+    // REO exception with owned link descriptor -> SW2WBM0 shadow HP + REO2SW0 shadow TP
+    {
+      uint8_t *link = sDp.linkVa;
+      std::memset(link, 0, kDpLinkDescBytes);
+      put32(link + kDpLinkMsduAt, uint32_t(sRx.refillBus[1]));
+      put32(link + kDpLinkMsduAt + 4, (uint32_t(sRx.refillBus[1] >> 32) & 0xffu) | (kDpRbmSw1 << 8) | (1u << 12));
+      uint8_t *e = sDp.reoExc.va;
+      put32(e, uint32_t(sDp.linkBus));
+      put32(e + 4, (uint32_t(sDp.linkBus >> 32) & 0xffu) | (kDpRbmIdleDescDev0 << 8));
+      put32(e + 28, kDpReoBufTypeLinkDesc);
+      *sDp.reoExc.theirs = sDp.reoExc.words;
+    }
+    // WBM2SW3 release -> shadow TP
+    {
+      uint8_t *e = sDp.rel3.va;
+      put32(e, uint32_t(sRx.refillBus[2]));
+      put32(e + 4, (uint32_t(sRx.refillBus[2] >> 32) & 0xffu) | (kDpRbmSw1 << 8) | (2u << 12));
+      put32(e + 8, kDpRelSrcRxdma);
+      *sDp.rel3.theirs = sDp.rel3.words;
+    }
+    CHECK(dpPoll(sDp, sio, [](uint32_t, const uint8_t *, uint32_t, uint32_t) {}) == 3);
+    CHECK(sc.runtimeWrites.size() == 6);
+    for (uint32_t addr : sc.runtimeWrites) {
+      CHECK(addr >= kShadowBase && addr < 0xfe0u);
+      CHECK(addr != sDp.tcl.r2 && addr != sDp.txComp.r2 + 4 && addr != sDp.reo.r2 + 4 &&
+            addr != sDp.reoExc.r2 + 4 && addr != sDp.rel3.r2 + 4 && addr != sDp.linkReturn.r2);
+    }
+    CHECK(sc.chip.regs[sDp.tcl.r2] == sDp.tcl.words);
+    CHECK(sc.chip.regs[sDp.txComp.r2 + 4] == sDp.txComp.words);
+    CHECK(sc.chip.regs[sDp.reo.r2 + 4] == sDp.reo.words);
+    CHECK(sc.chip.regs[sDp.reoExc.r2 + 4] == sDp.reoExc.words);
+    CHECK(sc.chip.regs[sDp.rel3.r2 + 4] == sDp.rel3.words);
+    CHECK(sc.chip.regs[sDp.linkReturn.r2] == sDp.linkReturn.words);
+    CHECK(dpBindShadow(sDp, nullptr, 0) == 0 && sDp.shadowed == 0);
+    for (const CeRing *r : {&sDp.tcl, &sDp.txComp, &sDp.reo, &sDp.reoExc, &sDp.rel3, &sDp.idle, &sDp.linkReturn})
+      CHECK(r->shadow == 0);
   }
 
   std::free(window);

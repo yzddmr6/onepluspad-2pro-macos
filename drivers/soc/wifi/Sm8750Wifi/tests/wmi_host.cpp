@@ -23,6 +23,7 @@
 //             placeholder, told apart from a tablet that has its own.
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. wmi_host.cpp -o /tmp/wmi_host && /tmp/wmi_host
 #include "WifiLink.h"
+#include "WifiWlfw.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -2207,11 +2208,86 @@ static void testScanAddRenameAndHidden()
   }
 }
 
+static void testCeShadow()
+{
+  uint32_t shadow[kShadowRegisters] = {};
+  const unsigned shadowCount = shadowList(shadow, kShadowRegisters, kShadowRingsPlanned, kShadowRingsPlannedCount);
+  CHECK(shadowCount == kShadowPlannedCount);
+
+  struct ShadowDevice {
+    Device dev;
+    const uint32_t *map = nullptr;
+    uint32_t mapCount = 0;
+    std::vector<uint32_t> runtimeWrites;
+    bool trackRuntime = false;
+    static uint32_t read(void *ctx, uint32_t address)
+    {
+      return Device::read(&static_cast<ShadowDevice *>(ctx)->dev, address);
+    }
+    static void write(void *ctx, uint32_t address, uint32_t value)
+    {
+      auto &s = *static_cast<ShadowDevice *>(ctx);
+      if (s.trackRuntime) s.runtimeWrites.push_back(address);
+      if (address >= kShadowBase && address < kShadowBase + 4u * s.mapCount && ((address - kShadowBase) & 3u) == 0) {
+        const uint32_t idx = (address - kShadowBase) / 4u;
+        Device::write(&s.dev, s.map[idx], value);
+        return;
+      }
+      Device::write(&s.dev, address, value);
+    }
+  } sd;
+  sd.map = shadow;
+  sd.mapCount = shadowCount;
+  const ChipIo io{&sd, &ShadowDevice::read, &ShadowDevice::write};
+
+  Arena arena;
+  arena.va = sd.dev.memory.data();
+  arena.bus = kBusBase;
+  arena.bytes = uint32_t(sd.dev.memory.size());
+  Ce ce;
+  CHECK(cePlan(ce, arena, kCePipeMaskWithHtt));
+  CHECK(ceBindShadow(ce, shadow, shadowCount) == 7);
+  for (const CePipe &pipe : ce.pipes) {
+    if (pipe.hasSrc) CHECK(pipe.src.shadow >= kShadowBase && pipe.src.shadow < 0xfe0u);
+    if (pipe.hasDst) {
+      CHECK(pipe.dst.shadow >= kShadowBase && pipe.dst.shadow < 0xfe0u);
+      CHECK(pipe.status.shadow >= kShadowBase && pipe.status.shadow < 0xfe0u);
+    }
+  }
+
+  ceProgram(ce, io, kMsiAddress);
+  sd.trackRuntime = true;
+  for (unsigned i = 0; i < kCeHostPipeCount; ++i) cePostRx(ce, io, i);
+  const int buf = ceClaim(ce);
+  CHECK(buf >= 0);
+  const uint8_t msg[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+  std::memcpy(ce.tx[buf].va, msg, sizeof msg);
+  CHECK(ceSend(ce, io, kCePipeMsgOut, unsigned(buf), sizeof msg, 0x55));
+  sd.dev.toHost.push_back({kCePipeMsgIn, {9, 8, 7, 6}});
+  sd.dev.run();
+  unsigned rxSeen = 0, txSeen = 0;
+  cePoll(ce, io, [&](uint32_t kind, uint32_t, const uint8_t *, uint32_t, uint32_t) {
+    if (kind == kCeReceived) ++rxSeen;
+    if (kind == kCeSent) ++txSeen;
+  });
+  CHECK(rxSeen == 1 && txSeen == 1 && !sd.runtimeWrites.empty());
+  for (uint32_t addr : sd.runtimeWrites) {
+    CHECK(addr >= kShadowBase && addr < 0xfe0u);
+    CHECK(addr < kUnitCe0Src);
+  }
+  CHECK(ceBindShadow(ce, nullptr, 0) == 0 && ce.shadowed == 0);
+  for (const CePipe &pipe : ce.pipes) {
+    if (pipe.hasSrc) CHECK(pipe.src.shadow == 0);
+    if (pipe.hasDst) CHECK(pipe.dst.shadow == 0 && pipe.status.shadow == 0);
+  }
+}
+
 int main()
 {
   testCodec();
   testTransport();
   testRings();
+  testCeShadow();
   testLadder();
   testRadioSetup();
   testReceiveBuffers();

@@ -163,6 +163,7 @@ struct Dp {
   uint8_t bssid[6] = {};           // the station's access point, for the group frames' counts
   uint32_t vdevId = 0, pdevId = 0, bank = 0, tclMetadata = 0, searchIndex = 0, cacheSet = 0, tid = 0;
   uint32_t writes = 0;
+  uint32_t shadowed = 0;
   uint32_t reoCookieCfg = 0, wbmCookieConvert = 0;   // read back at programming, for the log (WifiHw.h)
   uint32_t probeGen = 0, probeIdleMisc = 0;          // block 0's two reads
   uint32_t blocksDone = 0;                           // how many of dpProgramBlocks' blocks ran
@@ -228,7 +229,7 @@ inline uint32_t load(const volatile uint32_t *at)
 inline void publishTail(Dp &dp, const ChipIo &io, CeRing &r)
 {
   mb();
-  write(dp, io, r.r2 + 4, r.ours * r.words);
+  write(dp, io, r.shadow ? r.shadow : r.r2 + 4, r.ours * r.words);
 }
 
 inline uint32_t pending(const CeRing &r)
@@ -356,6 +357,30 @@ inline bool dpPlan(Dp &dp, Arena &arena, HttRx *rx)
   return true;
 }
 
+// Bind DP ring HP/TP pointers to their BAR0 shadow registers (linux-sm8750@e87020348141 wifi7/hal.c:422-458).
+// Returns how many rings bound.
+inline uint32_t dpBindShadow(Dp &dp, const uint32_t *regs, uint32_t count)
+{
+  if (!dp.planned) {
+    dp.shadowed = 0;
+    return 0;
+  }
+  uint32_t bound = 0;
+  auto bind = [&](CeRing &r, bool dst) {
+    r.shadow = shadowRegFor(regs, count, r.r2 + (dst ? kShadowHpToTp : 0u));
+    if (r.shadow) ++bound;
+  };
+  bind(dp.tcl, false);
+  bind(dp.txComp, true);
+  bind(dp.reo, true);
+  bind(dp.reoExc, true);
+  bind(dp.rel3, true);
+  bind(dp.idle, false);
+  bind(dp.linkReturn, false);
+  dp.shadowed = bound;
+  return bound;
+}
+
 // The register blocks dpProgram writes, in order (boot 10c, 2026-11-14, reset the tablet right after the firmware's mode with
 // these programmed at level 6's start and no line of it printed: each block is now named, with its addresses, before its first
 // access, and the owner may stop after any of them). Block 0 only reads.
@@ -453,7 +478,7 @@ inline void dpProgramBlocks(Dp &dp, const ChipIo &io, uint64_t msiAddress, uint3
       }
       dp.idle.ours = dp.linkDescs;
       dmaWmb();
-      write(dp, io, dp.idle.r2, dp.idle.ours * dp.idle.words);
+      write(dp, io, dp.idle.shadow ? dp.idle.shadow : dp.idle.r2, dp.idle.ours * dp.idle.words);
       programRing(dp.writes, io, dp.linkReturn, true, {});
       break;
     }
@@ -666,7 +691,7 @@ inline void dpFlushTx(Dp &dp, const ChipIo &io)
   using namespace dpdetail;
   CeRing &r = dp.tcl;
   dmaWmb();
-  write(dp, io, r.r2, r.ours * r.words);
+  write(dp, io, r.shadow ? r.shadow : r.r2, r.ours * r.words);
 }
 
 // What a received frame is to the owner: 0 an 802.3 frame for en0, 1 an EAPOL frame (for the 802.1X path), 2 a frame only AWDL
@@ -1115,7 +1140,7 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
       // Complete DMA reads of dp.linkVa and stores to release.va before releasing ownership via UMAC MMIO
       // (Linux ath12k/hal.c ath12k_hal_srng_access_end).
       mb();
-      write(dp, io, release.r2, release.ours * release.words);
+      write(dp, io, release.shadow ? release.shadow : release.r2, release.ours * release.words);
     }
     if (moved) publishTail(dp, io, r);
   }
@@ -1284,7 +1309,7 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
     }
     if (release.ours != releaseStart) {
       mb();
-      write(dp, io, release.r2, release.ours * release.words);
+      write(dp, io, release.shadow ? release.shadow : release.r2, release.ours * release.words);
     }
     if (moved) {
       dmaMb();
