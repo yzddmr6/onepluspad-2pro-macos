@@ -69,6 +69,10 @@ static inline bool erhai_osk_is_external_keyboard(bool builtIn,
     }
     // ErhaiKeyboard says whether the cover is in use, attached or over Bluetooth.
     if (vendorId == 0x22d9u && productId == 0x3869u) return false;
+    // Physical keyboards inherit a bus Transport (USB, Bluetooth, etc.) from themselves or an ancestor.
+    // Userspace virtual keyboards publish "Virtual"; DriverKit virtual HID devices rooted under
+    // IOUserResources (such as Karabiner-DriverKit-VirtualHIDDevice) publish no Transport at all.
+    if (!transport || transport[0] == '\0') return false;
     return !erhai_osk_streq(transport, "Virtual");
 }
 
