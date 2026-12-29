@@ -982,6 +982,7 @@ WindowMap gWin[kWinCount] = {
   {kDbi, uint32_t(kDbiBytes), "dbi", nullptr, 0},
   {kAtu, uint32_t(kAtuBytes), "atu", nullptr, 0},
   {kConfig, 0x1000, "cfg", nullptr, 0},
+  {kPcieMhi, uint32_t(kPcieMhiBytes), "mhi", nullptr, 0},
 };
 
 bool mapWindow(WindowMap &w)
@@ -1001,13 +1002,29 @@ bool mapWindows()
   for (unsigned i = 0; i < kWinCount; ++i)
     if (!mapWindow(gWin[i])) {
       note("cannot map the %s window (%#llx + %#x)", gWin[i].name, (unsigned long long)gWin[i].pa, gWin[i].bytes);
+      if (i == kWinMhi) continue;
       return false;
     }
   return true;
 }
 
+// Read-only PCIe PM capability snapshot and live sysctl state.
+IOLock *gPciePmLock;
+bool gPciePmLive;
+PciePmState gPciePm;
+struct sysctl_oid gOidPciePm;
+
+void pciePmClose()
+{
+  if (!gPciePmLock) return;
+  IOLockLock(gPciePmLock);
+  gPciePmLive = false;
+  IOLockUnlock(gPciePmLock);
+}
+
 void unmapWindows()
 {
+  pciePmClose();
   for (unsigned i = 0; i < kWinCount; ++i)
     if (gWin[i].map) {
       gWin[i].map->release();
@@ -1297,6 +1314,12 @@ void hwBusRelease(void *) { nocVote(false); }
 
 const Hw gHw = {nullptr, hwRead, hwWrite, hwUdelay, hwMsleep, hwNow, hwVoteLock, hwVrm, hwPmic, hwStep, hwBusRelease};
 
+void chipSafeOff(PowerState &power, const Options &opt)
+{
+  pciePmClose();
+  safeOff(gHw, power, opt);
+}
+
 // The rails helper both radios run (Sm8750WcnRails.h; its words are Sm8750Gpu's): this driver's own VRM transaction (hwVrm, under
 // the DRV-2 lock) and regulator read (hwPmic, the observer channel); the PPIDs from level 1's survey. The PMU lock also keeps
 // Sm8750Bluetooth's SPMI reads of the same peripherals out of ours.
@@ -1316,6 +1339,7 @@ void wcnPut() { (void)wcnPutOwners(); }
 void irqClose();
 PcieSleepState pcieDownNow()
 {
+  pciePmClose();
   irqClose();
   if (!gWin[kWinGcc].va || !gWin[kWinTcsr].va || !gWin[kWinParf].va) {
     nocVote(false);
@@ -1971,14 +1995,8 @@ void imageHash(const char *when, bool whole)
 // with) and the endpoint bank's fault registers. Reads only.
 uint32_t aerAt(unsigned win)
 {
-  uint32_t at = kExtCapStart;
-  for (unsigned guard = 0; at >= kExtCapStart && at + 0x14 <= 0x1000 && guard < 32; ++guard) {
-    const uint32_t h = hwRead(nullptr, win, at);
-    if (!h || h == 0xffffffffu) return 0;
-    if ((h & 0xffffu) == kExtCapAer) return at;
-    at = (h >> 20) & 0xffcu;
-  }
-  return 0;
+  const uint32_t limit = win == kWinDbi ? kDbiExtCapLimit : kCfgExtCapLimit;
+  return findExtCap(gHw, win, uint16_t(kExtCapAer), 0x14, limit);
 }
 void dmaReport(const LinkState &link)
 {
@@ -2039,6 +2057,7 @@ void chipQuiesce()
 template <class EndpointOff>
 PcieSuspend pcieSuspendNow(PowerState &power, const Options &opt, EndpointOff endpointOff)
 {
+  pciePmClose();
   irqClose();
   chipQuiesce();
   PcieSuspend s;
@@ -2257,7 +2276,7 @@ int level4(const LinkState &link, PowerState &power, const Options &opt)
   if (!mhiOpen(boot, gMhiIo, gBarBytes)) {
     note("level 4: the MHI register layout is not usable (reglen %08x bhi %08x bhie %08x): %s", boot.reglen, boot.bhi, boot.bhie,
          mhiFailName(boot.error));
-    safeOff(gHw, power, opt);
+    chipSafeOff(power, opt);
     return -5;
   }
   gMhiRegLen = boot.reglen;
@@ -2270,7 +2289,7 @@ int level4(const LinkState &link, PowerState &power, const Options &opt)
   FirmwarePlan plan;
   if (!loadFirmware(plan)) {
     sm8750_wifi_firmware_close();
-    safeOff(gHw, power, opt);
+    chipSafeOff(power, opt);
     return -2;
   }
   if (gArgs.level < 5) sm8750_wifi_firmware_close();   // level 5 reads its own files from the same partition
@@ -2279,14 +2298,28 @@ int level4(const LinkState &link, PowerState &power, const Options &opt)
   uint8_t *contextVa = arenaAlloc(gArena, kMhiContextBytes, &contextBus);
   if (!contextVa || !mhiContextsPlan(contexts, contextVa, contextBus, kMhiContextBytes)) {
     note("level 4: no room for the MHI contexts");
-    safeOff(gHw, power, opt);
+    chipSafeOff(power, opt);
     return -12;
   }
   // What the chip's own host does before the doorbell (WifiPbl.h, docs §10.23): its power-on reset of the chip, the receive
   // vector block cleared, MSI enabled; the MHI context registers only once the device reports READY (the loop below does that in
   // any case), unless sm8750-wifi-ctxearly=1 asks for the 2026-11-12 order.
   if (gArgs.socreset) {
+    // Pause live sysctl endpoint sampling while the chip undergoes global reset (link may drop transiently).
+    bool wasLive = false;
+    if (gPciePmLock) {
+      IOLockLock(gPciePmLock);
+      wasLive = gPciePmLive;
+      gPciePmLive = false;
+      IOLockUnlock(gPciePmLock);
+    }
     chipPowerOn(boot);
+    if (wasLive && gPciePmLock) {
+      IOLockLock(gPciePmLock);
+      if (gPciePm.valid && !__atomic_load_n(&gStopRequested, __ATOMIC_SEQ_CST) && !gUserControl.radioStop())
+        gPciePmLive = true;
+      IOLockUnlock(gPciePmLock);
+    }
     noteIdentity("after the chip's reset", boot);
   } else {
     // The MHI host's own clear of the receive block (its power-on values are undefined) comes before the crash dump's table in
@@ -2296,7 +2329,7 @@ int level4(const LinkState &link, PowerState &power, const Options &opt)
   rddmSetup(boot);
   if (!irqOpen(link)) {
     note("level 4: no memory for the interrupt");
-    safeOff(gHw, power, opt);
+    chipSafeOff(power, opt);
     return -12;
   }
   // Level 5's two channels: their rings and buffers now, out of the same window, so that nothing but doorbells and the start
@@ -2389,7 +2422,7 @@ int level4(const LinkState &link, PowerState &power, const Options &opt)
     imageHash("after the failure", false);
     noteIdentity("at the end", boot);
     if (boot.error == kMhiErrRddm || boot.error == kMhiErrSysErr) crashReport("level 4, before mission mode");
-    safeOff(gHw, power, opt);
+    chipSafeOff(power, opt);
     return -1;
   }
   // Mission mode. What the MHI host does first (its mission-mode transition): the device kept awake through the wake doorbell, so
@@ -2403,7 +2436,7 @@ int level4(const LinkState &link, PowerState &power, const Options &opt)
   const MhiHealth health = mhiHealth(gMhiIo, boot.bhi);
   if (health.dead()) {
     crashReport("level 4, right after mission mode");
-    safeOff(gHw, power, opt);
+    chipSafeOff(power, opt);
     return -1;
   }
   return 0;
@@ -2702,12 +2735,12 @@ int level5(PowerState &power, const Options &opt)
   const uint64_t entered = nowMs();
   if (!gIpcrPlanned && !(gIpcrPlanned = ipcrPlan(gIpcr, gArena, gContexts))) {
     stage(-500, "level 5: the DMA window has no room for the channels' rings and buffers");
-    safeOff(gHw, power, opt);
+    chipSafeOff(power, opt);
     return -1;
   }
   if (!ipcrOpen(gIpcr, gMhiIo, gMhiRegLen)) {
     stage(-500, "level 5: the chip's doorbell arrays are not where the register space says");
-    safeOff(gHw, power, opt);
+    chipSafeOff(power, opt);
     return -2;
   }
   note("level 5: channels %u and %u planned (%u elements each, %u KiB of buffers), channel doorbells at %#x, event doorbells "
@@ -2717,7 +2750,7 @@ int level5(PowerState &power, const Options &opt)
   if (!startChannel(kChanIpcrOut) || !startChannel(kChanIpcrIn)) {
     if (gChipDead) crashReport("level 5, starting the IPC router's channels");
     stage(-501, "level 5: a channel did not start");
-    safeOff(gHw, power, opt);
+    chipSafeOff(power, opt);
     return -3;
   }
   // The inbound channel's buffers, right after its start (the walk that saw the start's completion has normally posted them
@@ -2730,7 +2763,7 @@ int level5(PowerState &power, const Options &opt)
   if (!ipcrRxPosted(gIpcr)) {
     ipcrReport("no receive buffer on channel 21");
     stage(-501, "level 5: channel 21 runs but has no receive buffer: the chip could not answer");
-    safeOff(gHw, power, opt);
+    chipSafeOff(power, opt);
     return -3;
   }
   // The router. The chip's router speaks first on this link (the Linux host only ever answers a hello), and the copied router
@@ -2738,7 +2771,7 @@ int level5(PowerState &power, const Options &opt)
   qcom_qrtr_init(&gRouter, kQrtrLocalNode, qrtrSend, nullptr);
   if (qcom_qrtr_add_client(&gRouter, kQrtrClientPort, qrtrReceive, nullptr)) {
     stage(-502, "level 5: the router's client port could not be added");
-    safeOff(gHw, power, opt);
+    chipSafeOff(power, opt);
     return -4;
   }
   constexpr uint32_t kHelloWaitMs = 500;
@@ -2798,7 +2831,7 @@ int level5(PowerState &power, const Options &opt)
            gRouter.remote[r].instance, gRouter.remote[r].node, gRouter.remote[r].port);
     if (gChipDead) crashReport("level 5, waiting for the firmware's QMI service");
     stage(-502, "level 5: the firmware's QMI service was not announced on the router");
-    safeOff(gHw, power, opt);
+    chipSafeOff(power, opt);
     return -5;
   }
   note("level 5: the router is up (our node %u port %#x, the chip's node %u; the firmware's service %u instance %#x on port %u%s)",
@@ -2818,7 +2851,7 @@ int level5(PowerState &power, const Options &opt)
   if (!wlfwStart(gClient, io, gArgs.mode, gArgs.shadow)) {
     note("level 5: the first request was not sent: %s", wlfwErrorName(gClient.error));
     stage(-503, "level 5: the QMI exchange did not start");
-    safeOff(gHw, power, opt);
+    chipSafeOff(power, opt);
     return -6;
   }
   int last = gClient.step;
@@ -2897,7 +2930,7 @@ int level5(PowerState &power, const Options &opt)
       if (gLinkState) dmaReport(*gLinkState);
       irqReport("where level 5 stopped");
     }
-    safeOff(gHw, power, opt);
+    chipSafeOff(power, opt);
     return -7;
   }
   return 0;
@@ -3162,7 +3195,7 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
   const bool wantRx = (gArgs.l6pre & kPreRxRings) != 0;
   if (!cePlan(gCe, gArena, wantRx ? kCePipeMaskWithHtt : kCePipeMaskLevel6)) {
     stage(-600, "level 6: the DMA window has no room for the copy engine's rings and buffers");
-    safeOff(gHw, power, opt);
+    chipSafeOff(power, opt);
     return -1;
   }
   gHttPlanned = false;
@@ -3416,7 +3449,7 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
   owner->setProperty("sm8750-wifi-level6", state);
   if (!done) {
     if (gChipDead) crashReport("level 6");
-    safeOff(gHw, power, opt);
+    chipSafeOff(power, opt);
     return -2;
   }
   return 0;
@@ -3594,6 +3627,7 @@ struct sysctl_oid gOidJoin;
 struct sysctl_oid gOidCurrentJoin, gOidDatapath;
 int sysctlDatapath(struct sysctl_oid *, void *, int, struct sysctl_req *);
 int sysctlCurrentJoin(struct sysctl_oid *, void *, int, struct sysctl_req *);
+int sysctlPciePm(struct sysctl_oid *, void *, int, struct sysctl_req *);
 
 extern volatile uint32_t gPsWanted;   // (level 8's, below)
 volatile uint32_t gPhyWanted, gPhyRejoinAsked;   // boot 10r: machdep.sm8750_wifi_phy (read at each join)
@@ -3888,6 +3922,21 @@ void registerPsSysctl()
   gOidPs.oid_version = SYSCTL_OID_VERSION;
   gOidPs.oid_refcnt = 0;
   sysctl_register_oid(&gOidPs);
+}
+
+void registerPciePmSysctl()
+{
+  gPciePmLock = IOLockAlloc();
+  if (!gPciePmLock) return;
+  gOidPciePm.oid_parent = &sysctl__machdep_children;
+  gOidPciePm.oid_number = OID_AUTO;
+  gOidPciePm.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  gOidPciePm.oid_name = "sm8750_wifi_pcie_pm";
+  gOidPciePm.oid_handler = sysctlPciePm;
+  gOidPciePm.oid_fmt = "A";
+  gOidPciePm.oid_descr = "read-only PCIe0 PM capabilities and L1/L1SS transition counters";
+  gOidPciePm.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&gOidPciePm);
 }
 
 void registerJoinSysctl()
@@ -4724,6 +4773,84 @@ struct PsState {
   uint32_t applied = 0, generation = 0, step = 0, changes = 0;
 };
 PsState gPs;
+
+// Max formatted length is ~430 B (all 32-bit counters at UINT32_MAX, 3-hex-digit extended offsets, cap version) + NUL.
+constexpr size_t kPciePmBufBytes = 464;
+
+int formatPciePmEnd(char *line, size_t cap, const char *name, const PciePmEnd &e, bool showCtl,
+                    uint32_t lctl, uint32_t dctl2, uint32_t l1ssCtl1, uint32_t l1ssCtl2)
+{
+  if (!e.expCap && !e.l1ssCapOff) return snprintf(line, cap, "%s(exp=na l1ss=na)", name);
+  int n = 0;
+  if (e.expCap) {
+    n = snprintf(line, cap, "%s(exp=%#x(v%u) lcap=%08x", name, e.expCap, unsigned(e.expVer), e.linkCap);
+    if (n < 0 || size_t(n) >= cap) return n;
+    int m = showCtl ? snprintf(line + n, cap - size_t(n), " lctl=%08x", lctl) : 0;
+    if (m < 0 || size_t(n + m) >= cap) return m < 0 ? m : n + m;
+    n += m;
+    if (e.hasDev2)
+      m = showCtl ? snprintf(line + n, cap - size_t(n), " dcap2=%08x dctl2=%08x", e.devCap2, dctl2)
+                  : snprintf(line + n, cap - size_t(n), " dcap2=%08x", e.devCap2);
+    else
+      m = snprintf(line + n, cap - size_t(n), showCtl ? " dcap2=na dctl2=na" : " dcap2=na");
+    if (m < 0 || size_t(n + m) >= cap) return m < 0 ? m : n + m;
+    n += m;
+  } else {
+    n = snprintf(line, cap, "%s(exp=na", name);
+    if (n < 0 || size_t(n) >= cap) return n;
+  }
+  int m = e.l1ssCapOff
+              ? (showCtl ? snprintf(line + n, cap - size_t(n), " l1ss=%#x:cap=%08x/ctl1=%08x/ctl2=%08x)",
+                                    e.l1ssCapOff, e.l1ssCap, l1ssCtl1, l1ssCtl2)
+                         : snprintf(line + n, cap - size_t(n), " l1ss=%#x:cap=%08x)", e.l1ssCapOff, e.l1ssCap))
+              : snprintf(line + n, cap - size_t(n), " l1ss=na)");
+  return m < 0 ? m : n + m;
+}
+
+int formatPciePm(char *line, size_t cap, const PciePmState &c, const PciePmLive &live)
+{
+  if (!c.valid) return snprintf(line, cap, "valid=0");
+  int n = 0;
+  if (!live.live) {
+    n = snprintf(line, cap, "valid=1 live=0 ");
+  } else {
+    const char *linkState = (live.debug1 & kPortDebug1LinkUp) ? "up" : "down";
+    n = snprintf(line, cap, "link=%s live=1 ep_live=%u ltssm=%#x debug0=%08x pm_ctrl=%08x pm_stts=%08x ",
+                 linkState, live.epLive ? 1u : 0u, live.ltssm & kLtssmMask, live.debug0, live.parfPmCtrl, live.parfPmStts);
+  }
+  if (n < 0 || size_t(n) >= cap) return n;
+  int m = formatPciePmEnd(line + n, cap - size_t(n), "rp", c.root, live.live,
+                          live.rootLinkCtlSta, live.rootDevCtl2, live.rootL1ssCtl1, live.rootL1ssCtl2);
+  if (m < 0 || size_t(n + m) >= cap) return m < 0 ? m : n + m;
+  n += m;
+  if (n + 1 >= int(cap)) return n + 1;
+  line[n++] = ' ';
+  m = formatPciePmEnd(line + n, cap - size_t(n), "ep", c.endpoint, live.live && live.epLive,
+                      live.epLinkCtlSta, live.epDevCtl2, live.epL1ssCtl1, live.epL1ssCtl2);
+  if (m < 0 || size_t(n + m) >= cap) return m < 0 ? m : n + m;
+  n += m;
+  if (!live.live) return n;
+  m = live.hasMhi
+          ? snprintf(line + n, cap - size_t(n), " cnt(l0s=%u l1=%u l1.1=%u l1.2=%u l2=%u)",
+                     live.cntL0s, live.cntL1, live.cntL1Sub1, live.cntL1Sub2, live.cntL2)
+          : snprintf(line + n, cap - size_t(n), " cnt=na");
+  return m < 0 ? m : n + m;
+}
+
+int sysctlPciePm(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  PciePmState caps;
+  PciePmLive live;
+  IOLockLock(gPciePmLock);
+  caps = gPciePm;
+  if (gPciePmLive && caps.valid && gWin[kWinDbi].va && gWin[kWinCfg].va && gWin[kWinParf].va && pcieAccessible(gHw))
+    pciePmSampleLive(gHw, caps, live, gWin[kWinMhi].va != 0);
+  IOLockUnlock(gPciePmLock);
+  char line[kPciePmBufBytes];
+  const int n = formatPciePm(line, sizeof line, caps, live);
+  if (n < 0 || size_t(n) >= sizeof line) return EINVAL;
+  return SYSCTL_OUT(req, line, size_t(n) + 1);
+}
 struct VdevCounters {
   bool seen = false;
   uint32_t recordBytes = 0, answers = 0, asked = 0;
@@ -8081,6 +8208,7 @@ bool Sm8750Wifi::start(IOService *provider)
                                                                                : "");
   setProperty("sm8750-wifi", gArgs.level, 32);
   // Level 7's join profile has a way in from level 6 on (the scan's list is what a join picks from); nothing reads it below.
+  if (gArgs.level >= 3) registerPciePmSysctl();
   if (gArgs.level >= 6) registerJoinSysctl();
   // en0's way in (Sm8750WifiNet.h) and Sm8750AirLink's AWDL bridge exist before Sm8750Wifi registers.
   awdlRegister();
@@ -8399,7 +8527,7 @@ int Sm8750Wifi::runPass(uint32_t pass, PowerState &power, const Options &opt)
   auto stopAsked = [&]() {
     if (!__atomic_load_n(&gStopRequested, __ATOMIC_SEQ_CST) && !gUserControl.radioStop()) return false;
     note("level %d: done, but a stop was asked for (%s): the next level does not begin", e.level, gStopWhy);
-    safeOff(gHw, power, opt);
+    chipSafeOff(power, opt);
     chipPut();
     e.failed = true;
     return true;
@@ -8478,6 +8606,29 @@ int Sm8750Wifi::runPass(uint32_t pass, PowerState &power, const Options &opt)
   }
   note("level 3: done (L0 at Gen%u x%u, the endpoint answers 17cb:110e, BAR0 %llu KiB at %#llx)", (link.linkStatus >> 16) & 0xfu,
        (link.linkStatus >> 20) & 0x3fu, (unsigned long long)(link.barBytes / 1024), (unsigned long long)link.barAddress);
+  if (gPciePmLock) {
+    PciePmState snap;
+    PciePmLive live;
+    bool stopping = false;
+    IOLockLock(gPciePmLock);
+    stopping = __atomic_load_n(&gStopRequested, __ATOMIC_SEQ_CST) || gUserControl.radioStop();
+    if (!stopping) {
+      pciePmProbe(gHw, link, snap);
+      pciePmSampleLive(gHw, snap, live, gWin[kWinMhi].va != 0);
+      gPciePm = snap;
+      gPciePmLive = snap.valid;
+    }
+    IOLockUnlock(gPciePmLock);
+    if (stopping) {
+      (void)stopAsked();
+      return kPassEnd;
+    }
+    if (snap.valid) {
+      char pmLine[kPciePmBufBytes];
+      const int n = formatPciePm(pmLine, sizeof pmLine, snap, live);
+      if (n > 0 && size_t(n) < sizeof pmLine) setProperty("sm8750-wifi-pcie-pm", pmLine);
+    }
+  }
   // The endpoint's SMMU stream is set up once: the controller's reset in a restart's level 3 leaves the SMMU as it was (and its
   // translation, iovaWindow below, in place).
   if (pass > 1) {
@@ -8486,7 +8637,7 @@ int Sm8750Wifi::runPass(uint32_t pass, PowerState &power, const Options &opt)
     stage(kStepBar + 1, "the SMMU: the endpoint's stream through a bypass context bank");
     if (!smmuStream(kStreamEndpoint)) {
       stage(-(kStepBar + 1), "level 3: the endpoint's SMMU stream was not set up; no DMA is started");
-      safeOff(gHw, power, opt);
+      chipSafeOff(power, opt);
       chipPut();
       e.failed = true;
       return kPassUnmap;
@@ -8504,7 +8655,7 @@ int Sm8750Wifi::runPass(uint32_t pass, PowerState &power, const Options &opt)
   e.level = 4;
   if (!dmaWindow()) {
     stage(-400, "level 4: no DMA window; nothing was given to the endpoint");
-    safeOff(gHw, power, opt);
+    chipSafeOff(power, opt);
     chipPut();
     e.failed = true;
     return kPassUnmap;
@@ -8513,7 +8664,7 @@ int Sm8750Wifi::runPass(uint32_t pass, PowerState &power, const Options &opt)
   if (gArgs.iova && !iovaReady) {
     if (!iovaWindow()) {
       stage(-400, "level 4: the window's 32-bit addresses were not set up; nothing was given to the endpoint");
-      safeOff(gHw, power, opt);
+      chipSafeOff(power, opt);
       chipPut();
       e.failed = true;
       return kPassUnmap;
@@ -8617,7 +8768,7 @@ int Sm8750Wifi::runPass(uint32_t pass, PowerState &power, const Options &opt)
     if (rc) e.failed = true;
     if (gChipDead) {
       crashReport("level 7");
-      safeOff(gHw, power, opt);
+      chipSafeOff(power, opt);
       chipPut();
     }
   }

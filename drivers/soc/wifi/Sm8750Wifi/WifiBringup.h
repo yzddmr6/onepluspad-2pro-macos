@@ -27,7 +27,7 @@
 namespace sm8750wifi {
 
 // The mapped windows. kWinCfg is the endpoint's 1 MiB configuration window, which is read only after iATU region 0 is enabled.
-enum Win : unsigned { kWinGcc, kWinTlmm, kWinTcsr, kWinParf, kWinPhy, kWinDbi, kWinAtu, kWinCfg, kWinCount };
+enum Win : unsigned { kWinGcc, kWinTlmm, kWinTcsr, kWinParf, kWinPhy, kWinDbi, kWinAtu, kWinCfg, kWinMhi, kWinCount };
 
 enum Step : int {
   kStepRailsRead = 201, kStepRailVote = 202, kStepRailsCheck = 203, kStepPerst = 204, kStepWlanEn = 205,
@@ -837,6 +837,129 @@ inline int linkUp(LinkState &l, PowerState &p, const Hw &hw, const Options &opt)
     return failed(kStepBar, kErrBar);
   l.step = kStepBar;
   return kErrNone;
+}
+
+// Read-only PCIe PM capability snapshot and live transition-counter sample.
+struct PciePmEnd {
+  bool hasDev2 = false;
+  uint8_t expVer = 0;
+  uint32_t expCap = 0;
+  uint32_t linkCap = 0, linkCtlSta = 0, devCap2 = 0, devCtl2 = 0;
+  uint32_t l1ssCapOff = 0, l1ssCap = 0, l1ssCtl1 = 0, l1ssCtl2 = 0;
+};
+
+struct PciePmState {
+  bool valid = false;
+  PciePmEnd root, endpoint;
+  uint32_t parfPmCtrl = 0, parfPmStts = 0;
+};
+
+struct PciePmLive {
+  bool live = false, epLive = false, hasMhi = false;
+  uint32_t ltssm = 0, debug0 = 0, debug1 = 0, parfPmCtrl = 0, parfPmStts = 0;
+  uint32_t rootLinkCtlSta = 0, rootDevCtl2 = 0, rootL1ssCtl1 = 0, rootL1ssCtl2 = 0;
+  uint32_t epLinkCtlSta = 0, epDevCtl2 = 0, epL1ssCtl1 = 0, epL1ssCtl2 = 0;
+  uint32_t cntL0s = 0, cntL1 = 0, cntL1Sub1 = 0, cntL1Sub2 = 0, cntL2 = 0;
+};
+
+// Walk a PCIe extended capability list starting at 0x100 within [0x100, limit).
+// Matches PCI_FIND_NEXT_EXT_CAP (linux-sm8750@e87020348141 drivers/pci/pci.h:199-227); rejects misaligned next pointers.
+inline uint32_t findExtCap(const Hw &hw, unsigned win, uint16_t wantId, uint32_t sizeBytes, uint32_t limit)
+{
+  using namespace detail;
+  if (!hw.read || sizeBytes < 4 || limit <= kExtCapStart || limit > kCfgExtCapLimit) return 0;
+  uint32_t at = kExtCapStart;
+  for (unsigned guard = 0; at >= kExtCapStart && at + 4 <= limit && !(at & 3u) && guard < kExtCapMaxSteps; ++guard) {
+    const uint32_t h = rd(hw, win, at);
+    if (!h || h == 0xffffffffu) return 0;
+    if ((h & 0xffffu) == wantId) return (at + sizeBytes <= limit) ? at : 0u;
+    const uint32_t next = h >> 20;
+    if (!next || next == at || (next & 3u)) return 0;
+    at = next;
+  }
+  return 0;
+}
+
+inline void pciePmProbeEnd(const Hw &hw, unsigned win, uint32_t expCap, uint32_t extLimit, PciePmEnd &out)
+{
+  using namespace detail;
+  renew(out);
+  if (!hw.read) return;
+  const uint32_t stdLimit = extLimit < 0x100u ? extLimit : 0x100u;
+  if (expCap >= 0x40 && !(expCap & 3u) && expCap + kExpLinkCtlSta + 4 <= stdLimit) {
+    const uint32_t expHdr = rd(hw, win, expCap);
+    if (expHdr && expHdr != 0xffffffffu) {
+      out.expCap = expCap;
+      out.expVer = uint8_t((expHdr >> 16) & kExpFlagsVersMask);
+      out.linkCap = rd(hw, win, expCap + kExpLinkCap);
+      out.linkCtlSta = rd(hw, win, expCap + kExpLinkCtlSta);
+      if (out.expVer >= 2 && expCap + kExpDevCtl2 + 4 <= stdLimit) {
+        out.hasDev2 = true;
+        out.devCap2 = rd(hw, win, expCap + kExpDevCap2);
+        out.devCtl2 = rd(hw, win, expCap + kExpDevCtl2);
+      }
+    }
+  }
+  const uint32_t l1ss = findExtCap(hw, win, uint16_t(kExtCapL1ss), kL1ssCtl2 + 4, extLimit);
+  if (l1ss) {
+    out.l1ssCapOff = l1ss;
+    out.l1ssCap = rd(hw, win, l1ss + kL1ssCap);
+    out.l1ssCtl1 = rd(hw, win, l1ss + kL1ssCtl1);
+    out.l1ssCtl2 = rd(hw, win, l1ss + kL1ssCtl2);
+  }
+}
+
+inline void pciePmProbe(const Hw &hw, const LinkState &link, PciePmState &out)
+{
+  using namespace detail;
+  renew(out);
+  if (!hw.read) return;
+  pciePmProbeEnd(hw, kWinDbi, link.expCap, kDbiExtCapLimit, out.root);
+  pciePmProbeEnd(hw, kWinCfg, link.endpointCap, kCfgExtCapLimit, out.endpoint);
+  out.parfPmCtrl = rd(hw, kWinParf, kParfPmCtrl);
+  out.parfPmStts = rd(hw, kWinParf, kParfPmStts);
+  out.valid = (out.root.expCap != 0 || out.endpoint.expCap != 0);
+}
+
+inline void pciePmSampleLive(const Hw &hw, const PciePmState &caps, PciePmLive &out, bool haveMhi = true)
+{
+  using namespace detail;
+  renew(out);
+  if (!hw.read) return;
+  // Read MHI transition counters before any endpoint config reads so config transactions cannot perturb them.
+  if (haveMhi) {
+    out.cntL0s = rd(hw, kWinMhi, kParfDebugCntL0s);
+    out.cntL1 = rd(hw, kWinMhi, kParfDebugCntL1);
+    out.cntL1Sub1 = rd(hw, kWinMhi, kParfDebugCntL1SubL1);
+    out.cntL1Sub2 = rd(hw, kWinMhi, kParfDebugCntL1SubL2);
+    out.cntL2 = rd(hw, kWinMhi, kParfDebugCntL2);
+    out.hasMhi = true;
+  }
+  out.parfPmCtrl = rd(hw, kWinParf, kParfPmCtrl);
+  out.parfPmStts = rd(hw, kWinParf, kParfPmStts);
+  out.ltssm = rd(hw, kWinParf, kParfLtssm);
+  out.debug0 = rd(hw, kWinDbi, kPortDebug0);
+  out.debug1 = rd(hw, kWinDbi, kPortDebug1);
+  if (out.debug1 == 0xffffffffu) return;
+  out.live = true;
+  if (caps.root.expCap) {
+    out.rootLinkCtlSta = rd(hw, kWinDbi, caps.root.expCap + kExpLinkCtlSta);
+    if (caps.root.hasDev2) out.rootDevCtl2 = rd(hw, kWinDbi, caps.root.expCap + kExpDevCtl2);
+  }
+  if (caps.root.l1ssCapOff) {
+    out.rootL1ssCtl1 = rd(hw, kWinDbi, caps.root.l1ssCapOff + kL1ssCtl1);
+    out.rootL1ssCtl2 = rd(hw, kWinDbi, caps.root.l1ssCapOff + kL1ssCtl2);
+  }
+  if (!(out.debug1 & kPortDebug1LinkUp)) return;
+  out.epLive = true;
+  if (caps.endpoint.expCap) {
+    out.epLinkCtlSta = rd(hw, kWinCfg, caps.endpoint.expCap + kExpLinkCtlSta);
+    if (caps.endpoint.hasDev2) out.epDevCtl2 = rd(hw, kWinCfg, caps.endpoint.expCap + kExpDevCtl2);
+  }
+  if (caps.endpoint.l1ssCapOff) {
+    out.epL1ssCtl1 = rd(hw, kWinCfg, caps.endpoint.l1ssCapOff + kL1ssCtl1);
+    out.epL1ssCtl2 = rd(hw, kWinCfg, caps.endpoint.l1ssCapOff + kL1ssCtl2);
+  }
 }
 
 }  // namespace sm8750wifi

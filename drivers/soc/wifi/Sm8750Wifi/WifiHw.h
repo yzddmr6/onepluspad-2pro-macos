@@ -46,6 +46,8 @@ constexpr uint64_t kParf = 0x01c00000, kParfBytes = 0x3000;
 constexpr uint64_t kDbi = 0x40000000, kDbiBytes = 0x1000;
 constexpr uint64_t kAtu = 0x40001000, kAtuBytes = 0x1000;
 constexpr uint64_t kConfig = 0x40100000;   // never read by level 1 (an access through an iATU nobody programmed can abort)
+// DT pcie0 "mhi" register block (linux-sm8750@e87020348141 arch/arm64/boot/dts/qcom/sm8750.dtsi:6658).
+constexpr uint64_t kPcieMhi = 0x01c03000, kPcieMhiBytes = 0x1000;
 constexpr uint64_t kMem32 = 0x40300000, kMem32Bytes = 0x3d00000;
 constexpr uint16_t kEndpointVendor = 0x17cb, kEndpointDevice = 0x110e;
 // PARF (PCI): system control, PM control, PHY control (bit 0 test power-down), LTSSM (bit 8 enable, state 5:0), interrupt status
@@ -342,6 +344,18 @@ constexpr uint32_t kCommandIntxDisable = 1u << 10;
 // Group 7 counts TLPs by kind, group 3 errors. Level 4 enables the ones below on both ends of the link before the doorbell and
 // logs how far each moved: whether the chip asked for the image at all, and what the root port answered.
 constexpr uint32_t kExtCapVendor = 0x000b, kRasDesVsecId = 2, kRasDesVsecRev = 4, kRasDesCtrl = 0x08, kRasDesData = 0x0c;
+// PCI Express Capability version and Device Capabilities 2 / Control 2 (linux-sm8750@e87020348141 pci_regs.h:484,665,679).
+constexpr uint32_t kExpFlagsVersMask = 0x000fu, kExpDevCap2 = 0x24, kExpDevCtl2 = 0x28;
+// L1 PM Substates Extended Capability (linux-sm8750@e87020348141 include/uapi/linux/pci_regs.h:754,1132,1141,1151).
+constexpr uint32_t kExtCapL1ss = 0x001eu, kL1ssCap = 0x04, kL1ssCtl1 = 0x08, kL1ssCtl2 = 0x0c;
+// Root port DBI resource size is 0xf1d before ELBI at 0x40000f20 (linux-sm8750@e87020348141 sm8750.dtsi:6654-6655);
+// endpoint configuration space exposes 4 KiB (pci_regs.h:30). TTL matches PCI_FIND_NEXT_EXT_CAP (drivers/pci/pci.h:208).
+constexpr uint32_t kDbiExtCapLimit = 0xf1du, kCfgExtCapLimit = 0x1000u,
+                   kExtCapMaxSteps = (kCfgExtCapLimit - kExtCapStart) / 8u;
+// SM8750 PCIe0 hardware link-state and L1-substate transition counters in the mhi block
+// (linux-sm8750@e87020348141 drivers/pci/controller/dwc/pcie-qcom.c:103-107, 1987-2009).
+constexpr uint32_t kParfDebugCntL2 = 0xc04, kParfDebugCntL1 = 0xc0c, kParfDebugCntL0s = 0xc10,
+                   kParfDebugCntL1SubL1 = 0xc84, kParfDebugCntL1SubL2 = 0xc88;
 constexpr uint32_t kRasDesEnableOn = 3u << 2, kRasDesStatus = 1u << 7;
 struct RasEvent { const char *name; uint8_t group, event; };
 constexpr RasEvent kRasEvents[] = {
