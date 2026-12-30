@@ -656,4 +656,70 @@ inline MhiHealth mhiHealth(const MhiIo &io, uint32_t bhiOff)
   return h;
 }
 
+// MHI runtime PM state machine (linux-sm8750@e87020348141 drivers/bus/mhi/host/pm.c:337-356,1050-1095).
+struct MhiPm {
+  bool enabled = false, wakeAsserted = false, inM2 = false;
+  uint32_t wakeCount = 0;
+  uint32_t m2Entries = 0, wakes = 0, wakeTimeouts = 0;
+};
+
+inline bool mhiPmEnable(MhiPm &pm, const MhiIo &io, uint32_t reglen)
+{
+  if (!mhiDevWake(io, reglen, false)) return false;
+  pm.enabled = true;
+  pm.wakeAsserted = false;
+  pm.inM2 = false;
+  pm.wakeCount = 0;
+  return true;
+}
+
+inline void mhiPmOnM0(MhiPm &pm) { pm.inM2 = false; }
+
+inline void mhiPmOnM1(MhiPm &pm, const MhiIo &io, uint32_t reglen)
+{
+  mhiSetState(io, kStateM2);
+  if (!pm.enabled) {
+    mhiDevWake(io, reglen, false);
+    mhiDevWake(io, reglen, true);
+    return;
+  }
+  pm.inM2 = true;
+  __atomic_add_fetch(&pm.m2Entries, 1u, __ATOMIC_RELAXED);
+  if (pm.wakeCount > 0) {
+    if (mhiDevWake(io, reglen, true)) pm.wakeAsserted = true;
+  } else {
+    pm.wakeAsserted = false;
+  }
+}
+
+template <class PollEr0, class DelayUs>
+inline bool mhiPmWakeGet(MhiPm &pm, const MhiIo &io, uint32_t reglen, PollEr0 pollEr0, DelayUs delayUs)
+{
+  if (!pm.enabled) return true;
+  if (!pm.wakeAsserted) {
+    if (!mhiDevWake(io, reglen, true)) return false;
+    pm.wakeAsserted = true;
+    __atomic_add_fetch(&pm.wakes, 1u, __ATOMIC_RELAXED);
+  }
+  ++pm.wakeCount;
+  for (unsigned i = 0; i < kMhiWakeTimeoutPolls; ++i) {
+    if (!pollEr0()) return false;
+    const uint32_t st = io.read(io.ctx, kMhiStatus);
+    const uint32_t state = (st >> kMhiStateShift) & 0xffu;
+    if (st == 0xffffffffu || (st & kMhiStatusSysErr) || state == kStateSysErr) return false;
+    if (!pm.inM2 && state == kStateM0) return true;
+    delayUs(kMhiWakePollUs);
+  }
+  __atomic_add_fetch(&pm.wakeTimeouts, 1u, __ATOMIC_RELAXED);
+  return false;
+}
+
+inline void mhiPmWakePut(MhiPm &pm, const MhiIo &io, uint32_t reglen)
+{
+  if (!pm.enabled || !pm.wakeCount) return;
+  if (--pm.wakeCount == 0 && pm.wakeAsserted) {
+    if (mhiDevWake(io, reglen, false)) pm.wakeAsserted = false;
+  }
+}
+
 }  // namespace sm8750wifi

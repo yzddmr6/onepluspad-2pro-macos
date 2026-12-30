@@ -2145,12 +2145,103 @@ static void testRddm()
   }
 }
 
+static void testMhiPm()
+{
+  constexpr uint32_t kRegLen = 0x1000, kChdb = 0x800;
+  struct Model {
+    std::map<uint32_t, uint32_t> regs;
+    std::vector<std::pair<uint32_t, uint32_t>> wakeWrites;
+    uint32_t mhiStateSet = 0;
+    Model()
+    {
+      regs[kMhiChdbOff] = kChdb;
+      regs[kMhiStatus] = kStateM0 << kMhiStateShift | kMhiStatusReady;
+    }
+    static uint32_t rd(void *ctx, uint32_t off)
+    {
+      auto &m = *static_cast<Model *>(ctx);
+      return m.regs.count(off) ? m.regs[off] : 0u;
+    }
+    static void wr(void *ctx, uint32_t off, uint32_t v)
+    {
+      auto &m = *static_cast<Model *>(ctx);
+      m.regs[off] = v;
+      if (off == kMhiCtrl) m.mhiStateSet = (v >> kMhiStateShift) & 0xffu;
+      if (off == kChdb + 8u * kMhiDevWakeChannel) m.wakeWrites.push_back({off, v});
+    }
+    MhiIo io() { return MhiIo{this, &Model::rd, &Model::wr}; }
+  } model;
+  const MhiIo io = model.io();
+
+  MhiPm pm;
+  // Legacy mode (!enabled): M1 writes M2 and toggles DB 127 false -> true.
+  mhiPmOnM1(pm, io, kRegLen);
+  CHECK(model.mhiStateSet == kStateM2 && model.wakeWrites.size() == 2);
+  CHECK(model.wakeWrites[0].second == 0 && model.wakeWrites[1].second == 1);
+  model.wakeWrites.clear();
+
+  // Enable MHI PM: releases DB 127.
+  CHECK(mhiPmEnable(pm, io, kRegLen));
+  CHECK(pm.enabled && !pm.wakeAsserted && !pm.inM2 && pm.wakeCount == 0);
+  CHECK(model.wakeWrites.size() == 1 && model.wakeWrites[0].second == 0);
+  model.wakeWrites.clear();
+
+  // M1 while idle (wakeCount == 0): enters M2, leaves DB 127 deasserted.
+  model.regs[kMhiStatus] = kStateM1 << kMhiStateShift;
+  mhiPmOnM1(pm, io, kRegLen);
+  CHECK(model.mhiStateSet == kStateM2 && pm.inM2 && !pm.wakeAsserted && pm.m2Entries == 1);
+  CHECK(model.wakeWrites.empty());
+
+  // wakeGet from M2 asserts DB 127, polls Event Ring 0 to deliver M0, clears inM2.
+  unsigned polls = 0;
+  auto deliverM0 = [&]() -> bool {
+    if (++polls == 2) {
+      model.regs[kMhiStatus] = kStateM0 << kMhiStateShift;
+      mhiPmOnM0(pm);
+    }
+    return true;
+  };
+  CHECK(mhiPmWakeGet(pm, io, kRegLen, deliverM0, [](unsigned) {}));
+  CHECK(!pm.inM2 && pm.wakeAsserted && pm.wakeCount == 1 && pm.wakes == 1 && polls == 2);
+  CHECK(model.wakeWrites.size() == 1 && model.wakeWrites[0].second == 1);
+  model.wakeWrites.clear();
+
+  // Nested wakeGet + M1 while wakeCount > 0: keeps/re-asserts DB 127 until final wakePut.
+  CHECK(mhiPmWakeGet(pm, io, kRegLen, []() { return true; }, [](unsigned) {}));
+  CHECK(pm.wakeCount == 2 && model.wakeWrites.empty());
+  mhiPmOnM1(pm, io, kRegLen);
+  CHECK(pm.wakeAsserted && pm.m2Entries == 2 && model.wakeWrites.size() == 1 && model.wakeWrites[0].second == 1);
+  model.wakeWrites.clear();
+  mhiPmWakePut(pm, io, kRegLen);
+  CHECK(pm.wakeCount == 1 && pm.wakeAsserted && model.wakeWrites.empty());
+  mhiPmWakePut(pm, io, kRegLen);
+  CHECK(pm.wakeCount == 0 && !pm.wakeAsserted && model.wakeWrites.size() == 1 && model.wakeWrites[0].second == 0);
+
+  // Fatal ER0 event aborts wakeGet immediately without waiting for timeout.
+  model.regs[kMhiStatus] = kStateM2 << kMhiStateShift;
+  pm.inM2 = true;
+  unsigned sleeps = 0;
+  CHECK(!mhiPmWakeGet(pm, io, kRegLen, []() { return false; }, [&](unsigned) { ++sleeps; }));
+  CHECK(sleeps == 0);
+  mhiPmWakePut(pm, io, kRegLen);
+
+  // Timeout when chip never returns to M0.
+  model.regs[kMhiStatus] = kStateM2 << kMhiStateShift;
+  pm.inM2 = true;
+  sleeps = 0;
+  CHECK(!mhiPmWakeGet(pm, io, kRegLen, []() { return true; }, [&](unsigned) { ++sleeps; }));
+  CHECK(pm.wakeTimeouts == 1 && sleeps == kMhiWakeTimeoutPolls);
+  mhiPmWakePut(pm, io, kRegLen);
+  CHECK(pm.wakeCount == 0 && !pm.wakeAsserted);
+}
+
 int main()
 {
   testCodec();
   testTransport();
   testRings();
   testAfterMission();
+  testMhiPm();
   testRddm();
   testRouter();
   testClient();

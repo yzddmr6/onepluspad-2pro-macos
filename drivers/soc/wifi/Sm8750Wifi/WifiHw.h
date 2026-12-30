@@ -355,8 +355,20 @@ constexpr uint32_t kExpLinkStaLt = 1u << 27, kExpLinkStaSlc = 1u << 28, kExpLink
 constexpr uint32_t kExpDevCap2 = 0x24, kExpDevCtl2 = 0x28;
 constexpr uint32_t kExpDevCap2Ltr = 1u << 11, kExpDevCtl2LtrEn = 1u << 10;
 constexpr uint32_t kLinkRetrainMs = 1000;   // PCIE_LINK_RETRAIN_TIMEOUT_MS
-// L1 PM Substates Extended Capability (linux-sm8750@e87020348141 include/uapi/linux/pci_regs.h:754,1132,1141,1151).
+// L1 PM Substates Extended Capability (linux-sm8750@e87020348141 include/uapi/linux/pci_regs.h:754,1132-1153).
 constexpr uint32_t kExtCapL1ss = 0x001eu, kL1ssCap = 0x04, kL1ssCtl1 = 0x08, kL1ssCtl2 = 0x0c;
+constexpr uint32_t kL1ssCapAspmL12 = 1u << 2, kL1ssCapAspmL11 = 1u << 3, kL1ssCapSupported = 1u << 4;
+constexpr uint32_t kL1ssCapCmShift = 8, kL1ssCapCmMask = 0xffu,
+                   kL1ssCapPwrScaleShift = 16, kL1ssCapPwrScaleMask = 0x3u,
+                   kL1ssCapPwrValShift = 19, kL1ssCapPwrValMask = 0x1fu;
+constexpr uint32_t kL1ssCtl1Mask = 0xfu, kL1ssCtl1L12Mask = 0x5u, kL1ssCtl1CmMask = 0xff00u,
+                   kL1ssCtl1ThValShift = 16, kL1ssCtl1ThValMask = 0x3ffu,
+                   kL1ssCtl1ThScaleShift = 29, kL1ssCtl1ThScaleMask = 0x7u;
+constexpr uint32_t kL1ssCtl2PwrValShift = 3;
+// WCN7860 BAR0 always-on boundary and power-down force-wake register
+// (linux-sm8750@e87020348141 ath12k/pci.c:37,296-300, ath12k/pci.h:27).
+constexpr uint32_t kChipAccessAlwaysOff = 0xfe0, kChipPcieSocWake = 0x3004, kChipForceWakeMs = 5;
+constexpr uint32_t kMhiWakePollUs = 100, kMhiWakeTimeoutPolls = 1000;   // bounded wait for M2->M0
 // Root port DBI resource size is 0xf1d before ELBI at 0x40000f20 (linux-sm8750@e87020348141 sm8750.dtsi:6654-6655);
 // endpoint configuration space exposes 4 KiB (pci_regs.h:30). TTL matches PCI_FIND_NEXT_EXT_CAP (drivers/pci/pci.h:208).
 constexpr uint32_t kDbiExtCapLimit = 0xf1du, kCfgExtCapLimit = 0x1000u,

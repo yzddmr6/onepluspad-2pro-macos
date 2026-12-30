@@ -449,6 +449,99 @@ static void testRetrainTimeoutRollsBackCcc()
   CHECK(!(m.regs[RegModel::key(kWinDbi, 0x70 + kExpLinkCtlSta)] & kExpLinkCtlCcc));
 }
 
+static void testL1ssTimingAndSequence()
+{
+  CHECK(pcieL12PwrOnUs(0, 0) == 0);
+  CHECK(pcieL12PwrOnUs(0, 5) == 10);
+  CHECK(pcieL12PwrOnUs(1, 4) == 40);
+  CHECK(pcieL12PwrOnUs(2, 3) == 300);
+
+  uint32_t thScale = 0, thVal = 0;
+  // Real erhai WCN7860: CM_RESTORE_TIME=0x46 (70 us), T_POWER_ON=0 us -> 2+4+70+0=76 us -> 75*1024 ns.
+  pcieEncodeL12Threshold(76, thScale, thVal);
+  CHECK(thScale == 2 && thVal == 75);
+
+  RegModel m;
+  m.set(kWinDbi, 0x70, pcieCapHeader(2));
+  m.set(kWinDbi, 0x70 + kExpLinkCap, 0x00524c23u);
+  m.set(kWinDbi, 0x70 + kExpLinkCtlSta, 0x30120048u);
+  m.set(kWinDbi, 0x70 + kExpDevCap2, 0x00001c1fu);
+  m.set(kWinDbi, 0x100, extHeader(kExtCapAer, 1, 0x17c));
+  m.set(kWinDbi, 0x17c, extHeader(kExtCapL1ss, 1, 0));
+  m.set(kWinDbi, 0x17c + kL1ssCap, 0x0000461fu);
+  m.set(kWinDbi, 0x17c + kL1ssCtl1, 0x00000000u);
+  m.set(kWinDbi, 0x17c + kL1ssCtl2, 0x0000002cu);   // includes reserved bit 2, must be preserved
+
+  m.set(kWinCfg, 0x70, pcieCapHeader(2));
+  m.set(kWinCfg, 0x70 + kExpLinkCap, 0x00424c23u);
+  m.set(kWinCfg, 0x70 + kExpLinkCtlSta, 0x10120040u);
+  m.set(kWinCfg, 0x70 + kExpDevCap2, 0x0000181fu);
+  m.set(kWinCfg, 0x100, extHeader(kExtCapAer, 1, 0x1fc));
+  m.set(kWinCfg, 0x1fc, extHeader(kExtCapL1ss, 1, 0));
+  m.set(kWinCfg, 0x1fc + kL1ssCap, 0x0000461fu);
+  m.set(kWinCfg, 0x1fc + kL1ssCtl1, 0x00000000u);
+  m.set(kWinCfg, 0x1fc + kL1ssCtl2, 0x0000002cu);   // includes reserved bit 2, must be preserved
+
+  LinkState link;
+  link.expCap = 0x70;
+  link.endpointCap = 0x70;
+  PciePmState caps;
+  PciePmConfig cfg;
+  pciePmProbe(m.hw(), link, caps);
+  cfg.ltr = true;
+  m.writes.clear();
+  pciePmEnableL1(m.hw(), caps, cfg, true);
+
+  CHECK(cfg.l1 && cfg.l1_1 && cfg.l1_2 && !cfg.clkPm);
+  CHECK(m.writes.size() == 13);
+  if (m.writes.size() != 13) return;
+  CHECK(m.writes[0].win == kWinCfg && m.writes[0].off == 0x70 + kExpLinkCtlSta && !(m.writes[0].val & kExpLinkCtlAspmMask));
+  CHECK(m.writes[1].win == kWinDbi && m.writes[1].off == 0x70 + kExpLinkCtlSta && !(m.writes[1].val & kExpLinkCtlAspmMask));
+  CHECK(m.writes[2].win == kWinCfg && m.writes[2].off == 0x1fc + kL1ssCtl1 && !(m.writes[2].val & kL1ssCtl1Mask));
+  CHECK(m.writes[3].win == kWinDbi && m.writes[3].off == 0x17c + kL1ssCtl1 && !(m.writes[3].val & kL1ssCtl1Mask));
+  CHECK(m.writes[4].win == kWinDbi && m.writes[4].off == 0x17c + kL1ssCtl2 && (m.writes[4].val & 0xffu) == 0x04u);
+  CHECK(m.writes[5].win == kWinCfg && m.writes[5].off == 0x1fc + kL1ssCtl2 && (m.writes[5].val & 0xffu) == 0x04u);
+  CHECK(m.writes[6].win == kWinDbi && m.writes[6].off == 0x17c + kL1ssCtl1 && (m.writes[6].val & kL1ssCtl1CmMask) == 0x4600u);
+  const uint32_t expectTh = (75u << kL1ssCtl1ThValShift) | (2u << kL1ssCtl1ThScaleShift);
+  CHECK(m.writes[7].win == kWinDbi && m.writes[7].off == 0x17c + kL1ssCtl1 && (m.writes[7].val & expectTh) == expectTh);
+  CHECK(m.writes[8].win == kWinCfg && m.writes[8].off == 0x1fc + kL1ssCtl1 && (m.writes[8].val & expectTh) == expectTh);
+  CHECK(m.writes[9].win == kWinDbi && m.writes[9].off == 0x17c + kL1ssCtl1 && (m.writes[9].val & kL1ssCtl1Mask) == 0x0fu);
+  CHECK(m.writes[10].win == kWinCfg && m.writes[10].off == 0x1fc + kL1ssCtl1 && (m.writes[10].val & kL1ssCtl1Mask) == 0x0fu);
+  CHECK(m.writes[11].win == kWinDbi && m.writes[11].off == 0x70 + kExpLinkCtlSta &&
+        (m.writes[11].val & kExpLinkCtlAspmMask) == kExpLinkCtlAspmL1);
+  CHECK(m.writes[12].win == kWinCfg && m.writes[12].off == 0x70 + kExpLinkCtlSta &&
+        (m.writes[12].val & kExpLinkCtlAspmMask) == kExpLinkCtlAspmL1);
+
+  // Reserved T_POWER_ON scale (3) must disable L1.2 while leaving L1.1 enabled.
+  PciePmState badScaleCaps = caps;
+  badScaleCaps.endpoint.l1ssCap |= (3u << kL1ssCapPwrScaleShift);
+  PciePmConfig badScaleCfg;
+  badScaleCfg.ltr = true;
+  m.writes.clear();
+  pciePmEnableL1(m.hw(), badScaleCaps, badScaleCfg, true);
+  CHECK(badScaleCfg.l1 && badScaleCfg.l1_1 && !badScaleCfg.l1_2);
+
+  // Without LTR, ASPM L1.2 must be masked off while L1.1 remains enabled.
+  PciePmConfig noLtrCfg;
+  noLtrCfg.ltr = false;
+  m.writes.clear();
+  pciePmEnableL1(m.hw(), caps, noLtrCfg, true);
+  CHECK(noLtrCfg.l1 && noLtrCfg.l1_1 && !noLtrCfg.l1_2);
+  CHECK((m.regs[RegModel::key(kWinDbi, 0x17c + kL1ssCtl1)] & kL1ssCapAspmL12) == 0);
+  CHECK((m.regs[RegModel::key(kWinCfg, 0x1fc + kL1ssCtl1)] & kL1ssCapAspmL12) == 0);
+
+  // Disable order: EP CLKREQ -> EP ASPM -> RP ASPM -> EP L1SS -> RP L1SS.
+  m.writes.clear();
+  pciePmDisableAspm(m.hw(), caps);
+  CHECK(m.writes.size() == 5);
+  if (m.writes.size() != 5) return;
+  CHECK(m.writes[0].win == kWinCfg && m.writes[0].off == 0x70 + kExpLinkCtlSta);
+  CHECK(m.writes[1].win == kWinCfg && m.writes[1].off == 0x70 + kExpLinkCtlSta);
+  CHECK(m.writes[2].win == kWinDbi && m.writes[2].off == 0x70 + kExpLinkCtlSta);
+  CHECK(m.writes[3].win == kWinCfg && m.writes[3].off == 0x1fc + kL1ssCtl1 && !(m.writes[3].val & kL1ssCtl1Mask));
+  CHECK(m.writes[4].win == kWinDbi && m.writes[4].off == 0x17c + kL1ssCtl1 && !(m.writes[4].val & kL1ssCtl1Mask));
+}
+
 }  // namespace
 
 int main()
@@ -461,6 +554,7 @@ int main()
   testMissingCapabilitiesClearReusedState();
   testBootConfigL1AndDisableOrder();
   testRetrainTimeoutRollsBackCcc();
+  testL1ssTimingAndSequence();
   if (failures) {
     std::printf("pcie_pm_host: %d failures\n", failures);
     return 1;

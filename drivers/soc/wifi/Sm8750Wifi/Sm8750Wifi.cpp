@@ -199,7 +199,7 @@ void readArgs()
   // Level 6 needs the firmware's radio running, which is what level 5's last three messages do.
   gArgs.mode = bootArg("sm8750-wifi-mode", gArgs.level >= 6 ? 1 : 0);
   gArgs.shadow = bootArg("sm8750-wifi-shadow", 1);
-  gArgs.aspm = bootArg("sm8750-wifi-aspm", 1);
+  gArgs.aspm = bootArg("sm8750-wifi-aspm", 2);
   gArgs.qmiTimeoutMs = bootArg("sm8750-wifi-qmitimeout", kWlfwTimeoutMs);
   if (gArgs.qmiTimeoutMs < 1000 || gArgs.qmiTimeoutMs > 60000) gArgs.qmiTimeoutMs = kWlfwTimeoutMs;
   gArgs.wmiTimeoutMs = bootArg("sm8750-wifi-wmitimeout", kWmiTimeoutMs);
@@ -1331,11 +1331,17 @@ void hwBusRelease(void *) { nocVote(false); }
 
 const Hw gHw = {nullptr, hwRead, hwWrite, hwUdelay, hwMsleep, hwNow, hwVoteLock, hwVrm, hwPmic, hwStep, hwBusRelease};
 
+// Declared ahead of pciePmShutdown(), chipRead(), and chipWrite().
+MhiPm gMhiPm;
+uint32_t gMhiRegLen;
+
 void pciePmShutdown()
 {
   if (!gPciePmLock) return;
   IOLockLock(gPciePmLock);
-  if (gPciePmLive && gPciePm.valid && (gPciePmCfg.l1 || gPciePmCfg.clkPm) &&
+  gMhiPm.enabled = false;
+  if (gPciePmLive && gPciePm.valid &&
+      (gPciePmCfg.l1 || gPciePmCfg.l1_1 || gPciePmCfg.l1_2 || gPciePmCfg.clkPm) &&
       gWin[kWinDbi].va && gWin[kWinCfg].va && pcieAccessible(gHw)) {
     const uint32_t dbg1 = hwRead(nullptr, kWinDbi, kPortDebug1);
     if (dbg1 != 0xffffffffu && (dbg1 & kPortDebug1LinkUp)) pciePmDisableAspm(gHw, gPciePm);
@@ -1711,25 +1717,54 @@ void barWr(void *, uint32_t off, uint32_t value)
 }
 const MhiIo gMhiIo = {nullptr, barRd, barWr};
 
+bool pollMhiControlRing();
+inline void chipWakeDelayUs(unsigned us)
+{
+  // linux-sm8750@e87020348141 drivers/bus/mhi/host/pm.c:1050-1078 (poll M2->M0 after DB 127 assert).
+  IODelay(us);
+}
+
 // The chip's own registers above 0x80000 through its remap window; level 4 reads only the SoC version, for the log, and level 6
 // reaches the copy engine's rings the same way. One thread owns the window (the interrupt handler never touches the chip), so
 // the two accesses of a windowed read or write are never interleaved with another's.
 uint32_t chipRead(uint32_t address)
 {
-  if (address < kChipWindowStart) return barRd(nullptr, address);
-  barWr(nullptr, kChipWindowReg, kChipWindowEnable | ((address >> kChipWindowShift) & kChipWindowMask));
-  (void)barRd(nullptr, kChipWindowReg);
-  return barRd(nullptr, kChipWindowStart + (address & kChipWindowRange));
+  if (address < kChipAccessAlwaysOff) return barRd(nullptr, address);
+  const bool needWake = gMhiPm.enabled;
+  if (needWake && !mhiPmWakeGet(gMhiPm, gMhiIo, gMhiRegLen, pollMhiControlRing, chipWakeDelayUs)) {
+    mhiPmWakePut(gMhiPm, gMhiIo, gMhiRegLen);
+    return 0xffffffffu;
+  }
+  uint32_t val = 0;
+  if (address < kChipWindowStart) {
+    val = barRd(nullptr, address);
+  } else {
+    barWr(nullptr, kChipWindowReg, kChipWindowEnable | ((address >> kChipWindowShift) & kChipWindowMask));
+    (void)barRd(nullptr, kChipWindowReg);
+    val = barRd(nullptr, kChipWindowStart + (address & kChipWindowRange));
+  }
+  if (needWake) mhiPmWakePut(gMhiPm, gMhiIo, gMhiRegLen);
+  return val;
 }
 void chipWrite(uint32_t address, uint32_t value)
 {
-  if (address < kChipWindowStart) {
+  if (address < kChipAccessAlwaysOff) {
     barWr(nullptr, address, value);
     return;
   }
-  barWr(nullptr, kChipWindowReg, kChipWindowEnable | ((address >> kChipWindowShift) & kChipWindowMask));
-  (void)barRd(nullptr, kChipWindowReg);
-  barWr(nullptr, kChipWindowStart + (address & kChipWindowRange), value);
+  const bool needWake = gMhiPm.enabled;
+  if (needWake && !mhiPmWakeGet(gMhiPm, gMhiIo, gMhiRegLen, pollMhiControlRing, chipWakeDelayUs)) {
+    mhiPmWakePut(gMhiPm, gMhiIo, gMhiRegLen);
+    return;
+  }
+  if (address < kChipWindowStart) {
+    barWr(nullptr, address, value);
+  } else {
+    barWr(nullptr, kChipWindowReg, kChipWindowEnable | ((address >> kChipWindowShift) & kChipWindowMask));
+    (void)barRd(nullptr, kChipWindowReg);
+    barWr(nullptr, kChipWindowStart + (address & kChipWindowRange), value);
+  }
+  if (needWake) mhiPmWakePut(gMhiPm, gMhiIo, gMhiRegLen);
 }
 uint32_t chipIoRead(void *, uint32_t address) { return chipRead(address); }
 void chipIoWrite(void *, uint32_t address, uint32_t value) { chipWrite(address, value); }
@@ -2058,7 +2093,6 @@ void dmaReport(const LinkState &link)
 MhiContexts gContexts;
 Ipcr gIpcr;                       // level 5's two channels, planned by level 4 before the boot when level 5 follows
 bool gIpcrPlanned;
-uint32_t gMhiRegLen;
 MhiBoot gBoot;                   // level 4's register layout (BHI, BHIe), for the crash report of any later level
 const LinkState *gLinkState;      // for dmaReport after a crash
 
@@ -2076,6 +2110,9 @@ void chipQuiesce()
   if (!gLinkState || !gBarVa || !gWin[kWinDbi].va || !gWin[kWinGcc].va || !pcieAccessible(gHw) ||
       !(hwRead(nullptr, kWinDbi, kPortDebug1) & kPortDebug1LinkUp))
     return;
+  // linux-sm8750@e87020348141 ath12k/pci.c:296-300,1557 (force_wake before MSI disable and sw_reset).
+  barWr(nullptr, kChipPcieSocWake, 1);
+  IOSleep(kChipForceWakeMs);
   if (gMsi.enabled && gMsi.cap) {
     msiWr(gMsi.cap, cfgRd(gMsi.cap) & ~(uint32_t(kMsiCtlEnable) << 16));
     gQuiesce.msiOff = true;
@@ -2623,40 +2660,54 @@ void wlfwEventNote(void *, const WlfwEvent &e)
 // gChipDead says that it died rather than refused.
 bool gChipDead;
 unsigned gM0Events, gM1Answers;
+void handleMhiControlEvent(uint32_t kind, uint32_t code, bool &fatal)
+{
+  switch (kind) {
+  case kIpcrState:
+    note("mhi: the chip reports state %#x", code);
+    if (code == kStateM0) {
+      // The MHI host's M0 in mission mode: every event ring, the command ring with a command waiting, every running channel
+      // rung again, so that a device that came back from a low-power state sees where the host is.
+      __atomic_add_fetch(&gM0Events, 1u, __ATOMIC_RELAXED);
+      mhiPmOnM0(gMhiPm);
+      ipcrRingAll(gIpcr, gContexts, gMhiIo);
+    } else if (code == kStateM1) {
+      // M1 -> M2 (deasserts DB 127 when gMhiPm is enabled and idle; toggles DB 127 otherwise).
+      __atomic_add_fetch(&gM1Answers, 1u, __ATOMIC_RELAXED);
+      mhiPmOnM1(gMhiPm, gMhiIo, gMhiRegLen);
+    } else if (code == kStateSysErr) {
+      fatal = true;
+    }
+    break;
+  case kIpcrEe:
+    note("mhi: the chip reports environment %s", mhiEeName(code));
+    if (code == kEeRddm) fatal = true;
+    break;
+  default:
+    break;
+  }
+}
+
+bool pollMhiControlRing()
+{
+  bool fatal = false;
+  ipcrPollRing(gIpcr, gContexts, gMhiIo, 0, [&](uint32_t kind, uint32_t, uint32_t code, uint32_t, uint8_t *) {
+    handleMhiControlEvent(kind, code, fatal);
+  });
+  if (fatal) gChipDead = true;
+  return !fatal && !gChipDead;
+}
+
 unsigned pump(bool &stop)
 {
   bool fatal = false;
   const unsigned seen = ipcrPoll(gIpcr, gContexts, gMhiIo, [&](uint32_t kind, uint32_t, uint32_t code, uint32_t length,
                                                                uint8_t *va) {
-    switch (kind) {
-    case kIpcrPacket:
+    if (kind == kIpcrPacket) {
       if (qcom_qrtr_receive(&gRouter, va, length)) ++gQrtrUnrouted;
-      break;
-    case kIpcrState:
-      note("mhi: the chip reports state %#x", code);
-      if (code == kStateM0) {
-        // The MHI host's M0 in mission mode: every event ring, the command ring with a command waiting, every running channel
-        // rung again, so that a device that came back from a low-power state sees where the host is.
-        __atomic_add_fetch(&gM0Events, 1u, __ATOMIC_RELAXED);
-        ipcrRingAll(gIpcr, gContexts, gMhiIo);
-      } else if (code == kStateM1) {
-        // The device idled although the wake doorbell is asserted: the MHI host's answer is M2, and a host that still needs the
-        // device then toggles the wake doorbell, which brings it back to M0.
-        __atomic_add_fetch(&gM1Answers, 1u, __ATOMIC_RELAXED);
-        mhiSetState(gMhiIo, kStateM2);
-        mhiDevWake(gMhiIo, gMhiRegLen, false);
-        mhiDevWake(gMhiIo, gMhiRegLen, true);
-      } else if (code == kStateSysErr) {
-        fatal = true;
-      }
-      break;
-    case kIpcrEe:
-      note("mhi: the chip reports environment %s", mhiEeName(code));
-      if (code == kEeRddm) fatal = true;
-      break;
-    default:
-      break;
+      return;
     }
+    handleMhiControlEvent(kind, code, fatal);
   });
   // Every buffer a packet came back in goes onto channel 21's ring again (from the walk after 21's start on: before it the
   // transport posts nothing, since 21's preparation puts its ring back at the base).
@@ -3256,17 +3307,19 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
        kCeHostPipes[0].pipe, kCeHostPipes[1].pipe, kCeHostPipes[2].pipe, kCeHostPipes[3].pipe, posted, gCe.writes, gCe.shadowed);
   if (gArgs.aspm && gPciePmLock) {
     PciePmConfig cfg;
-    bool ran = false;
+    bool ran = false, mhiM2 = false;
     IOLockLock(gPciePmLock);
     if (gPciePmLive && gPciePm.valid && gWin[kWinDbi].va && gWin[kWinCfg].va && pcieAccessible(gHw)) {
-      pciePmEnableL1(gHw, gPciePm, gPciePmCfg);
+      pciePmEnableL1(gHw, gPciePm, gPciePmCfg, gArgs.aspm >= 2);
       cfg = gPciePmCfg;
       ran = true;
     }
     IOLockUnlock(gPciePmLock);
+    if (ran && gArgs.aspm >= 2 && gArgs.wake && gCe.shadowed > 0 && (!gDp.programmed || gDp.shadowed > 0))
+      mhiM2 = mhiPmEnable(gMhiPm, gMhiIo, gMhiRegLen);
     if (ran)
-      note("level 6: PCIe PM enabled: ccc=%u ltr=%u l1=%u clkpm=%u retrain_failed=%u",
-           cfg.ccc, cfg.ltr, cfg.l1, cfg.clkPm, cfg.retrainFailed);
+      note("level 6: PCIe PM enabled: ccc=%u ltr=%u l1=%u l1.1=%u l1.2=%u clkpm=%u retrain_failed=%u mhi_m2=%u",
+           cfg.ccc, cfg.ltr, cfg.l1, cfg.l1_1, cfg.l1_2, cfg.clkPm, cfg.retrainFailed, mhiM2 ? 1u : 0u);
   }
   LinkOptions options;
   options.timeoutMs = gArgs.wmiTimeoutMs;
@@ -4827,8 +4880,12 @@ struct PsState {
 };
 PsState gPs;
 
-// Max formatted length is ~500 B (counters at UINT32_MAX, 3-hex-digit offsets, cap version, shadow, aspm) + NUL.
-constexpr size_t kPciePmBufBytes = 560;
+// Max formatted length is ~540 B (counters at UINT32_MAX, 3-hex-digit offsets, cap version, mhi, shadow, aspm) + NUL.
+constexpr size_t kPciePmBufBytes = 608;
+
+struct PciePmMhiSnapshot {
+  uint32_t m2Entries = 0, wakes = 0, wakeTimeouts = 0;
+};
 
 int formatPciePmEnd(char *line, size_t cap, const char *name, const PciePmEnd &e, bool showCtl,
                     uint32_t lctl, uint32_t dctl2, uint32_t l1ssCtl1, uint32_t l1ssCtl2)
@@ -4861,7 +4918,8 @@ int formatPciePmEnd(char *line, size_t cap, const char *name, const PciePmEnd &e
 }
 
 int formatPciePm(char *line, size_t cap, const PciePmState &c, const PciePmLive &live,
-                 const PciePmShadow &shadow = {}, const PciePmConfig &cfg = {})
+                 const PciePmShadow &shadow = {}, const PciePmConfig &cfg = {},
+                 const PciePmMhiSnapshot &mhi = {})
 {
   if (!c.valid) return snprintf(line, cap, "valid=0");
   int n = 0;
@@ -4890,8 +4948,10 @@ int formatPciePm(char *line, size_t cap, const PciePmState &c, const PciePmLive 
           : snprintf(line + n, cap - size_t(n), " cnt=na");
   if (m < 0 || size_t(n + m) >= cap) return m < 0 ? m : n + m;
   n += m;
-  m = snprintf(line + n, cap - size_t(n), " shadow=%u(ce=%u,dp=%u) aspm=%u(ccc=%u,ltr=%u,l1=%u,clkpm=%u)",
-               shadow.planned, shadow.ce, shadow.dp, gArgs.aspm, cfg.ccc, cfg.ltr, cfg.l1, cfg.clkPm);
+  m = snprintf(line + n, cap - size_t(n),
+               " mhi(m2=%u wake=%u to=%u) shadow=%u(ce=%u,dp=%u) aspm=%u(ccc=%u,ltr=%u,l1=%u,l1.1=%u,l1.2=%u,clkpm=%u)",
+               mhi.m2Entries, mhi.wakes, mhi.wakeTimeouts, shadow.planned, shadow.ce, shadow.dp,
+               gArgs.aspm, cfg.ccc, cfg.ltr, cfg.l1, cfg.l1_1, cfg.l1_2, cfg.clkPm);
   return m < 0 ? m : n + m;
 }
 
@@ -4901,15 +4961,17 @@ int sysctlPciePm(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   PciePmLive live;
   PciePmShadow shadow;
   PciePmConfig cfg;
+  PciePmMhiSnapshot mhi;
   IOLockLock(gPciePmLock);
   caps = gPciePm;
   shadow = gPciePmShadow;
   cfg = gPciePmCfg;
+  mhi = {gMhiPm.m2Entries, gMhiPm.wakes, gMhiPm.wakeTimeouts};
   if (gPciePmLive && caps.valid && gWin[kWinDbi].va && gWin[kWinCfg].va && gWin[kWinParf].va && pcieAccessible(gHw))
     pciePmSampleLive(gHw, caps, live, gWin[kWinMhi].va != 0);
   IOLockUnlock(gPciePmLock);
   char line[kPciePmBufBytes];
-  const int n = formatPciePm(line, sizeof line, caps, live, shadow, cfg);
+  const int n = formatPciePm(line, sizeof line, caps, live, shadow, cfg, mhi);
   if (n < 0 || size_t(n) >= sizeof line) return EINVAL;
   return SYSCTL_OUT(req, line, size_t(n) + 1);
 }
@@ -7457,6 +7519,13 @@ __attribute__((noinline)) void ladderReset()
   gMsiPage = nullptr;
   gChipDead = false;
   gM0Events = gM1Answers = 0;
+  if (gPciePmLock) {
+    IOLockLock(gPciePmLock);
+    renew(gMhiPm);
+    IOLockUnlock(gPciePmLock);
+  } else {
+    renew(gMhiPm);
+  }
   renew(gRouter);
   renew(gClient);
   gQrtrUnrouted = 0;
@@ -8585,7 +8654,7 @@ int Sm8750Wifi::runPass(uint32_t pass, PowerState &power, const Options &opt)
   // A ladder that ended well lets the device idle again (the wake doorbell back to 0, as the MHI host's last release does),
   // since nothing answers it after this thread is gone.
   auto releaseWake = [&]() {
-    if (!gArgs.wake || wakeReleased || gChipDead) return;
+    if (!gArgs.wake || wakeReleased || gChipDead || (gMhiPm.enabled && !gMhiPm.wakeAsserted)) return;
     wakeReleased = true;
     note("level %u: device wake %s", gArgs.level,
          mhiDevWake(gMhiIo, gMhiRegLen, false) ? "released (the chip may idle)" : "not released");

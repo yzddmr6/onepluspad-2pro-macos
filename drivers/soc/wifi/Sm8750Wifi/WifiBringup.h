@@ -964,8 +964,32 @@ inline void pciePmSampleLive(const Hw &hw, const PciePmState &caps, PciePmLive &
 
 // Runtime PCIe PM configuration state updated across boot and Level 6.
 struct PciePmConfig {
-  bool ccc = false, ltr = false, l1 = false, clkPm = false, retrainFailed = false;
+  bool ccc = false, ltr = false, l1 = false, l1_1 = false, l1_2 = false, clkPm = false, retrainFailed = false;
 };
+
+// Decode L1.2 T_POWER_ON to microseconds (PCIe Base Spec r6.0 §7.8.3.2; aspm.c:547-565).
+inline uint32_t pcieL12PwrOnUs(uint32_t scale, uint32_t val)
+{
+  const uint32_t unit = scale == 0 ? 2u : scale == 1 ? 10u : scale == 2 ? 100u : 0u;
+  return unit * val;
+}
+
+// Encode LTR_L1.2_THRESHOLD in microseconds (linux-sm8750@e87020348141 drivers/pci/pcie/aspm.c:576-606).
+inline void pcieEncodeL12Threshold(uint32_t thresholdUs, uint32_t &scale, uint32_t &value)
+{
+  const uint64_t ns = uint64_t(thresholdUs) * 1000ull;
+  constexpr uint64_t kMax = kL1ssCtl1ThValMask;
+  const uint64_t units[] = {1ull, 32ull, 1024ull, 32768ull, 1048576ull, 33554432ull};
+  for (uint32_t s = 0; s < 5; ++s) {
+    if (ns <= units[s] * kMax) {
+      scale = s;
+      value = uint32_t((ns + units[s] - 1ull) / units[s]);
+      return;
+    }
+  }
+  scale = 5;
+  value = uint32_t((ns + units[5] - 1ull) / units[5]);
+}
 
 // Write LinkCtl (low 16 bits of kExpLinkCtlSta) while clearing the RW1C LinkSta upper half
 // so LBMS/LABS are not accidentally cleared (PCIe Base Spec r6.0 §7.5.3.7-7.5.3.8).
@@ -975,6 +999,14 @@ inline void pciePmWriteLinkCtl(const Hw &hw, unsigned win, uint32_t expCap, uint
   using namespace detail;
   const uint32_t cur = rd(hw, win, expCap + kExpLinkCtlSta);
   wr(hw, win, expCap + kExpLinkCtlSta, ((cur & kExpLinkCtlMask) & ~clearMask) | setMask, what);
+}
+
+inline void pciePmWriteL1ssBits(const Hw &hw, unsigned win, uint32_t off, uint32_t clearMask, uint32_t setMask,
+                                const char *what)
+{
+  using namespace detail;
+  const uint32_t cur = rd(hw, win, off);
+  wr(hw, win, off, (cur & ~clearMask) | setMask, what);
 }
 
 inline bool pciePmWaitLinkTrainDone(const Hw &hw, uint32_t rpExpCap)
@@ -1001,8 +1033,8 @@ inline bool pciePmRetrainLink(const Hw &hw, uint32_t rpExpCap)
   return ok;
 }
 
-// Disable Clock PM and ASPM in strict downstream-then-upstream order
-// (PCIe Base Spec r6.0 §7.5.3.7; linux-sm8750@e87020348141 drivers/pci/pcie/aspm.c:1087-1097).
+// Disable Clock PM, ASPM, and L1SS in strict downstream-then-upstream order
+// (PCIe Base Spec r6.0 §5.5.4, §7.5.3.7; linux-sm8750@e87020348141 drivers/pci/pcie/aspm.c:866-869,1087-1097).
 inline void pciePmDisableAspm(const Hw &hw, const PciePmState &caps)
 {
   if (!hw.read || !hw.write || !caps.valid) return;
@@ -1012,6 +1044,10 @@ inline void pciePmDisableAspm(const Hw &hw, const PciePmState &caps)
   }
   if (caps.root.expCap)
     pciePmWriteLinkCtl(hw, kWinDbi, caps.root.expCap, kExpLinkCtlAspmMask, 0, "RP LinkCtl: ASPM off");
+  if (caps.endpoint.l1ssCapOff)
+    pciePmWriteL1ssBits(hw, kWinCfg, caps.endpoint.l1ssCapOff + kL1ssCtl1, kL1ssCtl1Mask, 0, "EP L1SS CTL1: off");
+  if (caps.root.l1ssCapOff)
+    pciePmWriteL1ssBits(hw, kWinDbi, caps.root.l1ssCapOff + kL1ssCtl1, kL1ssCtl1Mask, 0, "RP L1SS CTL1: off");
 }
 
 // Level 3 post-probe / pre-MHI setup: keep ASPM disabled during FW download (ath12k/pci.c:911-928,1519),
@@ -1050,17 +1086,72 @@ inline void pciePmConfigureBoot(const Hw &hw, const PciePmState &caps, PciePmCon
   }
 }
 
-// Level 6 post-CE setup (matching ath12k/pci.c:1159-1174): enable ASPM L1 (L0s off) in RC->EP order
-// (PCIe Base Spec r6.0 §7.5.3.7; aspm.c:1087-1104) and Clock PM on EP (aspm.c:349-362).
-inline void pciePmEnableL1(const Hw &hw, const PciePmState &caps, PciePmConfig &cfg)
+// Level 6 post-CE setup (ath12k/pci.c:1159-1174): configure optional L1.1/L1.2 L1SS while L1 is off
+// (PCIe Base Spec r6.0 §5.5.4; aspm.c:677-781,843-876,1081-1104), enable ASPM L1 (L0s off) RC->EP,
+// and enable Clock PM on EP if advertised (aspm.c:349-362).
+inline void pciePmEnableL1(const Hw &hw, const PciePmState &caps, PciePmConfig &cfg, bool enableL1ss = false)
 {
   if (!hw.read || !hw.write || !caps.valid || !caps.root.expCap || !caps.endpoint.expCap) return;
-  if ((caps.root.linkCap & kExpLinkCapAspmL1) && (caps.endpoint.linkCap & kExpLinkCapAspmL1)) {
-    pciePmWriteLinkCtl(hw, kWinDbi, caps.root.expCap, kExpLinkCtlAspmMask, kExpLinkCtlAspmL1, "RP LinkCtl: ASPM L1 on");
-    pciePmWriteLinkCtl(hw, kWinCfg, caps.endpoint.expCap, kExpLinkCtlAspmMask, kExpLinkCtlAspmL1, "EP LinkCtl: ASPM L1 on");
-    cfg.l1 = true;
+  if (!((caps.root.linkCap & kExpLinkCapAspmL1) && (caps.endpoint.linkCap & kExpLinkCapAspmL1))) return;
+
+  if (enableL1ss && caps.root.l1ssCapOff && caps.endpoint.l1ssCapOff &&
+      (caps.root.l1ssCap & kL1ssCapSupported) && (caps.endpoint.l1ssCap & kL1ssCapSupported)) {
+    pciePmWriteLinkCtl(hw, kWinCfg, caps.endpoint.expCap, kExpLinkCtlAspmMask, 0, "EP LinkCtl: ASPM off for L1SS");
+    pciePmWriteLinkCtl(hw, kWinDbi, caps.root.expCap, kExpLinkCtlAspmMask, 0, "RP LinkCtl: ASPM off for L1SS");
+    pciePmWriteL1ssBits(hw, kWinCfg, caps.endpoint.l1ssCapOff + kL1ssCtl1, kL1ssCtl1Mask, 0, "EP L1SS CTL1: off");
+    pciePmWriteL1ssBits(hw, kWinDbi, caps.root.l1ssCapOff + kL1ssCtl1, kL1ssCtl1Mask, 0, "RP L1SS CTL1: off");
+
+    uint32_t mask = caps.root.l1ssCap & caps.endpoint.l1ssCap & kL1ssCtl1Mask;
+    if (!cfg.ltr) mask &= ~kL1ssCapAspmL12;   // aspm.c:808-809: ASPM L1.2 requires LTR path
+
+    if (mask & kL1ssCtl1L12Mask) {
+      const uint32_t rpScale = (caps.root.l1ssCap >> kL1ssCapPwrScaleShift) & kL1ssCapPwrScaleMask;
+      const uint32_t rpVal = (caps.root.l1ssCap >> kL1ssCapPwrValShift) & kL1ssCapPwrValMask;
+      const uint32_t epScale = (caps.endpoint.l1ssCap >> kL1ssCapPwrScaleShift) & kL1ssCapPwrScaleMask;
+      const uint32_t epVal = (caps.endpoint.l1ssCap >> kL1ssCapPwrValShift) & kL1ssCapPwrValMask;
+      if (rpScale == 3u || epScale == 3u) {
+        mask &= ~kL1ssCtl1L12Mask;   // reserved T_POWER_ON scale encoding
+      } else {
+        const uint32_t rpCm = (caps.root.l1ssCap >> kL1ssCapCmShift) & kL1ssCapCmMask;
+        const uint32_t epCm = (caps.endpoint.l1ssCap >> kL1ssCapCmShift) & kL1ssCapCmMask;
+        const uint32_t tCm = rpCm > epCm ? rpCm : epCm;
+        const uint32_t rpPwr = pcieL12PwrOnUs(rpScale, rpVal);
+        const uint32_t epPwr = pcieL12PwrOnUs(epScale, epVal);
+        const uint32_t pwrScale = rpPwr > epPwr ? rpScale : epScale;
+        const uint32_t pwrVal = rpPwr > epPwr ? rpVal : epVal;
+        const uint32_t tPwrOn = rpPwr > epPwr ? rpPwr : epPwr;
+        const uint32_t ctl2 = pwrScale | (pwrVal << kL1ssCtl2PwrValShift);
+
+        // Clear only defined CTL2 fields [1:0] and [7:3], preserving reserved bit 2.
+        pciePmWriteL1ssBits(hw, kWinDbi, caps.root.l1ssCapOff + kL1ssCtl2, 0xfbu, ctl2, "RP L1SS CTL2: T_POWER_ON");
+        pciePmWriteL1ssBits(hw, kWinCfg, caps.endpoint.l1ssCapOff + kL1ssCtl2, 0xfbu, ctl2, "EP L1SS CTL2: T_POWER_ON");
+        pciePmWriteL1ssBits(hw, kWinDbi, caps.root.l1ssCapOff + kL1ssCtl1, kL1ssCtl1CmMask, tCm << kL1ssCapCmShift,
+                            "RP L1SS CTL1: CM_RESTORE_TIME");
+
+        // aspm.c:719: T_POWER_OFF (<=2 us) + T_L1.2 (>=4 us) + T_CM + T_POWER_ON.
+        uint32_t thScale = 0, thVal = 0;
+        pcieEncodeL12Threshold(2u + 4u + tCm + tPwrOn, thScale, thVal);
+        constexpr uint32_t kThMask = (kL1ssCtl1ThValMask << kL1ssCtl1ThValShift) |
+                                     (kL1ssCtl1ThScaleMask << kL1ssCtl1ThScaleShift);
+        const uint32_t thBits = (thVal << kL1ssCtl1ThValShift) | (thScale << kL1ssCtl1ThScaleShift);
+        pciePmWriteL1ssBits(hw, kWinDbi, caps.root.l1ssCapOff + kL1ssCtl1, kThMask, thBits, "RP L1SS CTL1: LTR threshold");
+        pciePmWriteL1ssBits(hw, kWinCfg, caps.endpoint.l1ssCapOff + kL1ssCtl1, kThMask, thBits, "EP L1SS CTL1: LTR threshold");
+      }
+    }
+
+    if (mask) {
+      pciePmWriteL1ssBits(hw, kWinDbi, caps.root.l1ssCapOff + kL1ssCtl1, kL1ssCtl1Mask, mask, "RP L1SS CTL1: on");
+      pciePmWriteL1ssBits(hw, kWinCfg, caps.endpoint.l1ssCapOff + kL1ssCtl1, kL1ssCtl1Mask, mask, "EP L1SS CTL1: on");
+    }
+    cfg.l1_1 = (mask & kL1ssCapAspmL11) != 0;
+    cfg.l1_2 = (mask & kL1ssCapAspmL12) != 0;
   }
-  if (cfg.l1 && (caps.endpoint.linkCap & kExpLinkCapClkPm)) {
+
+  pciePmWriteLinkCtl(hw, kWinDbi, caps.root.expCap, kExpLinkCtlAspmMask, kExpLinkCtlAspmL1, "RP LinkCtl: ASPM L1 on");
+  pciePmWriteLinkCtl(hw, kWinCfg, caps.endpoint.expCap, kExpLinkCtlAspmMask, kExpLinkCtlAspmL1, "EP LinkCtl: ASPM L1 on");
+  cfg.l1 = true;
+
+  if (caps.endpoint.linkCap & kExpLinkCapClkPm) {
     pciePmWriteLinkCtl(hw, kWinCfg, caps.endpoint.expCap, 0, kExpLinkCtlClkReqEn, "EP LinkCtl: Clock PM on");
     cfg.clkPm = true;
   }
