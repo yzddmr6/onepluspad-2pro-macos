@@ -782,7 +782,7 @@ The tablet needs Python 3, `lsblk` and SSH access; compressed firmware is unpack
 | `volumes` | The system disk and the project image |
 | `desktop` | The complete desktop: graphics, tools, system disk, kernel collection and boot payload |
 | `graphics` | The Metal driver `graphics/TurnipMetal.bundle`, the GPU firmware loader and the probe |
-| `utilities`, `wifi`, `rotate`, `torch`, `dp`, `camera` | Single userland components or driver groups, for debugging |
+| `utilities`, `wifi`, `rotate`, `torch`, `virt`, `dp`, `camera` | Single userland components or driver groups, for debugging |
 | `prebuilt` | The prebuilt archives; see [Prebuilt archives](#prebuilt-archives) |
 
 Use a new output directory after changing the toolchain, the kernel headers or the recipe.

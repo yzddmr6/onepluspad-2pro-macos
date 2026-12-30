@@ -47,3 +47,4 @@ com.apple.filesystems.cd9660
 com.apple.filesystems.udf
 com.apple.nke.l2tp
 com.apple.nke.pppoe
+com.apple.iokit.IOUserEthernet

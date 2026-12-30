@@ -782,7 +782,7 @@ python3 tools/stock-inputs.py --ssh user@tablet --inputs /path/to/inputs
 | `volumes` | 系统盘和项目映像 |
 | `desktop` | 完整桌面：图形、工具、系统盘、内核集合和启动载荷 |
 | `graphics` | Metal 驱动 `graphics/TurnipMetal.bundle`、GPU 固件加载程序和探针 |
-| `utilities`、`wifi`、`rotate`、`torch`、`dp`、`camera` | 单独的用户态组件或驱动组，用于调试 |
+| `utilities`、`wifi`、`rotate`、`torch`、`virt`、`dp`、`camera` | 单独的用户态组件或驱动组，用于调试 |
 | `prebuilt` | 预构建包，见[预构建包](#预构建包) |
 
 更换工具链、内核头文件或 recipe 时，用新的输出目录。

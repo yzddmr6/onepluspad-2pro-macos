@@ -164,6 +164,20 @@ GPU 有四条环。WindowServer 的任务走第一条，总在其他任务之前
 
 内存什么时候能收回只由内核判断：进程释放时 GPU 还在用的，等用完再收回。
 
+## 虚拟机
+
+EL2 由 Gunyah 占用，Apple 的 Hypervisor.framework 用不上，来宾由 Gunyah 的资源管理器（RM）创建。接口照 linux-sm8750 的 `drivers/virt/gunyah/`，分三层：
+
+- **启动。** RM 消息队列的能力 ID 和中断只在固件运行时的设备树里（`/hypervisor` 下的 `gunyah-resource-manager`）。DarwinLoader 把它们原样放进 Apple 设备树的 `/chosen`。
+- **驱动 `Sm8750Gunyah`。** 用户客户端只对 root 开放，每个连接至多一台虚拟机。来宾内存是连续物理块，优先 2 MiB，内存碎时最小用到 64 KiB，用 `MEM_LEND` 借给来宾；借出期间宿主不访问它，它也不占内核地址空间：留给驱动缓冲区的那一段只有约 2.6 GiB，所有驱动共用。与宿主共享的只有一块 4 MiB 区域，来宾经它收发 virtio 数据（`restricted-dma-pool`）。驱动用一整段内存（分成约 1000 段时 RM 拒绝了），平板用久后可能找不到，所以从启动起就保留一块；同时运行的第二台虚拟机要另外申请，内存碎时可能启动失败。所有虚拟机合计最多占物理内存的一半。连接关闭（包括 VMM 被强制结束）时停机、复位、收回内存；RM 没有还回的内存一直保持锁定，不交还系统。
+- **VMM `erhai-virt`。** 每个 vCPU 一个线程，在 `VCPU_RUN` 里运行，由 XNU 照常调度。提供 virtio-mmio 的控制台、块设备和网络；网络走系统的 vmnet 共享模式，它需要 Apple 的 `IOUserEthernet`，因此列入保留清单。
+
+来宾运行时宿主照常睡眠和唤醒：睡眠期间来宾停住，醒来后接着运行，内存和网络都在。睡眠时来宾的中断是关闭的，不会吵醒宿主。要让来宾一直工作，就让宿主保持唤醒，例如用 `caffeinate -s`。
+
+有 vCPU 在运行时，以及最后一个 vCPU 开始等待后的 10 毫秒内，CPU 空闲只进 WFI，和存储驱动用同一个机制（`Sm8750CpuQos.h`）。来宾忙时，vCPU 频繁互相唤醒，而更深一级的空闲态要约 130 µs 才能退出：宿主安静、熄屏时不加这个限制，随机读降到一半以下。空闲的来宾很少运行，几乎不增加功耗：电池供电、熄屏、宿主保持唤醒时，整机功耗的中位数有来宾为 1.48 W，没有为 1.45 W；若只要有虚拟机就一直限制，则为 1.93 W（各测五次，每次一分钟，单次之间最多相差约 0.7 W）。
+
+ArmCpu 把外设中断都送到启动 CPU。驱动把唤醒某个 vCPU 的中断改送到它的线程等待时所在的 CPU，这样只需唤醒一个 CPU，不必唤醒两个；读盘程序和磁盘中断不在同一个 vCPU 时，随机读提高一半以上。结果仍取决于来宾把程序放在哪个 vCPU：读 64 MiB 的文件（宿主可能从文件缓存应答），4 KiB 随机读 15 次为每秒 9400～53900 次，中位数 19900（同一台平板的 Ubuntu 为 18300）。
+
 ## 预构建包
 
 构建里能分发的部分和不能分发的部分在这里分开：凡是只用本项目源码和公开工具链就能做出来的（启动固件、XNU 内核、驱动的未链接目标文件、用户态组件、APFS 工具），在 Release 里作为预构建包提供；凡是要用到 Apple 文件或要把 Apple 的内核扩展和 GPL 代码链接起来的（内核集合、系统盘、信任缓存、`BOOT.BIN`、安装包），始终在用户自己的平板或电脑上做。安装环境 `installer.img` 也是预构建的，它内嵌本版其余预构建包的 SHA-256 清单。
@@ -294,6 +308,7 @@ ESP 上放一份同样的安装环境（`EFI/erhai-installer/<版本>-<initramfs
 | 外接显示器 | Linux: `drm/msm/dp`、`phy-qcom-qmp-combo` | Sm8750Dp 跟随插拔、训练链路并送出画面；Sm8750Dpu 用板子 `[display.external]` 的混合器直接扫描 WindowServer 的画面，不复制，指针走单独的管线；NativeGopDisplay 是第二个显示接口，按显示器的 EDID 提供链路能传送的模式：不压缩最高 5K 60 Hz 和 1440p 144 Hz，更高的带宽用显示流压缩（DSC）和前向纠错，例如 4K 120 Hz；驱动默认用不压缩、不超过显示器自身尺寸、刷新率不低于 50 Hz 的最大模式。EDID 声明能放声音的显示器在连接期间是一个独立的声音输出，48 kHz 双声道 24 位：由 ADSP 向 DisplayPort 控制器送数据，音量在显示器上调 | `drivers/soc/dp/`、`drivers/soc/display/`、`drivers/soc/audio/` |
 | 相机 | macOS: CoreMediaIO、AVFoundation；Linux: `qcom/camss`、`sc1300cs`、`sc820cs` | 前后摄以 CoreMediaIO 扩展（`ErhaiCameraExtension`）注册为系统摄像头（默认 `Front Camera`，另提供 `Back Camera`，同一时刻单路取流，另一路繁忙时立即报错），任何应用可用，30 fps，抗 50/60 Hz 频闪，后摄自动对焦；`ErhaiCamera.app` / `erhai-camera` 前后摄 PNG 抓帧；不含双摄并发 | `drivers/soc/camera/`、`userland/camera/`、`userland/camera-extension/` |
 | 手电筒 | Linux: `leds-qcom-flash` | 后置闪光灯的两组 LED 各以额定的 500 mA 常亮（维护者的平板上第二组读出开路，只有第一组发光），开灯时按模块温度降额；状态栏面板和 `erhai-torch` 控制，root 和控制台用户可用 | `drivers/soc/torch/`、`userland/torch/` |
+| 虚拟机 | Linux: `drivers/virt/gunyah/`；TongHuaQWQ/UniXNU-Gunyah | 经 Gunyah 运行 arm64 Linux 来宾，见[虚拟机](#虚拟机) | `drivers/soc/virt/`、`userland/virt/` |
 
 ## 名字
 

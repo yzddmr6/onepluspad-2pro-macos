@@ -15,7 +15,7 @@ import tomllib
 import zipfile
 
 PROJECT = Path(__file__).resolve().parents[2]
-BINARIES = ('usr/local/bin/gop-shot', 'usr/local/bin/erhai-torch', 'usr/local/bin/erhai-pen',
+BINARIES = ('usr/local/bin/gop-shot', 'usr/local/bin/erhai-torch', 'usr/local/bin/erhai-virt', 'usr/local/bin/erhai-pen',
             'usr/local/bin/erhai-camera', 'Applications/ErhaiCamera.app/Contents/MacOS/ErhaiCamera',
             'Applications/ErhaiStatus.app/Contents/MacOS/ErhaiStatus', 'Applications/ErhaiPen.app/Contents/MacOS/ErhaiPen',
             'usr/local/bin/erhai-bench', 'usr/local/bin/boot-switch', 'usr/local/libexec/sm8750-usb-shell',
@@ -109,9 +109,10 @@ def version():
         PROJECT / 'boot/guard/boot_guard.h',
         PROJECT / 'tools/boot-switch/boot-switch.c',
         PROJECT / 'tools/boot-switch/build.py',
-        *(PROJECT / 'userland' / name for name in ('gop-shot', 'torch', 'stylus', 'bench', 'camera', 'camera-extension', 'usb-shell', 'osk', 'panel-rate', 'cover', 'thermald', 'bt-probe', 'abi-probe', 'video-service', 'aop-audio-plugin')),
+        *(PROJECT / 'userland' / name for name in ('gop-shot', 'torch', 'virt', 'stylus', 'bench', 'camera', 'camera-extension', 'usb-shell', 'osk', 'panel-rate', 'cover', 'thermald', 'bt-probe', 'abi-probe', 'video-service', 'aop-audio-plugin')),
         PROJECT / 'drivers/soc/frametrace/FrameTrace.h',
         PROJECT / 'drivers/common/include/Sm8750BoardServices.h',
+        PROJECT / 'drivers/soc/virt/Sm8750GunyahClient.h',
         *pc['sources'](PROJECT / 'drivers/soc/camera', '*.h', recursive=False),
         # The video service's Info.plist is the video driver's decoder list, built from its sources.
         PROJECT / 'drivers/soc/video',
@@ -132,6 +133,7 @@ def _container_compile():
         ('gop-shot', 'gop-shot', ('gop-shot.c', 'Decompress.m'),
          ('CoreFoundation', 'CoreGraphics', 'ImageIO', 'Foundation', 'Metal')),
         ('erhai-torch', 'torch', ('erhai-torch.c',), ('CoreFoundation', 'IOKit')),
+        ('erhai-virt', 'virt', ('erhai-virt.c',), ('CoreFoundation', 'IOKit', 'vmnet')),
         ('erhai-pen', 'stylus', ('erhai-pen.c',), ('CoreFoundation', 'IOKit')),
         ('erhai-bench', 'bench', ('erhai-bench.c',), ('CoreFoundation', 'CoreGraphics', 'IOKit')),
         ('erhai-panel-rate', 'panel-rate', ('erhai-panel-rate.c',), ('CoreFoundation', 'CoreGraphics', 'ColorSync', 'IOKit')),
@@ -142,7 +144,8 @@ def _container_compile():
         for src, obj in zip(src_files, objects):
             subprocess.run([cc, '-target', 'arm64e-apple-macos14.0', '-isysroot', sdk, '-std=c11',
                             *(['-fobjc-arc'] if src.endswith('.m') else []),
-                            '-D_DARWIN_C_SOURCE', '-O2', '-I', source, '-c', source / src, '-o', obj], check=True)
+                            '-D_DARWIN_C_SOURCE', '-O2', '-I', source, *(['-I', PROJECT / 'drivers/soc/virt'] if folder == 'virt' else []),
+                            '-c', source / src, '-o', obj], check=True)
         binary, = (root / path for path in BINARIES if path.endswith('/' + name))
         binary.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run([ld, '-arch', 'arm64e', '-platform_version', 'macos', '14.0', '26.1',

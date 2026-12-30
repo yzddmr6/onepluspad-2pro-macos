@@ -546,6 +546,37 @@ int em_find_i2c_device(const void *fdt, em_size fdt_cap, const char *compatible,
     return 0;
 }
 
+int em_find_gunyah_rm(const void *fdt, em_size fdt_cap, em_u8 out[EM_GUNYAH_RM_BYTES])
+{
+    struct em_fdt h;
+    struct em_fdt_token t;
+    if (!out || !em_fdt_open(fdt, fdt_cap, &h)) return 0;
+    int hypervisor = 0, match = 0;
+    const em_u8 *reg = 0, *interrupts = 0;
+
+    while (em_fdt_next(&h, &t) && t.tag != EM_FDT_END) {
+        if (t.tag == EM_FDT_BEGIN && t.depth == 1U) hypervisor = em_streq(t.name, "hypervisor");
+        if (t.depth != 2U || !hypervisor) continue;
+        if (t.tag == EM_FDT_BEGIN) {
+            match = 0;
+            reg = interrupts = 0;
+        } else if (t.tag == EM_FDT_END_NODE) {
+            if (match && reg && interrupts) {
+                for (em_u32 i = 0U; i < 16U; ++i) out[i] = reg[i];
+                for (em_u32 i = 0U; i < 24U; ++i) out[16U + i] = interrupts[i];
+                return 1;
+            }
+        } else if (em_streq(t.name, "compatible")) {
+            match = em_list_has(t.data, t.len, "gunyah-resource-manager");
+        } else if (em_streq(t.name, "reg") && t.len == 16U) {
+            reg = t.data;
+        } else if (em_streq(t.name, "interrupts") && t.len == 24U) {
+            interrupts = t.data;
+        }
+    }
+    return 0;
+}
+
 static int em_push_entry(
     struct em_fd_plan *plan,
     em_u64 start, em_u64 end,

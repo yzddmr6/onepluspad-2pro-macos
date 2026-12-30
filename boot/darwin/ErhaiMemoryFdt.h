@@ -98,6 +98,11 @@ int em_parse_fdt(
 // 7-bit I2C address. Returns 1 and the address when found.
 int em_find_i2c_device(const void *fdt, em_size fdt_cap, const char *compatible, em_u32 *address);
 
+// The message queues of the Gunyah resource manager, from the node that the hypervisor adds under /hypervisor: `reg` (the transmit
+// and receive capabilities) and `interrupts` (three cells each), as they are in the tree. 0 without such a node.
+#define EM_GUNYAH_RM_BYTES 40U
+int em_find_gunyah_rm(const void *fdt, em_size fdt_cap, em_u8 out[EM_GUNYAH_RM_BYTES]);
+
 // Apply the fd_map() policy (tests/boot/memory_oracle.py) to a base UEFI descriptor table,
 // returning the dynamic UEFI regions and the EFI-reclaimable outside RAM runs.
 // Returns 1 on success.

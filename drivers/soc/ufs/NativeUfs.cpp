@@ -36,6 +36,7 @@
 #include <stdarg.h>
 #include <LogLine.h>
 #include <Sm8750Bandwidth.h>
+#include <Sm8750CpuQos.h>
 #include <Sm8750PowerContract.h>   // UniXNU-piano: native-ufs-suspend=1 (RootPower.h)
 #include "Erhai.h"
 #include "../../../boot/guard/boot_guard.h"
@@ -44,7 +45,6 @@
 #include "RootUnmap.h"
 #include "TransferPoll.h"
 #include "UfsAsyncQueue.h"
-#include "UfsCpuQos.h"
 #include "UfsReset.h"
 #include "SmmuTakeover.h"
 #include <Sm8750SmmuLock.h>
@@ -484,7 +484,7 @@ struct UfsDirectWait {
 };
 static UfsDirectWait gDirectWait[kSlots];
 
-static UfsCpuQos gCpuQos;
+static Sm8750CpuQos gCpuQos;
 static IOSimpleLock *gCpuQosLock = nullptr;
 static thread_call_t gCpuQosCall = nullptr;
 
@@ -525,23 +525,23 @@ static XnuCpuQosPort gCpuQosPort;
 
 static void hostCpuQosTimerFn (thread_call_param_t, thread_call_param_t)
 {
-  if (gCpuQosLock) ufsCpuQosTimer (gCpuQosPort, gCpuQos);
+  if (gCpuQosLock) sm8750CpuQosTimer (gCpuQosPort, gCpuQos);
 }
 static void hostCpuQosBegin (void)
 {
-  if (gCpuQosLock) ufsCpuQosBegin (gCpuQosPort, gCpuQos);
+  if (gCpuQosLock) sm8750CpuQosBegin (gCpuQosPort, gCpuQos);
 }
 static void hostCpuQosEnd (void)
 {
-  if (gCpuQosLock) ufsCpuQosEnd (gCpuQosPort, gCpuQos);
+  if (gCpuQosLock) sm8750CpuQosEnd (gCpuQosPort, gCpuQos);
 }
 static void hostCpuQosQuiesce (void)
 {
-  if (gCpuQosLock) ufsCpuQosQuiesce (gCpuQosPort, gCpuQos);
+  if (gCpuQosLock) sm8750CpuQosQuiesce (gCpuQosPort, gCpuQos);
 }
 static void hostCpuQosResume (void)
 {
-  if (gCpuQosLock) ufsCpuQosResume (gCpuQosPort, gCpuQos);
+  if (gCpuQosLock) sm8750CpuQosResume (gCpuQosPort, gCpuQos);
 }
 
 struct XnuUfsMmio {
@@ -868,7 +868,7 @@ static void hostEnableInterrupt (void)
   gIrqMode = true;
   native_ufs_irq_mode = 1;
   IOLog ("NativeUfs: interrupt mode enabled (INTID %u, IE %08x, %u data slots + 1 recovery slot, %u delivery threads, cpu qos %u us)\n",
-         kUfsIrq, kUfsIrqEnableMask, gSlotPool.poolCount (), gDeliveryThreads, kUfsCpuQosLimitUs);
+         kUfsIrq, kUfsIrqEnableMask, gSlotPool.poolCount (), gDeliveryThreads, kSm8750CpuQosLimitUs);
 }
 
 // The request list on a coherent cacheable page of its own (RootTransportLayout.h): every entry serves a slot, and region A's slots

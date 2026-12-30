@@ -2,7 +2,7 @@
 // State-tracked CPU idle exit-latency hold while a SUPERVOOC pump session is
 // active (handshake or fast-charge delivery). SM8750 PSCI idle states in
 // sm8750.dtsi have exit latencies ret = 129 us and cl5 = 1983 us
-// (sm8750_pm.c, UfsCpuQos.h); holding 44 us keeps CPUs in WFI so DarkWake
+// (sm8750_pm.c, Sm8750CpuQos.h); holding 44 us keeps CPUs in WFI so DarkWake
 // never pays cl5 cluster power-down latency on GPIO163 VOOC frames.
 #pragma once
 #include <stdint.h>
@@ -10,7 +10,7 @@
 
 namespace erhaipump {
 
-// Below SM8750 ret exit latency (129 us in sm8750.dtsi; UfsCpuQos.h kUfsCpuQosLimitUs).
+// Below SM8750 ret exit latency (129 us in sm8750.dtsi; Sm8750CpuQos.h kSm8750CpuQosLimitUs).
 static constexpr uint32_t kSvoocCpuLatencyLimitUs = 44u;
 
 struct CpuLatencyHold {

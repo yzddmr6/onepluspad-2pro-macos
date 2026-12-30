@@ -1,0 +1,26 @@
+{
+  "copyright": "Copyright © 2026 William Chan",
+  "name": "Sm8750Gunyah",
+  "bundle": "org.erhai.driver.Sm8750Gunyah",
+  "version": "1.0.0",
+  "objects": "@OUT@/native-kexts/Sm8750Gunyah/objects.json",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.apple.kpi.bsd": "18.0.0",
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "com.apple.kpi.private": "18.0.0",
+    "com.apple.kpi.unsupported": "18.0.0"
+  },
+  "personalities": {
+    "Sm8750Gunyah": {
+      "CFBundleIdentifier": "org.erhai.driver.Sm8750Gunyah",
+      "IOClass": "Sm8750Gunyah",
+      "IOProviderClass": "IOPlatformExpertDevice",
+      "IOProbeScore": 100,
+      "IOMatchCategory": "Sm8750Gunyah"
+    }
+  }
+}

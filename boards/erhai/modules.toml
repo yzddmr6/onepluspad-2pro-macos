@@ -10,7 +10,7 @@ modules = [
     "ErhaiBootMailbox", "Sm8750Video", "Sm8750Dpu", "ErhaiButtons", "ErhaiTouch", "Sm8750Policy",
     "Sm8750Dwc3", "Sm8750Wifi", "Sm8750WifiEthernet", "Sm8750AirLink", "Sm8750Bluetooth", "ErhaiAdsp", "ErhaiAudio",
     "ErhaiAudioOutput", "ErhaiPower", "Sm8750UsbHost", "Sm8750Dp", "ErhaiPump", "ErhaiPenCharger", "ErhaiBacklight",
-    "ErhaiKeyboard", "Sm8750Sensors", "Sm8750UsbHostStackA2", "Sm8750XhciHost", "Sm8750Torch", "Sm8750Camera",
+    "ErhaiKeyboard", "Sm8750Sensors", "Sm8750UsbHostStackA2", "Sm8750XhciHost", "Sm8750Torch", "Sm8750Gunyah", "Sm8750Camera",
 ]
 
 # The board's own drivers: the directory of `drivers` whose compile.py builds the modules. `uses` names what it takes from

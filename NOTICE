@@ -101,6 +101,11 @@ BSD-2-Clause-Patent
   and multi-bank DRAM handling applied directly to devicetree.py. The
   revision is no longer on the upstream main branch.
 
+TongHuaQWQ/UniXNU-Gunyah, revision 2ee68bdc, BSD-2-Clause-Patent
+  userland/virt/GuestTree.h is adapted from vmm/uke_fdt.h: the nodes of the
+  guest's device tree and their values, gunyah-vm-config included, and the
+  builder that writes them.
+
 zenkernelsam/UniXNU_elden, revision 689e6e6e657423b869511c095f7f3ecf9be8a0eb,
 BSD-3-Clause per its SPDX tag
   boot/adt/dts/sm8750.dtsi is soc/sm8750/dts/sm8750.dtsi at that revision,

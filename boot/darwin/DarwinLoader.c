@@ -312,6 +312,9 @@ TryBundle:
     // The fuel gauge the AP reads itself where OPLUS's overlay describes one (its EU boards); ErhaiPower reads it.
     em_u32 gauge = 0;
     const BOOLEAN hasGauge = em_find_i2c_device(mHandoff->fdt, EM_MAX_FDT_SIZE, "oplus,bq27z561-battery", &gauge);
+    // Sm8750Gunyah talks to the resource manager over these.
+    em_u8 gunyah[EM_GUNYAH_RM_BYTES];
+    const BOOLEAN hasGunyah = em_find_gunyah_rm(mHandoff->fdt, EM_MAX_FDT_SIZE, gunyah);
     if (!darwin_adt_set_chosen_property(tree, &tree_bytes, tree_cap, "dram-base",
                                         (const UINT8 *)&memLayout.dram_base, sizeof(memLayout.dram_base)) ||
         !darwin_adt_set_chosen_property(tree, &tree_bytes, tree_cap, "dram-size",
@@ -325,7 +328,9 @@ TryBundle:
         !darwin_adt_set_chosen_property(tree, &tree_bytes, tree_cap, "darwinboot-memory-outside",
                                         (const UINT8 *)outside_runs, sizeof(outside_runs)) ||
         (hasGauge && !darwin_adt_set_chosen_property(tree, &tree_bytes, tree_cap, "erhai-battery-gauge",
-                                                     (const UINT8 *)&gauge, sizeof(gauge)))) {
+                                                     (const UINT8 *)&gauge, sizeof(gauge))) ||
+        (hasGunyah && !darwin_adt_set_chosen_property(tree, &tree_bytes, tree_cap, "gunyah-resource-manager",
+                                                      gunyah, sizeof(gunyah)))) {
         checkpoint(box, "ADT /chosen update failed\n");
         status = EFI_COMPROMISED_DATA;
         goto FailBeforeExit;

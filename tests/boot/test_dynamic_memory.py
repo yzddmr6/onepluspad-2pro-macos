@@ -226,6 +226,27 @@ class DynamicMemoryTest(unittest.TestCase):
         path.write_bytes(tree()[:-24])
         self.assertEqual(self.run_find_i2c(path), 'none')
 
+    def test_gunyah_queues_found_under_hypervisor(self):
+        reg, interrupts = bytes(range(16)), bytes(range(16, 40))
+
+        def tree(parent='hypervisor', name=b'gunyah-resource-manager\0qcom,resource-manager\0', reg=reg, extra=()):
+            node = [('reg', reg), ('compatible', name), *extra]
+            return build_fdt(('', [], [(parent, [], [('other@0', [('reg', bytes(16))], []), ('rm@1', node, [])])]))
+        path = self.root / 'gunyah.dtb'
+        irq = [('interrupts', interrupts)]
+        cases = {
+            'found': (tree(extra=irq), (reg + interrupts).hex()),
+            'elsewhere': (tree(parent='soc', extra=irq), 'none'),
+            'other_node': (tree(name=b'gunyah-message-queue\0', extra=irq), 'none'),
+            'polled_queues': (tree(), 'none'),
+            'short_reg': (tree(reg=bytes(8), extra=irq), 'none'),
+        }
+        for name, (blob, want) in cases.items():
+            with self.subTest(name):
+                path.write_bytes(blob)
+                out = subprocess.check_output([str(self.bin), 'find-gunyah', str(path)], text=True)
+                self.assertEqual(out.strip(), want)
+
     def test_real_16gb_live_fdt_matches_python_bit_for_bit(self):
         self.assert_matches_python_oracle(LIVE_16G)
 

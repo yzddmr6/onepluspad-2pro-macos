@@ -1629,11 +1629,11 @@ c++ -std=c++17 -O1 -Wall -Wextra \
 
 [[test]]
 name = "ufs-async-queue"
-paths = ["drivers/soc/ufs/", "tools/build-support/drivers.py"]
+paths = ["drivers/soc/ufs/", "drivers/common/include/Sm8750CpuQos.h", "tools/build-support/drivers.py"]
 run = '''
 ! grep -q 'NATIVE_UFS_POLL_ONLY=1' tools/build-support/drivers.py || exit 1
 c++ -std=c++17 -O1 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
-  -Idrivers/soc/ufs drivers/soc/ufs/tests/async_queue.cpp -o "$OUT/t"
+  -Idrivers/soc/ufs -Idrivers/common/include drivers/soc/ufs/tests/async_queue.cpp -o "$OUT/t"
 "$OUT/t"
 '''
 
@@ -2147,4 +2147,21 @@ files = [dict(source=str(out / 'file'), path=f'Library/{bundle}/Contents/{name}'
 listing = runpy.run_path('tools/build-support/desktop.py')['relocate'](files, out)
 assert listing.read_text() == f'Library/{bundle}\topt/erhai/{bundle}\n', listing.read_text()
 PY
+'''
+
+[[test]]
+name = "gunyah-abi"
+paths = ["drivers/soc/virt/"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/virt drivers/soc/virt/tests/abi_host.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "erhai-virt-devices"
+paths = ["userland/virt/"]
+run = '''
+flags="-std=c11 -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/virt"
+cc $flags userland/virt/tests/virtio_host.c -o "$OUT/virtio"
+cc $flags userland/virt/tests/devices_host.c -o "$OUT/devices"
+"$OUT/virtio" "$OUT/guest.dtb"
+"$OUT/devices"
+dtc -q -I dtb -O dts -o /dev/null "$OUT/guest.dtb"
 '''

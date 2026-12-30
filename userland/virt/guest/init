@@ -1,0 +1,19 @@
+#!/bin/busybox sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t tmpfs tmpfs /tmp
+mount -t tmpfs tmpfs /run
+mkdir -p /dev/pts /dev/shm
+mount -t devpts devpts /dev/pts
+mount -t tmpfs tmpfs /dev/shm
+if [ -c /dev/hvc0 ]; then exec </dev/hvc0 >/dev/hvc0 2>&1; fi
+echo "ERHAI_ROOT $(uname -srmo) cpus=$(nproc) tty=$(tty)"
+grep ' / ' /proc/mounts
+head -3 /proc/meminfo
+ip link set lo up
+ip link set eth0 up
+udhcpc -q -n -t 5 -T 1 -i eth0 -s /etc/udhcpc.sh >/dev/null 2>&1 &
+echo ERHAI_SHELL
+exec setsid cttyhack /bin/sh -i
