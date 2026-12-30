@@ -22,23 +22,42 @@ namespace {
 struct Access {
   unsigned win;
   uint32_t off;
+  uint32_t val = 0;
 };
 
 struct RegModel {
   std::map<uint64_t, uint32_t> regs;
   std::vector<Access> reads, writes;
+  bool clearLtAfterRl = true;
+  unsigned sleepCount = 0;
 
   static uint64_t key(unsigned win, uint32_t off) { return (uint64_t(win) << 32) | off; }
   void set(unsigned win, uint32_t off, uint32_t v) { regs[key(win, off)] = v; }
   uint32_t read(unsigned win, uint32_t off)
   {
-    reads.push_back({win, off});
+    reads.push_back({win, off, 0});
     auto it = regs.find(key(win, off));
     return it == regs.end() ? 0u : it->second;
   }
   void write(unsigned win, uint32_t off, uint32_t v, const char *)
   {
-    writes.push_back({win, off});
+    writes.push_back({win, off, v});
+    if (win == kWinDbi && off == 0x70 + kExpLinkCtlSta) {
+      const uint32_t old = regs[key(win, off)];
+      uint32_t sta = old & ~kExpLinkCtlMask;
+      if (v & kExpLinkStaLbms) sta &= ~kExpLinkStaLbms;
+      if ((v & kExpLinkCtlRl) && !clearLtAfterRl) sta |= kExpLinkStaLt;
+      if ((v & kExpLinkCtlRl) && clearLtAfterRl) sta = (sta & ~kExpLinkStaLt) | kExpLinkStaLbms;
+      regs[key(win, off)] = (v & kExpLinkCtlMask) | sta;
+      return;
+    }
+    if (win == kWinCfg && off == 0x70 + kExpLinkCtlSta) {
+      const uint32_t old = regs[key(win, off)];
+      uint32_t sta = old & ~kExpLinkCtlMask;
+      if (v & kExpLinkStaLbms) sta &= ~kExpLinkStaLbms;
+      regs[key(win, off)] = (v & kExpLinkCtlMask) | sta;
+      return;
+    }
     regs[key(win, off)] = v;
   }
   Hw hw()
@@ -49,6 +68,7 @@ struct RegModel {
     h.write = [](void *p, unsigned w, uint32_t o, uint32_t v, const char *s) {
       static_cast<RegModel *>(p)->write(w, o, v, s);
     };
+    h.msleep = [](void *p, unsigned) { ++static_cast<RegModel *>(p)->sleepCount; };
     return h;
   }
   bool readAtOrAbove(unsigned win, uint32_t minOff) const
@@ -329,6 +349,106 @@ static void testMissingCapabilitiesClearReusedState()
   CHECK(!m.readOffset(kWinCfg, 0x04) && !m.readOffset(kWinCfg, 0x08) && !m.readOffset(kWinCfg, 0x0c));
 }
 
+static void testBootConfigL1AndDisableOrder()
+{
+  RegModel m;
+  // RP and EP match erhai WCN7860 capabilities: PCIe Cap v2, ASPM L0s+L1, CLKPM=0, SLC=1, LTR=1, LBMS pre-set.
+  m.set(kWinDbi, 0x70, pcieCapHeader(2));
+  m.set(kWinDbi, 0x70 + kExpLinkCap, 0x00524c23u);
+  m.set(kWinDbi, 0x70 + kExpLinkCtlSta, 0x30120008u | kExpLinkStaLbms);
+  m.set(kWinDbi, 0x70 + kExpDevCap2, 0x00001c1fu);
+  m.set(kWinDbi, 0x70 + kExpDevCtl2, 0x00000000u);
+  m.set(kWinCfg, 0x70, pcieCapHeader(2));
+  m.set(kWinCfg, 0x70 + kExpLinkCap, 0x00424c23u);
+  m.set(kWinCfg, 0x70 + kExpLinkCtlSta, 0x10120003u | kExpLinkStaLbms);
+  m.set(kWinCfg, 0x70 + kExpDevCap2, 0x0000181fu);
+  m.set(kWinCfg, 0x70 + kExpDevCtl2, 0x00000000u);
+
+  LinkState link;
+  link.expCap = 0x70;
+  link.endpointCap = 0x70;
+  PciePmState caps;
+  PciePmConfig cfg;
+  pciePmProbe(m.hw(), link, caps);
+  pciePmConfigureBoot(m.hw(), caps, cfg);
+
+  CHECK(cfg.ccc && cfg.ltr && !cfg.l1 && !cfg.clkPm && !cfg.retrainFailed);
+  // Exact boot write order:
+  // 0: EP CLKREQ_EN off, 1: EP ASPM off, 2: RP ASPM off,
+  // 3: EP CCC on, 4: RP CCC on, 5: RP RL set, 6: RP LBMS RW1C clear,
+  // 7: RP LTR_EN on, 8: EP LTR_EN on.
+  CHECK(m.writes.size() == 9);
+  if (m.writes.size() != 9) return;
+  CHECK(m.writes[0].win == kWinCfg && m.writes[0].off == 0x70 + kExpLinkCtlSta && (m.writes[0].val >> 16) == 0);
+  CHECK(m.writes[1].win == kWinCfg && m.writes[1].off == 0x70 + kExpLinkCtlSta && (m.writes[1].val & kExpLinkCtlAspmMask) == 0);
+  CHECK(m.writes[2].win == kWinDbi && m.writes[2].off == 0x70 + kExpLinkCtlSta && (m.writes[2].val & kExpLinkCtlAspmMask) == 0);
+  CHECK(m.writes[3].win == kWinCfg && m.writes[3].off == 0x70 + kExpLinkCtlSta && (m.writes[3].val & kExpLinkCtlCcc));
+  CHECK(m.writes[4].win == kWinDbi && m.writes[4].off == 0x70 + kExpLinkCtlSta && (m.writes[4].val & kExpLinkCtlCcc));
+  CHECK(m.writes[5].win == kWinDbi && m.writes[5].off == 0x70 + kExpLinkCtlSta && (m.writes[5].val & kExpLinkCtlRl));
+  CHECK(m.writes[6].win == kWinDbi && m.writes[6].off == 0x70 + kExpLinkCtlSta && (m.writes[6].val & kExpLinkStaLbms));
+  CHECK(m.writes[7].win == kWinDbi && m.writes[7].off == 0x70 + kExpDevCtl2 && (m.writes[7].val & kExpDevCtl2LtrEn));
+  CHECK(m.writes[8].win == kWinCfg && m.writes[8].off == 0x70 + kExpDevCtl2 && (m.writes[8].val & kExpDevCtl2LtrEn));
+  // EP RW1C LBMS must remain preserved (we never wrote 1 to bit 30 of EP).
+  CHECK(m.regs[RegModel::key(kWinCfg, 0x70 + kExpLinkCtlSta)] & kExpLinkStaLbms);
+  // RP LBMS was explicitly cleared after retrain.
+  CHECK(!(m.regs[RegModel::key(kWinDbi, 0x70 + kExpLinkCtlSta)] & kExpLinkStaLbms));
+
+  m.writes.clear();
+  pciePmEnableL1(m.hw(), caps, cfg);
+  // Real erhai WCN7860 LinkCap (0x00424c23) has ASPM L0s+L1 (bits 11:10=11b) and CLKPM=0 (bit 18=0).
+  CHECK(cfg.l1 && !cfg.clkPm);
+  // Exact enable order: RP L1 first, EP L1 second; L0s stays OFF, CLKREQ_EN skipped since CLKPM=0.
+  CHECK(m.writes.size() == 2);
+  if (m.writes.size() != 2) return;
+  CHECK(m.writes[0].win == kWinDbi && m.writes[0].off == 0x70 + kExpLinkCtlSta &&
+        (m.writes[0].val & kExpLinkCtlAspmMask) == kExpLinkCtlAspmL1 && (m.writes[0].val >> 16) == 0);
+  CHECK(m.writes[1].win == kWinCfg && m.writes[1].off == 0x70 + kExpLinkCtlSta &&
+        (m.writes[1].val & kExpLinkCtlAspmMask) == kExpLinkCtlAspmL1 && (m.writes[1].val >> 16) == 0);
+
+  // When EP advertises CLKPM (bit 18), pciePmEnableL1 enables CLKREQ_EN on EP after L1.
+  m.writes.clear();
+  PciePmState clkCaps = caps;
+  clkCaps.endpoint.linkCap |= kExpLinkCapClkPm;
+  PciePmConfig clkCfg;
+  pciePmEnableL1(m.hw(), clkCaps, clkCfg);
+  CHECK(clkCfg.l1 && clkCfg.clkPm);
+  CHECK(m.writes.size() == 3);
+  if (m.writes.size() != 3) return;
+  CHECK(m.writes[2].win == kWinCfg && m.writes[2].off == 0x70 + kExpLinkCtlSta &&
+        (m.writes[2].val & kExpLinkCtlClkReqEn) && (m.writes[2].val >> 16) == 0);
+
+  m.writes.clear();
+  pciePmDisableAspm(m.hw(), caps);
+  // Exact disable order: EP CLKREQ_EN off, EP ASPM off, RP ASPM off.
+  CHECK(m.writes.size() == 3);
+  if (m.writes.size() != 3) return;
+  CHECK(m.writes[0].win == kWinCfg && !(m.writes[0].val & kExpLinkCtlClkReqEn));
+  CHECK(m.writes[1].win == kWinCfg && !(m.writes[1].val & kExpLinkCtlAspmMask));
+  CHECK(m.writes[2].win == kWinDbi && !(m.writes[2].val & kExpLinkCtlAspmMask));
+}
+
+static void testRetrainTimeoutRollsBackCcc()
+{
+  RegModel m;
+  m.clearLtAfterRl = false;
+  m.set(kWinDbi, 0x70, pcieCapHeader(2));
+  m.set(kWinDbi, 0x70 + kExpLinkCap, 0x00524c23u);
+  m.set(kWinDbi, 0x70 + kExpLinkCtlSta, 0x30120008u);
+  m.set(kWinCfg, 0x70, pcieCapHeader(2));
+  m.set(kWinCfg, 0x70 + kExpLinkCap, 0x00424c23u);
+  m.set(kWinCfg, 0x70 + kExpLinkCtlSta, 0x10120000u);
+  LinkState link;
+  link.expCap = 0x70;
+  link.endpointCap = 0x70;
+  PciePmState caps;
+  PciePmConfig cfg;
+  pciePmProbe(m.hw(), link, caps);
+  pciePmConfigureBoot(m.hw(), caps, cfg);
+  CHECK(!cfg.ccc && cfg.retrainFailed && m.sleepCount == kLinkRetrainMs);
+  CHECK(!(m.regs[RegModel::key(kWinCfg, 0x70 + kExpLinkCtlSta)] & kExpLinkCtlCcc));
+  CHECK(!(m.regs[RegModel::key(kWinDbi, 0x70 + kExpLinkCtlSta)] & kExpLinkCtlCcc));
+}
+
 }  // namespace
 
 int main()
@@ -339,6 +459,8 @@ int main()
   testRootPortDbiBoundary();
   testMalformedExtCapLists();
   testMissingCapabilitiesClearReusedState();
+  testBootConfigL1AndDisableOrder();
+  testRetrainTimeoutRollsBackCcc();
   if (failures) {
     std::printf("pcie_pm_host: %d failures\n", failures);
     return 1;

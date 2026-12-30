@@ -962,4 +962,108 @@ inline void pciePmSampleLive(const Hw &hw, const PciePmState &caps, PciePmLive &
   }
 }
 
+// Runtime PCIe PM configuration state updated across boot and Level 6.
+struct PciePmConfig {
+  bool ccc = false, ltr = false, l1 = false, clkPm = false, retrainFailed = false;
+};
+
+// Write LinkCtl (low 16 bits of kExpLinkCtlSta) while clearing the RW1C LinkSta upper half
+// so LBMS/LABS are not accidentally cleared (PCIe Base Spec r6.0 §7.5.3.7-7.5.3.8).
+inline void pciePmWriteLinkCtl(const Hw &hw, unsigned win, uint32_t expCap, uint32_t clearMask, uint32_t setMask,
+                               const char *what)
+{
+  using namespace detail;
+  const uint32_t cur = rd(hw, win, expCap + kExpLinkCtlSta);
+  wr(hw, win, expCap + kExpLinkCtlSta, ((cur & kExpLinkCtlMask) & ~clearMask) | setMask, what);
+}
+
+inline bool pciePmWaitLinkTrainDone(const Hw &hw, uint32_t rpExpCap)
+{
+  using namespace detail;
+  // linux-sm8750@e87020348141 drivers/pci/pci.c:4627-4633 (pcie_wait_for_link_status: 1 ms poll up to 1000 ms).
+  for (unsigned i = 0; i < kLinkRetrainMs; ++i) {
+    if (!(rd(hw, kWinDbi, rpExpCap + kExpLinkCtlSta) & kExpLinkStaLt)) return true;
+    if (hw.msleep) hw.msleep(hw.ctx, 1);
+  }
+  return !(rd(hw, kWinDbi, rpExpCap + kExpLinkCtlSta) & kExpLinkStaLt);
+}
+
+// Retrain the link after Common Clock changes (linux-sm8750@e87020348141 drivers/pci/pci.c:4655-4701).
+inline bool pciePmRetrainLink(const Hw &hw, uint32_t rpExpCap)
+{
+  using namespace detail;
+  if (!pciePmWaitLinkTrainDone(hw, rpExpCap)) return false;
+  pciePmWriteLinkCtl(hw, kWinDbi, rpExpCap, 0, kExpLinkCtlRl, "RP LinkCtl: retrain link");
+  const bool ok = pciePmWaitLinkTrainDone(hw, rpExpCap);
+  const uint32_t cur = rd(hw, kWinDbi, rpExpCap + kExpLinkCtlSta);
+  wr(hw, kWinDbi, rpExpCap + kExpLinkCtlSta, ((cur & kExpLinkCtlMask) & ~kExpLinkCtlRl) | kExpLinkStaLbms,
+     "RP LinkSta: clear LBMS");
+  return ok;
+}
+
+// Disable Clock PM and ASPM in strict downstream-then-upstream order
+// (PCIe Base Spec r6.0 §7.5.3.7; linux-sm8750@e87020348141 drivers/pci/pcie/aspm.c:1087-1097).
+inline void pciePmDisableAspm(const Hw &hw, const PciePmState &caps)
+{
+  if (!hw.read || !hw.write || !caps.valid) return;
+  if (caps.endpoint.expCap) {
+    pciePmWriteLinkCtl(hw, kWinCfg, caps.endpoint.expCap, kExpLinkCtlClkReqEn, 0, "EP LinkCtl: Clock PM off");
+    pciePmWriteLinkCtl(hw, kWinCfg, caps.endpoint.expCap, kExpLinkCtlAspmMask, 0, "EP LinkCtl: ASPM off");
+  }
+  if (caps.root.expCap)
+    pciePmWriteLinkCtl(hw, kWinDbi, caps.root.expCap, kExpLinkCtlAspmMask, 0, "RP LinkCtl: ASPM off");
+}
+
+// Level 3 post-probe / pre-MHI setup: keep ASPM disabled during FW download (ath12k/pci.c:911-928,1519),
+// enable Common Clock + retrain (aspm.c:409-475), and enable LTR RC->EP (PCIe Base Spec r6.0 §6.18).
+inline void pciePmConfigureBoot(const Hw &hw, const PciePmState &caps, PciePmConfig &cfg)
+{
+  using namespace detail;
+  renew(cfg);
+  if (!hw.read || !hw.write || !caps.valid || !caps.root.expCap || !caps.endpoint.expCap) return;
+  pciePmDisableAspm(hw, caps);
+
+  const uint32_t rpLs = rd(hw, kWinDbi, caps.root.expCap + kExpLinkCtlSta);
+  const uint32_t epLs = rd(hw, kWinCfg, caps.endpoint.expCap + kExpLinkCtlSta);
+  if ((rpLs & kExpLinkStaSlc) && (epLs & kExpLinkStaSlc)) {
+    const uint32_t oldEpCcc = epLs & kExpLinkCtlCcc;
+    const uint32_t oldRpCcc = rpLs & kExpLinkCtlCcc;
+    if (oldEpCcc && oldRpCcc) {
+      cfg.ccc = true;
+    } else {
+      pciePmWriteLinkCtl(hw, kWinCfg, caps.endpoint.expCap, 0, kExpLinkCtlCcc, "EP LinkCtl: Common Clock on");
+      pciePmWriteLinkCtl(hw, kWinDbi, caps.root.expCap, 0, kExpLinkCtlCcc, "RP LinkCtl: Common Clock on");
+      if (pciePmRetrainLink(hw, caps.root.expCap)) {
+        cfg.ccc = true;
+      } else {
+        cfg.retrainFailed = true;
+        pciePmWriteLinkCtl(hw, kWinCfg, caps.endpoint.expCap, kExpLinkCtlCcc, oldEpCcc, "EP LinkCtl: restore Common Clock");
+        pciePmWriteLinkCtl(hw, kWinDbi, caps.root.expCap, kExpLinkCtlCcc, oldRpCcc, "RP LinkCtl: restore Common Clock");
+      }
+    }
+  }
+
+  if ((caps.root.devCap2 & kExpDevCap2Ltr) && (caps.endpoint.devCap2 & kExpDevCap2Ltr)) {
+    setBits(hw, kWinDbi, caps.root.expCap + kExpDevCtl2, kExpDevCtl2LtrEn, "RP DevCtl2: LTR on");
+    setBits(hw, kWinCfg, caps.endpoint.expCap + kExpDevCtl2, kExpDevCtl2LtrEn, "EP DevCtl2: LTR on");
+    cfg.ltr = true;
+  }
+}
+
+// Level 6 post-CE setup (matching ath12k/pci.c:1159-1174): enable ASPM L1 (L0s off) in RC->EP order
+// (PCIe Base Spec r6.0 §7.5.3.7; aspm.c:1087-1104) and Clock PM on EP (aspm.c:349-362).
+inline void pciePmEnableL1(const Hw &hw, const PciePmState &caps, PciePmConfig &cfg)
+{
+  if (!hw.read || !hw.write || !caps.valid || !caps.root.expCap || !caps.endpoint.expCap) return;
+  if ((caps.root.linkCap & kExpLinkCapAspmL1) && (caps.endpoint.linkCap & kExpLinkCapAspmL1)) {
+    pciePmWriteLinkCtl(hw, kWinDbi, caps.root.expCap, kExpLinkCtlAspmMask, kExpLinkCtlAspmL1, "RP LinkCtl: ASPM L1 on");
+    pciePmWriteLinkCtl(hw, kWinCfg, caps.endpoint.expCap, kExpLinkCtlAspmMask, kExpLinkCtlAspmL1, "EP LinkCtl: ASPM L1 on");
+    cfg.l1 = true;
+  }
+  if (cfg.l1 && (caps.endpoint.linkCap & kExpLinkCapClkPm)) {
+    pciePmWriteLinkCtl(hw, kWinCfg, caps.endpoint.expCap, 0, kExpLinkCtlClkReqEn, "EP LinkCtl: Clock PM on");
+    cfg.clkPm = true;
+  }
+}
+
 }  // namespace sm8750wifi
