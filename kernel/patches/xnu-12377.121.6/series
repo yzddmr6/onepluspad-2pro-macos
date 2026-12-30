@@ -190,3 +190,4 @@ local/arm64-say-who-reset-the-tablet-from-the-PMIC-s-own-log.patch
 local/sysctl-tell-text-recognition-that-this-is-a-virtual-machine.patch
 local/arm64-wake-when-a-key-of-the-keyboard-cover-is-pressed.patch
 local/arm64-start-the-CPUs-one-at-a-time.patch
+local/arm64-filter-single-frame-keyboard-wake-pulses-in-s2idle.patch

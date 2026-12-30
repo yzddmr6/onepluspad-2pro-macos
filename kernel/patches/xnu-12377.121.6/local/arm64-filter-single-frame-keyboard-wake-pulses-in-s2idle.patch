@@ -1,0 +1,269 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wuyi-levard <1681252+wuyi-levard@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 21:30:00 +0800
+Subject: [PATCH] arm64: filter single-frame keyboard wake pulses in s2idle
+
+The keyboard cover's wake line (gpio96) shares the single-wire Pogo TRX bus
+(921600 8N1, oneplus-pogo-keyboard.c POGO_KB_SPEED). While open-lid deep sleep
+keeps the cover's supply on to allow key wakeups (#1029), charging reports
+(0x3b/0x0e, PogoProtocol.h) emit a single ~260 us frame followed ~11.1 ms later
+by a post-TX standby falling edge that leaves gpio96 statically low, waking
+the tablet as piano.keyboard (#1110).
+
+In contrast, real user input in setAwake(false) sleep (short key tap, long key
+hold >300 ms, touchpad tap) retransmits at ~53-56 ms, and cover re-attach emits
+power-on sync/heartbeats at ~85-100 ms.
+
+Add a confirmation state machine (IDLE -> SETTLE -> CONFIRM) in
+sm8750_pm_policy.h driven by sm8750_s2idle_loop when the PDC keyboard line is
+armed:
+- SETTLE (25 ms) absorbs the initial frame and post-TX standby edge while
+  keeping ss3 (CX collapse, k27 0061 / arm64-feed-the-s2idle-watchdog) out so VTIMER and TLMM stay live.
+- On SETTLE -> CONFIRM (120 ms), clear TLMM INTR_STATUS once (without rewriting
+  PDC IRQ_CFG) and wake only on a fresh post-clear falling edge; static low
+  gpio96 in standby does not wake.
+- Enforce !b->closed in sm8750_pm_wake_key and separate non-PDC fallback
+  (!sm8750_pdc_kbd_attached) from lid-closed disarm (!sm8750_pdc_kbd_armed).
+
+Co-Authored-By: Gemini 4 Neon <noreply@google.com>
+---
+diff --git a/osfmk/arm64/sm8750_pm.c b/osfmk/arm64/sm8750_pm.c
+index 77eafc4..621c335 100644
+--- a/osfmk/arm64/sm8750_pm.c
++++ b/osfmk/arm64/sm8750_pm.c
+@@ -2250,7 +2250,7 @@ sm8750_wake_poll(struct sm8750_pm_wake *b)
+ 	bool usb_ok = (b->src & SM8750_SRC_USB) && sm8750_spmi_read(sm8750_typec_apid, 0x0b, &misc, 1) == 0;
+ 	return sm8750_pm_wake_check(b, pon_ok, pon,
+ 	    ((b->src & SM8750_SRC_LID) && !sm8750_pdc_hall_armed) ? erhai_hall[1] : !b->closed,
+-	    (b->src & SM8750_SRC_KEYBOARD) ? sm8750_kbd_status[3] : 0, usb_ok, misc);
++	    usb_ok, misc);
+ }
+ 
+ /* ---- the Gunyah watchdog across the suspend: a holder of k27 0063's owner (machine_routines.c sm8750_watchdog_*) ---- */
+@@ -2686,6 +2686,46 @@ sm8750_handle_hall_irq(struct sm8750_pm_wake *b)
+ 	return opened ? SM8750_WAKE_LID : 0;
+ }
+ 
++static void
++sm8750_kbd_clear_latch(void)
++{
++	if (sm8750_kbd_status != NULL) {
++		/* SM8750 TLMM INTR_STATUS (+0x0c) clears on writing 0 (Linux pinctrl-msm.c / pinctrl-sm8750.c). */
++		sm8750_kbd_status[SM8750_TLMM_INTR_STS_OFF >> 2] = 0u;
++		__builtin_arm_dsb(DSB_SY);
++	}
++}
++
++static bool
++sm8750_kbd_check(struct sm8750_pm_wake *b, bool irq_edge, uint64_t now, uint64_t settle_ticks, uint64_t confirm_ticks)
++{
++	if (sm8750_kbd_status == NULL || (b->src & SM8750_SRC_KEYBOARD) == 0u || b->closed) {
++		b->kbd_state = SM8750_KBD_IDLE;
++		return false;
++	}
++	const uint32_t hall_io = erhai_hall != NULL ? erhai_hall[1] : 0u;
++	const bool tlmm_edge = (sm8750_kbd_status[SM8750_TLMM_INTR_STS_OFF >> 2] & 1u) != 0u;
++	/* Non-PDC slow polling (sm8750_sleep_poll_ms) cannot separate ms-scale bursts without dropping taps. */
++	if (!sm8750_pdc_kbd_attached) {
++		b->kbd_state = SM8750_KBD_IDLE;
++		return tlmm_edge && sm8750_pm_wake_key(b, hall_io);
++	}
++	if (!sm8750_pdc_kbd_armed) {
++		b->kbd_state = SM8750_KBD_IDLE;
++		return false;
++	}
++	/* In CONFIRM, CX stays up (level <= 2, cl5 at most) so TLMM latches every real edge; ignore stale GIC SPIs from SETTLE. */
++	const bool edge = b->kbd_state == SM8750_KBD_CONFIRM ? tlmm_edge : (irq_edge || tlmm_edge);
++	bool clear_latch = false;
++	if (sm8750_pm_wake_kbd_step(b, hall_io, edge, now, settle_ticks, confirm_ticks, &clear_latch)) {
++		return true;
++	}
++	if (clear_latch) {
++		sm8750_kbd_clear_latch();
++	}
++	return false;
++}
++
+ static int
+ sm8750_handle_spmi_irq(void)
+ {
+@@ -2812,6 +2852,8 @@ sm8750_s2idle_loop(struct sm8750_pm_wake *b, cpu_data_t *cdp, struct sm8750_idle
+ 	const uint64_t frq = __builtin_arm_rsr64("CNTFRQ_EL0");
+ 	/* drivers/base/power/main.c / machine_routines.c: GH_WDT_SET_TIME(30000, 32000) -> 10 s feed margin (matches sm8750_wdt_tick). */
+ 	const uint64_t poll = frq / 1000 * sm8750_sleep_poll_ms;
++	const uint64_t kbd_settle_ticks = (frq * SM8750_KBD_SETTLE_US) / 1000000u;
++	const uint64_t kbd_confirm_ticks = (frq * SM8750_KBD_CONFIRM_US) / 1000000u;
+ 	const uint64_t wdt_ticks = 10u * frq;
+ 	const uint64_t limit = (uint64_t)sm8750_sleep_timer_s * frq;
+ 	uint64_t poll_abs = 0;
+@@ -2838,6 +2880,10 @@ sm8750_s2idle_loop(struct sm8750_pm_wake *b, cpu_data_t *cdp, struct sm8750_idle
+ 			break;
+ 		}
+ 		uint64_t now = sm8750_counter();
++		if (sm8750_kbd_check(b, false, now, kbd_settle_ticks, kbd_confirm_ticks)) {
++			reason = SM8750_WAKE_KEYBOARD;
++			break;
++		}
+ 		if (limit != 0 && now - start >= limit) {
+ 			reason = SM8750_WAKE_TIMER;
+ 			break;
+@@ -2851,6 +2897,13 @@ sm8750_s2idle_loop(struct sm8750_pm_wake *b, cpu_data_t *cdp, struct sm8750_idle
+ 		/* PDC-armed wakeups idle until the 10 s Gunyah WDT feed instead of polling every 100 ms. */
+ 		uint64_t step_ticks = need_fast_poll ? poll : wdt_ticks - (now - pinged);
+ 		uint64_t step_abs = need_fast_poll ? poll_abs : wdt_abs;
++		const uint64_t kbd_rem = sm8750_pm_wake_kbd_rem(b, now);
++		const int step_level = sm8750_pm_wake_kbd_level(b, level);
++		if (kbd_rem != 0 && kbd_rem < step_ticks) {
++			step_ticks = kbd_rem;
++			uint64_t rem_ns = (step_ticks * NSEC_PER_SEC) / frq;
++			nanoseconds_to_absolutetime(rem_ns ? rem_ns : 1ULL, &step_abs);
++		}
+ 		if (limit != 0 && now - start + step_ticks > limit) {
+ 			step_ticks = limit - (now - start);
+ 			uint64_t rem_ns = (step_ticks * NSEC_PER_SEC) / frq;
+@@ -2859,7 +2912,7 @@ sm8750_s2idle_loop(struct sm8750_pm_wake *b, cpu_data_t *cdp, struct sm8750_idle
+ 		sm8750_timer_in(step_ticks);
+ 		uint32_t param = 0;
+ 		uint64_t abs = mach_absolute_time();
+-		int l = sm8750_idle_pick(pc, cdp->cpu_number, level, abs, abs + step_abs, &param);
++		int l = sm8750_idle_pick(pc, cdp->cpu_number, step_level, abs, abs + step_abs, &param);
+ 		(void)sm8750_idle_do(cdp, pc, l, param, sm8750_counter(), false);
+ 		if (!came_back) {
+ 			/* SDAM2 0x6f bit 5: the first idle of the loop returned; a reset without it never came back from it. */
+@@ -2882,7 +2935,7 @@ sm8750_s2idle_loop(struct sm8750_pm_wake *b, cpu_data_t *cdp, struct sm8750_idle
+ 			}
+ 		} else if (id == SM8750_PDC_KBD_INTID && sm8750_pdc_kbd_attached) {
+ 			sm8750_pdc_kbd_irqs++;
+-			if (sm8750_pm_wake_key(b, erhai_hall != NULL ? erhai_hall[1] : 0u)) {
++			if (sm8750_pdc_kbd_armed && sm8750_kbd_check(b, true, sm8750_counter(), kbd_settle_ticks, kbd_confirm_ticks)) {
+ 				reason = SM8750_WAKE_KEYBOARD;
+ 				break;
+ 			}
+diff --git a/osfmk/arm64/sm8750_pm_policy.h b/osfmk/arm64/sm8750_pm_policy.h
+index 595f96e..c7803ce 100644
+--- a/osfmk/arm64/sm8750_pm_policy.h
++++ b/osfmk/arm64/sm8750_pm_policy.h
+@@ -121,6 +121,19 @@ sm8750_pm_llcc_island_ok(uint32_t reserved_ways, uint32_t bonus_ways)
+ #define SM8750_TYPEC_VBUS        0x20
+ #define SM8750_TYPEC_SOURCE      0x40    /* the port's role: it supplies the partner */
+ 
++/*
++ * Single-wire Pogo TRX shares gpio96 at 921600 8N1 (oneplus-pogo-keyboard.c POGO_KB_SPEED).
++ * A charging report (0x3b/0x0e, PogoProtocol.h) emits one ~260 us frame followed by a post-TX
++ * standby falling edge (~11 ms) that leaves gpio96 statically low; real input retransmits at
++ * ~53-56 ms and re-attach emits sync/heartbeats at ~85-100 ms (pogo_keyboard_core.c).
++ */
++#define SM8750_KBD_SETTLE_US     25000u  /* past 921600 bps frame (oneplus-pogo-keyboard.c) and post-TX standby edge */
++#define SM8750_KBD_CONFIRM_US    120000u /* covers input retransmit and 100 ms heartbeat (pogo_keyboard_core.c) */
++
++#define SM8750_KBD_IDLE          0u
++#define SM8750_KBD_SETTLE        1u
++#define SM8750_KBD_CONFIRM       2u
++
+ /* What each source read before the suspend. */
+ struct sm8750_pm_wake {
+ 	uint32_t src;                   /* the sources armed */
+@@ -128,6 +141,8 @@ struct sm8750_pm_wake {
+ 	bool     power_in, power_out;   /* the USB-C port takes or gives power */
+ 	bool     closed;                /* the cover, at the last reading */
+ 	uint32_t open_samples;
++	uint8_t  kbd_state;             /* SM8750_KBD_* */
++	uint64_t kbd_until;             /* counter deadline for SETTLE / CONFIRM */
+ };
+ 
+ /* Arm the wanted sources from their first readings (an *_ok false: that source did not read). The cover (the
+@@ -149,6 +164,8 @@ sm8750_pm_wake_arm(struct sm8750_pm_wake *b, uint32_t wanted, bool pon_present,
+ {
+ 	b->src = wanted;
+ 	b->open_samples = 0;
++	b->kbd_state = SM8750_KBD_IDLE;
++	b->kbd_until = 0;
+ 	b->pon_known = pon_ok;
+ 	b->power_down = pon_ok && (pon & SM8750_PON_KPDPWR) != 0;
+ 	b->volume_down = pon_ok && (pon & SM8750_PON_RESIN) != 0;
+@@ -181,7 +198,65 @@ sm8750_pm_wake_cover(struct sm8750_pm_wake *b, uint32_t hall_io)
+ static inline bool
+ sm8750_pm_wake_key(const struct sm8750_pm_wake *b, uint32_t hall_io)
+ {
+-	return (b->src & SM8750_SRC_KEYBOARD) != 0 && (hall_io & 1) != 0;
++	return (b->src & SM8750_SRC_KEYBOARD) != 0 && !b->closed && (hall_io & 1) != 0;
++}
++
++/*
++ * One observation of the keyboard wake line at counter NOW:
++ * - edge: a falling edge was seen (PDC IRQ in IDLE, or TLMM INTR_STATUS bit 0 in CONFIRM).
++ * Static low gpio96 is the cover's post-TX standby state and must not wake.
++ * When *clear_latch becomes true, SETTLE has just transitioned into CONFIRM and the caller must
++ * clear the TLMM latch once so only fresh falling edges during CONFIRM trigger wake.
++ */
++static inline bool
++sm8750_pm_wake_kbd_step(struct sm8750_pm_wake *b, uint32_t hall_io, bool edge, uint64_t now,
++    uint64_t settle_ticks, uint64_t confirm_ticks, bool *clear_latch)
++{
++	*clear_latch = false;
++	if (!sm8750_pm_wake_key(b, hall_io)) {
++		b->kbd_state = SM8750_KBD_IDLE;
++		return false;
++	}
++	if (b->kbd_state == SM8750_KBD_CONFIRM) {
++		if ((int64_t)(now - b->kbd_until) >= 0) {
++			b->kbd_state = SM8750_KBD_IDLE;
++		} else if (edge) {
++			b->kbd_state = SM8750_KBD_IDLE;
++			return true;
++		} else {
++			return false;
++		}
++	}
++	if (b->kbd_state == SM8750_KBD_SETTLE) {
++		if ((int64_t)(now - b->kbd_until) >= 0) {
++			b->kbd_state = SM8750_KBD_CONFIRM;
++			b->kbd_until = now + confirm_ticks;
++			*clear_latch = true;
++		}
++		return false;
++	}
++	if (edge) {
++		b->kbd_state = SM8750_KBD_SETTLE;
++		b->kbd_until = now + settle_ticks;
++	}
++	return false;
++}
++
++/* Remaining counter ticks until the active keyboard phase deadline, or 0 when idle. */
++static inline uint64_t
++sm8750_pm_wake_kbd_rem(const struct sm8750_pm_wake *b, uint64_t now)
++{
++	if (b->kbd_state == SM8750_KBD_IDLE) {
++		return 0;
++	}
++	return (int64_t)(b->kbd_until - now) > 0 ? b->kbd_until - now : 1u;
++}
++
++/* Keep ss3 (level 3, CX collapse where VTIMER stops: k27 0061, arm64-feed-the-s2idle-watchdog) out during SETTLE/CONFIRM; cl5 (2) stays live. */
++static inline int
++sm8750_pm_wake_kbd_level(const struct sm8750_pm_wake *b, int level)
++{
++	return b->kbd_state != SM8750_KBD_IDLE && level > 2 ? 2 : level;
+ }
+ 
+ #define SM8750_PM_WAKE_POWER_KEY    2
+@@ -193,7 +268,7 @@ sm8750_pm_wake_key(const struct sm8750_pm_wake *b, uint32_t hall_io)
+ /* One poll's readings of the armed sources (the others are not read and their values ignored): a wake reason, else 0. The power
+  * key and volume-down wake on their press (released -> pressed), the cover after two open readings in a row. */
+ static inline int
+-sm8750_pm_wake_check(struct sm8750_pm_wake *b, bool pon_ok, uint8_t pon, uint32_t hall_io, uint32_t kbd_status, bool usb_ok,
++sm8750_pm_wake_check(struct sm8750_pm_wake *b, bool pon_ok, uint8_t pon, uint32_t hall_io, bool usb_ok,
+     uint8_t typec_misc)
+ {
+ 	if ((b->src & (SM8750_SRC_POWER | SM8750_SRC_VOLUME_DOWN)) && pon_ok) {
+@@ -217,9 +292,6 @@ sm8750_pm_wake_check(struct sm8750_pm_wake *b, bool pon_ok, uint8_t pon, uint32_
+ 			return SM8750_PM_WAKE_LID;
+ 		}
+ 	}
+-	if ((kbd_status & 1) && sm8750_pm_wake_key(b, hall_io)) {
+-		return SM8750_PM_WAKE_KEYBOARD;
+-	}
+ 	if ((b->src & SM8750_SRC_USB) && usb_ok) {
+ 		const bool in = b->power_in, out = b->power_out;
+ 		sm8750_pm_wake_usb(b, typec_misc);

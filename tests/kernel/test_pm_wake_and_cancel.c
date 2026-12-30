@@ -22,27 +22,96 @@ test_pon_known_and_kbd_latch_wake(void)
 	sm8750_pm_wake_arm(&b, SM8750_SRC_POWER | SM8750_SRC_VOLUME_DOWN, true, false, 0u,
 	    true, 1u, true, 0u, false, 0u);
 	assert(!b.pon_known && b.src == (SM8750_SRC_POWER | SM8750_SRC_VOLUME_DOWN));
-	assert(sm8750_pm_wake_check(&b, false, 0xc0u, 0u, 0u, false, 0u) == 0 && !b.pon_known);
-	assert(sm8750_pm_wake_check(&b, true, 0xc0u, 0u, 0u, false, 0u) == 0 && b.pon_known);
-	assert(sm8750_pm_wake_check(&b, true, 0xc0u, 0u, 0u, false, 0u) == 0);
-	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, 0u, false, 0u) == 0);
-	assert(sm8750_pm_wake_check(&b, true, 0x80u, 0u, 0u, false, 0u) == SM8750_PM_WAKE_POWER_KEY);
+	assert(sm8750_pm_wake_check(&b, false, 0xc0u, 0u, false, 0u) == 0 && !b.pon_known);
+	assert(sm8750_pm_wake_check(&b, true, 0xc0u, 0u, false, 0u) == 0 && b.pon_known);
+	assert(sm8750_pm_wake_check(&b, true, 0xc0u, 0u, false, 0u) == 0);
+	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, false, 0u) == 0);
+	assert(sm8750_pm_wake_check(&b, true, 0x80u, 0u, false, 0u) == SM8750_PM_WAKE_POWER_KEY);
 
-	/* 3. Keyboard wake stays armed when cover open and RAW_STATUS set; firmware clears latch externally. */
-	sm8750_pm_wake_arm(&b, SM8750_SRC_KEYBOARD, true, true, 0u,
-	    true, 1u, true, SM8750_TLMM_RAW_STATUS, false, 0u);
-	assert((b.src & SM8750_SRC_KEYBOARD) != 0u);
-	assert(sm8750_pm_wake_check(&b, true, 0u, 1u, 1u, false, 0u) == SM8750_PM_WAKE_KEYBOARD);
-	assert(sm8750_pm_wake_key(&b, 1u));
+	/* 3. Charging report (0 us frame + ~11.1 ms post-TX standby edge): enters SETTLE (25 ms), absorbs the 11.1 ms edge,
+	 * clears latch once into CONFIRM (120 ms), then times out back to IDLE without clearing the latch at the end (no TOCTOU). */
+	const uint64_t settle = SM8750_KBD_SETTLE_US, confirm = SM8750_KBD_CONFIRM_US;
+	bool clear_latch = false;
+	sm8750_pm_wake_arm(&b, SM8750_SRC_KEYBOARD | SM8750_SRC_USB, true, true, 0u,
+	    true, 1u, true, SM8750_TLMM_RAW_STATUS, true, 0u);
+	assert((b.src & SM8750_SRC_KEYBOARD) != 0u && sm8750_pm_wake_key(&b, 1u));
+	assert(sm8750_pm_wake_kbd_level(&b, 3) == 3);
+	assert(!sm8750_pm_wake_kbd_step(&b, 1u, true, 100u, settle, confirm, &clear_latch));
+	assert(b.kbd_state == SM8750_KBD_SETTLE && !clear_latch && sm8750_pm_wake_kbd_rem(&b, 100u) == settle);
+	assert(sm8750_pm_wake_kbd_level(&b, 3) == 2 && sm8750_pm_wake_kbd_level(&b, 2) == 2 && sm8750_pm_wake_kbd_level(&b, 0) == 0);
+	/* Post-TX standby falling edge at +11.15 ms while still in SETTLE is absorbed; USB check is never masked. */
+	assert(!sm8750_pm_wake_kbd_step(&b, 1u, true, 11250u, settle, confirm, &clear_latch));
+	assert(b.kbd_state == SM8750_KBD_SETTLE && !clear_latch);
+	assert(sm8750_pm_wake_check(&b, true, 0u, 1u, true, 0x29u) == SM8750_PM_WAKE_USB);
+	/* kbd_rem clamps to 1 tick once deadline has passed. */
+	assert(sm8750_pm_wake_kbd_rem(&b, 25100u) == 1u && sm8750_pm_wake_kbd_rem(&b, 26000u) == 1u);
+	/* SETTLE expires at +25 ms -> CONFIRM and requests a single latch clear; quiet line (even statically low) stays in CONFIRM. */
+	assert(!sm8750_pm_wake_kbd_step(&b, 1u, true, 25100u, settle, confirm, &clear_latch));
+	assert(b.kbd_state == SM8750_KBD_CONFIRM && clear_latch && sm8750_pm_wake_kbd_rem(&b, 25100u) == confirm);
+	assert(sm8750_pm_wake_kbd_level(&b, 3) == 2);
+	assert(!sm8750_pm_wake_kbd_step(&b, 1u, false, 25100u, settle, confirm, &clear_latch));
+	assert(b.kbd_state == SM8750_KBD_CONFIRM && !clear_latch);
+	assert(!sm8750_pm_wake_kbd_step(&b, 1u, false, 80000u, settle, confirm, &clear_latch));
+	assert(b.kbd_state == SM8750_KBD_CONFIRM && sm8750_pm_wake_kbd_rem(&b, 80000u) == 65100u);
+	/* Quiet CONFIRM expiry at +145 ms returns to IDLE without clearing latch, restoring deep idle level. */
+	assert(!sm8750_pm_wake_kbd_step(&b, 1u, false, 145100u, settle, confirm, &clear_latch));
+	assert(b.kbd_state == SM8750_KBD_IDLE && !clear_latch && sm8750_pm_wake_kbd_rem(&b, 145100u) == 0u);
+	assert(sm8750_pm_wake_kbd_level(&b, 3) == 3);
 
-	/* 4. The cover closed during the sleep: its keys touch the screen, neither the latch nor the interrupt wakes. */
-	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, 1u, false, 0u) == 0);
+	/* 4. Fresh falling edge in CONFIRM: real key/touchpad retransmit (~53 ms) or cover re-attach sync (~85 ms) wakes. */
+	assert(!sm8750_pm_wake_kbd_step(&b, 1u, true, 200000u, settle, confirm, &clear_latch));
+	assert(!sm8750_pm_wake_kbd_step(&b, 1u, false, 225000u, settle, confirm, &clear_latch) && clear_latch);
+	assert(sm8750_pm_wake_kbd_step(&b, 1u, true, 253250u, settle, confirm, &clear_latch));
+	assert(b.kbd_state == SM8750_KBD_IDLE);
+	/* Re-attach burst during SETTLE followed by sync/heartbeat edge at +85 ms wakes. */
+	assert(!sm8750_pm_wake_kbd_step(&b, 1u, true, 300000u, settle, confirm, &clear_latch));
+	assert(!sm8750_pm_wake_kbd_step(&b, 1u, true, 303300u, settle, confirm, &clear_latch) && !clear_latch);
+	assert(!sm8750_pm_wake_kbd_step(&b, 1u, true, 325000u, settle, confirm, &clear_latch) && clear_latch);
+	assert(sm8750_pm_wake_kbd_step(&b, 1u, true, 385186u, settle, confirm, &clear_latch));
+	assert(b.kbd_state == SM8750_KBD_IDLE);
+	/* Edge arriving at or after CONFIRM expiry (e.g. a later unrelated battery pulse) starts a fresh SETTLE, never wakes. */
+	assert(!sm8750_pm_wake_kbd_step(&b, 1u, true, 400000u, settle, confirm, &clear_latch));
+	assert(!sm8750_pm_wake_kbd_step(&b, 1u, false, 425000u, settle, confirm, &clear_latch) && clear_latch);
+	assert(!sm8750_pm_wake_kbd_step(&b, 1u, true, 545000u, settle, confirm, &clear_latch));
+	assert(b.kbd_state == SM8750_KBD_SETTLE && b.kbd_until == 570000u && !clear_latch);
+	assert(!sm8750_pm_wake_kbd_step(&b, 1u, false, 570000u, settle, confirm, &clear_latch) && clear_latch);
+	assert(!sm8750_pm_wake_kbd_step(&b, 1u, false, 690000u, settle, confirm, &clear_latch));
+	assert(b.kbd_state == SM8750_KBD_IDLE);
+	/* Counter wraparound across UINT64_MAX handles both SETTLE and CONFIRM deadlines safely. */
+	const uint64_t near_max = UINT64_MAX - 10000u;
+	assert(!sm8750_pm_wake_kbd_step(&b, 1u, true, near_max, settle, confirm, &clear_latch));
+	assert(b.kbd_state == SM8750_KBD_SETTLE && sm8750_pm_wake_kbd_rem(&b, near_max) == settle);
+	assert(!sm8750_pm_wake_kbd_step(&b, 1u, false, near_max + 20000u, settle, confirm, &clear_latch));
+	assert(b.kbd_state == SM8750_KBD_SETTLE && sm8750_pm_wake_kbd_rem(&b, near_max + 20000u) == 5000u);
+	assert(!sm8750_pm_wake_kbd_step(&b, 1u, false, near_max + settle, settle, confirm, &clear_latch) && clear_latch);
+	assert(b.kbd_state == SM8750_KBD_CONFIRM && sm8750_pm_wake_kbd_rem(&b, near_max + settle) == confirm);
+	assert(sm8750_pm_wake_kbd_step(&b, 1u, true, near_max + settle + 53000u, settle, confirm, &clear_latch));
+	assert(b.kbd_state == SM8750_KBD_IDLE);
+
+	/* 5. The cover closed during the sleep: cancels SETTLE or CONFIRM and blocks wake even if raw hall_io bounces high. */
+	assert(!sm8750_pm_wake_kbd_step(&b, 1u, true, 700000u, settle, confirm, &clear_latch));
+	assert(b.kbd_state == SM8750_KBD_SETTLE);
 	assert(!sm8750_pm_wake_key(&b, 0u));
+	assert(!sm8750_pm_wake_kbd_step(&b, 0u, true, 725000u, settle, confirm, &clear_latch));
+	assert(b.kbd_state == SM8750_KBD_IDLE && !clear_latch);
+	/* Cover closed during CONFIRM with an edge present must cancel without waking or clearing latch. */
+	assert(!sm8750_pm_wake_kbd_step(&b, 1u, true, 730000u, settle, confirm, &clear_latch));
+	assert(!sm8750_pm_wake_kbd_step(&b, 1u, false, 755000u, settle, confirm, &clear_latch) && clear_latch);
+	assert(b.kbd_state == SM8750_KBD_CONFIRM);
+	assert(!sm8750_pm_wake_kbd_step(&b, 0u, true, 760000u, settle, confirm, &clear_latch));
+	assert(b.kbd_state == SM8750_KBD_IDLE && !clear_latch);
+	/* Once b.closed is recorded, keyboard wake stays blocked even if raw hall_io reads 1 on a sub-5 ms bounce. */
+	b.closed = true;
+	assert(!sm8750_pm_wake_key(&b, 1u));
+	assert(!sm8750_pm_wake_kbd_step(&b, 1u, true, 770000u, settle, confirm, &clear_latch));
+	assert(b.kbd_state == SM8750_KBD_IDLE && !clear_latch);
+	b.closed = false;
 
-	/* 5. The driver refused (no RAW_STATUS: no cover, or one that did not go to sleep): no source at all. */
+	/* 6. The driver refused (no RAW_STATUS: no cover, or one that did not go to sleep): no source at all. */
 	sm8750_pm_wake_arm(&b, SM8750_SRC_KEYBOARD, true, true, 0u, true, 1u, true, 0u, false, 0u);
 	assert(b.src == 0u && !sm8750_pm_wake_key(&b, 1u));
-	assert(sm8750_pm_wake_check(&b, true, 0u, 1u, 1u, false, 0u) == 0);
+	assert(!sm8750_pm_wake_kbd_step(&b, 1u, true, 800000u, settle, confirm, &clear_latch));
+	assert(b.kbd_state == SM8750_KBD_IDLE);
 }
 
 static void
@@ -106,31 +175,31 @@ test_usb_power_wake(void)
 
 	/* A charger comes to an empty port. */
 	sm8750_pm_wake_arm(&b, src, true, true, 0u, true, 1u, true, 0u, true, 0u);
-	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, 0u, true, 0u) == 0);
-	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, 0u, false, 0x29u) == 0);
-	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, 0u, true, 0x29u) == SM8750_PM_WAKE_USB);
+	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, true, 0u) == 0);
+	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, false, 0x29u) == 0);
+	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, true, 0x29u) == SM8750_PM_WAKE_USB);
 	/* It was there before: it leaves without a word, and comes back. */
 	sm8750_pm_wake_arm(&b, src, true, true, 0u, true, 1u, true, 0u, true, 0x29u);
-	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, 0u, true, 0x29u) == 0);
-	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, 0u, true, 0u) == 0);
-	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, 0u, true, 0x29u) == SM8750_PM_WAKE_USB);
+	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, true, 0x29u) == 0);
+	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, true, 0u) == 0);
+	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, true, 0x29u) == SM8750_PM_WAKE_USB);
 	/* A dock we supply: it is pulled, or a charger on it takes over. */
 	sm8750_pm_wake_arm(&b, src, true, true, 0u, true, 1u, true, 0u, true, 0x69u);
-	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, 0u, true, 0x69u) == 0);
-	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, 0u, true, 0x60u) == SM8750_PM_WAKE_USB);
+	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, true, 0x69u) == 0);
+	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, true, 0x60u) == SM8750_PM_WAKE_USB);
 	sm8750_pm_wake_arm(&b, src, true, true, 0u, true, 1u, true, 0u, true, 0x69u);
-	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, 0u, true, 0x29u) == SM8750_PM_WAKE_USB);
+	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, true, 0x29u) == SM8750_PM_WAKE_USB);
 	/* No reading before the suspend: not a source. */
 	sm8750_pm_wake_arm(&b, src, true, true, 0u, true, 1u, true, 0u, false, 0u);
-	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, 0u, true, 0x29u) == 0);
+	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, true, 0x29u) == 0);
 
 	/* A port with nothing in it goes from one role to the other: that is no power. */
 	static const uint8_t open_port[] = { 0x60u, 0x20u, 0x40u, 0x00u };
 	sm8750_pm_wake_arm(&b, src, true, true, 0u, true, 0u, false, 0u, true, open_port[0]);
 	for (unsigned i = 0; i < 8; i++) {
-		assert(sm8750_pm_wake_check(&b, true, 0u, 0u, 0u, true, open_port[i % 4]) == 0);
+		assert(sm8750_pm_wake_check(&b, true, 0u, 0u, true, open_port[i % 4]) == 0);
 	}
-	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, 0u, true, 0x29u) == SM8750_PM_WAKE_USB);
+	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, true, 0x29u) == SM8750_PM_WAKE_USB);
 }
 
 /* The hall line: 0 closed, 1 open. */
@@ -141,22 +210,22 @@ test_cover_wake(void)
 
 	/* Closed at the start: two open readings in a row. */
 	sm8750_pm_wake_arm(&b, SM8750_SRC_LID, true, true, 0u, true, 0u, false, 0u, false, 0u);
-	assert(sm8750_pm_wake_check(&b, true, 0u, 1u, 0u, false, 0u) == 0);
-	assert(sm8750_pm_wake_check(&b, true, 0u, 1u, 0u, false, 0u) == SM8750_PM_WAKE_LID);
+	assert(sm8750_pm_wake_check(&b, true, 0u, 1u, false, 0u) == 0);
+	assert(sm8750_pm_wake_check(&b, true, 0u, 1u, false, 0u) == SM8750_PM_WAKE_LID);
 	/* Open at the start: it stays asleep until the cover has closed and opens again. */
 	sm8750_pm_wake_arm(&b, SM8750_SRC_LID, true, true, 0u, true, 1u, false, 0u, false, 0u);
 	assert(b.src == SM8750_SRC_LID && !b.closed);
 	for (int i = 0; i < 4; i++) {
-		assert(sm8750_pm_wake_check(&b, true, 0u, 1u, 0u, false, 0u) == 0);
+		assert(sm8750_pm_wake_check(&b, true, 0u, 1u, false, 0u) == 0);
 	}
-	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, 0u, false, 0u) == 0);
-	assert(sm8750_pm_wake_check(&b, true, 0u, 1u, 0u, false, 0u) == 0);
-	assert(sm8750_pm_wake_check(&b, true, 0u, 1u, 0u, false, 0u) == SM8750_PM_WAKE_LID);
+	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, false, 0u) == 0);
+	assert(sm8750_pm_wake_check(&b, true, 0u, 1u, false, 0u) == 0);
+	assert(sm8750_pm_wake_check(&b, true, 0u, 1u, false, 0u) == SM8750_PM_WAKE_LID);
 	/* With the interrupt armed: one that comes as it is armed wakes nothing, closing neither, opening does. */
 	sm8750_pm_wake_arm(&b, SM8750_SRC_LID, true, true, 0u, true, 1u, false, 0u, false, 0u);
 	assert(!sm8750_pm_wake_cover(&b, 1u));
 	assert(!sm8750_pm_wake_cover(&b, 0u));
-	assert(sm8750_pm_wake_check(&b, true, 0u, !b.closed, 0u, false, 0u) == 0);
+	assert(sm8750_pm_wake_check(&b, true, 0u, !b.closed, false, 0u) == 0);
 	assert(sm8750_pm_wake_cover(&b, 1u));
 	/* No hall line: not a source. */
 	sm8750_pm_wake_arm(&b, SM8750_SRC_LID, true, true, 0u, false, 0u, false, 0u, false, 0u);
