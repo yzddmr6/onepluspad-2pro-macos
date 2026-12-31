@@ -73,13 +73,14 @@ IOReturn NativeAdrenoRing::poison()
 /* KGSL gen8_fenced_write (ARCHITECTURE 4.13.2): a write that arrives while the GX domain is not ready is dropped and flagged. It is
  * then given again after 10 us, at most 200 times; more than 100 tries is recorded, the 200th failure is an error and poisons the
  * ring (the device goes to recovery). The status is not cleared between tries, as in KGSL and Linux. */
-IOReturn NativeAdrenoRing::writeFenced(uint32_t reg,uint64_t value,unsigned words,uint32_t dropped)
+IOReturn NativeAdrenoRing::writeFenced(uint32_t reg,uint64_t value,unsigned words,uint32_t dropped,Pass pass)
 {
     /* Each half on its own (gen8_fenced_write, a6xx_fenced_write): the first can wake GX and be lost, and the second arrive. */
     if(words>1)if(const IOReturn status=writeFenced(reg,uint32_t(value),1,dropped))return status;
     reg+=words-1;value>>=32*(words-1);
-    ++wptr_.writes;
-    for(uint32_t tries=0;;++tries) {
+    if(pass!=Pass::Resume)++wptr_.writes;
+    /* The first dropped WPTR has already been charged to this same write. */
+    for(uint32_t tries=pass==Pass::Resume?1u:0u;;++tries) {
         if(io_.write32(io_.cookie,reg,uint32_t(value)))return poison();
         if(!io_.fence_status)return kIOReturnSuccess;
         uint32_t status=0;
@@ -94,15 +95,19 @@ IOReturn NativeAdrenoRing::writeFenced(uint32_t reg,uint64_t value,unsigned word
             poison();
             return kIOReturnTimeout;
         }
+        if(pass==Pass::First && !tries) {
+            ++wptr_.retries;
+            return kIOReturnNotReady;
+        }
         if(io_.delay_us)io_.delay_us(io_.cookie,NativeAdrenoRingWptrDelayUs);
         ++wptr_.retries;
     }
 }
-IOReturn NativeAdrenoRing::catchUp()
+IOReturn NativeAdrenoRing::catchUp(Pass pass)
 {
     const uint32_t to=writeIndex();
     if(to==given_)return kIOReturnSuccess;
-    const IOReturn status=writeFenced(regs_.wptr,to,1,A830_AHB_FENCE_STATUS_WRITEDROPPED0);
+    const IOReturn status=writeFenced(regs_.wptr,to,1,A830_AHB_FENCE_STATUS_WRITEDROPPED0,pass);
     if(!status)given_=to;
     return status;
 }
@@ -228,15 +233,15 @@ IOReturn NativeAdrenoRing::submit(const uint32_t *words,size_t word_count,uint32
 {
     return submitWords(words,word_count,fence,RingFenceKernel);
 }
-IOReturn NativeAdrenoRing::submitFramed(const uint32_t *words,size_t word_count,uint32_t *fence)
+IOReturn NativeAdrenoRing::submitFramed(const uint32_t *words,size_t word_count,uint32_t *fence,bool notify)
 {
-    return submitWords(words,word_count,fence,RingFenceFramed);
+    return submitWords(words,word_count,fence,RingFenceFramed,notify);
 }
 IOReturn NativeAdrenoRing::submitRaw(const uint32_t *words,size_t word_count,uint32_t *wptr)
 {
     return submitWords(words,word_count,wptr,RingFenceNone);
 }
-IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,uint32_t *fence,int kind)
+IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,uint32_t *fence,int kind,bool notify)
 {
     if(!fence || !words || !word_count)return kIOReturnBadArgument;
     *fence=0;
@@ -268,7 +273,7 @@ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,u
     __atomic_store_n(&next_,end,__ATOMIC_RELEASE);     /* first: whoever sees the number finds its words */
     if(kind!=RingFenceNone)__atomic_store_n(&issued_,seq,__ATOMIC_RELEASE);
     *fence=kind==RingFenceNone?end:seq;
-    return io_.more(io_.more_cookie);
+    return notify?io_.more(io_.more_cookie):kIOReturnSuccess;
 }
 /* A command buffer of Turnip's turns concurrent binning on and off again, and BR and BV meet each time. BV gets there while BR still works on
  * the command buffer before, and only while BV waits on the ring, not in an IB, does the SQE let BR leave (CP_THREAD_CONTROL in the BV half

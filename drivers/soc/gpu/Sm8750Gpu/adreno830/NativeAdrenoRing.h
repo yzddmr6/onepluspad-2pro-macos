@@ -90,7 +90,7 @@ class NativeAdrenoRing final {
     IOReturn emitPrologue(uint32_t at,bool reset,uint32_t wait,uint32_t *end);
     IOReturn emitFence(uint32_t at,uint32_t seqno,uint32_t *end);
     IOReturn emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *end);
-    IOReturn submitWords(const uint32_t *words,size_t word_count,uint32_t *fence,int kind);
+    IOReturn submitWords(const uint32_t *words,size_t word_count,uint32_t *fence,int kind,bool notify=true);
 public:
     NativeAdrenoRing()=default;
     NativeAdrenoRing(const NativeAdrenoRing &)=delete;
@@ -107,7 +107,7 @@ public:
     IOReturn submit(const uint32_t *words,size_t word_count,uint32_t *fence);
     /* User command buffers: Linux a7xx_submit() framing (BR/BV threads, CCU invalidates, BV timestamp, BR wait) and, on a
      * context change, the A8XX context entry of a6xx_set_pagetable() with both SRAM init writes and the 0x19F wait. */
-    IOReturn submitFramed(const uint32_t *words,size_t word_count,uint32_t *fence);
+    IOReturn submitFramed(const uint32_t *words,size_t word_count,uint32_t *fence,bool notify=true);
     /* For the user words, in front of an IB that begins a command buffer and is not the first; returns how many words it wrote. */
     size_t between(uint32_t *words) const;
     /* Packets without a timestamp fence (CP_ME_INIT, CP_SET_SECURE_MODE: KGSL/Linux spin on RPTR == WPTR instead). wptr
@@ -118,9 +118,10 @@ public:
     /* After packets without a fence, once jobs may come: an idle CP leaves its ring only if a yield was the last thing both its threads read. */
     IOReturn rest();
     /* A write to registers behind the GMU's AHB fence; dropped: the fence status bit that says it did not arrive. */
-    IOReturn writeFenced(uint32_t reg,uint64_t value,unsigned words,uint32_t dropped);
+    enum class Pass {Normal,First,Resume};
+    IOReturn writeFenced(uint32_t reg,uint64_t value,unsigned words,uint32_t dropped,Pass pass=Pass::Normal);
     /* While the CP runs this ring: its write pointer, unless it has that. */
-    IOReturn catchUp();
+    IOReturn catchUp(Pass pass=Pass::Normal);
     /* The CP is about to take the write pointer from the ring's record. */
     uint32_t give() {return given_=writeIndex();}
     /* The client whose submission comes next; a change of client is a context switch (a6xx_set_pagetable()). */

@@ -274,10 +274,74 @@ static void switching()
     CHECK(done({44,43}) && !rings.failed() && rig.faults.empty());
 }
 
+/* Off-lock wait after the first dropped desktop WPTR write: default enabled, fast path when
+ * not dropped, fallback on non-desktop/non-current ring, and permanent-drop timeout/recovery. */
+static void desktopWakeOffLock()
+{
+    Rig rig;
+    Client a(rig);
+    A830Rings &rings=rig.rings;
+    const auto put=[&](unsigned on,uint32_t tag) {
+        uint32_t seq=0;
+        const GpuIb ib=a.ib(tag);
+        return rings.submit(on,1,&ib,1,&seq);
+    };
+    const auto waits=[&] {return rings.offLockWaitsForTest();};
+    const auto wptr=[&](unsigned r) {return rings[r].wptrStats();};
+
+    /* Enabled by default: a dropped desktop write sleeps once off-lock and still completes. */
+    const auto wBefore=wptr(A830Rings::Desktop);
+    rig.drops=2;
+    CHECK(!put(A830Rings::Desktop,50));
+    rig.run();
+    const auto wAfter=wptr(A830Rings::Desktop);
+    CHECK(waits()==1 && wAfter.writes-wBefore.writes==1 && wAfter.retries-wBefore.retries==2);
+    CHECK(rig.ran==Tags{50} && !rings.failed());
+
+    /* Fast path: when the write lands immediately, no sleep occurs. */
+    rig.drops=0;
+    CHECK(!put(A830Rings::Desktop,51));
+    rig.run();
+    CHECK(waits()==1 && (rig.ran==Tags{50,51}) && !rings.failed());
+
+    /* Synchronous override (wait=0): retries stay inline without off-lock sleep. */
+    rings.setWakeWaitUsForTest(0);
+    rig.drops=2;
+    CHECK(!put(A830Rings::Desktop,52));
+    rig.run();
+    CHECK(waits()==1 && (rig.ran==Tags{50,51,52}) && !rings.failed());
+    rings.setWakeWaitUsForTest(A830Rings::WakeWaitUs);
+
+    /* Non-desktop ring never takes the desktop off-lock wait. */
+    rig.drops=2;
+    CHECK(!put(1,53));
+    rig.run();
+    CHECK(waits()==1 && rig.ran.back()==53 && !rings.failed());
+
+    /* Desktop submit while another ring is current falls back to synchronous retry. */
+    CHECK(rings.current()==1);
+    rig.drops=2;
+    CHECK(!put(A830Rings::Desktop,54));
+    rig.run();
+    CHECK(waits()==1 && rig.ran.back()==54 && !rings.failed());
+
+    /* Permanent drop waits once, reports failure, and recovers cleanly. */
+    const uint64_t before=waits();
+    rig.drops=~0u;
+    CHECK(put(A830Rings::Desktop,55) && rings.failed());
+    CHECK(waits()==before+1);
+    rig.drops=0;
+    rig.recover(false);
+    rig.ran.clear();
+    CHECK(!put(A830Rings::Desktop,56));
+    rig.run();
+    CHECK(rig.ran==Tags{56} && !rings.failed() && rig.faults.empty());
+}
+
 int main()
 {
     std::setvbuf(stdout,nullptr,_IONBF,0);
-    shares();desktop();stuckSwitches();ticks();asleep();collapsed();clocks();switching();
+    shares();desktop();stuckSwitches();ticks();asleep();collapsed();clocks();switching();desktopWakeOffLock();
     HostShutdown();
     if(!failures)std::puts("a830 rings: ok");
     return failures!=0;

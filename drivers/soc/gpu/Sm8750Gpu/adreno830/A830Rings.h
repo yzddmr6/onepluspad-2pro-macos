@@ -34,6 +34,14 @@ public:
     /* Any context: ends a switch the CP is done with, gives it what is new in its ring and has it go to another when that one's turn has
      * come. After every submission and every interrupt, and by whoever waits, should an interrupt get lost. */
     void look() override;
+    /* Measured GX IFPC wake takes ~200 us on SM8750; sleeping once off the spinlock avoids most busy-wait retries. */
+    static constexpr uint32_t WakeWaitUs = 140;
+#ifdef GPU_HOST_TEST
+    bool traceForTest=false;
+    uint32_t traceBaseline(unsigned r) const {return traced_[r];}
+    uint64_t offLockWaitsForTest() {GpuHeld held(lock_);return offLockWaits_;}
+    void setWakeWaitUsForTest(uint32_t us) {__atomic_store_n(&wakeWaitUs_,us,__ATOMIC_RELEASE);}
+#endif
 
     IOReturn submit(unsigned ring,uint32_t context,const GpuIb *ibs,unsigned count,uint32_t *seq) override;
     uint32_t completed(unsigned ring) const override {return ring_[ring].completed();}
@@ -66,6 +74,13 @@ private:
     NativeAdrenoRingIo io_{};
     Record *record_[Count]={};
     uint64_t record_iova_[Count]={},smmu_iova_=0;
+    uint32_t wakeWaitUs_=WakeWaitUs;
+    bool wakePending_=false;
+#ifdef GPU_HOST_TEST
+    uint64_t offLockWaits_=0;
+#endif
+    void lookLocked(NativeAdrenoRing::Pass pass);
+    IOReturn notifyDesktop(uint32_t us);
     GpuSpin lock_;
     uint32_t current_=Desktop,next_=Desktop,switching_=0;   /* under lock_, as all below */
     bool stopped_=false,failed_=false;

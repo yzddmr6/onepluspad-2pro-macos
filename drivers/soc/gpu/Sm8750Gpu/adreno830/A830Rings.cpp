@@ -69,7 +69,7 @@ void A830Rings::restart()
     __atomic_store_n(&current_,uint32_t(Desktop),__ATOMIC_RELEASE);
     __atomic_store_n(&switching_,0u,__ATOMIC_RELEASE);
     __atomic_store_n(&failed_,false,__ATOMIC_RELEASE);
-    stopped_=working_=false;waiting_=0;
+    stopped_=working_=wakePending_=false;waiting_=0;
 }
 
 void A830Rings::wipe()
@@ -89,7 +89,9 @@ IOReturn A830Rings::submit(unsigned on,uint32_t context,const GpuIb *ibs,unsigne
     }
     if(count)ring.useContext(context);
     else {packet(A8XX_PM4_CP_NOP,1);words_[words++]=0;}
-    const IOReturn status=ring.submitFramed(words_,words,seq);
+    const uint32_t wait=on==Desktop?__atomic_load_n(&wakeWaitUs_,__ATOMIC_ACQUIRE):0;
+    IOReturn status=ring.submitFramed(words_,words,seq,!wait);
+    if(!status && wait)status=notifyDesktop(wait);
     if(!status)RING_TRACE(kErhaiTraceGpuSubmit,*seq,context,on);
     return status;
 }
@@ -102,16 +104,62 @@ void A830Rings::enter(unsigned ring,uint64_t used)
     __atomic_store_n(&used_[ring],used>start?used:start,__ATOMIC_RELAXED);
 }
 
+/* GpuDevice::drive holds the sleepable device mutex and a power reference throughout placement.
+ * No interrupt, timer or kernel packet enters this path. After the first dropped desktop write
+ * the submitting thread releases the interrupt-disabling ring lock, sleeps once to an exact
+ * deadline, and then finishes the retry sequence. A concurrent look() skips ring updates while
+ * wakePending_ is set so it cannot change rings under this write. */
+IOReturn A830Rings::notifyDesktop(uint32_t us)
+{
+    using Pass=NativeAdrenoRing::Pass;
+    {
+        GpuHeld held(lock_);
+        if(wakePending_)return kIOReturnIOError;
+        const bool eligible=!switching_ && current_==Desktop &&
+            uint32_t(ring_[Desktop].lastSubmitted()-completed(Desktop))==1;
+        lookLocked(eligible?Pass::First:Pass::Normal);
+        if(!wakePending_)return failed()?kIOReturnTimeout:kIOReturnSuccess;
+    }
+    const uint64_t start=GpuNow();
+    const uint64_t until=start+GpuNsToAbs(uint64_t(us)*1000);
+    if(GpuAssertWait(&wakePending_,until,false,true)==GpuWaitWaiting)GpuBlock();
+    if(GpuNow()-start<GpuNsToAbs(NativeAdrenoRingWptrDelayUs*1000))
+        GpuDelayUs(NativeAdrenoRingWptrDelayUs);
+    GpuHeld held(lock_);
+    if(!wakePending_)return kIOReturnIOError;
+    wakePending_=false;
+    if(stopped_ || switching_ || current_!=Desktop)return kIOReturnIOError;
+#ifdef GPU_HOST_TEST
+    ++offLockWaits_;
+#endif
+    lookLocked(Pass::Resume);
+    return failed()?kIOReturnTimeout:kIOReturnSuccess;
+}
+
 void A830Rings::look()
 {
     GpuHeld held(lock_);
-    for(unsigned r=0;r<Count;++r)if(const uint32_t fence=completed(r);fence!=traced_[r]) {
+    if(!wakePending_)lookLocked(NativeAdrenoRing::Pass::Normal);
+}
+
+void A830Rings::lookLocked(NativeAdrenoRing::Pass pass)
+{
+    using Pass=NativeAdrenoRing::Pass;
+    /* Tracing samples completions before catchUp. In normal operation turn() already reads each fence,
+     * so avoid a second scan of all rings under the spinlock. */
+#ifdef GPU_HOST_TEST
+    const bool tracing=traceForTest;
+#else
+    const bool tracing=erhaiTraceOn(&erhai_trace_gpu);
+#endif
+    if(tracing)for(unsigned r=0;r<Count;++r)if(const uint32_t fence=completed(r);fence!=traced_[r]) {
         RING_TRACE(kErhaiTraceGpuRetire,fence,traced_[r],0);
         traced_[r]=fence;
     }
     if(stopped_ || (switching_ && !arrived()))return;
     uint64_t again=0;
-    IOReturn status=ring_[current_].catchUp();
+    IOReturn status=ring_[current_].catchUp(pass);
+    if(status==kIOReturnNotReady && pass==Pass::First) {wakePending_=true;return;}
     if(!status)if(const unsigned to=turn(&again);to!=current_)status=leave(to);
     if(status) {
         stopped_=true;
@@ -133,7 +181,7 @@ unsigned A830Rings::turn(uint64_t *again)
 {
     const uint64_t now=GpuNow(),ahead=GpuNsToAbs(AheadNs);
     charge(now);
-    const bool desktop=busy(Desktop),here=busy(current_);
+    const bool desktop=current_!=Desktop && busy(Desktop),here=busy(current_);
     working_=current_!=Desktop && here;
     unsigned other=current_;                           /* of the applications' other rings */
     for(unsigned r=1;r<Count;++r)if(r!=current_ && busy(r) && (other==current_ || used_[r]<used_[other]))other=r;
