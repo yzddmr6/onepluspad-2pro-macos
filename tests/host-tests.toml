@@ -1331,6 +1331,11 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
 '''
 
 [[test]]
+name = "bench-gpu-microbench-alu"
+paths = ["userland/bench/snapdragon-hackintosh/tools/perf-suite/gpu_microbench.mm", "tests/tools/test_gpu_microbench.py"]
+run = "python3 tests/tools/test_gpu_microbench.py"
+
+[[test]]
 name = "kernel-llcc-island"
 paths = ["kernel/patches/xnu-12377.121.6/", "tests/kernel/series_file.py", "tests/kernel/test_llcc_island.c"]
 run = '''

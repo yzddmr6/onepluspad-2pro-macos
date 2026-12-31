@@ -28,7 +28,7 @@ Keep resolution, refresh rate, power, initial temperature, thread count, tool ve
 
 The conformance program `metal-conformance`, the timer `metal-bench` and the ray traced scene `metal-rays` come with [TurnipMetal](https://github.com/yzddmr6/TurnipMetal); its [docs/TESTING.md](https://github.com/yzddmr6/TurnipMetal/blob/main/docs/TESTING.en.md) says how to build and use them.
 
-`build.py` also makes the measuring tools of [Snapdragon-Hackintosh](https://github.com/sqlsec/Snapdragon-Hackintosh), kept unchanged under `snapdragon-hackintosh/` (its `ORIGIN.toml`), so that results compare with those it publishes for the Snapdragon X Elite:
+`build.py` also makes the measuring tools of [Snapdragon-Hackintosh](https://github.com/sqlsec/Snapdragon-Hackintosh), kept unchanged under `snapdragon-hackintosh/` (its `ORIGIN.toml`), so that results compare with those it publishes for the Snapdragon X Elite, except that `gpu_microbench.mm`'s ALU kernels carry a local fix and its ALU figures are not comparable with upstream's:
 
 - `erhai-mem-bw-macos` and `erhai-mem-bw-linux` (`cpu_mem_bw.c`, both at `-O3`): Read, Write, Copy and Triad DRAM bandwidth over three arrays of `--mb` MiB each (default 256), best and median of `--reps`, for each count in `--threads` (default 1,4,8,12; this SoC has eight cores, so pass `--threads=1,2,8`).
 - `erhai-gpu-microbench` (`gpu_microbench.mm`): Metal device limits, buffer bandwidth, FP32 throughput, dispatch and submit cost, a 1024 SGEMM and a six-pass blur of a 3K texture, with OpenCL device information when OpenCL reports a GPU.

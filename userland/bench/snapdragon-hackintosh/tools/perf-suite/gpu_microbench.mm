@@ -37,36 +37,60 @@ kernel void bw_vec4(device const float4* src [[buffer(0)]],
     dst[gid] = src[gid] * 1.0001f + 0.5f;
 }
 
-kernel void alu_fp32_fma(device float4* dst [[buffer(0)]],
+kernel void alu_fp32_fma(device float* dst [[buffer(0)]],
                          constant uint& iters [[buffer(1)]],
                          uint gid [[thread_position_in_grid]]) {
-    float4 a = float4(float(gid & 255) * 0.001f + 0.1f, 0.2f, 0.3f, 0.4f);
-    float4 b = float4(1.00001f, 0.99999f, 1.00002f, 0.99998f);
-    float4 c = float4(0.0001f, -0.0001f, 0.0002f, -0.0002f);
-    float4 d = float4(0.5f, 0.6f, 0.7f, 0.8f);
+    float a = 1.0000001f + float(gid & 255) * 1e-9f;
+    float b = 1e-7f;
+    float x0 = 0.5f + float(gid & 255) * 1e-5f, x1 = 0.6f, x2 = 0.7f, x3 = 0.8f;
+    float x4 = 0.9f, x5 = 1.0f, x6 = 1.1f, x7 = 1.2f;
     for (uint i = 0; i < iters; i++) {
-        a = fma(a, b, c);
-        d = fma(d, b, a);
-        a = fma(a, b, d);
-        d = fma(d, b, c);
+        x0 = fma(x0, a, b); x1 = fma(x1, a, b); x2 = fma(x2, a, b); x3 = fma(x3, a, b);
+        x4 = fma(x4, a, b); x5 = fma(x5, a, b); x6 = fma(x6, a, b); x7 = fma(x7, a, b);
+        x0 = fma(x0, a, b); x1 = fma(x1, a, b); x2 = fma(x2, a, b); x3 = fma(x3, a, b);
+        x4 = fma(x4, a, b); x5 = fma(x5, a, b); x6 = fma(x6, a, b); x7 = fma(x7, a, b);
+        x0 = fma(x0, a, b); x1 = fma(x1, a, b); x2 = fma(x2, a, b); x3 = fma(x3, a, b);
+        x4 = fma(x4, a, b); x5 = fma(x5, a, b); x6 = fma(x6, a, b); x7 = fma(x7, a, b);
+        x0 = fma(x0, a, b); x1 = fma(x1, a, b); x2 = fma(x2, a, b); x3 = fma(x3, a, b);
+        x4 = fma(x4, a, b); x5 = fma(x5, a, b); x6 = fma(x6, a, b); x7 = fma(x7, a, b);
+        x0 = fma(x0, a, b); x1 = fma(x1, a, b); x2 = fma(x2, a, b); x3 = fma(x3, a, b);
+        x4 = fma(x4, a, b); x5 = fma(x5, a, b); x6 = fma(x6, a, b); x7 = fma(x7, a, b);
+        x0 = fma(x0, a, b); x1 = fma(x1, a, b); x2 = fma(x2, a, b); x3 = fma(x3, a, b);
+        x4 = fma(x4, a, b); x5 = fma(x5, a, b); x6 = fma(x6, a, b); x7 = fma(x7, a, b);
+        x0 = fma(x0, a, b); x1 = fma(x1, a, b); x2 = fma(x2, a, b); x3 = fma(x3, a, b);
+        x4 = fma(x4, a, b); x5 = fma(x5, a, b); x6 = fma(x6, a, b); x7 = fma(x7, a, b);
+        x0 = fma(x0, a, b); x1 = fma(x1, a, b); x2 = fma(x2, a, b); x3 = fma(x3, a, b);
+        x4 = fma(x4, a, b); x5 = fma(x5, a, b); x6 = fma(x6, a, b); x7 = fma(x7, a, b);
     }
-    dst[gid] = a + d;
+    dst[gid] = x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7;
 }
 
-kernel void alu_fp16_fma(device half4* dst [[buffer(0)]],
+kernel void alu_fp16_fma(device half* dst [[buffer(0)]],
                          constant uint& iters [[buffer(1)]],
                          uint gid [[thread_position_in_grid]]) {
-    half4 a = half4(half(gid & 15) * 0.01h + 0.1h, 0.2h, 0.3h, 0.4h);
-    half4 b = half4(0.999h, 1.001h, 0.998h, 1.002h);
-    half4 c = half4(0.001h, -0.001h, 0.002h, -0.002h);
-    half4 d = half4(0.5h, 0.6h, 0.7h, 0.8h);
+    half a = 1.0005h, b = 0.0001h;
+    half g = half(gid & 15) * 0.001h;
+    half x0 = 0.5h + g, x1 = 0.6h + g, x2 = 0.7h + g, x3 = 0.8h + g;
+    half x4 = 0.9h + g, x5 = 1.0h + g, x6 = 1.1h + g, x7 = 1.2h + g;
     for (uint i = 0; i < iters; i++) {
-        a = fma(a, b, c);
-        d = fma(d, b, a);
-        a = fma(a, b, d);
-        d = fma(d, b, c);
+        x0 = fma(x0, a, b); x1 = fma(x1, a, b); x2 = fma(x2, a, b); x3 = fma(x3, a, b);
+        x4 = fma(x4, a, b); x5 = fma(x5, a, b); x6 = fma(x6, a, b); x7 = fma(x7, a, b);
+        x0 = fma(x0, a, b); x1 = fma(x1, a, b); x2 = fma(x2, a, b); x3 = fma(x3, a, b);
+        x4 = fma(x4, a, b); x5 = fma(x5, a, b); x6 = fma(x6, a, b); x7 = fma(x7, a, b);
+        x0 = fma(x0, a, b); x1 = fma(x1, a, b); x2 = fma(x2, a, b); x3 = fma(x3, a, b);
+        x4 = fma(x4, a, b); x5 = fma(x5, a, b); x6 = fma(x6, a, b); x7 = fma(x7, a, b);
+        x0 = fma(x0, a, b); x1 = fma(x1, a, b); x2 = fma(x2, a, b); x3 = fma(x3, a, b);
+        x4 = fma(x4, a, b); x5 = fma(x5, a, b); x6 = fma(x6, a, b); x7 = fma(x7, a, b);
+        x0 = fma(x0, a, b); x1 = fma(x1, a, b); x2 = fma(x2, a, b); x3 = fma(x3, a, b);
+        x4 = fma(x4, a, b); x5 = fma(x5, a, b); x6 = fma(x6, a, b); x7 = fma(x7, a, b);
+        x0 = fma(x0, a, b); x1 = fma(x1, a, b); x2 = fma(x2, a, b); x3 = fma(x3, a, b);
+        x4 = fma(x4, a, b); x5 = fma(x5, a, b); x6 = fma(x6, a, b); x7 = fma(x7, a, b);
+        x0 = fma(x0, a, b); x1 = fma(x1, a, b); x2 = fma(x2, a, b); x3 = fma(x3, a, b);
+        x4 = fma(x4, a, b); x5 = fma(x5, a, b); x6 = fma(x6, a, b); x7 = fma(x7, a, b);
+        x0 = fma(x0, a, b); x1 = fma(x1, a, b); x2 = fma(x2, a, b); x3 = fma(x3, a, b);
+        x4 = fma(x4, a, b); x5 = fma(x5, a, b); x6 = fma(x6, a, b); x7 = fma(x7, a, b);
     }
-    dst[gid] = a + d;
+    dst[gid] = x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7;
 }
 
 kernel void small_noop(device uint* buf [[buffer(0)]],
@@ -263,8 +287,8 @@ int main() {
         {
             const uint32_t elems = 262144; // 256K threads
             const uint32_t iters = 1024;
-            id<MTLBuffer> dst32 = [dev newBufferWithLength:elems * 16 options:MTLResourceStorageModeShared];
-            id<MTLBuffer> dst16 = [dev newBufferWithLength:elems * 8 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> dst32 = [dev newBufferWithLength:elems * 4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> dst16 = [dev newBufferWithLength:elems * 2 options:MTLResourceStorageModeShared];
 
             auto benchALU = [&](id<MTLComputePipelineState> pso, id<MTLBuffer> dst, const char *tag) {
                 id<MTLCommandBuffer> w = [q commandBuffer];
@@ -287,8 +311,8 @@ int main() {
                 }
                 [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
                 double dt = now_ms() - t0;
-                // 4 fma * 4 lanes * 2 flops = 32 flops/iter/thread
-                double tflops = (double)elems * (double)iters * 32.0 * reps / 1e12 / (dt / 1000.0);
+                // 8 fma * 8 unroll * 2 flops = 128 flops/iter/thread
+                double tflops = (double)elems * (double)iters * 128.0 * reps / 1e12 / (dt / 1000.0);
                 printf("BENCH_%s: %.3f TFLOPS (%.2f ms)\n", tag, tflops, dt);
             };
             benchALU(psoFp32, dst32, "ALU_FP32");

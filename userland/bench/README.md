@@ -28,7 +28,7 @@ Sm8750Thermal 的 `kern.erhai_cpu.mode`：0 恢复启动档，1 固定档，2 �
 
 Metal 的一致性测试 `metal-conformance`、计时工具 `metal-bench` 和光线追踪场景 `metal-rays` 随 [TurnipMetal](https://github.com/yzddmr6/TurnipMetal) 交付，构建和用法见它的 [docs/TESTING.zh-CN.md](https://github.com/yzddmr6/TurnipMetal/blob/main/docs/TESTING.md)。
 
-`build.py` 也生成 [Snapdragon-Hackintosh](https://github.com/sqlsec/Snapdragon-Hackintosh) 的测量工具，原样放在 `snapdragon-hackintosh/`（见其 `ORIGIN.toml`），结果可与它公布的 Snapdragon X Elite 数据对比：
+`build.py` 也生成 [Snapdragon-Hackintosh](https://github.com/sqlsec/Snapdragon-Hackintosh) 的测量工具，原样放在 `snapdragon-hackintosh/`（见其 `ORIGIN.toml`），结果可与它公布的 Snapdragon X Elite 数据对比，只是 `gpu_microbench.mm` 的 ALU 内核带有本地修复，其 ALU 数字与上游不可直接比较：
 
 - `erhai-mem-bw-macos` 与 `erhai-mem-bw-linux`（`cpu_mem_bw.c`，两端均 `-O3`）：在三个各 `--mb` MiB（默认 256）的数组上测 Read、Write、Copy、Triad 内存带宽，对 `--threads` 中每个线程数（默认 1,4,8,12；本 SoC 八核，请用 `--threads=1,2,8`）取 `--reps` 次的最佳值与中位数。
 - `erhai-gpu-microbench`（`gpu_microbench.mm`）：Metal 设备限制、缓冲带宽、FP32 吞吐、dispatch 与提交开销、1024 SGEMM、3K 纹理六遍模糊；OpenCL 报告 GPU 时附带其设备信息。
