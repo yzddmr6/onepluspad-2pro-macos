@@ -41,7 +41,7 @@ struct sm8750_wifi_assoc_snapshot {
   int32_t noise_dbm;
   uint32_t rate_mbps;
   uint8_t auth_type;  // SM8750_WIFI_AUTH_*
-  uint8_t cipher;     // 0=open, 4=CCMP-128
+  uint8_t cipher;     // 0=open, 4=CCMP-128, 9=GCMP-256
   uint8_t op_mode;    // 1=station
   uint8_t reserved;
   uint32_t associate_result;

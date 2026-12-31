@@ -360,6 +360,13 @@ inline uint16_t staOwnRsnCaps(const Sta &s)
   return caps;
 }
 
+inline uint32_t staMgmtMicBytes(const Sta &s) { return rsnCipherMicBytes(s.pairwise); }
+
+// IEEE 802.11-2020 sections 12.5.5.3.4 & 12.5.5.4.4 (cf. CCMP nonce Management flag in section 12.5.3.3.4):
+// GCMP's 12-byte nonce (A2 || PN) has no frame-type flag while management replay counters are tracked separately.
+// Unlike Linux net/mac80211/wpa.c:693 (no offset), start host WMI mgmt TX PNs at 2^40 to avoid TCL data PN collision.
+constexpr uint64_t kGcmpMgmtInitialTxPn = 1ull << 40;
+
 // The firmware installed a key of this association.
 inline void staKeyInstalled(Sta &s, bool group)
 {
@@ -370,6 +377,8 @@ inline void staKeyInstalled(Sta &s, bool group)
       // a fresh pairwise TK resets receiver replay state (identical TKs are skipped in NetKeys).
       s.pmf.rxMgmtPnSet = false;
       s.pmf.rxMgmtPn = 0;
+      if (s.pairwise == kRsnCipherGcmp256 && s.pmf.txMgmtPn < kGcmpMgmtInitialTxPn)
+        s.pmf.txMgmtPn = kGcmpMgmtInitialTxPn;
     }
     return;
   }
@@ -597,12 +606,12 @@ inline uint32_t chooseAll(const Sta &s, StaChoice (&out)[kStaCandidatesMax], uin
   return kept;
 }
 
-// The security the profile wants against the network's: open needs an open network; WPA2-PSK prefers
-// PSK-SHA256 (AKM 6) + PMF when offered with BIP-CMAC-128 and CCMP group and otherwise falls back to
-// PSK (AKM 2) when PMF is not required; WPA2-Enterprise mirrors this with 802.1X-SHA256 (AKM 5) + PMF
-// and 802.1X (AKM 1), while WPA2-Enterprise-SHA256 requires AKM 5 + PMF without downgrade; WPA3-SAE
-// requires AKM 8, CCMP pairwise & group, MFPC, BIP-CMAC-128, a valid RSNXE (if present), and an AP
-// RSN[+RSNXE] that fits the 802.1X LINK buffer.
+// The security the profile wants against the network's: open needs an open network; RSN joins prefer GCMP-256
+// over CCMP-128 for pairwise protection and accept CCMP-128 or GCMP-256 as strong group ciphers. WPA2-PSK prefers
+// PSK-SHA256 (AKM 6) + PMF with BIP-CMAC-128 and falls back to PSK (AKM 2) when PMF is not required;
+// WPA2-Enterprise mirrors this with 802.1X-SHA256 (AKM 5) + PMF and 802.1X (AKM 1), while
+// WPA2-Enterprise-SHA256 requires AKM 5 + PMF without downgrade; WPA3-SAE requires AKM 8, strong group cipher,
+// MFPC, BIP-CMAC-128, a valid RSNXE (if present), and an AP RSN[+RSNXE] that fits the 802.1X LINK buffer.
 inline bool selectSecurity(uint8_t security, const ScanEntry &n, SecurityChoice &s)
 {
   const ScanSecurity &sec = n.security;
@@ -614,10 +623,15 @@ inline bool selectSecurity(uint8_t security, const ScanEntry &n, SecurityChoice 
     return !(n.capability & kDot11CapPrivacy) && !sec.rsn && !sec.wpa1;
   }
   if (!sec.rsn || sec.truncated) return false;
-  if (!(sec.pairwise & (1u << kRsnCipherCcmp))) return false;
+  // Matches hostap src/common/wpa_common.c wpa_pick_pairwise_cipher(): prefer GCMP-256 over CCMP-128 when both are offered.
+  const uint8_t chosenPairwise = (sec.pairwise & (1u << kRsnCipherGcmp256)) ? kRsnCipherGcmp256
+                               : (sec.pairwise & (1u << kRsnCipherCcmp))   ? kRsnCipherCcmp
+                                                                           : 0;
+  if (!chosenPairwise) return false;
+  const bool strongGroup = sec.groupCipher == kRsnCipherCcmp || sec.groupCipher == kRsnCipherGcmp256;
   if (security == Sm8750WifiSecSae) {   // WPA3-SAE
     if (!(sec.akm & (1u << kRsnAkmSae))) return false;
-    if (sec.groupCipher != kRsnCipherCcmp) return false;
+    if (!strongGroup) return false;
     if (!(sec.rsnCaps & kRsnCapMfpCapable) || sec.mgmtCipher != kRsnMgmtCipherBipCmac128) return false;
     if (n.rsnxeMalformed) return false;
     const bool h2e = n.rsnxeLength >= 3 && n.rsnxe[0] == kDot11ElementRsnxe &&
@@ -627,20 +641,20 @@ inline bool selectSecurity(uint8_t security, const ScanEntry &n, SecurityChoice 
     s.rsn = true;
     s.saeActive = true;
     s.saeH2e = h2e;
-    s.groupCipher = kRsnCipherCcmp;
-    s.pairwise = kRsnCipherCcmp;
+    s.groupCipher = sec.groupCipher;
+    s.pairwise = chosenPairwise;
     s.akm = kRsnAkmSae;
     return true;
   }
   if (sm8750_wifi_security_is_enterprise(security)) {
     if (!n.rsnElementLength || n.rsnElementLength > sizeof(sm8750_wifi_8021x_link::ap_rsn)) return false;
-    if (sec.groupCipher != kRsnCipherCcmp && sec.groupCipher != kRsnCipherTkip) return false;
+    if (!strongGroup && sec.groupCipher != kRsnCipherTkip) return false;
     const bool canEntPmf = (sec.akm & (1u << kRsnAkm8021xSha256)) != 0 && (sec.rsnCaps & kRsnCapMfpCapable) != 0 &&
-                           sec.mgmtCipher == kRsnMgmtCipherBipCmac128 && sec.groupCipher == kRsnCipherCcmp;
+                           sec.mgmtCipher == kRsnMgmtCipherBipCmac128 && strongGroup;
     if (canEntPmf) {
       s.rsn = true;
-      s.groupCipher = kRsnCipherCcmp;
-      s.pairwise = kRsnCipherCcmp;
+      s.groupCipher = sec.groupCipher;
+      s.pairwise = chosenPairwise;
       s.akm = kRsnAkm8021xSha256;
       return true;
     }
@@ -649,18 +663,18 @@ inline bool selectSecurity(uint8_t security, const ScanEntry &n, SecurityChoice 
     if (!(sec.akm & (1u << kRsnAkm8021x))) return false;
     s.rsn = true;
     s.groupCipher = sec.groupCipher;
-    s.pairwise = kRsnCipherCcmp;
+    s.pairwise = chosenPairwise;
     s.akm = kRsnAkm8021x;
     return true;
   }
   if (security != Sm8750WifiSecWpa2Psk) return false;
-  if (sec.groupCipher != kRsnCipherCcmp && sec.groupCipher != kRsnCipherTkip) return false;
+  if (!strongGroup && sec.groupCipher != kRsnCipherTkip) return false;
   const bool canPmf = (sec.akm & (1u << kRsnAkmPskSha256)) != 0 && (sec.rsnCaps & kRsnCapMfpCapable) != 0 &&
-                      sec.mgmtCipher == kRsnMgmtCipherBipCmac128 && sec.groupCipher == kRsnCipherCcmp;
+                      sec.mgmtCipher == kRsnMgmtCipherBipCmac128 && strongGroup;
   if (canPmf) {
     s.rsn = true;
-    s.groupCipher = kRsnCipherCcmp;
-    s.pairwise = kRsnCipherCcmp;
+    s.groupCipher = sec.groupCipher;
+    s.pairwise = chosenPairwise;
     s.akm = kRsnAkmPskSha256;
     return true;
   }
@@ -668,7 +682,7 @@ inline bool selectSecurity(uint8_t security, const ScanEntry &n, SecurityChoice 
   if (!(sec.akm & (1u << kRsnAkmPsk))) return false;
   s.rsn = true;
   s.groupCipher = sec.groupCipher;
-  s.pairwise = kRsnCipherCcmp;
+  s.pairwise = chosenPairwise;
   s.akm = kRsnAkmPsk;
   return true;
 }
@@ -772,7 +786,7 @@ inline bool postFrame(Sta &s, unsigned which, uint32_t length, uint8_t subtype, 
 inline bool postSaQuery(Sta &s, uint8_t action, uint16_t id)
 {
   constexpr uint32_t slot = kAssocFrameBytes / 8;
-  static_assert(slot >= kSaQueryBytes);
+  static_assert(slot >= kSaQueryMaxBytes);
   const StaDma &all = s.env.frame[kStaFrameAssoc];
   const uint32_t at = ((id & 3u) | (action == kSaQueryResponse ? 4u : 0u)) * slot;
   if (!all.va || all.bytes < at + slot) return false;
@@ -784,7 +798,7 @@ inline bool postSaQuery(Sta &s, uint8_t action, uint16_t id)
   tx.freq = 0;   // the device's own channel
   tx.bus = d.bus;
   tx.frame = d.va;
-  tx.bytes = dot11BuildSaQuery(d.va, d.bytes, s.env.ownMac, s.bssid, ++s.seq, action, id, pn);
+  tx.bytes = dot11BuildSaQuery(d.va, d.bytes, s.env.ownMac, s.bssid, ++s.seq, action, id, pn, staMgmtMicBytes(s));
   if (!tx.bytes || !post(s, [&](WmiWriter &w, uint8_t *b, uint32_t c) { return assocBuildMgmtTx(w, b, c, tx); })) return false;
   s.pmf.txMgmtPn = pn;
   s.lastFrameCheck = frameCheck(s, d, tx.bytes, kDot11Action, true);
@@ -830,7 +844,9 @@ inline bool saQueryHeard(Sta &s, const uint8_t *f, uint32_t length)
   uint8_t action = 0;
   uint16_t id = 0;
   uint64_t pn = 0;
-  if (!staPmfActive(s) || !s.pmf.txProtected || !dot11ParseSaQuery(f, length, s.env.ownMac, s.bssid, action, id, pn)) return false;
+  if (!staPmfActive(s) || !s.pmf.txProtected ||
+      !dot11ParseSaQuery(f, length, s.env.ownMac, s.bssid, action, id, pn, staMgmtMicBytes(s)))
+    return false;
   StaSaQuery &q = s.saQuery;
   if (!staMgmtPnTake(s.pmf, pn)) {
     ++s.pmfDropped;
@@ -1339,7 +1355,8 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
   case kWmiEvtMgmtRx: {
     WmiMgmtRx rx;
     if (!wmiParseMgmtRx(rx, payload, length)) return false;
-    const Dot11Answer a = s.choice.found ? dot11Classify(rx.frame, rx.bytes, s.env.ownMac, s.bssid) : Dot11Answer{};
+    const Dot11Answer a =
+        s.choice.found ? dot11Classify(rx.frame, rx.bytes, s.env.ownMac, s.bssid, staMgmtMicBytes(s)) : Dot11Answer{};
     if (rx.status & kWmiRxStatusBad) {
       if (!(rx.status & kWmiRxStatusErrCrc) && s.step == kStaAssociated && a.fromBssid && a.toUs &&
           (a.kind == kDot11AnsDeauth || a.kind == kDot11AnsDisassoc))
@@ -1789,7 +1806,7 @@ inline int staRun(Sta &s, uint64_t nowMs)
         const bool protect = staPmfActive(s) && s.pmf.txProtected;
         uint64_t nextPn = s.pmf.txMgmtPn;
         const uint32_t length = dot11BuildDeauth(d.va, d.bytes, s.env.ownMac, s.bssid, ++s.seq, kDot11ReasonLeaving,
-                                                 protect, protect ? &nextPn : nullptr);
+                                                 protect, protect ? &nextPn : nullptr, staMgmtMicBytes(s));
         if (length && postFrame(s, kStaFrameDeauth, length, kDot11Deauth, protect)) {
           if (protect) s.pmf.txMgmtPn = nextPn;
           s.deauthSent = true;

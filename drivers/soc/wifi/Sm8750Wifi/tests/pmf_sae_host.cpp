@@ -1395,6 +1395,138 @@ static void testPmfPairwiseKeyResetsMgmtPn()
   CHECK(r.sent.size() == 3);
 }
 
+static void testGcmp256SelectionAndPmfMic()
+{
+  // 1. Enterprise RSN IE: Group=CCMP-128 (4), Pairwise={GCMP-256 (9), CCMP-128 (4)},
+  //    AKM={802.1X-SHA256 (5)}, RSNCaps=0x00e8 (MFPR|MFPC), Group Mgmt=BIP-CMAC-128 (6).
+  static const uint8_t kEnterpriseGcmpRsn[] = {
+      0x30, 0x1e, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x02, 0x00, 0x00, 0x0f, 0xac, 0x09, 0x00, 0x0f, 0xac, 0x04,
+      0x01, 0x00, 0x00, 0x0f, 0xac, 0x05, 0xe8, 0x00, 0x00, 0x00, 0x00, 0x0f, 0xac, 0x06};
+  ScanEntry entry{};
+  std::memcpy(entry.rsnElement, kEnterpriseGcmpRsn, sizeof kEnterpriseGcmpRsn);
+  entry.rsnElementLength = sizeof kEnterpriseGcmpRsn;
+  wmiParseRsn(entry.security, kEnterpriseGcmpRsn + 2, sizeof kEnterpriseGcmpRsn - 2);
+  stadetail::SecurityChoice sel;
+  CHECK(stadetail::selectSecurity(Sm8750WifiSecWpa2EnterpriseSha256, entry, sel));
+  CHECK(sel.rsn && sel.groupCipher == kRsnCipherCcmp && sel.pairwise == kRsnCipherGcmp256 &&
+        sel.akm == kRsnAkm8021xSha256);
+  // GCMP-256-only pairwise and group cipher on WPA3-SAE is accepted.
+  ScanEntry gcmpOnly = entry;
+  gcmpOnly.security.groupCipher = kRsnCipherGcmp256;
+  gcmpOnly.security.pairwise = 1u << kRsnCipherGcmp256;
+  gcmpOnly.security.akm = 1u << kRsnAkmSae;
+  CHECK(stadetail::selectSecurity(Sm8750WifiSecSae, gcmpOnly, sel));
+  CHECK(sel.saeActive && sel.groupCipher == kRsnCipherGcmp256 && sel.pairwise == kRsnCipherGcmp256);
+  // PSK-SHA256 also prefers GCMP-256 over CCMP-128.
+  ScanEntry pskGcmp = entry;
+  pskGcmp.security.akm = 1u << kRsnAkmPskSha256;
+  CHECK(stadetail::selectSecurity(Sm8750WifiSecWpa2Psk, pskGcmp, sel));
+  CHECK(sel.rsn && sel.pairwise == kRsnCipherGcmp256 && sel.akm == kRsnAkmPskSha256);
+  // Unsupported GCMP-128-only (00-0F-AC:8) pairwise cipher is rejected.
+  ScanEntry gcmp128Only = gcmpOnly;
+  gcmp128Only.security.pairwise = 1u << 8;
+  CHECK(!stadetail::selectSecurity(Sm8750WifiSecSae, gcmp128Only, sel));
+
+  // 2. Protected management frames under GCMP-256 encode PN > 2^40 in the wire IV header with 16-byte MIC tailroom
+  //    and keep TX PN monotonic across pairwise rekey; CCMP-128 starts at PN 1 with 8-byte MIC tailroom.
+  {
+    Sta gs;
+    gs.rsn = true;
+    gs.akm = kRsnAkm8021xSha256;
+    gs.pairwise = kRsnCipherGcmp256;
+    staKeyInstalled(gs, false);
+    uint8_t frame[128];
+    std::memset(frame, 0xaa, sizeof frame);
+    const uint32_t gLen = dot11BuildDeauth(frame, sizeof frame, kOwn, kAp, 1, kDot11ReasonLeaving, true,
+                                           &gs.pmf.txMgmtPn, staMgmtMicBytes(gs));
+    CHECK(gLen == kDot11HeaderBytes + kCcmpHdrBytes + 2u + kGcmpMicBytes);
+    CHECK((frame[kDot11HeaderBytes + 3] & kCcmpExtIv) == kCcmpExtIv);
+    uint64_t wirePn = 0;
+    CHECK(dot11CcmpReadPn(frame + kDot11HeaderBytes, wirePn) && wirePn == (1ull << 40) + 1ull);
+    for (uint32_t i = gLen - kGcmpMicBytes; i < gLen; ++i) CHECK(frame[i] == 0u);
+    const uint32_t gSaLen = dot11BuildSaQuery(frame, sizeof frame, kOwn, kAp, 2, kSaQueryResponse, 0x55aa,
+                                              gs.pmf.txMgmtPn, staMgmtMicBytes(gs));
+    CHECK(gSaLen == kSaQueryMaxBytes && dot11CcmpReadPn(frame + kDot11HeaderBytes, wirePn) &&
+          wirePn == (1ull << 40) + 2ull);
+    // Pairwise rekey keeps TX PN strictly monotonic (never stepping backwards into an in-flight PN).
+    staKeyInstalled(gs, false);
+    const uint32_t gRekeyLen = dot11BuildDeauth(frame, sizeof frame, kOwn, kAp, 3, kDot11ReasonLeaving, true,
+                                                &gs.pmf.txMgmtPn, staMgmtMicBytes(gs));
+    CHECK(gRekeyLen == gLen && dot11CcmpReadPn(frame + kDot11HeaderBytes, wirePn) && wirePn == (1ull << 40) + 3ull);
+    // Under CCMP-128, a fresh association's management TX starts at PN 1 with an 8-byte MIC.
+    Sta cs;
+    cs.rsn = true;
+    cs.akm = kRsnAkm8021xSha256;
+    cs.pairwise = kRsnCipherCcmp;
+    staKeyInstalled(cs, false);
+    const uint32_t cLen = dot11BuildDeauth(frame, sizeof frame, kOwn, kAp, 4, kDot11ReasonLeaving, true,
+                                           &cs.pmf.txMgmtPn, staMgmtMicBytes(cs));
+    CHECK(cLen == kDot11HeaderBytes + kCcmpHdrBytes + 2u + kCcmpMicBytes &&
+          dot11CcmpReadPn(frame + kDot11HeaderBytes, wirePn) && wirePn == 1ull);
+  }
+
+  // 3. 16-byte GCMP MIC length enforcement across Deauth and SA Query TX/RX.
+  uint8_t buf[128];
+  uint64_t txPn = 10;
+  const uint32_t deauthLen = dot11BuildDeauth(buf, sizeof buf, kOwn, kAp, 1, kDot11ReasonLeaving, true, &txPn, kGcmpMicBytes);
+  CHECK(deauthLen == kDot11HeaderBytes + kCcmpHdrBytes + 2 + kGcmpMicBytes && txPn == 11);
+  std::memcpy(buf + 4, kOwn, 6);
+  std::memcpy(buf + 10, kAp, 6);
+  CHECK(dot11Classify(buf, deauthLen - 1, kOwn, kAp, kGcmpMicBytes).kind == kDot11AnsNone);
+  const Dot11Answer da = dot11Classify(buf, deauthLen, kOwn, kAp, kGcmpMicBytes);
+  CHECK(da.kind == kDot11AnsDeauth && da.protectedFrame && da.pn == 11 && da.reason == kDot11ReasonLeaving);
+
+  const uint32_t saLen = dot11BuildSaQuery(buf, sizeof buf, kOwn, kAp, 2, kSaQueryRequest, 0x1234, txPn, kGcmpMicBytes);
+  CHECK(saLen == kSaQueryMaxBytes && txPn == 12);
+  std::memcpy(buf + 4, kOwn, 6);
+  std::memcpy(buf + 10, kAp, 6);
+  uint8_t act = 0;
+  uint16_t tid = 0;
+  uint64_t rxPn = 0;
+  CHECK(!dot11ParseSaQuery(buf, saLen - 1, kOwn, kAp, act, tid, rxPn, kGcmpMicBytes));
+  CHECK(dot11ParseSaQuery(buf, saLen, kOwn, kAp, act, tid, rxPn, kGcmpMicBytes) && act == kSaQueryRequest &&
+        tid == 0x1234 && rxPn == 12);
+
+  // 4. End-to-end Sta state machine (staOnEvent/staRun/staStop) under GCMP-256 pairwise:
+  //    SA Query response and protected teardown deauth both emit 16-byte MICs and PN > 2^40.
+  {
+    SaQueryRig r(kRsnAkm8021xSha256);
+    r.s.pairwise = kRsnCipherGcmp256;
+    r.s.pmf = StaPmf{};
+    staKeyInstalled(r.s, false);
+    std::vector<uint8_t> req(kSaQueryMaxBytes, 0);
+    uint64_t apPn = 19;
+    CHECK(dot11BuildSaQuery(req.data(), uint32_t(req.size()), kAp, kOwn, 1, kSaQueryRequest, 0x7788, apPn,
+                            kGcmpMicBytes) == kSaQueryMaxBytes);
+    std::memcpy(req.data() + 16, kAp, 6);
+    // A truncated CCMP-sized (8-byte MIC) SA Query is rejected when GCMP-256 is active.
+    r.hear(std::vector<uint8_t>(req.begin(), req.begin() + kSaQueryBytes));
+    r.run(10);
+    CHECK(r.sent.empty() && r.stays());
+    // A valid 16-byte-MIC SA Query is answered with a 16-byte-MIC response and PN = 2^40 + 1.
+    r.hear(req);
+    r.run(10);
+    CHECK(r.sent.size() == 1 && r.stays());
+    uint64_t outPn = 0;
+    CHECK(r.sent[0].size() == kSaQueryMaxBytes &&
+          dot11CcmpReadPn(r.sent[0].data() + kDot11HeaderBytes, outPn) && outPn == (1ull << 40) + 1ull);
+    // Protected teardown Deauth carries 16-byte MIC tailroom and monotonic PN = 2^40 + 2.
+    r.s.peerCreated = true;
+    staStop(r.s, r.now);
+    r.now += 50;
+    staRun(r.s, r.now);
+    CHECK(r.s.outLength > 4);
+    uint32_t cmdSize = 0;
+    const uint8_t *cmd = wmiFind(r.s.out + 4, r.s.outLength - 4, kWmiTagMgmtTxSendCmd, &cmdSize);
+    CHECK(cmd != nullptr);
+    const uint32_t deauthBytes = wmiGet(cmd, 5);
+    const uint8_t *deauthFrame = r.window.data() + (wmiGet(cmd, 3) - 0x10000000u);
+    CHECK(deauthBytes == kDot11HeaderBytes + kCcmpHdrBytes + 2u + kGcmpMicBytes &&
+          deauthFrame[0] == kDot11Deauth && (deauthFrame[1] & 0x40u) == 0x40u &&
+          dot11CcmpReadPn(deauthFrame + kDot11HeaderBytes, outPn) && outPn == (1ull << 40) + 2ull);
+  }
+}
+
 int main()
 {
   testRfc4493Cmac();
@@ -1411,6 +1543,7 @@ int main()
   testSaQuery();
   testStaleGroupKey();
   testPmfPairwiseKeyResetsMgmtPn();
+  testGcmp256SelectionAndPmfMic();
   if (failures) {
     std::printf("pmf_sae_host: %d failure(s)\n", failures);
     return 1;

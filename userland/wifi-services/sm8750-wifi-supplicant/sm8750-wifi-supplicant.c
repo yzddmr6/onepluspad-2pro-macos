@@ -341,13 +341,28 @@ static int parse_key_data(const uint8_t *d, size_t n, const uint8_t *ap_rsn, siz
 }
 
 // ------------------------------------------------------------------------------------------------------- the exchange
+// IEEE 802.11-2020 table 9-149 cipher suite types and §12.7.1.3 PTK lengths (KCK 16 + KEK 16 + TK 16 or 32).
+#define SM8750_CIPHER_CCMP128 4
+#define SM8750_CIPHER_GCMP256 9
+#define SM8750_PTK_MAX_LEN 64
+
+static size_t pairwise_tk_len(uint8_t cipher)
+{
+  return cipher == SM8750_CIPHER_GCMP256 ? 32u : 16u;
+}
+
+static size_t pairwise_ptk_len(uint8_t cipher)
+{
+  return 32u + pairwise_tk_len(cipher);
+}
+
 struct handshake {
   uint32_t generation;
   int state;                        // 0 waiting for message 1, 1 message 2 sent, 2 done (keys handed over)
   uint8_t aa[6], spa[6], anonce[32], snonce[32], replay[8];
   bool replay_seen;
-  uint8_t ptk[48];                  // active PTK: KCK 16, KEK 16, TK 16 (CCMP-128)
-  uint8_t next_ptk[48];             // candidate PTK derived on M1, committed to ptk only after M3 verifies
+  uint8_t ptk[SM8750_PTK_MAX_LEN];      // active PTK: KCK 16, KEK 16, TK 16 (CCMP-128) or 32 (GCMP-256)
+  uint8_t next_ptk[SM8750_PTK_MAX_LEN]; // candidate PTK derived on M1, committed to ptk only after M3 verifies
   bool have_next_ptk;
   uint8_t ap_rsn[64], own_rsn[64];
   size_t ap_rsn_len, own_rsn_len;
@@ -393,7 +408,7 @@ static int send_auth(send_fn send, void *ctx, uint32_t generation, uint16_t tx, 
   return rc;
 }
 
-static void derive_ptk_into(const uint8_t pmk[32], const struct handshake *h, uint8_t out_ptk[48])
+static void derive_ptk_into(const uint8_t pmk[32], const struct handshake *h, uint8_t out_ptk[SM8750_PTK_MAX_LEN])
 {
   uint8_t data[76];
   bool aa_first = memcmp(h->aa, h->spa, 6) < 0;
@@ -402,10 +417,12 @@ static void derive_ptk_into(const uint8_t pmk[32], const struct handshake *h, ui
   bool an_first = memcmp(h->anonce, h->snonce, 32) < 0;
   memcpy(data + 12, an_first ? h->anonce : h->snonce, 32);
   memcpy(data + 44, an_first ? h->snonce : h->anonce, 32);
+  size_t ptk_len = pairwise_ptk_len(h->pairwise);
+  memset(out_ptk, 0, SM8750_PTK_MAX_LEN);
   if (akm_uses_sha256(h->akm))
-    kdf_sha256(pmk, 32, "Pairwise key expansion", data, sizeof data, out_ptk, 48);
+    kdf_sha256(pmk, 32, "Pairwise key expansion", data, sizeof data, out_ptk, ptk_len);
   else
-    prf_sha1(pmk, 32, "Pairwise key expansion", data, sizeof data, out_ptk, 48);
+    prf_sha1(pmk, 32, "Pairwise key expansion", data, sizeof data, out_ptk, ptk_len);
   wipe(data, sizeof data);
 }
 
@@ -496,15 +513,18 @@ static int on_eapol(const uint8_t pmk[32], struct handshake *h, const uint8_t *f
     size_t n = build_key(h->akm, out, (uint16_t)(ver | KI_PAIRWISE | KI_MIC | KI_SECURE), h->replay, NULL, NULL, 0, cand_kck);
     int rc = send_eapol(send, ctx, h, out, n);
     say("four-way message 3 (%zu bytes) checked, answered with message 4 (%zu bytes): %d", len, n, rc);
-    int r1 = send_key(send, ctx, h, 0, 0, h->pairwise ? h->pairwise : 4, cand_tk, 16, 0);
+    const uint8_t pw = h->pairwise ? h->pairwise : SM8750_CIPHER_CCMP128;
+    const uint8_t tk_len = (uint8_t)pairwise_tk_len(pw);
+    int r1 = send_key(send, ctx, h, 0, 0, pw, cand_tk, tk_len, 0);
     int r2 = send_key(send, ctx, h, 1, pk.gtk_index, h->group ? h->group : 4, pk.gtk, (uint8_t)pk.gtk_len, le64_of(f + K_RSC));
     int r3 = 0;
     if (pk.have_igtk) r3 = send_key(send, ctx, h, 1, pk.igtk_index, 7, pk.igtk, 16, pk.igtk_ipn);
     if (pk.have_igtk)
-      say("keys handed over: pairwise %d, group (index %u, %zu bytes) %d, igtk (index %u) %d",
-          r1, pk.gtk_index, pk.gtk_len, r2, pk.igtk_index, r3);
+      say("keys handed over: pairwise %d (cipher %u, %u bytes), group (index %u, %zu bytes) %d, igtk (index %u) %d",
+          r1, pw, tk_len, pk.gtk_index, pk.gtk_len, r2, pk.igtk_index, r3);
     else
-      say("keys handed over: pairwise %d, group (index %u, %zu bytes) %d", r1, pk.gtk_index, pk.gtk_len, r2);
+      say("keys handed over: pairwise %d (cipher %u, %u bytes), group (index %u, %zu bytes) %d",
+          r1, pw, tk_len, pk.gtk_index, pk.gtk_len, r2);
     wipe(&pk, sizeof pk);
     if (h->have_next_ptk) {
       memcpy(h->ptk, h->next_ptk, sizeof h->ptk);
@@ -1017,7 +1037,8 @@ struct model {
   int eapol_tx, keys, key_group_index, igtk_index, auth_tx;
   struct sm8750_wifi_8021x_auth last_auth;
   uint64_t igtk_rsc;
-  uint8_t tk[16], gtk_got[16], igtk_got[16];
+  uint8_t tk[32], gtk_got[32], igtk_got[16];
+  uint8_t tk_len, tk_cipher, gtk_got_len;
 };
 
 static int model_send(void *ctx, uint16_t type, const void *body, size_t body_len, const void *tail, size_t tail_len)
@@ -1035,10 +1056,13 @@ static int model_send(void *ctx, uint16_t type, const void *body, size_t body_le
       m->igtk_index = k->index;
       m->igtk_rsc = k->rsc;
     } else if (k->group) {
-      memcpy(m->gtk_got, k->key, 16);
+      memcpy(m->gtk_got, k->key, k->key_len <= sizeof m->gtk_got ? k->key_len : sizeof m->gtk_got);
+      m->gtk_got_len = k->key_len;
       m->key_group_index = k->index;
     } else {
-      memcpy(m->tk, k->key, 16);
+      memcpy(m->tk, k->key, k->key_len <= sizeof m->tk ? k->key_len : sizeof m->tk);
+      m->tk_len = k->key_len;
+      m->tk_cipher = k->cipher;
     }
     m->keys++;
   }
@@ -1449,6 +1473,85 @@ static int self_test(void)
   replay[7] = 3;
   n = build_key(5, f, 3 | KI_PAIRWISE | KI_ACK | KI_MIC | KI_INSTALL | KI_SECURE | KI_ENCRYPTED, replay, m5.anonce, wk, (uint16_t)wkl, a5.ptk);
   check(on_eapol(m5.pmk, &h5_noigtk, f, n, model_send, &m5) < 0, "AKM 5: M3 without IGTK is rejected");
+  // GCMP-256 (cipher 9, 64-byte PTK / 32-byte TK + 32-byte GTK) 4-way handshake with BIGTK KDE (00-0F-AC:14) ignored.
+  struct model mg = {0};
+  uint8_t gcmp_gtk[32];
+  for (int i = 0; i < 6; i++) { mg.aa[i] = (uint8_t)(0x42 + i); mg.spa[i] = (uint8_t)(0x52 + i); }
+  arc4random_buf(mg.anonce, 32);
+  arc4random_buf(gcmp_gtk, sizeof gcmp_gtk);
+  arc4random_buf(mg.igtk, 16);
+  struct handshake hg = {0};
+  hg.generation = 88;
+  memcpy(hg.aa, mg.aa, 6); memcpy(hg.spa, mg.spa, 6);
+  const uint8_t rsn_gcmp[] = {
+      48, 26, 1, 0, 0x00, 0x0f, 0xac, 9, 1, 0, 0x00, 0x0f, 0xac, 9, 1, 0, 0x00, 0x0f, 0xac, 5, 0xc0, 0, 0, 0,
+      0x00, 0x0f, 0xac, 6};
+  const uint8_t own_gcmp[] = {
+      48, 20, 1, 0, 0x00, 0x0f, 0xac, 9, 1, 0, 0x00, 0x0f, 0xac, 9, 1, 0, 0x00, 0x0f, 0xac, 5, 0xc0, 0};
+  memcpy(hg.ap_rsn, rsn_gcmp, sizeof rsn_gcmp); hg.ap_rsn_len = sizeof rsn_gcmp;
+  memcpy(hg.own_rsn, own_gcmp, sizeof own_gcmp); hg.own_rsn_len = sizeof own_gcmp;
+  hg.pairwise = SM8750_CIPHER_GCMP256; hg.group = SM8750_CIPHER_GCMP256; hg.akm = 5;
+  replay[7] = 1;
+  n = build_key(5, f, 3 | KI_PAIRWISE | KI_ACK, replay, mg.anonce, NULL, 0, zero16);
+  check(on_eapol(pmk, &hg, f, n, model_send, &mg) == 0 && mg.eapol_tx == 1 && hg.state == 1,
+        "GCMP-256 AKM 5: M1 answered with M2");
+  struct handshake ag = hg;
+  memcpy(ag.snonce, mg.last + K_NONCE, 32);
+  memcpy(ag.anonce, mg.anonce, 32);
+  derive_ptk(pmk, &ag);
+  uint8_t kdg[176], wkg[192];
+  size_t klg = 0, wklg = sizeof wkg;
+  memcpy(kdg + klg, rsn_gcmp, sizeof rsn_gcmp); klg += sizeof rsn_gcmp;
+  kdg[klg++] = 0xdd; kdg[klg++] = 38; kdg[klg++] = 0x00; kdg[klg++] = 0x0f; kdg[klg++] = 0xac; kdg[klg++] = 1;
+  kdg[klg++] = 1; kdg[klg++] = 0; memcpy(kdg + klg, gcmp_gtk, sizeof gcmp_gtk); klg += sizeof gcmp_gtk;
+  kdg[klg++] = 0xdd; kdg[klg++] = 28; kdg[klg++] = 0x00; kdg[klg++] = 0x0f; kdg[klg++] = 0xac; kdg[klg++] = 9;
+  kdg[klg++] = 4; kdg[klg++] = 0; memset(kdg + klg, 0, 6); klg += 6; memcpy(kdg + klg, mg.igtk, 16); klg += 16;
+  kdg[klg++] = 0xdd; kdg[klg++] = 28; kdg[klg++] = 0x00; kdg[klg++] = 0x0f; kdg[klg++] = 0xac; kdg[klg++] = 14;
+  kdg[klg++] = 6; kdg[klg++] = 0; memset(kdg + klg, 0x33, 22); klg += 22;
+  kdg[klg++] = 0xdd; while (klg % 8) kdg[klg++] = 0;
+  check(aes_wrap(ag.ptk + 16, 16, kdg, klg, wkg, &wklg) == 0, "GCMP-256 AKM 5: M3 key data wraps");
+  replay[7] = 2;
+  n = build_key(5, f, 3 | KI_PAIRWISE | KI_ACK | KI_MIC | KI_INSTALL | KI_SECURE | KI_ENCRYPTED, replay, mg.anonce,
+                wkg, (uint16_t)wklg, ag.ptk);
+  check(on_eapol(pmk, &hg, f, n, model_send, &mg) == 1 && mg.keys == 3 &&
+        mg.tk_cipher == SM8750_CIPHER_GCMP256 && mg.tk_len == 32 && !memcmp(mg.tk, ag.ptk + 32, 32) &&
+        mg.gtk_got_len == 32 && !memcmp(mg.gtk_got, gcmp_gtk, 32),
+        "GCMP-256 AKM 5: M3 installs 32-byte TK and 32-byte GTK, ignoring BIGTK KDE");
+  // Independent 512-bit PTK known-answer vectors (IEEE 802.11-2020 section 12.7.1.2 KDF-SHA-256-512 and PRF-512)
+  // so any regression to 48-byte PTK derivation fails deterministically.
+  {
+    static const uint8_t kExpectedKdfSha256Ptk512[64] = {
+        0x75, 0xb0, 0xd8, 0x94, 0x9b, 0x1f, 0x63, 0x38, 0xca, 0xbf, 0x94, 0xb2, 0xba, 0x44, 0xc9, 0x61,
+        0xfd, 0xba, 0x50, 0xcf, 0xd3, 0xa3, 0xb7, 0x85, 0x38, 0x4b, 0xe7, 0x2d, 0x74, 0x14, 0x58, 0xa8,
+        0x12, 0xe3, 0x90, 0xfc, 0x42, 0xcd, 0xdd, 0x3f, 0x82, 0x5c, 0xaf, 0x00, 0x2b, 0x52, 0x73, 0x39,
+        0xee, 0xca, 0xca, 0x56, 0x7d, 0x62, 0x40, 0x67, 0x07, 0xc4, 0x14, 0xc3, 0x4c, 0x37, 0x88, 0x2b,
+    };
+    static const uint8_t kExpectedPrfSha1Ptk512[64] = {
+        0xec, 0x43, 0xb0, 0x7a, 0xea, 0x82, 0xea, 0xee, 0xfb, 0xa9, 0xd2, 0xac, 0x8b, 0xfb, 0x77, 0xbb,
+        0xec, 0x77, 0xee, 0x52, 0x77, 0xa7, 0x91, 0x2c, 0x91, 0x85, 0x7f, 0xd0, 0x0d, 0x20, 0x16, 0x94,
+        0x69, 0x90, 0xbd, 0x8a, 0x07, 0x1c, 0x24, 0x1a, 0xee, 0xe7, 0xee, 0x9a, 0x7d, 0x45, 0x8e, 0x8c,
+        0x49, 0x7c, 0x45, 0xa9, 0x93, 0x4a, 0x7a, 0x04, 0x00, 0xf1, 0xb6, 0x21, 0x5a, 0xb9, 0x27, 0x55,
+    };
+    uint8_t kat_pmk[32];
+    struct handshake hk = {0};
+    for (int i = 0; i < 32; i++) {
+      kat_pmk[i] = (uint8_t)(0x10 + i);
+      hk.anonce[i] = (uint8_t)(0x60 + i);
+      hk.snonce[i] = (uint8_t)(0x80 + i);
+    }
+    for (int i = 0; i < 6; i++) {
+      hk.aa[i] = (uint8_t)(0x42 + i);
+      hk.spa[i] = (uint8_t)(0x52 + i);
+    }
+    hk.pairwise = SM8750_CIPHER_GCMP256;
+    hk.akm = 5;
+    derive_ptk(kat_pmk, &hk);
+    check(memcmp(hk.ptk, kExpectedKdfSha256Ptk512, 64) == 0, "GCMP-256 AKM 5: 512-bit KDF-SHA256 PTK KAT");
+    hk.akm = 2;
+    memset(hk.ptk, 0, sizeof hk.ptk);
+    derive_ptk(kat_pmk, &hk);
+    check(memcmp(hk.ptk, kExpectedPrfSha1Ptk512, 64) == 0, "GCMP-256 AKM 2: 512-bit PRF-SHA1 PTK KAT");
+  }
   wipe(&wire_pmk, sizeof wire_pmk);
   wipe(replayed, sizeof replayed);
   printf("%s: %d failure(s)\n", gFails ? "FAIL" : "PASS", gFails);

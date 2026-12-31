@@ -200,7 +200,7 @@ static inline int sm8750_wifi_post_join_disconnect_grace(uint64_t now_ms, uint64
 
 /* What the client needs of the association. ap_rsn / own_rsn are whole elements (identifier 48, length, body) as the access
  * point's beacon or probe response carried its own and as the association request carried ours; 0 bytes for an open network.
- * ciphers and AKM are the 00-0F-AC suite types (4 CCMP-128, 2 TKIP; AKM 2 PSK). */
+ * ciphers and AKM are the 00-0F-AC suite types (4 CCMP-128, 9 GCMP-256, 2 TKIP; AKM 1/2/5/6/8). */
 struct sm8750_wifi_8021x_link {
   uint32_t version;        /* SM8750_WIFI_8021X_VERSION */
   uint32_t state;          /* SM8750_WIFI_8021X_STATE_* */
@@ -228,16 +228,17 @@ struct sm8750_wifi_8021x_eapol {
   uint16_t pdu_len;
 } __attribute__((packed));
 
-/* KEY: one key. Pairwise (`group` 0): index 0, the TK of the PTK (16 bytes for CCMP-128). Group (`group` 1): the GTK's index
- * (1-3) from the KDE, its bytes (16 for CCMP-128; 32 for TKIP: exactly as the GTK KDE carries them, the key, then the
- * authenticator's transmit Michael key, then its receive one; the kext puts them in the station's order for the firmware),
- * and its receive sequence counter (the RSC of message 3, the low 6 bytes used). The kext copies the bytes into the firmware's
- * command and wipes every copy of its own as soon as the command is sent. */
+/* KEY: one key. Pairwise (`group` 0): index 0, the TK of the PTK (16 bytes for CCMP-128, 32 bytes for GCMP-256).
+ * Group (`group` 1): the GTK's index (1-3) from the KDE, its bytes (16 for CCMP-128; 32 for GCMP-256; 32 for TKIP:
+ * exactly as the GTK KDE carries them, the key, then the authenticator's transmit Michael key, then its receive one;
+ * the kext puts them in the station's order for the firmware), and its receive sequence counter (the RSC of message 3,
+ * the low 6 bytes used). The kext copies the bytes into the firmware's command and wipes every copy of its own as soon
+ * as the command is sent. */
 struct sm8750_wifi_8021x_key {
   uint32_t generation;
   uint8_t group;           /* 0 pairwise, 1 group */
   uint8_t index;
-  uint8_t cipher;          /* the suite type: 4 CCMP-128 (pairwise and group), 2 TKIP (group only) */
+  uint8_t cipher;          /* the suite type: 4 CCMP-128 / 9 GCMP-256 (pairwise and group), 2 TKIP (group only) */
   uint8_t key_len;         /* bytes used in key */
   uint64_t rsc;
   uint8_t key[32];

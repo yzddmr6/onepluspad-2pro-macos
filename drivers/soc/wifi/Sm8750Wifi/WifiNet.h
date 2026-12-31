@@ -97,10 +97,10 @@ inline NetRequest netParseRequest(const uint8_t *m, uint32_t length)
     if (bodyLength != sizeof(sm8750_wifi_8021x_key)) break;
     copy(reinterpret_cast<uint8_t *>(&r.key), body, sizeof r.key);
     r.generation = r.key.generation;
-    const bool ccmp = r.key.cipher == kRsnCipherCcmp, tkip = r.key.cipher == kRsnCipherTkip,
-               cmac = r.key.cipher == kWmiCipherCmac;
-    if (r.key.group > 1 || (!ccmp && !tkip && !cmac) || ((tkip || cmac) && !r.key.group)) break;
-    if (((ccmp || cmac) && r.key.key_len != 16) || (tkip && r.key.key_len != 32)) break;
+    const bool ccmp = r.key.cipher == kRsnCipherCcmp, gcmp256 = r.key.cipher == kRsnCipherGcmp256,
+               tkip = r.key.cipher == kRsnCipherTkip, cmac = r.key.cipher == kWmiCipherCmac;
+    if (r.key.group > 1 || (!ccmp && !gcmp256 && !tkip && !cmac) || ((tkip || cmac) && !r.key.group)) break;
+    if (((ccmp || cmac) && r.key.key_len != 16) || ((gcmp256 || tkip) && r.key.key_len != 32)) break;
     if (!r.key.group) {
       if (r.key.index != 0) break;
     } else if (cmac) {

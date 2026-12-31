@@ -299,8 +299,8 @@ run = "python3 -m unittest discover -s tests/collection -p test_wifi_en0.py"
 
 [[test]]
 name = "wifi-supplicant-sae"
-paths = ["userland/wifi-services/sm8750-wifi-supplicant/"]
-run = "cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all userland/wifi-services/sm8750-wifi-supplicant/tests/sae_host.c -o $OUT/sae_host && $OUT/sae_host"
+paths = ["userland/wifi-services/sm8750-wifi-supplicant/", "drivers/soc/wifi/Sm8750Wifi/Sm8750WifiNet.h"]
+run = 'cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all userland/wifi-services/sm8750-wifi-supplicant/tests/sae_host.c -o "$OUT/sae_host" && "$OUT/sae_host" && if [ "$(uname -s)" = Darwin ]; then cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all userland/wifi-services/sm8750-wifi-supplicant/sm8750-wifi-supplicant.c -o "$OUT/supplicant" && "$OUT/supplicant" --self-test; fi'
 
 [[test]]
 name = "wifi-awdl-abi"

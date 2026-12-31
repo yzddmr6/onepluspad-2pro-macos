@@ -293,7 +293,8 @@ struct Dot11Answer {
 
 // A management frame the firmware passed up while a join runs: which of the join's answers it is, if any, and whether it
 // was addressed to us by the network we are joining. The addresses themselves never leave this function.
-inline Dot11Answer dot11Classify(const uint8_t *f, uint32_t length, const uint8_t *own, const uint8_t *bssid)
+inline Dot11Answer dot11Classify(const uint8_t *f, uint32_t length, const uint8_t *own, const uint8_t *bssid,
+                                 uint32_t micBytes = kCcmpMicBytes)
 {
   using namespace dot11detail;
   Dot11Answer a;
@@ -351,7 +352,7 @@ inline Dot11Answer dot11Classify(const uint8_t *f, uint32_t length, const uint8_
     a.kind = subtype == kDot11Deauth ? kDot11AnsDeauth : kDot11AnsDisassoc;
     if (f[1] & 0x40u) {
       uint64_t pn = 0;
-      if (bodyBytes < kCcmpHdrBytes + 2 + kCcmpMicBytes || !dot11CcmpReadPn(body, pn)) return Dot11Answer{};
+      if (bodyBytes < kCcmpHdrBytes + 2 + micBytes || !dot11CcmpReadPn(body, pn)) return Dot11Answer{};
       a.protectedFrame = true;
       a.pn = pn;
       a.reason = uint16_t(get16(body + kCcmpHdrBytes));
@@ -366,20 +367,22 @@ inline Dot11Answer dot11Classify(const uint8_t *f, uint32_t length, const uint8_
 }
 
 // A deauthentication of ours (the teardown of an association: reason 3, "leaving").
-// Under PMF after PTK installation, `protect` sets Protected=1, writes the 8-byte CCMP IV header
-// with an incremented PN, places the 2-byte reason after the IV, and appends 8 zero bytes of HW MIC tailroom.
+// Under PMF after PTK installation, `protect` sets Protected=1, writes the 8-byte CCMP/GCMP IV header
+// with an incremented PN, places the 2-byte reason after the IV, and appends `micBytes` (8 for CCMP-128,
+// 16 for GCMP-256) zero bytes of HW MIC tailroom.
 inline uint32_t dot11BuildDeauth(uint8_t *f, uint32_t capacity, const uint8_t *own, const uint8_t *bssid, uint16_t seq,
-                                 uint16_t reason, bool protect = false, uint64_t *txPn = nullptr)
+                                 uint16_t reason, bool protect = false, uint64_t *txPn = nullptr,
+                                 uint32_t micBytes = kCcmpMicBytes)
 {
   using namespace dot11detail;
-  const uint32_t bytes = kDot11HeaderBytes + 2 + (protect ? kCcmpHdrBytes + kCcmpMicBytes : 0);
+  const uint32_t bytes = kDot11HeaderBytes + 2 + (protect ? kCcmpHdrBytes + micBytes : 0);
   if (!f || capacity < bytes || !own || !bssid || (protect && !txPn)) return 0;
   header(f, kDot11Deauth, bssid, own, bssid, seq);
   if (protect) {
     f[1] |= 0x40u;
     dot11CcmpWriteIv(f + kDot11HeaderBytes, ++(*txPn));
     put16(f + kDot11HeaderBytes + kCcmpHdrBytes, reason);
-    for (uint32_t i = 0; i < kCcmpMicBytes; ++i) f[kDot11HeaderBytes + kCcmpHdrBytes + 2 + i] = 0;
+    for (uint32_t i = 0; i < micBytes; ++i) f[kDot11HeaderBytes + kCcmpHdrBytes + 2 + i] = 0;
   } else {
     put16(f + kDot11HeaderBytes, reason);
   }
@@ -391,13 +394,15 @@ constexpr uint8_t kDot11Action = 0xd0;              // the management subtype "a
 constexpr uint8_t kSaQueryCategory = 8, kSaQueryRequest = 0, kSaQueryResponse = 1;
 constexpr uint32_t kSaQueryBody = 4;
 constexpr uint32_t kSaQueryBytes = kDot11HeaderBytes + kCcmpHdrBytes + kSaQueryBody + kCcmpMicBytes;
+constexpr uint32_t kSaQueryMaxBytes = kDot11HeaderBytes + kCcmpHdrBytes + kSaQueryBody + kGcmpMicBytes;
 
 // Ours, protected as the deauthentication above is. Returns the frame's length.
 inline uint32_t dot11BuildSaQuery(uint8_t *f, uint32_t capacity, const uint8_t *own, const uint8_t *bssid, uint16_t seq,
-                                  uint8_t action, uint16_t id, uint64_t &txPn)
+                                  uint8_t action, uint16_t id, uint64_t &txPn, uint32_t micBytes = kCcmpMicBytes)
 {
   using namespace dot11detail;
-  if (!f || capacity < kSaQueryBytes || !own || !bssid) return 0;
+  const uint32_t total = kDot11HeaderBytes + kCcmpHdrBytes + kSaQueryBody + micBytes;
+  if (!f || capacity < total || !own || !bssid) return 0;
   header(f, kDot11Action, bssid, own, bssid, seq);
   f[1] |= 0x40u;
   uint8_t *body = f + kDot11HeaderBytes;
@@ -406,16 +411,17 @@ inline uint32_t dot11BuildSaQuery(uint8_t *f, uint32_t capacity, const uint8_t *
   body[0] = kSaQueryCategory;
   body[1] = action;
   put16(body + 2, id);
-  for (uint32_t i = 0; i < kCcmpMicBytes; ++i) body[kSaQueryBody + i] = 0;
-  return kSaQueryBytes;
+  for (uint32_t i = 0; i < micBytes; ++i) body[kSaQueryBody + i] = 0;
+  return total;
 }
 
 // A protected SA Query frame from the network to us; an unprotected one says nothing (802.11-2020 11.13).
 inline bool dot11ParseSaQuery(const uint8_t *f, uint32_t length, const uint8_t *own, const uint8_t *bssid, uint8_t &action,
-                              uint16_t &id, uint64_t &pn)
+                              uint16_t &id, uint64_t &pn, uint32_t micBytes = kCcmpMicBytes)
 {
   using namespace dot11detail;
-  if (!f || !own || !bssid || length < kSaQueryBytes || (f[0] & 0xfcu) != kDot11Action || !(f[1] & 0x40u)) return false;
+  const uint32_t minBytes = kDot11HeaderBytes + kCcmpHdrBytes + kSaQueryBody + micBytes;
+  if (!f || !own || !bssid || length < minBytes || (f[0] & 0xfcu) != kDot11Action || !(f[1] & 0x40u)) return false;
   for (unsigned i = 0; i < 6; ++i)
     if (f[4 + i] != own[i] || f[10 + i] != bssid[i] || f[16 + i] != bssid[i]) return false;
   const uint8_t *body = f + kDot11HeaderBytes + kCcmpHdrBytes;
