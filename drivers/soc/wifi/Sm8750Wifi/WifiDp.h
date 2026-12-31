@@ -945,11 +945,12 @@ inline bool deliverCoalescedEx(Dp &dp, const uint8_t *const *vas, uint32_t count
 
 // Recheck hardware ring heads and deferred refill credit before sleeping,
 // matching ath12k/pci.c ath12k_pci_ext_grp_napi_poll (work_done < budget).
-inline bool dpTrafficPending(const Dp &dp)
+inline bool dpTrafficPending(const Dp &dp, bool includeErrDst = true)
 {
   if (!dp.programmed) return false;
   return dpdetail::pending(dp.reo) || dpdetail::pending(dp.txComp) || dpdetail::reoExcPending(dp) ||
-         dpdetail::errDstPending(dp) || dpdetail::pending(dp.rel3) || (dp.rx && dp.rx->returnCount && httRefillFree(*dp.rx));
+         (includeErrDst && dpdetail::errDstPending(dp)) || dpdetail::pending(dp.rel3) ||
+         (dp.rx && dp.rx->returnCount && httRefillFree(*dp.rx));
 }
 
 // With nothing pending: whether entries wait for room the chip makes without an interrupt (in the link return ring or in the

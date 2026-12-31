@@ -5395,11 +5395,18 @@ bool awdlNeedsFastWake()
   if (gAwdlInbox && gAwdlTxLock) {
     IOLockLock(gAwdlTxLock);
     const bool pending = gAwdlInbox->configPending || gAwdlInbox->tmplPending || gAwdlInbox->mifPending ||
-                         gAwdlInbox->peerCount > 0 || gAwdlInbox->actionCount > 0 || gAwdlInbox->dataCount > 0;
+                         (gAwdlInbox->peerCount > 0 && gAwdlBridge->peerCmdCount < kAwdlPeerCmdQueueCap) ||
+                         (gAwdlInbox->actionCount > 0 && gAwdlBridge->actionCount < kAwdlActionQueueCap) ||
+                         (gAwdlInbox->dataCount > 0 && gAwdlBridge->dataCount < kAwdlDataQueueCap);
     IOLockUnlock(gAwdlTxLock);
     if (pending) return true;
   }
   return false;
+}
+
+uint64_t awdlNextWakeMs(uint64_t now)
+{
+  return gAwdlBridge ? gAwdlBridge->nextWakeMs(now) : 0;
 }
 
 }  // namespace
@@ -6635,13 +6642,13 @@ uint64_t turnMark()
 }
 
 // A machine between two steps of its own: the join and its teardown, a country on its way through the firmware, a key for the
-// 802.1X client that its socket had no room for, an EAP request kept until eapolclient listens. And AWDL while it is on: its
-// frames come over a ring ath12k gives no interrupt (WifiHtt.h kHttErrDst), and its windows follow the clock.
+// 802.1X client that its socket had no room for, an EAP request kept until eapolclient listens, and AWDL while it is stepping,
+// draining work, or polling kHttErrDst after hearing a peer (scheduled sync/retry deadlines sleep until awdlNextWakeMs).
 bool turnMoves()
 {
   const bool joining = gSta.step != kStaIdle && gSta.step != kStaProfileWait && gSta.step != kStaAssociated && !staFinished(gSta);
   return joining || gSta.outLength || gSta.saQuery.active || gLink.countryState != kCountryIdle || __atomic_load_n(&gEntPmkPending, __ATOMIC_ACQUIRE) ||
-         gL8.earlyEap.length || dpWaitsForRoom(gDp) || awdlNeedsFastWake();
+         gL8.earlyEap.length || dpWaitsForRoom(gDp) || (gL8.on && awdlNeedsFastWake());
 }
 
 // The end of a turn of level 7's loops; `seen` and `mark` are from its beginning, `until` is the caller's own deadline.
@@ -6650,10 +6657,13 @@ void turnSleep(uint32_t seen, uint64_t mark, uint64_t until = 0)
   if (turnMark() != mark) return;
   uint32_t ms = turnMoves() ? kStepMs : kSleepMaxMs;
   const uint64_t now = nowMs();
-  const uint64_t dues[] = {until, gL8.disconnectGraceUntil};
+  const uint64_t awdlDue = gL8.on ? awdlNextWakeMs(now) : 0;
+  if (awdlDue && awdlDue <= now && kStepMs < ms) ms = kStepMs;
+  const uint64_t dues[] = {until, gL8.disconnectGraceUntil, awdlDue};
   for (const uint64_t due : dues)
     if (due > now && due - now < ms) ms = uint32_t(due - now);
-  workSleep(seen, ms, [] { return cePending(gCe) || (gL8.on && dpTrafficPending(gDp)); });
+  const bool pollErrDst = gAwdlBridge && gAwdlBridge->rxFilterDirty();
+  workSleep(seen, ms, [pollErrDst] { return cePending(gCe) || (gL8.on && dpTrafficPending(gDp, pollErrDst)); });
 }
 
 // One turn of level 8 on the ladder's thread.

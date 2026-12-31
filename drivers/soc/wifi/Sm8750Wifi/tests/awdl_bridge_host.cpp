@@ -10,6 +10,7 @@
 #include <memory>
 #include <vector>
 #include "WifiAwdlBridge.h"
+#include "WifiIrq.h"
 
 namespace {
 
@@ -896,7 +897,8 @@ static void testUnicastNoAckRetryAndAmsduRx()
   const uint32_t d1 = bridge->mgmtSlots[dSlot].descId;
   feedCompl(d1, 3u);  // NO_ACK #1
   assert(bridge->mgmtSlots[dSlot].busy && bridge->mgmtSlots[dSlot].retryWait);
-  assert(bridge->dataWmiInFlight == 0u && bridge->stats.tx_data_tqm_err == 0u && bridge->needsFastWake());
+  assert(bridge->dataWmiInFlight == 0u && bridge->stats.tx_data_tqm_err == 0u &&
+         !bridge->needsFastWake() && bridge->nextWakeMs(t) == bridge->mgmtSlots[dSlot].retryAtMs);
   tick(20);  // Before 35 ms backoff -> still waiting
   assert(bridge->mgmtSlots[dSlot].retryWait && bridge->txDataRetries == 0u);
   tick(20);  // At +40 ms >= 35 ms -> resubmitted with Retry bit set and fresh descId
@@ -1085,6 +1087,220 @@ static void testQueuedFramesWithoutAVdev()
   std::free(mem);
 }
 
+static void testIdleRunningSleepAndImmediateWake()
+{
+  const uint32_t memBytes = 256 * 1024;
+  uint8_t *mem = static_cast<uint8_t *>(std::aligned_alloc(4096, memBytes));
+  std::memset(mem, 0, memBytes);
+  Arena arena;
+  arenaInit(arena, mem, 0x97000000ull, memBytes);
+
+  auto *bridge = new WifiAwdlBridge();
+  HttRx htt;
+  MockRadio radio;
+  AwdlBridgeIo io{&radio, MockRadio::sendWmi, MockRadio::onChan,
+                  MockRadio::onPeer, nullptr, nullptr, MockRadio::setRxFilter};
+  assert(bridge->initDma(arena));
+  bridge->setRadioReady(true, 2, 0);
+
+  const uint8_t selfMac[6] = {0x02, 0x81, 0x82, 0x83, 0x84, 0x85};
+  const uint8_t peerMac[6] = {0x02, 0x91, 0x92, 0x93, 0x94, 0x95};
+  sm8750_wifi_awdl_config cfg{};
+  cfg.enabled = 1;
+  cfg.sync_enabled = 1;
+  cfg.master_channel = 149;
+  macCopy(cfg.bssid, kAwdlDefaultBssid);
+  bridge->setDesiredConfig(cfg);
+
+  // Off without a valid self MAC neither fast-wakes nor schedules a backoff timer.
+  assert(!bridge->needsFastWake() && bridge->nextWakeMs(1200) == 0);
+  macCopy(cfg.self_mac, selfMac);
+  bridge->setDesiredConfig(cfg);
+
+  // Off bringup backoff sleeps until bringupBackoffUntilMs instead of polling every 2 ms.
+  bridge->bringupBackoffUntilMs = 2000;
+  assert(!bridge->needsFastWake() && bridge->nextWakeMs(1200) == 2000);
+  bridge->bringupBackoffUntilMs = 0;
+  assert(bridge->needsFastWake() && bridge->nextWakeMs(1200) == 0);
+
+  uint8_t psf[64] = {};
+  psf[0] = 0xd0u;
+  for (unsigned i = 0; i < 6; ++i) psf[4 + i] = 0xffu;
+  macCopy(psf + 10, selfMac);
+  macCopy(psf + 16, kAwdlDefaultBssid);
+  psf[24] = kAwdlActionCategoryVendor;
+  psf[25] = 0x00u;
+  psf[26] = 0x17u;
+  psf[27] = 0xf2u;
+  psf[28] = kAwdlActionType;
+  psf[29] = kAwdlActionVersion;
+  psf[30] = kAwdlActionSubtypePsf;
+  bridge->setSyncTemplate(psf, sizeof psf, 110);
+
+  uint64_t t = 1500;
+  auto tick = [&](uint64_t dt = 1) {
+    t += dt;
+    radio.wmiPerStep = 0;
+    bridge->step(io, t, t * 1000, &htt);
+  };
+  for (int i = 0; i < 20 && bridge->state != AwdlState::WaitingBssMap; ++i) tick();
+  pushHttPeer(htt, false, kAwdlVdevId, 12, 0x102, 0x1, kAwdlDefaultBssid);
+  for (int i = 0; i < 10 && bridge->state != AwdlState::WaitingStartResp; ++i) tick();
+  feedVdevStartResp(*bridge, kAwdlVdevId, 0, t * 1000);
+  for (int i = 0; i < 10 && bridge->state != AwdlState::Running; ++i) tick();
+  assert(bridge->state == AwdlState::Running && bridge->rxFilterMask == 0u);
+
+  auto completeAllMgmt = [&]() {
+    for (uint32_t i = 0; i < kAwdlMgmtBufCount; ++i) {
+      if (!bridge->mgmtSlots[i].busy || bridge->mgmtSlots[i].retryWait) continue;
+      WmiWriter cw;
+      uint8_t ev[64] = {};
+      wmiBegin(cw, ev, sizeof ev, kWmiEvtMgmtTxCompletion);
+      uint8_t *p = wmiStruct(cw, kWmiTagMgmtTxComplEvent, 5);
+      wmiPut(p, 0, bridge->mgmtSlots[i].descId);
+      wmiPut(p, 1, kWmiMgmtTxStatusOk);
+      const uint32_t elen = wmiEnd(cw);
+      assert(bridge->onWmiEvent(kWmiEvtMgmtTxCompletion, ev + 4, elen - 4, t * 1000, &io, t));
+    }
+  };
+
+  // Initial PSF TX is in flight: completion arrives by CE MSI, and nextWakeMs() covers both PSF and slot timeout.
+  tick(1);
+  assert(bridge->mgmtInFlight == 1u && !bridge->needsFastWake());
+  const uint64_t expectedSyncDue = bridge->nextSyncTxMs;
+  assert(expectedSyncDue == t + 110u);
+  assert(bridge->nextWakeMs(t) == expectedSyncDue);
+
+  // Once PSF TX completes, idle Running sleeps until nextSyncTxMs.
+  completeAllMgmt();
+  assert(bridge->mgmtInFlight == 0u && bridge->dataWmiInFlight == 0u);
+  assert(!bridge->needsFastWake());
+  assert(bridge->nextWakeMs(t) == expectedSyncDue);
+
+  // Earlier MIF deadline takes precedence in nextWakeMs(), and nextWakeMs(0) never returns the 0 "no-deadline" sentinel
+  // or clobbers a later deadline when due == 0.
+  uint8_t mif[64] = {};
+  std::memcpy(mif, psf, sizeof psf);
+  mif[30] = kAwdlActionSubtypeMif;
+  bridge->setMifTemplate(mif, sizeof mif, 44);
+  assert(!bridge->needsFastWake() && bridge->nextWakeMs(0) == 1u && bridge->nextWakeMs(t) == t);
+  tick(1);
+  completeAllMgmt();
+  assert(!bridge->needsFastWake());
+  assert(bridge->nextWakeMs(t) == bridge->nextMifTxMs && bridge->nextMifTxMs < bridge->nextSyncTxMs);
+
+  // If both action slots time out and remain quarantined (orphaned), neither queued actions nor sync templates spin at 2 ms.
+  assert(bridge->enqueueAction(psf, sizeof psf));
+  tick(1);
+  assert(bridge->enqueueAction(psf, sizeof psf));
+  tick(1);
+  assert(bridge->mgmtInFlight == 2u && !bridge->hasActionSlot());
+  assert(bridge->enqueueAction(psf, sizeof psf));
+  assert(!bridge->needsFastWake());
+  tick(kAwdlMgmtSlotTimeoutMs);
+  assert(bridge->mgmtInFlight == 0u && bridge->mgmtSlots[0].orphaned && bridge->mgmtSlots[1].orphaned);
+  assert(!bridge->needsFastWake() && bridge->nextWakeMs(t) == 0);
+  completeAllMgmt();
+  assert(bridge->hasActionSlot() && bridge->needsFastWake());
+  tick(1);
+  completeAllMgmt();
+  assert(!bridge->needsFastWake());
+
+  // Queued Data, PeerCmd, or configDirty immediately asserts needsFastWake().
+  // Overdue MIF takes the first turn's 1-WMI budget, so needsFastWake() remains true until the next turn drains dataCount.
+  const uint8_t payload[24] = {0x60};
+  assert(bridge->enqueueData(peerMac, 0x86ddu, payload, sizeof payload));
+  assert(bridge->needsFastWake());
+  tick(1);
+  assert(bridge->dataCount == 1u && bridge->needsFastWake());
+  tick(1);
+  completeAllMgmt();
+  assert(bridge->dataCount == 0u && !bridge->needsFastWake());
+
+  assert(bridge->enqueuePeerCmd(true, peerMac, 0));
+  assert(bridge->needsFastWake());
+  tick(1);
+  assert(!bridge->needsFastWake());
+
+  cfg.master_channel = 44;
+  bridge->setDesiredConfig(cfg);
+  assert(bridge->configDirty && bridge->needsFastWake());
+  for (int i = 0; i < 20 && (bridge->state != AwdlState::Running || bridge->configDirty); ++i) {
+    tick(1);
+    if (bridge->state == AwdlState::WaitingSwitchStop) feedVdevStopped(*bridge, kAwdlVdevId, t * 1000);
+    if (bridge->state == AwdlState::WaitingSwitchStart || bridge->state == AwdlState::WaitingStartResp)
+      feedVdevStartResp(*bridge, kAwdlVdevId, 0, t * 1000);
+  }
+  completeAllMgmt();
+  assert(bridge->state == AwdlState::Running && !bridge->needsFastWake());
+
+  // While Running before peerHeard (!rxFilterDirty()), dpAwdlRx(dp, true) still owns kHttErrDst so link chains recycle cleanly,
+  // while dpTrafficPending(dp, bridge->rxFilterDirty()) omits non-interrupting kHttErrDst so >= 5 ms sleeps never trip SleepWatch.
+  const uint32_t dpArenaBytes = 32 * 1024 * 1024;
+  uint8_t *dpMem = static_cast<uint8_t *>(std::aligned_alloc(4096, dpArenaBytes));
+  std::memset(dpMem, 0, dpArenaBytes);
+  Arena dpArena;
+  arenaInit(dpArena, dpMem, 0x98000000ull, dpArenaBytes);
+  auto *dpRx = new HttRx();
+  auto *dp = new Dp();
+  assert(httPlan(*dpRx, dpArena, true));
+  httFill(*dpRx);
+  dpRx->ring[kHttErrDst].announced = true;
+  assert(dpPlan(*dp, dpArena, dpRx));
+  dp->programmed = true;
+  dpAwdlRx(*dp, bridge->rxActive() || bridge->rxFilterDirty());
+  assert(dpRx->errDstOwnedByDp);
+
+  struct ErrDstSleepPort {
+    Dp *dp;
+    const WifiAwdlBridge *bridge;
+    HttRing *errRing;
+    mutable uint32_t waitedMs = 0;
+    bool injectDuringWait = false;
+    bool kicked() const { return false; }
+    bool entries() const { return dpTrafficPending(*dp, bridge->rxFilterDirty()); }
+    void arm() const {}
+    bool wait(uint32_t ms) const
+    {
+      waitedMs = ms;
+      if (injectDuringWait) *errRing->head = ((errRing->ours + 1u) % errRing->entries) * errRing->entryWords;
+      return false;
+    }
+    bool live() const { return true; }
+    uint64_t interrupts() const { return 0; }
+  };
+
+  assert(!bridge->rxFilterDirty() && !bridge->needsFastWake());
+  SleepWatch watch;
+  ErrDstSleepPort port{dp, bridge, &dpRx->ring[kHttErrDst], 0, true};
+  assert(sleepForWork(watch, port, 110u) == Slept::clock && port.waitedMs == 110u && watch.lost == 0u && watch.inARow == 0u);
+  // Because errDstOwnedByDp remained true, httTurn() does NOT discard the kHttErrDst entry behind Dp's back.
+  httTurn(*dpRx);
+  assert(dpRx->errorsSeen == 0u && dpTrafficPending(*dp, true) && !dpTrafficPending(*dp, bridge->rxFilterDirty()));
+
+  // Hearing a peer Action frame immediately asserts needsFastWake() (peerHeard), and once step() enables rxFilterMask,
+  // dpTrafficPending(*dp, bridge->rxFilterDirty()) checks kHttErrDst immediately (Slept::no when an entry is already pending,
+  // and kStepMs = 2 ms < kSleepJudgedMs avoids false Slept::lost when an entry arrives mid-sleep).
+  uint8_t rxBuf[256] = {};
+  const uint32_t rxLen = makeMgmtRx(rxBuf, sizeof rxBuf, 0, peerMac, 0x22220000ull);
+  assert(bridge->onWmiEvent(kWmiEvtMgmtRx, rxBuf + 4, rxLen - 4, t * 1000, &io, t));
+  assert(bridge->peerHeard && bridge->rxFilterMask == 0u && bridge->needsFastWake());
+  tick(1);
+  completeAllMgmt();
+  assert(bridge->rxFilterMask == kAwdlRxFilterAllRadios && bridge->rxFilterDirty() && bridge->needsFastWake());
+  assert(dpTrafficPending(*dp, bridge->rxFilterDirty()));
+  assert(sleepForWork(watch, port, 2u) == Slept::no && watch.lost == 0u);
+  dpRx->ring[kHttErrDst].ours = 1u;
+  assert(!dpTrafficPending(*dp, bridge->rxFilterDirty()));
+  assert(sleepForWork(watch, port, 2u) == Slept::clock && port.waitedMs == 2u && watch.lost == 0u && watch.inARow == 0u);
+
+  delete dp;
+  delete dpRx;
+  std::free(dpMem);
+  delete bridge;
+  std::free(mem);
+}
+
 int main()
 {
   testFullLifecycleAndData();
@@ -1095,6 +1311,7 @@ int main()
   testMifTemplateSchedule();
   testUnicastNoAckRetryAndAmsduRx();
   testQueuedFramesWithoutAVdev();
+  testIdleRunningSleepAndImmediateWake();
   std::puts("awdl_bridge_host: bringup, TSF/2048B MIF stamping, peer WMI data TX/retry, A-MSDU RX, RX filter retry, timeouts, audit guards, and teardown PASS");
   return 0;
 }

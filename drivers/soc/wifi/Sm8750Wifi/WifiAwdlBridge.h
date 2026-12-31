@@ -467,16 +467,63 @@ struct WifiAwdlBridge {
   // ---- Ladder-side queries & event hooks ----
   bool rxActive() const { return state == AwdlState::Running && vdevUp; }
   bool rxFilterDirty() const { return rxFilterMask != 0u; }
+  bool hasDesiredSelfMac() const
+  {
+    uint8_t macOr = 0;
+    for (unsigned i = 0; i < 6; ++i) macOr |= desiredSelfMac[i];
+    return macOr != 0;
+  }
+  bool hasActionSlot() const { return allocActionSlot() >= 0; }
+  bool hasDataSlot() const { return allocDataSlot() >= 0; }
+  // Minimum 40 B vendor AWDL Action frame (24 B 802.11 mgmt + 16 B fixed AWDL header; WifiAwdlFrame.h:276-277).
+  bool validTemplateLen(uint32_t len) const
+  {
+    return len >= 40u && len <= kAwdlMgmtBufBytes && len <= sizeof txScratch;
+  }
   // Off is left for a bring-up, now or after the back-off.
   bool bringupDue() const
   {
     return radioReady && dmaReady && desiredEnabled && !shuttingDown && !vdevDeleteStuck &&
            bringupFailures < kAwdlMaxBringupFailures;
   }
-  // The queues say nothing here: only a running vdev empties them, and step() drops them when none is coming.
+  // Before peerHeard enables rxFilterMask (kHttErrDst), action frames and TX completions arrive over CE (MSI) and
+  // scheduled sync/retry/timeout deadlines sleep until nextWakeMs().
   bool needsFastWake() const
   {
-    return state != AwdlState::Off || bringupDue() || rxFilterMask != 0u || mgmtInFlight > 0 || dataWmiInFlight > 0;
+    if (state == AwdlState::Running) {
+      return !desiredEnabled || shuttingDown || peerHeard || rxFilterMask != 0u || configDirty ||
+             peerCmdCount > 0 || (actionCount > 0 && hasActionSlot()) || (dataCount > 0 && hasDataSlot());
+    }
+    if (state == AwdlState::Off) {
+      return (bringupDue() && bringupBackoffUntilMs == 0 && hasDesiredSelfMac()) || rxFilterMask != 0u;
+    }
+    return true;
+  }
+  // Earliest scheduled deadline in ms, or 0 when none is armed (floor >= 1u as in Sm8750Wifi.cpp waitFrom).
+  uint64_t nextWakeMs(uint64_t nowMs) const
+  {
+    const uint64_t nowFloor = nowMs ? nowMs : 1u;
+    uint64_t earliest = 0;
+    auto consider = [&](uint64_t due) {
+      const uint64_t clamped = due > nowFloor ? due : nowFloor;
+      if (!earliest || clamped < earliest) earliest = clamped;
+    };
+    if (state == AwdlState::Off && bringupDue() && hasDesiredSelfMac() && bringupBackoffUntilMs != 0)
+      consider(bringupBackoffUntilMs);
+    if (state == AwdlState::Running && desiredEnabled && !shuttingDown && desiredSyncEnabled && hasActionSlot()) {
+      if (validTemplateLen(syncTemplateLen)) consider(nextSyncTxMs);
+      if (validTemplateLen(mifTemplateLen)) consider(nextMifTxMs);
+    }
+    for (uint32_t i = 0; i < kAwdlMgmtBufCount; ++i) {
+      const AwdlMgmtSlot &s = mgmtSlots[i];
+      if (!s.busy) continue;
+      if (s.retryWait) {
+        if (state == AwdlState::Running) consider(s.retryAtMs);
+      } else if (!s.orphaned) {
+        consider(s.sentAtMs + kAwdlMgmtSlotTimeoutMs);
+      }
+    }
+    return earliest;
   }
 
   AwdlRxFilter rxFilter() const
@@ -757,10 +804,7 @@ struct WifiAwdlBridge {
     case AwdlState::Off: {
       // Retry restoring FP-only HTT RX filters per radio if teardown could not send both commands.
       if (rxFilterMask != 0u) syncRxFilter(io, false);
-      if (!bringupDue() || nowMs < bringupBackoffUntilMs) return;
-      uint8_t macOr = 0;
-      for (unsigned i = 0; i < 6; ++i) macOr |= desiredSelfMac[i];
-      if (!macOr) return;
+      if (!bringupDue() || nowMs < bringupBackoffUntilMs || !hasDesiredSelfMac()) return;
       macCopy(activeSelfMac, desiredSelfMac);
       macCopy(activeBssid, desiredBssid);
       activeFreq = desiredFreq;
@@ -1392,14 +1436,14 @@ struct WifiAwdlBridge {
     return false;
   }
 
-  int allocActionSlot()
+  int allocActionSlot() const
   {
     for (uint32_t i = 0; i < kAwdlActionSlotCount; ++i)
       if (!mgmtSlots[i].busy && mgmtSlots[i].dma.va) return int(i);
     return -1;
   }
 
-  int allocDataSlot()
+  int allocDataSlot() const
   {
     for (uint32_t i = kAwdlActionSlotCount; i < kAwdlMgmtBufCount; ++i)
       if (!mgmtSlots[i].busy && mgmtSlots[i].dma.va) return int(i);
@@ -1551,8 +1595,7 @@ struct WifiAwdlBridge {
 
   bool maybeSendMifTemplate(const AwdlBridgeIo &io, uint64_t nowMs, uint64_t hostUs)
   {
-    if (!desiredSyncEnabled || mifTemplateLen < 40 || nowMs < nextMifTxMs) return false;
-    if (mifTemplateLen > kAwdlMgmtBufBytes || mifTemplateLen > sizeof txScratch) return false;
+    if (!desiredSyncEnabled || !validTemplateLen(mifTemplateLen) || nowMs < nextMifTxMs) return false;
     __builtin_memcpy(txScratch, mifTemplate, mifTemplateLen);
     macCopy(txScratch + 10, activeSelfMac);
     macCopy(txScratch + 16, activeBssid);
@@ -1567,8 +1610,7 @@ struct WifiAwdlBridge {
 
   bool maybeSendSyncTemplate(const AwdlBridgeIo &io, uint64_t nowMs, uint64_t hostUs)
   {
-    if (!desiredSyncEnabled || syncTemplateLen < 40 || nowMs < nextSyncTxMs) return false;
-    if (syncTemplateLen > kAwdlMgmtBufBytes || syncTemplateLen > sizeof txScratch) return false;
+    if (!desiredSyncEnabled || !validTemplateLen(syncTemplateLen) || nowMs < nextSyncTxMs) return false;
     __builtin_memcpy(txScratch, syncTemplate, syncTemplateLen);
     macCopy(txScratch + 10, activeSelfMac);
     macCopy(txScratch + 16, activeBssid);
