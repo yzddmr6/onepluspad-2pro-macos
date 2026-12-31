@@ -5345,6 +5345,12 @@ void level8Requests(uint64_t now)
   }
   // the next firmware key
   IOLockLock(gPortLock);
+  uint32_t sameSeq = 0;
+  if (netKeysConsumeSamePairwise(gKeys, sameSeq)) {
+    IOLockUnlock(gPortLock);
+    if (sameSeq) portResult(sameSeq, SM8750_WIFI_8021X_KEY, 0, 0, generation);
+    return;
+  }
   uint32_t seq = 0;
   const sm8750_wifi_8021x_key *next = netKeysNext(gKeys, &seq);
   if (next) {

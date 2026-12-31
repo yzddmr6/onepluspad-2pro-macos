@@ -1359,6 +1359,44 @@ static void testStaleGroupKey()
   }
 }
 
+static void testPmfPairwiseKeyResetsMgmtPn()
+{
+  // End-to-end SA Query through staOnEvent/staRun: a new pairwise TK resets rxMgmtPn while
+  // keeping outgoing TX PN monotonic; group key installs leave rxMgmtPn untouched.
+  SaQueryRig r(kRsnAkm8021xSha256);
+  r.hear(r.query(kSaQueryRequest, 0x1001, 50));
+  r.run(10);
+  CHECK(r.sent.size() == 1 && r.stays());
+  uint64_t txPn1 = 0;
+  CHECK(dot11CcmpReadPn(r.sent[0].data() + kDot11HeaderBytes, txPn1) && txPn1 == 1);
+
+  // Before pairwise rekey, PN 1 is dropped; group key install must not reset RX PN.
+  r.hear(r.query(kSaQueryRequest, 0x1002, 1));
+  r.run(10);
+  CHECK(r.sent.size() == 1);
+  staKeyInstalled(r.s, true);
+  r.hear(r.query(kSaQueryRequest, 0x1003, 1));
+  r.run(10);
+  CHECK(r.sent.size() == 1);
+
+  // After a new pairwise TK completes (identical TKs are filtered out in NetKeys), PN 1 is accepted
+  // with a monotonic TX PN, and replaying PN 1 is rejected.
+  staKeyInstalled(r.s, false);
+  r.hear(r.query(kSaQueryRequest, 0x1004, 1));
+  r.run(10);
+  CHECK(r.sent.size() == 2 && r.stays());
+  uint64_t txPn2 = 0;
+  CHECK(dot11CcmpReadPn(r.sent[1].data() + kDot11HeaderBytes, txPn2) && txPn2 > txPn1);
+  CHECK(r.sent[1][34] == 0x04 && r.sent[1][35] == 0x10);
+
+  r.hear(r.query(kSaQueryRequest, 0x1005, 1));
+  r.run(10);
+  CHECK(r.sent.size() == 2);
+  r.hear(r.query(kSaQueryRequest, 0x1006, 2));
+  r.run(10);
+  CHECK(r.sent.size() == 3);
+}
+
 int main()
 {
   testRfc4493Cmac();
@@ -1374,6 +1412,7 @@ int main()
   testStaSaeJoinAndEdgeCases();
   testSaQuery();
   testStaleGroupKey();
+  testPmfPairwiseKeyResetsMgmtPn();
   if (failures) {
     std::printf("pmf_sae_host: %d failure(s)\n", failures);
     return 1;

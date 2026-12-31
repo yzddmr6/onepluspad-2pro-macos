@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include "Sm8750WifiNet.h"
 #include "WifiHw.h"
+#include "WifiSha256.h"
 
 namespace sm8750wifi {
 
@@ -539,6 +540,9 @@ struct NetKeys {
   uint8_t inFlightPeer[6] = {};
   uint64_t inFlightAt = 0;
   bool pairwiseDone = false, groupDone = false, igtkDone = false, keyFailed = false;
+  bool pairwiseDigestSet = false;
+  uint8_t pairwiseDigest[32] = {};
+  uint8_t inFlightPairwiseDigest[32] = {};
   // Set if a firmware key command timed out or was still in flight across teardown:
   // WMI_VDEV_INSTALL_KEY_COMPLETE_EVENT carries no generation number, so a late reply from
   // a previous association could otherwise match a new association to the same BSSID.
@@ -557,6 +561,8 @@ inline void netKeysReset(NetKeys &k)
   netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&k.pairwise), sizeof k.pairwise);
   netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&k.group), sizeof k.group);
   netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&k.igtk), sizeof k.igtk);
+  netdetail::wipe(k.pairwiseDigest, sizeof k.pairwiseDigest);
+  netdetail::wipe(k.inFlightPairwiseDigest, sizeof k.inFlightPairwiseDigest);
   const uint32_t installed = k.installed, refused = k.refused;
   const bool uncertain = k.completionUncertain || k.inFlight;
   renew(k);
@@ -571,6 +577,8 @@ inline void netKeysRadioReset(NetKeys &k)
   netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&k.pairwise), sizeof k.pairwise);
   netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&k.group), sizeof k.group);
   netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&k.igtk), sizeof k.igtk);
+  netdetail::wipe(k.pairwiseDigest, sizeof k.pairwiseDigest);
+  netdetail::wipe(k.inFlightPairwiseDigest, sizeof k.inFlightPairwiseDigest);
   const uint32_t installed = k.installed, refused = k.refused;
   renew(k);
   k.installed = installed;
@@ -588,6 +596,24 @@ inline void netKeysClientDisconnect(NetKeys &k)
   k.pairwiseWaiting = k.groupWaiting = k.igtkWaiting = false;
   k.pairwiseSeq = k.groupSeq = k.igtkSeq = 0;
   k.inFlightSeq = 0;
+}
+
+// Linux net/mac80211/key.c:946 (ieee80211_key_identical): when no key is in flight, consume and wipe a queued
+// pairwise key that is identical to the already installed one so firmware data PNs and PMF replay state do not reset.
+inline bool netKeysConsumeSamePairwise(NetKeys &k, uint32_t &seq)
+{
+  if (k.completionUncertain || k.inFlight || !k.pairwiseWaiting || !k.pairwiseDigestSet) return false;
+  uint8_t d[32] = {};
+  sha256KeyDigest(k.pairwise.cipher, k.pairwise.key, k.pairwise.key_len, d);
+  const bool same = sha256Same(d, k.pairwiseDigest);
+  netdetail::wipe(d, sizeof d);
+  if (!same) return false;
+  seq = k.pairwiseSeq;
+  k.pairwiseWaiting = false;
+  k.pairwiseSeq = 0;
+  k.pairwiseDone = true;
+  netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&k.pairwise), sizeof k.pairwise);
+  return true;
 }
 
 // A key of the client's. False (EBUSY / uncertain firmware state) when refused.
@@ -653,6 +679,7 @@ inline void netKeysSent(NetKeys &k, bool group, uint64_t nowMs, uint32_t vdevId 
   } else {
     k.inFlightSeq = k.pairwiseSeq;
     k.pairwiseWaiting = false;
+    sha256KeyDigest(k.pairwise.cipher, k.pairwise.key, k.pairwise.key_len, k.inFlightPairwiseDigest);
     netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&k.pairwise), sizeof k.pairwise);
   }
 }
@@ -681,7 +708,11 @@ inline uint32_t netKeysDone(NetKeys &k, bool ok, bool timedOut = false)
   if (ok) {
     ++k.installed;
     if (k.inFlightGroup) k.groupDone = true;
-    else k.pairwiseDone = true;
+    else {
+      k.pairwiseDone = true;
+      netdetail::copy(k.pairwiseDigest, k.inFlightPairwiseDigest, sizeof k.pairwiseDigest);
+      k.pairwiseDigestSet = true;
+    }
   } else {
     ++k.refused;
     if (k.inFlightGroup) k.groupDone = false;
@@ -689,6 +720,7 @@ inline uint32_t netKeysDone(NetKeys &k, bool ok, bool timedOut = false)
     k.keyFailed = true;
     if (timedOut) k.completionUncertain = true;
   }
+  netdetail::wipe(k.inFlightPairwiseDigest, sizeof k.inFlightPairwiseDigest);
   return k.inFlightSeq;
 }
 

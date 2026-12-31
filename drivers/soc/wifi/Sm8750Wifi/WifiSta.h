@@ -364,7 +364,13 @@ inline uint16_t staOwnRsnCaps(const Sta &s)
 inline void staKeyInstalled(Sta &s, bool group)
 {
   if (!group) {
-    if (staPmfActive(s)) s.pmf.txProtected = true;
+    if (staPmfActive(s)) {
+      s.pmf.txProtected = true;
+      // IEEE 802.11-2020 section 12.5.3.4.4 a); Linux net/mac80211/wpa.c:561:
+      // a fresh pairwise TK resets receiver replay state (identical TKs are skipped in NetKeys).
+      s.pmf.rxMgmtPnSet = false;
+      s.pmf.rxMgmtPn = 0;
+    }
     return;
   }
   const uint32_t others = s.group.others;

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// SHA-256 (FIPS 180-4) for one job: telling whether the image level 4 put in the DMA window, read back the way the chip reads it,
-// is the stock file Ubuntu runs (WifiHw.h kAmssStockSha256 / kAmssStockSblSha256). The compression follows UniXNU-xiaomipad8pro's
+// SHA-256 (FIPS 180-4) for firmware image verification (WifiHw.h kAmssStockSha256 / kAmssStockSblSha256) and
+// pairwise key digest comparison (WifiNet.h). The compression follows UniXNU-xiaomipad8pro's
 // AudioSha256.c (UPSTREAM); ours adds a whole-block path so that 7 MB are hashed without a byte loop. Portable,
 // no allocation, no kernel import (host tests: tests/bringup_host.cpp, against the standard test vectors).
 #pragma once
@@ -57,6 +57,7 @@ inline void compress(Sha256 &s, const uint8_t *b)
   s.h[5] += f;
   s.h[6] += g;
   s.h[7] += h;
+  for (volatile uint32_t *p = w; p < w + 64; ++p) *p = 0;
 }
 }  // namespace shadetail
 
@@ -101,6 +102,18 @@ inline bool sha256Same(const uint8_t a[32], const uint8_t b[32])
   unsigned diff = 0;
   for (unsigned i = 0; i < 32; ++i) diff |= unsigned(a[i] ^ b[i]);
   return diff == 0;
+}
+
+inline void sha256KeyDigest(uint8_t cipher, const uint8_t *key, uint32_t keyBytes, uint8_t out[32])
+{
+  Sha256 s;
+  const uint8_t meta[2] = {cipher, uint8_t(keyBytes)};
+  sha256Update(s, meta, sizeof meta);
+  if (key && keyBytes) sha256Update(s, key, keyBytes);
+  sha256Final(s, out);
+  for (volatile uint8_t *p = reinterpret_cast<volatile uint8_t *>(&s);
+       p < reinterpret_cast<volatile uint8_t *>(&s) + sizeof s; ++p)
+    *p = 0;
 }
 
 }  // namespace sm8750wifi
