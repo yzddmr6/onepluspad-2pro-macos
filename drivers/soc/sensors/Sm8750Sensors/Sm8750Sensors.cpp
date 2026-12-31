@@ -6,7 +6,7 @@
 // Without a non-zero sm8750-sensors the driver declines in probe() and maps nothing. With it, in this order:
 //   the FastRPC channel registered (Sm8750Power answers the DSP's open, the state Linux keeps from boot) and a QRTR port following
 //   service 400; the sensor pack read from the ESP and checked;
-//   the FastRPC reverse file service (SensorsRpc.c): the arena mapped, the streams through a bypass bank, attach to the sensors PD, the
+//   the FastRPC reverse file service (SensorsRpc.c): the arena mapped, the four streams through one stage-1 bank, attach to the sensors PD, the
 //   listener, every DSP file call answered from the pack in memory, writes declined; the guard's tokens before the attach, its decline
 //   while it waits; between the attach and the listening a deadline and, at any stop, the session released first (sensors.md §7 rule 7:
 //   the PD is never left waiting);
@@ -24,6 +24,7 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
 #include <LogLine.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOMessage.h>
@@ -57,11 +58,10 @@ extern "C" {
 // NativeUfs (package/NativeUfs): GPT lookup by name and 4096-byte block reads of any LUN, read only.
 extern int native_ufs_part_find(const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks);
 extern int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, void *dst);
-extern unsigned long gPhysBase, gPhysSize;
 // Post-mortem breadcrumb (also in the console log): the last stage reached, negative when it failed there.
 volatile int32_t sm8750_sensors_stage = 0;
 }
-#include "Sm8750SmmuStream.h"
+#include <SmmuStage1Window.h>
 #include <Sm8750SmmuLock.h>
 
 class Sm8750AlsService : public IOHIDEventService {
@@ -198,10 +198,27 @@ inline uint32_t rd32(uintptr_t a)
 inline void wr32(uintptr_t a, uint32_t v) { __asm__ volatile("str %w0, [%1]" ::"r"(v), "r"(a) : "memory"); }
 inline void dsb() { __asm__ volatile("dsb sy" ::: "memory"); }
 
+void cleanCache(const void *p, size_t bytes)
+{
+  uint64_t ctr = 0;
+  __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+  const uintptr_t line = 4ull << ((ctr >> 16) & 15u);
+  for (uintptr_t at = uintptr_t(p) & ~(line - 1); at < uintptr_t(p) + bytes; at += line)
+    __asm__ volatile("dc cvac, %0" ::"r"(at) : "memory");
+  dsb();
+}
+
 constexpr uint64_t kSmmu = PS_SMMU_BASE, kSmmuBytes = PS_SMMU_BYTES;   // the apps SMMU (arm-smmu-500), as Sm8750Wifi's WifiHw.h
+constexpr sm8750smmu::stage1::WindowConfig kSensorsWindow{
+    uint32_t(PS_ARENA_IOVA), uint32_t(SSR_ARENA_BYTES / sm8750smmu::stage1::kL2BlockBytes)};
+static_assert(kSensorsWindow.valid() && kSensorsWindow.windowBytes() == SSR_ARENA_BYTES,
+              "sensors stage-1 window must cover SSR_ARENA_BYTES");
 IOMemoryMap *gSmmuMap;
 uintptr_t gSmmuVa;
+IOBufferMemoryDescriptor *gArenaDesc, *gTableDesc;
+uint64_t gTablePa;
 uint32_t smmuRead(uint32_t off) { return rd32(gSmmuVa + off); }
+void smmuWrite(uint32_t off, uint32_t v) { wr32(gSmmuVa + off, v); dsb(); }
 
 bool mapSmmu()
 {
@@ -215,7 +232,7 @@ bool mapSmmu()
   return true;
 }
 
-// The sensors PD's stream ids, both ids of each masked entry, the first required.
+// The sensors PD's stream ids, both ids of each masked entry, all four required.
 constexpr uint16_t kStreams[4] = {PS_STREAM_A, PS_STREAM_A | PS_STREAM_A_MASK, PS_STREAM_B, PS_STREAM_B | PS_STREAM_B_MASK};
 
 char gSmmuText[200] = "not read";
@@ -224,37 +241,47 @@ char gSmmuText[200] = "not read";
 void surveySmmu()
 {
   if (!mapSmmu()) {strlcpy(gSmmuText, "cannot map the apps SMMU", sizeof gSmmuText); return;}
-  size_t n = 0;
-  gSmmuText[0] = 0;
-  for (unsigned i = 0; i < 4 && n < sizeof gSmmuText - 1; ++i) {
-    const sm8750smmu::SmmuPlan p = sm8750smmu::planSmmuStream(kStreams[i], kSmmuBytes, smmuRead);
-    note("SMMU stream %#x: %s slot %u (smr %08x s2cr %08x) bank %u%s%s%s", kStreams[i], p.reuse ? "existing entry" : "free", p.slot,
-         p.smr, p.s2cr, p.bank, p.keep ? ", already bypasses" : "", p.error ? ": " : "", p.error ? p.error : "");
-    n += size_t(snprintf(gSmmuText + n, sizeof gSmmuText - n, "%s%#x %s", i ? ", " : "", kStreams[i],
-                         p.error ? p.error : p.keep ? "bypass already" : p.reuse ? "entry to redirect" : "free"));
+  const sm8750smmu::stage1::Plan p = sm8750smmu::stage1::plan(kStreams, 4u, kSmmuBytes, smmuRead);
+  if (p.error) {
+    note("SMMU stage-1 survey failed: %s", p.error);
+    snprintf(gSmmuText, sizeof gSmmuText, "stage-1 plan failed: %s", p.error);
+    return;
   }
+  note("SMMU stage-1 survey: bank %u (ASID %u, %u stream groups, OAS idx %u) for %#x/%#x/%#x/%#x",
+       p.bank, p.bank, p.matchCount, p.pasize, kStreams[0], kStreams[1], kStreams[2], kStreams[3]);
+  snprintf(gSmmuText, sizeof gSmmuText, "stage-1 bank %u (%u groups) planned for %#x/%#x/%#x/%#x",
+           p.bank, p.matchCount, kStreams[0], kStreams[1], kStreams[2], kStreams[3]);
 }
 
-// The file service's prepare, just before the first attach: the streams through bypass banks.
+// Before the first attach, bind all four compute-cb@3 streams
+// to one coherent Apps SMMU stage-1 context bank translating IOVA PS_ARENA_IOVA -> normal XNU DRAM.
 int applySmmu()
 {
-  if (!mapSmmu()) return -12;
+  if (!gTablePa || !mapSmmu()) return -12;
   Sm8750AppsSmmuGuard guard(0x53454e31u);
   if (!guard.held) return -16;
-  int required = -19;
-  size_t n = 0;
-  for (unsigned i = 0; i < 4; ++i) {
-    const sm8750smmu::SmmuPlan p = sm8750smmu::planSmmuStream(kStreams[i], kSmmuBytes, smmuRead);
-    const uint64_t deadline = nowMs() + 100;
-    const char *failure = sm8750smmu::applySmmuStream(p, kStreams[i], smmuRead, [](uint32_t off, uint32_t v) { wr32(gSmmuVa + off, v); dsb(); },
-                                                         [deadline] { return nowMs() >= deadline; });
-    note("SMMU stream %#x: %s (slot %u bank %u)", kStreams[i], failure ? failure : p.keep ? "left as it was" : "bypass set", p.slot, p.bank);
-    if (n < sizeof gSmmuText - 1)
-      n += size_t(snprintf(gSmmuText + n, sizeof gSmmuText - n, "%s%#x %s", i ? ", " : "", kStreams[i], failure ? failure : p.keep ? "kept" : "bypass"));
-    if (n > sizeof gSmmuText - 1) n = sizeof gSmmuText - 1;
-    if (!i) required = failure ? -16 : 0;
+  const sm8750smmu::stage1::Plan p = sm8750smmu::stage1::plan(kStreams, 4u, kSmmuBytes, smmuRead);
+  if (p.error) {
+    note("SMMU stage-1 plan failed: %s", p.error);
+    snprintf(gSmmuText, sizeof gSmmuText, "stage-1 plan failed: %s", p.error);
+    return -16;
   }
-  return required;
+  // ARM SMMUv2 TLB sync timeout (100 ms, matching drivers/soc/audio/PcmDma.cpp and Sm8750Wifi/WifiSmmuWindow.h).
+  const uint64_t deadline = nowMs() + 100u;
+  bool rolledBack = true;
+  const char *failure = sm8750smmu::stage1::apply(
+      p, gTablePa, kSensorsWindow.tableBytes(), smmuRead, smmuWrite,
+      [deadline] { return nowMs() >= deadline; }, &rolledBack);
+  if (failure) {
+    note("SMMU stage-1 apply failed (bank %u): %s (rolledBack=%u)", p.bank, failure, rolledBack ? 1u : 0u);
+    snprintf(gSmmuText, sizeof gSmmuText, "stage-1 apply failed: %s", failure);
+    return -16;
+  }
+  note("SMMU stage-1 active: bank %u (ASID %u, %u groups) IOVA %#llx + %#x",
+       p.bank, p.bank, p.matchCount, (unsigned long long)PS_ARENA_IOVA, SSR_ARENA_BYTES);
+  snprintf(gSmmuText, sizeof gSmmuText, "stage-1 bank %u (%u groups) IOVA %#llx",
+           p.bank, p.matchCount, (unsigned long long)PS_ARENA_IOVA);
+  return 0;
 }
 
 // ------------------------------------------------------------------------------------------------------------ the pack (the ESP)
@@ -356,7 +383,6 @@ void loadPack()
 // ------------------------------------------------------------------------------------------------------------ the file service
 SsrCore *gCore;
 Sm8750AdspChannel *gChannel;
-IOMemoryMap *gArenaMap;
 uint8_t *gArena, *gBounce, *gShadow;   // gShadow: the DSP's calls served in normal memory (SensorsRpc.h, SSR_SHADOW_BYTES)
 volatile uint32_t gChannelUp, gChannelUps;
 char gArenaText[200] = "not mapped";
@@ -409,32 +435,100 @@ int opTellable(void *)
 const SsrOps kRpcOps = {nullptr, opNow, opSend, opWait, opTrace, opPublish, opPrepare, opPackSize, opPackRead, opAlloc, opAdmit,
                         opTellable};
 
-// The arena: checked against the known owners of low DRAM and XNU's window, mapped write-combined, zeroed with 8-byte stores. The mapping
-// takes an alignment fault for an unaligned access on the tablet (s1b, 2026-11-14), as device memory does: SensorsRpc.c touches it only
-// through SensorsArena.h's aligned or byte accesses and serves the DSP's calls in normal memory (gShadow).
+// The arena: normal XNU memory (above 4 GiB, non-contiguous pages allowed) mapped into a 32-bit coherent Apps SMMU
+// stage-1 window at PS_ARENA_IOVA. Every backing page is checked against ps_reserved[] (including cdsp@9d200000),
+// keeping the CDSP PIL carveout completely untouched.
 bool mapArena()
 {
-  const uint64_t pa = PS_ARENA_DEFAULT, bytes = SSR_ARENA_BYTES;
   const char *why = nullptr;
-  if (ps_arena_check(pa, bytes, &why) == 0 && pa < uint64_t(gPhysBase) + gPhysSize && pa + bytes > uint64_t(gPhysBase)) why = "XNU's memory";
-  if (why) {
-    snprintf(gArenaText, sizeof gArenaText, "%#llx + %#llx refused: %s", (unsigned long long)pa, (unsigned long long)bytes, why);
+  if (ps_iova_check(PS_ARENA_IOVA, SSR_ARENA_BYTES, &why) != 0) {
+    snprintf(gArenaText, sizeof gArenaText, "IOVA %#llx + %#x refused: %s", (unsigned long long)PS_ARENA_IOVA,
+             SSR_ARENA_BYTES, why ? why : "invalid");
     return false;
   }
-  IODeviceMemory *m = IODeviceMemory::withRange(pa, bytes);
-  gArenaMap = m ? m->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
-  if (m) m->release();
-  gBounce = static_cast<uint8_t *>(IOMallocData(SSR_BOUNCE));
-  gShadow = static_cast<uint8_t *>(IOMallocData(SSR_SHADOW_BYTES));
-  if (!gArenaMap || !gBounce || !gShadow) {
-    snprintf(gArenaText, sizeof gArenaText, "%#llx + %#llx: cannot map", (unsigned long long)pa, (unsigned long long)bytes);
+  const uint32_t kPage = sm8750smmu::stage1::kPage;
+  const uint32_t tableBytes = kSensorsWindow.tableBytes();
+  auto *arenaDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+      kernel_task, IOOptionBits(kIODirectionInOut), SSR_ARENA_BYTES, 0x0000000ffffff000ULL);
+  auto *tableDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+      kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous),
+      tableBytes, 0x0000000ffffff000ULL);
+  uint8_t *bounce = static_cast<uint8_t *>(IOMallocData(SSR_BOUNCE));
+  uint8_t *shadow = static_cast<uint8_t *>(IOMallocData(SSR_SHADOW_BYTES));
+  bool arenaPrepared = false, tablePrepared = false, ok = arenaDesc && tableDesc && bounce && shadow;
+  if (ok) {
+    arenaPrepared = arenaDesc->prepare() == kIOReturnSuccess;
+    tablePrepared = tableDesc->prepare() == kIOReturnSuccess;
+    ok = arenaPrepared && tablePrepared;
+  }
+  uint64_t tablePa = 0, firstPa = 0, lastPa = 0;
+  uint64_t *tables = nullptr;
+  uint8_t *arenaVa = nullptr;
+  if (ok) {
+    IOByteCount ptSpan = 0;
+    tablePa = tableDesc->getPhysicalSegment(0, &ptSpan, kIOMemoryMapperNone);
+    tables = static_cast<uint64_t *>(tableDesc->getBytesNoCopy());
+    arenaVa = static_cast<uint8_t *>(arenaDesc->getBytesNoCopy());
+    ok = tables && arenaVa && tablePa && ptSpan >= tableBytes &&
+         ps_arena_check(tablePa, tableBytes, &why) == 0 &&
+         sm8750smmu::stage1::initPageTables(kSensorsWindow, tables, tablePa, 1u);
+  }
+  if (ok) {
+    for (uint32_t off = 0; off < SSR_ARENA_BYTES;) {
+      IOByteCount segLen = 0;
+      const uint64_t segPa = arenaDesc->getPhysicalSegment(off, &segLen, kIOMemoryMapperNone);
+      if (!segPa || (segPa & (kPage - 1u)) || segLen < kPage || (segLen & (kPage - 1u))) {
+        why = "invalid physical segment";
+        ok = false;
+        break;
+      }
+      const uint32_t avail = segLen > SSR_ARENA_BYTES - off ? SSR_ARENA_BYTES - off : uint32_t(segLen);
+      if (ps_arena_check(segPa, avail, &why) != 0) {
+        ok = false;
+        break;
+      }
+      for (uint32_t d = 0; d < avail; d += kPage) {
+        const uint32_t pageIdx = (off + d) / kPage;
+        const uint64_t pagePa = segPa + d;
+        if (!pageIdx) firstPa = pagePa;
+        if (pageIdx == kSensorsWindow.totalPages() - 1u) lastPa = pagePa;
+        if (!sm8750smmu::stage1::mapPage(kSensorsWindow, tables, pageIdx, pagePa, 1u)) {
+          why = "stage-1 L3 map failed";
+          ok = false;
+          break;
+        }
+      }
+      if (!ok) break;
+      off += avail;
+    }
+  }
+  if (ok) {
+    ok = sm8750smmu::stage1::walk(kSensorsWindow, tables, tablePa, uint32_t(PS_ARENA_IOVA)) == firstPa &&
+         sm8750smmu::stage1::walk(kSensorsWindow, tables, tablePa, uint32_t(PS_ARENA_IOVA) + SSR_ARENA_BYTES - kPage) == lastPa &&
+         sm8750smmu::stage1::walk(kSensorsWindow, tables, tablePa, uint32_t(PS_ARENA_IOVA) + SSR_ARENA_BYTES) == 0u;
+    if (!ok) why = "stage-1 table self-check failed";
+  }
+  if (!ok) {
+    if (arenaPrepared) arenaDesc->complete();
+    if (tablePrepared) tableDesc->complete();
+    if (arenaDesc) arenaDesc->release();
+    if (tableDesc) tableDesc->release();
+    if (bounce) IOFreeData(bounce, SSR_BOUNCE);
+    if (shadow) IOFreeData(shadow, SSR_SHADOW_BYTES);
+    snprintf(gArenaText, sizeof gArenaText, "XNU stage-1 arena failed: %s", why ? why : "allocation");
     return false;
   }
-  gArena = reinterpret_cast<uint8_t *>(gArenaMap->getVirtualAddress());
-  volatile uint64_t *z = reinterpret_cast<volatile uint64_t *>(gArena);
-  for (uint64_t i = 0; i < bytes / 8; ++i) z[i] = 0;
-  dsb();
-  snprintf(gArenaText, sizeof gArenaText, "%#llx + %#llx mapped write-combined", (unsigned long long)pa, (unsigned long long)bytes);
+  bzero(arenaVa, SSR_ARENA_BYTES);
+  cleanCache(tables, tableBytes);
+  cleanCache(arenaVa, SSR_ARENA_BYTES);
+  gArenaDesc = arenaDesc;
+  gTableDesc = tableDesc;
+  gTablePa = tablePa;
+  gArena = arenaVa;
+  gBounce = bounce;
+  gShadow = shadow;
+  snprintf(gArenaText, sizeof gArenaText, "XNU DRAM -> IOVA %#llx + %#x (coherent stage-1, %u table pages)",
+           (unsigned long long)PS_ARENA_IOVA, SSR_ARENA_BYTES, kSensorsWindow.tablePages());
   return true;
 }
 
@@ -849,7 +943,7 @@ bool Sm8750Sensors::start(IOService *provider)
   // The arena first, then the core with its final configuration, then the channel: an open the DSP made already is
   // answered at the registration, and its state must find the core ready.
   const bool arena = mapArena();
-  const SsrConfig cfg = {gArena, PS_ARENA_DEFAULT, SSR_ARENA_BYTES, gBounce, 1 /* Linux's first client id */, PS_CONTEXT_BANK, 1 /* log, rationed */,
+  const SsrConfig cfg = {gArena, PS_ARENA_IOVA, SSR_ARENA_BYTES, gBounce, 1 /* Linux's first client id */, PS_CONTEXT_BANK, 1 /* log, rationed */,
                          0 /* SSR_DEADLINE_MS */, gShadow};
   ssr_core_init(gCore, &kRpcOps, &cfg);
   static const Sm8750AdspClient client = {channelState, channelReceive};

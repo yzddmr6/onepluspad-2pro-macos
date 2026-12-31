@@ -27,7 +27,7 @@ def main(board, output):
     ranges = sensors["reserved"]
     cdsp = next(row for row in ranges if row[0] == "cdsp")
     entries = [f"    {{0x{base:x}ull, 0x{size:x}ull, {json.dumps(name)}}}"
-               for name, base, size in ranges if name != "cdsp"]
+               for name, base, size in ranges]
     bank = sensors["context_bank"]
     (sid_a, mask_a), (sid_b, mask_b) = sensors["stream_groups"]
     light = sensors.get("light", "ambient_light")

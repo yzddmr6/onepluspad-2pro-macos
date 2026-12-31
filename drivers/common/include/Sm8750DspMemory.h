@@ -1,25 +1,30 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* Low DRAM the audio DSP can address, split once, here (docs/drivers/sensors.md §5, "DSP-addressable memory"). The DSP takes 32-bit
- * addresses (the context bank in bits 32 and up), and every page XNU owns lies above 4 GiB (0x8c0000000 and up), so the buffers the
- * DSP reads and writes through a bypassed SMMU stream must be physical memory below 4 GiB that nobody else uses. Facts:
- *   - cdsp@9d200000, 25 MiB, no-map, in the live DT's reserved-memory (docs/hyp-evidence/memory-map-running-dt.txt);
- *   - its only user is the compute DSP's loader, remoteproc@32300000 (qcom,sm8750-cdsp-pas), which is status = "disabled" on piano:
- *     Ubuntu never started the CDSP, natively nothing does, and nothing in this repository maps the range;
- *   - the board UEFI keeps it inside PIL_Reserved (MemoryMapLib.c in firmware/erhai/uefi-erhai.patch), so neither UEFI nor DarwinBoot
- *     allocates there; its neighbour cvp@9cb00000 (the same kind of carveout) is the native console mailbox, written from XNU.
- * Whether the DSP's accesses through the bypassed stream reach it is shown by the first attach (sensors.md §8, S2).
- * One owner: this header. A driver uses only its own slice and changes the split only here. */
+/* SM8750 DSP reserved memory and stage-1 IOVA contract.
+ *
+ * Historically, before stage-1 Apps SMMU translation was wired up for DSP streams, Sm8750Sensors
+ * and ErhaiAudio carved out slices of cdsp@9d200000 (25 MiB) below 4 GiB because XNU's DRAM
+ * lies above 4 GiB (0x880000000 and up) and the DSP takes 32-bit DMA addresses.
+ *
+ * Both drivers now allocate normal XNU memory and map it through their own Apps SMMU stage-1
+ * context bank:
+ *   - ErhaiAudio (drivers/soc/audio/PcmDma.cpp): normal XNU memory at IOVA 0x40000000;
+ *   - Sm8750Sensors (drivers/soc/sensors/Sm8750Sensors/Sm8750Sensors.cpp): normal XNU memory
+ *     mapped coherently for compute-cb@3 (dma-coherent in sm8750.dtsi) at IOVA 0x40000000.
+ *
+ * Consequently, the entire cdsp@9d200000 carveout (25 MiB) is now exclusively reserved for the
+ * compute DSP PIL image (remoteproc@32300000) and must never be allocated or reused by other
+ * DSP clients. */
 #ifndef SM8750_DSP_MEMORY_H
 #define SM8750_DSP_MEMORY_H
 
-#define SM8750_DSP_MEMORY_BASE 0x9d200000ull      /* the CDSP carveout */
-#define SM8750_DSP_MEMORY_BYTES 0x1900000ull      /* 25 MiB */
+#define SM8750_CDSP_CARVEOUT_BASE 0x9d200000ull   /* live DT reserved-memory cdsp@9d200000 */
+#define SM8750_CDSP_CARVEOUT_BYTES 0x1900000ull   /* 25 MiB, exclusive to CDSP PIL */
 
-#define SM8750_DSP_MEMORY_SENSORS 0x9d200000ull   /* Sm8750Sensors: the FastRPC arena (SSR_ARENA_BYTES) */
-#define SM8750_DSP_MEMORY_SENSORS_BYTES 0x800000ull
-#define SM8750_DSP_MEMORY_AUDIO 0x9da00000ull     /* the audio slice */
-#define SM8750_DSP_MEMORY_AUDIO_BYTES 0x1000000ull
-#define SM8750_DSP_MEMORY_SPARE 0x9ea00000ull     /* unassigned */
-#define SM8750_DSP_MEMORY_SPARE_BYTES 0x100000ull
+#define SM8750_DSP_MEMORY_BASE SM8750_CDSP_CARVEOUT_BASE
+#define SM8750_DSP_MEMORY_BYTES SM8750_CDSP_CARVEOUT_BYTES
+
+/* 32-bit stage-1 IOVA window used by Sm8750Sensors for its FastRPC arena (SSR_ARENA_BYTES). */
+#define SM8750_SENSORS_ARENA_IOVA 0x40000000ull
+#define SM8750_SENSORS_ARENA_BYTES 0x800000ull
 
 #endif

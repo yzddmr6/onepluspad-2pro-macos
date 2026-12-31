@@ -5,8 +5,6 @@
 
 const PsRange ps_reserved[] = {
     PS_RESERVED_RANGES,
-    {SM8750_DSP_MEMORY_AUDIO, SM8750_DSP_MEMORY_AUDIO_BYTES, "audio slice"},
-    {SM8750_DSP_MEMORY_SPARE, SM8750_DSP_MEMORY_SPARE_BYTES, "spare slice"},
 };
 const unsigned ps_reserved_count = sizeof ps_reserved / sizeof ps_reserved[0];
 
@@ -15,11 +13,20 @@ int ps_arena_check(uint64_t pa, uint64_t bytes, const char **why)
     const char *reason = 0;
     if (!bytes || (pa & 0xfff) || (bytes & 0xfff)) reason = "not whole 4 KiB pages";
     else if (pa < 0x80000000ull) reason = "below DRAM";
-    else if (pa + bytes > 0x100000000ull || pa + bytes < pa) reason = "not below 4 GiB (the DSP takes 32-bit addresses)";
+    else if (pa + bytes < pa || pa + bytes > (1ull << 36)) reason = "outside 36-bit Apps SMMU output range";
     for (unsigned i = 0; !reason && i < ps_reserved_count; ++i)
         if (pa < ps_reserved[i].base + ps_reserved[i].bytes && ps_reserved[i].base < pa + bytes) reason = ps_reserved[i].owner;
-    if (!reason && (pa < PS_ARENA_DEFAULT || pa + bytes > PS_ARENA_DEFAULT + SM8750_DSP_MEMORY_SENSORS_BYTES))
-        reason = "outside sensor allocation";
+    if (why) *why = reason;
+    return reason ? -1 : 0;
+}
+
+int ps_iova_check(uint64_t iova, uint64_t bytes, const char **why)
+{
+    const char *reason = 0;
+    if (!bytes || (iova & 0x1fffffull) || (bytes & 0x1fffffull)) reason = "not 2 MiB aligned";
+    else if (!iova) reason = "zero IOVA";
+    else if (iova + bytes < iova || iova + bytes > 0x100000000ull) reason = "not below 4 GiB (the DSP takes 32-bit addresses)";
+    else if ((iova >> 30) != ((iova + bytes - 1) >> 30)) reason = "crosses 1 GiB level-1 boundary";
     if (why) *why = reason;
     return reason ? -1 : 0;
 }
