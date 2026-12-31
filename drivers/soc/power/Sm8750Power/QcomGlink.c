@@ -381,6 +381,13 @@ static int receive_one(QcomGlink *g)
     const uint16_t cmd = (uint16_t)(m[0] | m[1] << 8), param1 = (uint16_t)(m[2] | m[3] << 8);
     const uint32_t param2 = le32(m + 4);
     QcomGlinkChannel *c;
+    if (g->require_v1) {
+        if (cmd == QCOM_GLINK_VERSION || cmd == QCOM_GLINK_VERSION_ACK) {
+            if (param1 != GLINK_VERSION_1) return QcomGlinkCorrupt;
+        } else if (!g->version_agreed) {
+            return QcomGlinkCorrupt;
+        }
+    }
     switch (cmd) {
     case QCOM_GLINK_VERSION:
         if (param1 == GLINK_VERSION_1) g->features &= param2;
@@ -391,6 +398,7 @@ static int receive_one(QcomGlink *g)
         if (param1 == GLINK_VERSION_1 && param2 != g->features) {
             g->features &= param2;
             if (command(g, QCOM_GLINK_VERSION, GLINK_VERSION_1, g->features)) return 0;
+            if (g->require_v1) {g->version_agreed = 0; break;}
         }
         g->version_agreed = param1 != 0;
         break;

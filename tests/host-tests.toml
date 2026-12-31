@@ -1877,7 +1877,7 @@ cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
 
 [[test]]
 name = "sensors-core-host"
-paths = ["drivers/soc/sensors/", "drivers/soc/power/Sm8750Power/QcomQrtr.c", "drivers/soc/power/Sm8750Power/QcomQrtr.h", "drivers/common/include/", "drivers/common/fat/", "boards/erhai/board.toml"]
+paths = ["drivers/common/fastrpc/FastRpcWire.h", "drivers/soc/sensors/", "drivers/soc/power/Sm8750Power/QcomQrtr.c", "drivers/soc/power/Sm8750Power/QcomQrtr.h", "drivers/common/include/", "drivers/common/fat/", "boards/erhai/board.toml"]
 run = "python3 drivers/soc/sensors/Sm8750Sensors/tests/run-host-tests.py"
 
 [[test]]
@@ -2018,3 +2018,146 @@ done
 name = "gunyah-abi"
 paths = ["drivers/soc/virt/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/virt drivers/soc/virt/tests/abi_host.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "dsp-stage1"
+paths = ["drivers/common/smmu/", "drivers/common/include/Sm8750DspMemory.h", "drivers/soc/wifi/Sm8750Wifi/WifiSmmuWindow.h"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/common/include drivers/common/smmu/tests/dsp_domain_host.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "cdsp-board"
+paths = ["boards/erhai/board.toml", "drivers/soc/adsp/"]
+run = "python3 drivers/soc/adsp/tests/cdsp_board.py"
+
+[[test]]
+name = "cdsp-lifecycle"
+paths = ["boards/erhai/board.toml", "drivers/soc/adsp/", "drivers/soc/power/Sm8750Power/", "drivers/common/mdt/", "drivers/common/scm/"]
+run = '''
+p=drivers/soc/power/Sm8750Power
+python3 -c 'import runpy,tomllib; print(runpy.run_path("drivers/soc/adsp/cdsp-board.py")["header"](tomllib.load(open("boards/erhai/board.toml","rb"))))' >"$OUT/ErhaiCdspBoard.h"
+flags="-O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all"
+for src in "$p/QcomGlink.c" "$p/QcomSmp2p.c" drivers/common/mdt/QcomMdt.c drivers/common/scm/Sm8750Scm.c; do
+    cc -std=c11 $flags -c "$src" -o "$OUT/$(basename "$src").o"
+done
+c++ -std=c++17 $flags -I"$OUT" -I"$p" -Idrivers/common/mdt -Idrivers/common/scm "$p/tests/cdsp_host.cpp" "$OUT"/*.o -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "cdsp-fw-verify"
+paths = ["boards/erhai/board.toml", "drivers/soc/adsp/cdsp-fw-verify.py", "drivers/soc/adsp/tests/cdsp_fw_verify.py"]
+run = "python3 drivers/soc/adsp/tests/cdsp_fw_verify.py"
+
+[[test]]
+name = "cdsp-ssr"
+paths = ["boards/erhai/board.toml", "drivers/soc/adsp/", "drivers/soc/power/Sm8750Power/", "drivers/common/fastrpc/", "drivers/common/smmu/Sm8750Dsp/CdspStage1.h", "drivers/common/mdt/", "drivers/common/scm/"]
+run = '''
+p=drivers/soc/power/Sm8750Power
+python3 -c 'import runpy,tomllib; print(runpy.run_path("drivers/soc/adsp/cdsp-board.py")["header"](tomllib.load(open("boards/erhai/board.toml","rb"))))' >"$OUT/ErhaiCdspBoard.h"
+flags="-O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all"
+for src in "$p/QcomGlink.c" "$p/QcomSmp2p.c" drivers/common/mdt/QcomMdt.c drivers/common/scm/Sm8750Scm.c; do
+    cc -std=c11 $flags -c "$src" -o "$OUT/$(basename "$src").o"
+done
+c++ -std=c++17 $flags -I"$OUT" -I"$p" -Idrivers/common/mdt -Idrivers/common/scm "$p/tests/cdsp_ssr_host.cpp" "$OUT"/*.o -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "fastrpc-session"
+paths = ["drivers/common/fastrpc/", "drivers/soc/sensors/Sm8750Sensors/SensorsRpc.c"]
+run = '''
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all drivers/common/fastrpc/tests/session.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "cdsp-stage1"
+paths = ["boards/erhai/board.toml", "drivers/soc/adsp/", "drivers/common/smmu/", "drivers/soc/wifi/Sm8750Wifi/WifiSmmuWindow.h"]
+run = '''
+python3 -c 'import runpy,tomllib; print(runpy.run_path("drivers/soc/adsp/cdsp-board.py")["header"](tomllib.load(open("boards/erhai/board.toml","rb"))))' >"$OUT/ErhaiCdspBoard.h"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" drivers/common/smmu/tests/cdsp_stage1.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "fastrpc-user-client"
+paths = ["boards/erhai/board.toml", "drivers/soc/adsp/", "drivers/common/fastrpc/", "drivers/common/smmu/Sm8750Dsp/CdspStage1.h"]
+run = '''
+python3 -c 'import runpy,tomllib; print(runpy.run_path("drivers/soc/adsp/cdsp-board.py")["header"](tomllib.load(open("boards/erhai/board.toml","rb"))))' >"$OUT/ErhaiCdspBoard.h"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" drivers/common/fastrpc/tests/user_client.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "fastrpc-dspqueue"
+paths = ["boards/erhai/board.toml", "drivers/soc/adsp/", "drivers/common/fastrpc/", "drivers/common/smmu/Sm8750Dsp/CdspStage1.h"]
+run = '''
+python3 -c 'import runpy,tomllib; print(runpy.run_path("drivers/soc/adsp/cdsp-board.py")["header"](tomllib.load(open("boards/erhai/board.toml","rb"))))' >"$OUT/ErhaiCdspBoard.h"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" drivers/common/fastrpc/tests/dspqueue.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "fastrpc-arbiter"
+paths = ["boards/erhai/board.toml", "drivers/soc/adsp/", "drivers/common/fastrpc/", "drivers/common/smmu/Sm8750Dsp/CdspStage1.h"]
+run = '''
+python3 -c 'import runpy,tomllib; print(runpy.run_path("drivers/soc/adsp/cdsp-board.py")["header"](tomllib.load(open("boards/erhai/board.toml","rb"))))' >"$OUT/ErhaiCdspBoard.h"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" drivers/common/fastrpc/tests/arbiter.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "cdsp-power-policy"
+paths = ["boards/erhai/board.toml", "drivers/soc/adsp/", "drivers/soc/power/Sm8750Power/", "drivers/common/fastrpc/FastRpcAbi.h"]
+run = '''
+python3 -c 'import runpy,tomllib; print(runpy.run_path("drivers/soc/adsp/cdsp-board.py")["header"](tomllib.load(open("boards/erhai/board.toml","rb"))))' >"$OUT/ErhaiCdspBoard.h"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" -Idrivers/common/mdt -Idrivers/common/scm drivers/soc/power/Sm8750Power/tests/cdsp_power_policy_host.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "fastrpc-userland"
+paths = ["drivers/common/fastrpc/FastRpcAbi.h", "userland/fastrpc/"]
+run = '''
+cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all userland/fastrpc/libcdsprpc.c userland/fastrpc/tests/libcdsprpc_host.c -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "fastrpc-npu-smoke"
+paths = ["drivers/common/fastrpc/FastRpcAbi.h", "userland/fastrpc/"]
+run = '''
+cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all userland/fastrpc/libcdsprpc.c userland/fastrpc/erhai-npu-smoke.c -o "$OUT/erhai-npu-smoke"
+"$OUT/erhai-npu-smoke" --mock --all --map-iters 10000 --calc-iters 1000
+"$OUT/erhai-npu-smoke" --mock --info
+! "$OUT/erhai-npu-smoke" --bogus-flag >/dev/null 2>&1 || exit 1
+'''
+
+[[test]]
+name = "fastrpc-ml-ops"
+paths = ["drivers/common/fastrpc/FastRpcAbi.h", "userland/fastrpc/"]
+run = '''
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all userland/fastrpc/erhai_ml_skel.c userland/fastrpc/tests/erhai_ml_host.c -o "$OUT/erhai_ml_host"
+"$OUT/erhai_ml_host"
+cc -std=c11 -O1 -DERHAI_BENCH_HAS_MOCK_SKEL -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all userland/fastrpc/libcdsprpc.c userland/fastrpc/erhai_ml_skel.c userland/fastrpc/erhai-npu-bench.c -o "$OUT/erhai-npu-bench"
+"$OUT/erhai-npu-bench" --mock --iters 6 --rounds 2
+! "$OUT/erhai-npu-bench" --bogus-flag >/dev/null 2>&1 || exit 1
+'''
+
+[[test]]
+name = "fastrpc-llm-ops"
+paths = ["drivers/common/fastrpc/FastRpcAbi.h", "userland/fastrpc/"]
+run = '''
+cc -std=c11 -O1 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all userland/fastrpc/tests/erhai_llm_host.c -lm -o "$OUT/erhai_llm_host"
+"$OUT/erhai_llm_host"
+cc -std=c11 -O1 -D_POSIX_C_SOURCE=200809L -DERHAI_LLM_MOCK_BUILD=1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all userland/fastrpc/libcdsprpc.c userland/fastrpc/erhai_llm_skel.c userland/fastrpc/erhai-npu-llm.c -lm -o "$OUT/erhai-npu-llm"
+"$OUT/erhai-npu-llm" --mock --quick
+'''
+
+[[test]]
+name = "fastrpc-hmx-probe"
+paths = ["drivers/common/fastrpc/FastRpcAbi.h", "userland/fastrpc/"]
+run = '''
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/fastrpc userland/fastrpc/tests/erhai_hmx_host.c -o "$OUT/erhai_hmx_host"
+"$OUT/erhai_hmx_host"
+'''

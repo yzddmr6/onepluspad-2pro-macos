@@ -57,10 +57,14 @@ kern_return_t sm8750_rpmh_proxy_arc(uint32_t voter, uint32_t addr, uint32_t leve
 #include "QcomSmem.h"
 #include "QcomSmp2p.h"
 #include "Sm8750Scm.h"
+#include "Sm8750DspPas.h"
 #include "Sm8750Adsp.h"
 #include "AdspHealth.h"
 #include "ErhaiAdspBoard.h"
 }
+#include "Sm8750Cdsp.h"
+#include "Sm8750CdspSsr.h"
+#include "Sm8750CdspPowerPolicy.h"
 
 namespace {
 // IPCC (inter-processor doorbells; Linux drivers/mailbox/qcom-ipcc.c): a doorbell id is client << 16 | signal.
@@ -77,6 +81,17 @@ constexpr uint64_t kSmem = ERHAI_ADSP_SMEM, kSmemSize = ERHAI_ADSP_SMEM_SIZE, kM
 constexpr uint64_t kIpcc = ERHAI_ADSP_IPCC, kAoss = ERHAI_ADSP_AOSS;
 constexpr uint64_t kAdspBase = ERHAI_ADSP_IMAGE_BASE, kAdspSize = ERHAI_ADSP_IMAGE_SIZE;
 constexpr uint64_t kDtbBase = ERHAI_ADSP_DTB_BASE, kDtbSize = ERHAI_ADSP_DTB_SIZE;
+constexpr uint32_t kCdspP2p = ipccId(ERHAI_CDSP_IPCC_CLIENT, ERHAI_CDSP_SMP2P_SIGNAL);
+constexpr uint32_t kCdspGlink = ipccId(ERHAI_CDSP_IPCC_CLIENT, ERHAI_CDSP_GLINK_SIGNAL);
+constexpr uint32_t kEvCdsp = 8, kEvCdspPower = 32;
+enum : uint32_t { ComputeAsleep, ComputeRequested, ComputeActive, ComputeStopping };
+uint32_t gComputePower = ComputeAsleep;
+bool computeTransition(uint32_t from, uint32_t to) {
+    return __atomic_compare_exchange_n(&gComputePower, &from, to, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+extern "C" void erhai_cdsp_ack(bool safe);
+extern "C" void erhai_cdsp_publish_status(uint32_t state, uint64_t generation, bool handed, bool versionAgreed, bool channelUp);
+void serviceCompute();
 constexpr uint32_t kPasAdsp = 1, kPasDtb = 36, kRemotePid = 2, kItemIn = 443, kItemOut = 429, kItemCrash = 423, kItemGaugeAuth = 418;
 constexpr uint32_t kItemGlinkDesc = 478, kItemGlinkTx = 479, kItemGlinkRx = 480, kGlinkFifo = 0x4000;
 constexpr uint32_t kFatal = 1u << 0, kReady = 1u << 1, kHandover = 1u << 2;
@@ -293,6 +308,7 @@ void ipccPrimaryIrq(void *) {
         if (id == ipccId(kClientLpass, kSignalSmp2p)) bits |= kEvSmp2p;
         else if (id == ipccId(kClientLpass, kSignalGlinkQmp)) bits |= kEvGlink;
         else if (id == ipccId(kClientAop, kSignalGlinkQmp)) bits |= kEvAop;
+        else if (ERHAI_CDSP_VERIFIED && (id == kCdspP2p || id == kCdspGlink)) bits |= kEvCdsp;
         else wr(gIpcc, kIpccRecvDisable, id); // mask unexpected firmware-enabled signal
         wr(gIpcc, kIpccRecvClear, id);
     }
@@ -315,6 +331,7 @@ uint32_t pollHardware() {
             if (id == ipccId(kClientLpass, kSignalSmp2p)) bits |= kEvSmp2p;
             else if (id == ipccId(kClientLpass, kSignalGlinkQmp)) bits |= kEvGlink;
             else if (id == ipccId(kClientAop, kSignalGlinkQmp)) bits |= kEvAop;
+            else if (ERHAI_CDSP_VERIFIED && (id == kCdspP2p || id == kCdspGlink)) bits |= kEvCdsp;
         }
         if (glinkRxPending()) bits |= kEvGlink;
     }
@@ -396,16 +413,19 @@ volatile uint8_t *itemIn(const QcomSmemPartition &part, uint16_t id, uint32_t *s
 int allocItem(uint16_t item, uint32_t size) {return allocItemIn(gPart, item, size);}
 volatile uint8_t *item(uint16_t id, uint32_t *size) {return gHavePart ? itemIn(gPart, id, size) : nullptr;}
 
-void readCrashReason(char *out, size_t capacity) {
+void readCrashReasonItem(uint16_t itemId, char *out, size_t capacity) {
     QcomSmemPartition global;
     uint32_t at = 0, size = 0;
     out[0] = 0;
     if (qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &global) ||
-        qcom_smem_find(&gSmem, &global, kItemCrash, &at, &size) || !size)
+        qcom_smem_find(&gSmem, &global, itemId, &at, &size) || !size)
         return;
     size_t n = 0;
     for (; n < capacity - 1 && n < size; ++n) {const char c = (char)gSmemW.va[at + n]; if (!c) break; out[n] = c >= 32 && c < 127 ? c : '.';}
     out[n] = 0;
+}
+void readCrashReason(char *out, size_t capacity) {
+    readCrashReasonItem(kItemCrash, out, capacity);
 }
 void noteCrash() {
     char text[80];
@@ -498,12 +518,11 @@ template <typename F> bool secure(const char *what, F call) {
         r.busy, (unsigned long long)us);
     return status == Sm8750ScmOk;
 }
-void shutdownPas(uint32_t pas) {
-    const uint64_t args[4] = {pas, 0, 0, 0};
+bool shutdownPas(uint32_t pas) {
     char what[32];
     snprintf(what, sizeof what, "PAS %u shutdown", pas);
-    secure(what, [&](Sm8750SmcResult *out) {
-        return Sm8750ScmCall(&gScm, SM8750_SCM_FID(0, Sm8750ScmSvcPil, 0x06), SM8750_SCM_ARGS(1, 0, 0, 0, 0), args, out);
+    return secure(what, [&](Sm8750SmcResult *out) {
+        return sm8750_dsp_shutdown(&gScm, pas, out);
     });
 }
 
@@ -522,6 +541,7 @@ struct Image {  // plain data, zero at start: the two live in static storage (a 
     uint64_t size;
     QcomMdtImage mdt;
     IOBufferMemoryDescriptor *meta;
+    bool initialized;  // PAS shutdown is valid only after init_image succeeded.
 };
 Image gDtbImage, gAdspImage;
 int fileRead(void *context, uint64_t offset, void *to, size_t length) {return sm8750_fw_read(context, offset, to, length);}
@@ -531,6 +551,7 @@ void release(Image &image) {
     image.file = nullptr; image.meta = nullptr;
 }
 int openImage(Image &image, const char *name) {
+    image.initialized = false;
     int rc = sm8750_fw_open(name, &image.file, &image.size);
     if (rc) {image.file = nullptr; return rc;}
     rc = qcom_mdt_parse(&image.mdt, image.size, fileRead, image.file);
@@ -620,6 +641,7 @@ int startImageHeld(Image &image, const char *name, uint32_t pas, uint64_t base, 
     beginOf(firstStep, 1, name);
     snprintf(what, sizeof what, "PAS init_image (%s, PAS %u)", name, pas);
     if (!secure(what, [&](Sm8750SmcResult *r) {return Sm8750ScmPasInitImage(&gScm, pas, phys, r);})) return -1;
+    image.initialized = true;
     stageOf(firstStep, 1);
     if (image.mdt.relocatable) {
         beginOf(firstStep, 2, name);
@@ -742,6 +764,7 @@ void serviceGlink() {
     if (up && gStage >= Sm8750AdspGlink && gStage < Sm8750AdspChannelUp) stage(Sm8750AdspChannelUp);
 }
 void service(uint32_t bits) {
+    if (bits & kEvCdsp) serviceCompute();
     if ((bits & kEvAop) && gQmp.ram) qcom_qmp_step(&gQmp);
     if (bits & (kEvSmp2p | kEvGlink | kEvSend)) {serviceSmp2p(); watchSoccp();}
     if (bits & (kEvGlink | kEvSend)) {applyClients(); serviceGlink();}
@@ -876,6 +899,585 @@ int openPair(Image &dtb, Image &adsp, const char *&name) {
     if ((rc = openImage(adsp, name = "adsp"))) release(dtb);
     return rc;
 }
+// Shared FAT and IPCC stay on the ADSP worker. Board verification must
+// cover XO, interconnect and global-sync before enabling this path.
+struct CdspOwner {
+    Image dtb, main;
+    QcomSmemPartition part;
+    bool enabled, loadState, auxActive, xoVoted, co0Voted;
+    uint32_t votes[3];
+    bool preserve[3];
+    unsigned held;
+    uint32_t xoAddr, co0Addr;
+    template<class Done> void wait(uint32_t ms, Done done) {waitUntil(ms, done);}
+    bool sleeping() {return __atomic_load_n(&gComputePower, __ATOMIC_ACQUIRE) == ComputeStopping;}
+    bool available() {
+        return gQmp.state == QcomQmpOpen &&
+               !qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_APPS, ERHAI_CDSP_REMOTE_PID, &part);
+    }
+    bool open() {
+        if (openImage(dtb, "cdsp_dtb")) return false;
+        if (openImage(main, "cdsp")) {release(dtb); return false;}
+        return true;
+    }
+    void close() {release(dtb); release(main);}
+    bool powerMessage(bool on) {
+        if (qcom_qmp_send(&gQmp, on ? "{class: image, res: load_state, name: cdsp, val: on}" :
+                                    "{class: image, res: load_state, name: cdsp, val: off}") != QcomQmpSending) return false;
+        loadState = on;
+        // Same AOSS timeout as the ADSP load_state transaction.
+        if (waitUntil(1000, [] {return qcom_qmp_step(&gQmp) == QcomQmpOpen;})) return true;
+        qcom_qmp_abandon(&gQmp);
+        return false;
+    }
+    bool acquire() {
+        if (!powerMessage(true)) return false;
+        // qcom_q6v5_pas.c:152-174 requests the highest performance state.
+        // Resolve ARC levels from cmd-db as soccpProxy does, never raw votes.
+        uint8_t *db = sm8750CmdDbCopy();
+        bool ok = db != nullptr;
+        for (const auto &rail : Sm8750Cdsp::kProxyRails) {
+            Sm8750CmdDbArc arc{};
+            if (!ok || sm8750_cmd_db_arc(db, rail.name, &arc) || !arc.addr || arc.count < 2u) {
+                ok = false;
+                break;
+            }
+            const uint32_t level = arc.count - 1u;
+            if (sm8750_rpmh_proxy_arc(ERHAI_CDSP_PAS, arc.addr, level)) {
+                ok = false;
+                break;
+            }
+            votes[held] = arc.addr;
+            preserve[held] = rail.preserveOnDrop;
+            ++held;
+        }
+        sm8750CmdDbFree(db);
+        return ok;
+    }
+    void assignGlobalSync() {
+        // Linux qcom_q6v5_pas.c sm8650_cdsp_resource: region_assign_shared=true on
+        // memory-region[2] (global-sync@82600000 + 0x100000) to HLOS | VMID_CDSP (0x1e).
+        auto *desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+            kernel_task, (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous,
+            4096, 0xfffffffffffff000ull);
+        if (!desc || desc->prepare() != kIOReturnSuccess) {
+            if (desc) desc->release();
+            say("CDSP global-sync assign skipped: DMA alloc failed");
+            return;
+        }
+        auto *buf = static_cast<Sm8750DspAssignMemBuf *>(desc->getBytesNoCopy());
+        bzero(buf, 4096);
+        const uint64_t phys = desc->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+        if (phys && !(phys & 0xfff)) {
+            sm8750_dsp_prepare_assign_shared(buf, phys, ERHAI_CDSP_SHARED_BASE, ERHAI_CDSP_SHARED_SIZE,
+                                             Sm8750Cdsp::kVmidHlos, Sm8750Cdsp::kVmidCdsp, Sm8750Cdsp::kPermRw);
+            cleanToPoc(buf, sizeof(*buf));
+            sm8750_scm_kernel_take(&gScmShared);
+            (void)secure("MP assign (CDSP global-sync)", [&](Sm8750SmcResult *out) {
+                return sm8750_dsp_assign_shared(&gScm, phys, out);
+            });
+            sm8750_scm_kernel_give(&gScmShared);
+        }
+        desc->release();
+    }
+    bool acquireAux() {
+        // DT clocks=["xo"] (xo.lvl) + interconnects=[nsp_noc MASTER_CDSP_PROC -> mc_virt SLAVE_EBI1] (BCM CO0)
+        // + global-sync shared VMID assignment.
+        uint8_t *db = sm8750CmdDbCopy();
+        bool ok = db != nullptr;
+        Sm8750CmdDbArc xo{};
+        Sm8750CmdDbBcm co0{};
+        uint32_t xoLevel = 0;
+        if (ok && !sm8750_cmd_db_arc(db, Sm8750Cdsp::kAuxClockName, &xo) && xo.addr && xo.count >= 2u) {
+            xoLevel = xo.count - 1u;
+            if (sm8750_rpmh_proxy_arc(ERHAI_CDSP_PAS, xo.addr, xoLevel)) ok = false;
+            else { xoAddr = xo.addr; xoVoted = true; }
+        } else {
+            ok = false;
+        }
+        if (ok && !sm8750_cmd_db_bcm(db, Sm8750Cdsp::kAuxBcmName, &co0) && co0.addr && (co0.addr >> 16) == 5u) {
+            const uint32_t bcmOn = Sm8750Cdsp::kAuxBcmOn;
+            if (writeBatch(&co0.addr, &bcmOn, 1u, "CDSP CO0 on")) ok = false;
+            else { co0Addr = co0.addr; co0Voted = true; }
+        } else {
+            ok = false;
+        }
+        sm8750CmdDbFree(db);
+        if (ok) {
+            say("CDSP aux acquired: xo.lvl %#x level %u, CO0 %#x word %#x",
+                xoAddr, xoLevel, co0Addr, Sm8750Cdsp::kAuxBcmOn);
+            assignGlobalSync();
+            auxActive = true;
+        } else {
+            say("CDSP aux acquire failed (xo=%#x voted=%u co0=%#x voted=%u)", xoAddr, xoVoted, co0Addr, co0Voted);
+        }
+        return ok;
+    }
+    bool dropAux() {
+        bool ok = true;
+        if (co0Voted && co0Addr) {
+            const uint32_t bcmOff = Sm8750Cdsp::kAuxBcmOff;
+            if (writeBatch(&co0Addr, &bcmOff, 1u, "CDSP CO0 off")) ok = false;
+            else co0Voted = false;
+        }
+        if (xoVoted && xoAddr) {
+            // Releases only voter ERHAI_CDSP_PAS; XNU's own xo.lvl=3 stays active.
+            if (sm8750_rpmh_proxy_arc(ERHAI_CDSP_PAS, xoAddr, 0)) ok = false;
+            else xoVoted = false;
+        }
+        if (ok) auxActive = false;
+        return ok;
+    }
+    bool drop() {
+        bool ok = true;
+        for (unsigned i = held; i; --i) {
+            // Never zero global shared rails (mxc.lvl) on handover or teardown,
+            // protecting concurrent VPU/Camera/Display consumers on DRV-2.
+            if (preserve[i-1]) continue;
+            if (sm8750_rpmh_proxy_arc(ERHAI_CDSP_PAS, votes[i-1], 0)) ok = false;
+        }
+        if (ok) held = 0;
+        return ok;
+    }
+    bool unload() {return !loadState || powerMessage(false);}
+    bool start(Image &fw, Sm8750Cdsp::Region r, bool &owned) {
+        int rc = startImage(fw, r.pas == ERHAI_CDSP_PAS ? "CDSP" : "CDSP DTB", r.pas, r.base, r.size, -1);
+        owned = fw.initialized;
+        return !rc && owned;
+    }
+    bool shutdown(uint32_t pas) {return shutdownPas(pas);}
+    void kick() {ring(ERHAI_CDSP_IPCC_CLIENT, ERHAI_CDSP_SMP2P_SIGNAL);}
+    static void bell(void *) {ring(ERHAI_CDSP_IPCC_CLIENT, ERHAI_CDSP_GLINK_SIGNAL);}
+    void mask() {
+        if (!enabled) return;
+        wr(gIpcc, kIpccRecvDisable, kCdspP2p);
+        wr(gIpcc, kIpccRecvDisable, kCdspGlink);
+        enabled = false;
+    }
+    volatile uint32_t *words(uint16_t id, uint32_t expected) {
+        uint32_t bytes = 0;
+        auto *data = itemIn(part, id, &bytes);
+        if (!data || bytes < expected || (uintptr_t(data) & 3)) return nullptr;
+        return reinterpret_cast<volatile uint32_t *>(data);
+    }
+    volatile uint32_t *inbound() {
+        uint32_t bytes = 0;
+        auto *data = itemIn(part, ERHAI_CDSP_SMP2P_IN, &bytes);
+        if (!data || bytes < 20u || (uintptr_t(data) & 3)) return nullptr;
+        auto *w = reinterpret_cast<volatile uint32_t *>(data);
+        // After SSR PAS shutdown, ERHAI_CDSP_SMP2P_IN is zeroed until the rebuilt
+        // CDSP firmware writes QCOM_SMP2P_MAGIC; treat a cleared item as absent.
+        if (w[0] == 0u) return nullptr;
+        const uint32_t total = w[3] & 0xffffu;
+        if (total > QCOM_SMP2P_MAX_ENTRIES || 20u + 20u * total > bytes) return nullptr;
+        return w;
+    }
+    bool prepare(QcomSmp2p &signals) {
+        QcomSmp2p previous = {};
+        previous.in = inbound();
+        if (previous.in) {
+            if (qcom_smp2p_check_in(previous.in, QCOM_SMEM_HOST_APPS, ERHAI_CDSP_REMOTE_PID)) {
+                say("CDSP prepare failed: stale/corrupt SMP2P inbound header (magic=%#x)", previous.in[0]);
+                return false;
+            }
+            int index = qcom_smp2p_find_in(&previous, "slave-kernel");
+            if (index >= 0 && qcom_smp2p_in_value(&previous, index)) {
+                say("CDSP prepare failed: slave-kernel still non-zero (%#x)", qcom_smp2p_in_value(&previous, index));
+                return false;
+            }
+        }
+        if (allocItemIn(part, ERHAI_CDSP_SMP2P_OUT, QCOM_SMP2P_ITEM_BYTES)) {
+            say("CDSP prepare failed: alloc SMP2P_OUT");
+            return false;
+        }
+        auto *out = words(ERHAI_CDSP_SMP2P_OUT, QCOM_SMP2P_ITEM_BYTES);
+        if (!out) {
+            say("CDSP prepare failed: map SMP2P_OUT");
+            return false;
+        }
+        qcom_smp2p_init_out(&signals, out, QCOM_SMEM_HOST_APPS, ERHAI_CDSP_REMOTE_PID);
+        if (qcom_smp2p_add_entry(&signals, "master-kernel") < 0) {
+            say("CDSP prepare failed: add master-kernel entry");
+            return false;
+        }
+        enabled = true;
+        wr(gIpcc, kIpccRecvEnable, kCdspP2p);
+        wr(gIpcc, kIpccRecvEnable, kCdspGlink);
+        kick();
+        return true;
+    }
+    bool connect(QcomGlink &link) {
+        // qcom_glink_smem.c:280-306, same descriptor layout as startGlink().
+        if (allocItemIn(part, ERHAI_CDSP_GLINK_DESC, 32) || allocItemIn(part, ERHAI_CDSP_GLINK_TX, kGlinkFifo)) return false;
+        auto *d = words(ERHAI_CDSP_GLINK_DESC, 32);
+        uint32_t bytes = 0;
+        auto *tx = itemIn(part, ERHAI_CDSP_GLINK_TX, &bytes);
+        if (!d || !tx || bytes < kGlinkFifo || (bytes & 7) || d[0] >= bytes || (d[0] & 7)) return false;
+        qcom_glink_init(&link, {d+1, d, tx, bytes},
+                        {d+3, d+2, nullptr, 0}, bell, nullptr);
+        return true;
+    }
+    void receive(QcomGlink &link) {
+        uint32_t bytes = 0;
+        auto *rx = itemIn(part, ERHAI_CDSP_GLINK_RX, &bytes);
+        if (rx && bytes && !(bytes & 7)) qcom_glink_set_rx(&link, rx, bytes);
+    }
+};
+constexpr uint32_t kCdspRxIntentSize = 256u;
+constexpr uint32_t kCdspRxIntentCount = 16u;
+constexpr uint32_t kCdspTxDepth = 32u;
+constexpr uint32_t kCdspTxMaxBytes = 64u;
+struct CdspTxSlot {
+    uint32_t bytes;
+    uint8_t data[kCdspTxMaxBytes];
+};
+IOLock *gCdspTxLock = nullptr;
+IOLock *gCdspPolicyLock = nullptr;
+IOLock *gCdspSsrLock = nullptr;
+CdspTxSlot gCdspTxQueue[kCdspTxDepth]{};
+uint32_t gCdspTxHead = 0, gCdspTxCount = 0;
+using CdspRxCallback = void (*)(uint64_t generation, const uint8_t *data, uint32_t bytes);
+CdspRxCallback gCdspRxCb = nullptr;
+using CdspSsrFaultCb = void (*)(uint64_t faultGen);
+using CdspSsrRebuiltCb = void (*)(uint64_t newGen);
+CdspSsrFaultCb gCdspSsrFaultCb = nullptr;
+CdspSsrRebuiltCb gCdspSsrRebuiltCb = nullptr;
+uint32_t gCdspSsrReq = 0;
+uint32_t gCdspSsrDone = 0;
+int gCdspSsrRc = 0;
+uint64_t gCdspSsrNewGen = 0;
+uint32_t gCdspSsrRestarts = 0;
+uint32_t gCdspSsrOnline = 0;
+uint32_t gCdspSsrPhase = 0;
+
+struct CdspPolicyVoteOps {
+    bool ready = false;
+    uint32_t cxAddr = 0, nspAddr = 0, co0Addr = 0;
+    uint32_t cxLevels[4]{};
+    uint32_t nspLevels[4]{};
+
+    bool ensureReady() {
+        if (ready) return true;
+        uint8_t *db = sm8750CmdDbCopy();
+        bool ok = db != nullptr;
+        Sm8750CmdDbArc cx{}, nsp{};
+        Sm8750CmdDbBcm co0{};
+        if (ok && !sm8750_cmd_db_arc(db, "cx.lvl", &cx) && cx.addr && cx.count >= 2u &&
+            !sm8750_cmd_db_arc(db, "nsp.lvl", &nsp) && nsp.addr && nsp.count >= 2u &&
+            !sm8750_cmd_db_bcm(db, Sm8750Cdsp::kAuxBcmName, &co0) && co0.addr && (co0.addr >> 16) == 5u) {
+            const uint32_t cxMax = cx.count - 1u;
+            const uint32_t nspMax = nsp.count - 1u;
+            cxAddr = cx.addr;
+            nspAddr = nsp.addr;
+            co0Addr = co0.addr;
+            cxLevels[0] = 0u;
+            cxLevels[1] = 1u;
+            cxLevels[2] = (cxMax > 1u) ? (cxMax / 2u) : cxMax;
+            cxLevels[3] = cxMax;
+            nspLevels[0] = 0u;
+            nspLevels[1] = 1u;
+            nspLevels[2] = (nspMax > 1u) ? (nspMax / 2u) : nspMax;
+            nspLevels[3] = nspMax;
+            ready = true;
+        }
+        sm8750CmdDbFree(db);
+        return ready;
+    }
+
+    bool voteRail(const char *rail, uint32_t level) {
+        if (!rail || level > Sm8750CdspPowerPolicy::PerfTurbo) return false;
+        if (!strcmp(rail, "mxc.lvl")) return false; // shared rail: never touched by policy
+        if (!ensureReady()) return false;
+        if (!strcmp(rail, "cx.lvl")) {
+            const int rc = sm8750_rpmh_proxy_arc(ERHAI_CDSP_PAS, cxAddr, cxLevels[level]);
+            say("CDSP policy rail cx.lvl -> lvl=%u (arc=%u) rc=%d", level, cxLevels[level], rc);
+            return rc == 0;
+        }
+        if (!strcmp(rail, "nsp.lvl")) {
+            const int rc = sm8750_rpmh_proxy_arc(ERHAI_CDSP_PAS, nspAddr, nspLevels[level]);
+            say("CDSP policy rail nsp.lvl -> lvl=%u (arc=%u) rc=%d", level, nspLevels[level], rc);
+            return rc == 0;
+        }
+        return false;
+    }
+
+    bool voteInterconnect(uint32_t level) {
+        if (!ensureReady()) return false;
+        const uint32_t word = level ? Sm8750Cdsp::kAuxBcmOn : Sm8750Cdsp::kAuxBcmOff;
+        return writeBatch(&co0Addr, &word, 1u, level ? "CDSP policy CO0 on" : "CDSP policy CO0 off") == 0;
+    }
+};
+
+struct CdspSession {
+    Sm8750Cdsp edge;
+    Sm8750CdspSsr ssr;
+    Sm8750CdspPowerPolicy policy;
+    CdspPolicyVoteOps voteOps;
+    CdspOwner owner;
+    alignas(8) uint8_t rxIntents[kCdspRxIntentCount * kCdspRxIntentSize];
+};
+CdspSession *gCompute;
+
+void tickComputeIdle() {
+    if (!gCompute || !gCdspPolicyLock) return;
+    IOLockLock(gCdspPolicyLock);
+    const auto before = gCompute->policy.state;
+    const uint32_t beforeLvl = gCompute->policy.heldNspLevel;
+    gCompute->policy.tickIdle(gCompute->voteOps, nowMs());
+    const auto after = gCompute->policy.state;
+    const uint32_t afterLvl = gCompute->policy.heldNspLevel;
+    const bool zeroVotes = gCompute->policy.hasZeroResidualVotes();
+    IOLockUnlock(gCdspPolicyLock);
+    if (before != after || beforeLvl != afterLvl) {
+        say("CDSP policy idle transition state %u -> %u nsp %u -> %u zeroVotes=%u",
+            unsigned(before), unsigned(after), beforeLvl, afterLvl, zeroVotes ? 1u : 0u);
+    }
+}
+
+bool computeNeedsIdleTick() {
+    if (!gCompute || !gCdspPolicyLock) return false;
+    IOLockLock(gCdspPolicyLock);
+    const bool need = (gCompute->policy.state == Sm8750CdspPowerPolicy::Active) &&
+                      (gCompute->policy.inflightInvokes == 0u) &&
+                      (gCompute->policy.heldNspLevel > 0u || gCompute->policy.activeSessions == 0u);
+    IOLockUnlock(gCdspPolicyLock);
+    return need;
+}
+uint32_t gComputeDemand;
+
+void cdspGlinkReceive(void *context, QcomGlinkChannel *, const uint8_t *data, uint32_t length) {
+    auto *sess = static_cast<CdspSession *>(context);
+    auto cb = __atomic_load_n(&gCdspRxCb, __ATOMIC_ACQUIRE);
+    if (cb && sess && data && length) cb(sess->edge.generation, data, length);
+}
+
+void publishComputeState(const Sm8750Cdsp &edge) {
+    erhai_cdsp_publish_status(unsigned(edge.state), edge.generation, edge.handed,
+                              edge.link.version_agreed != 0, edge.channel && edge.channel->up);
+}
+void drainComputeTx(Sm8750Cdsp &edge) {
+    if (!gCdspTxLock || edge.state != Sm8750Cdsp::Online) return;
+    for (;;) {
+        CdspTxSlot msg{};
+        IOLockLock(gCdspTxLock);
+        if (!gCdspTxCount) {
+            IOLockUnlock(gCdspTxLock);
+            return;
+        }
+        msg = gCdspTxQueue[gCdspTxHead];
+        IOLockUnlock(gCdspTxLock);
+        const int rc = edge.send(msg.data, msg.bytes);
+        if (rc == QcomGlinkAgain) {
+            (void)qcom_glink_poll(&edge.link);
+            return;
+        }
+        IOLockLock(gCdspTxLock);
+        if (gCdspTxCount) {
+            gCdspTxHead = (gCdspTxHead + 1u) % kCdspTxDepth;
+            --gCdspTxCount;
+        }
+        IOLockUnlock(gCdspTxLock);
+        if (rc != QcomGlinkOk) say("CDSP GLINK send rc=%d (%u bytes)", rc, msg.bytes);
+        (void)qcom_glink_poll(&edge.link);
+    }
+}
+void serviceCompute() {
+    if (!gCompute) return;
+    auto &edge = gCompute->edge;
+    auto &ssr = gCompute->ssr;
+    auto before = edge.state;
+    edge.service(gCompute->owner);
+    if (before != edge.state) {
+        if (edge.state == Sm8750Cdsp::Online) {
+            ssr.markOnline(edge.generation);
+            if (gCdspPolicyLock) {
+                IOLockLock(gCdspPolicyLock);
+                gCompute->policy.start(nowMs());
+                IOLockUnlock(gCdspPolicyLock);
+            }
+        } else if (before == Sm8750Cdsp::Online && (edge.state == Sm8750Cdsp::Fault || edge.state == Sm8750Cdsp::Quarantined)) {
+            auto faultCb = __atomic_load_n(&gCdspSsrFaultCb, __ATOMIC_ACQUIRE);
+            ssr.trip(Sm8750CdspSsr::ReasonSmp2pFatal, nowMs(), [&](uint64_t faultGen) {
+                if (faultCb) faultCb(faultGen);
+            });
+        }
+        publishComputeState(edge);
+        say("CDSP state %u -> %u gen %llu ssr %u handover %u GLINK version agreed %u channel up %u",
+            unsigned(before), unsigned(edge.state), (unsigned long long)edge.generation, unsigned(ssr.phase),
+            edge.handed, edge.link.version_agreed, edge.channel && edge.channel->up);
+    }
+    drainComputeTx(edge);
+}
+void startCompute() {
+    unsigned request = 0;
+    if (!PE_parse_boot_argn("sm8750-cdsp", &request, sizeof request) ||
+        (request != Sm8750Cdsp::BringupBootTime && request != Sm8750Cdsp::BringupOnDemand)) return;
+    const bool demanded = __atomic_load_n(&gComputeDemand, __ATOMIC_ACQUIRE) != 0;
+    if (!ERHAI_CDSP_VERIFIED) {
+        say("CDSP blocked: unverified live DT, power ownership and modem");
+        return;
+    }
+    if (!Sm8750Cdsp::shouldStart(static_cast<Sm8750Cdsp::BringupMode>(request), demanded, ERHAI_CDSP_VERIFIED)) {
+        say("CDSP deferred: on-demand mode awaiting FastRPC client");
+        return;
+    }
+    if (gCompute) {
+        // Only an acknowledged shutdown with both PAS owners released may rearm.
+        if (!gCompute->edge.rearm()) return;
+        bzero(&gCompute->owner, sizeof gCompute->owner);
+    } else {
+        gCompute = static_cast<CdspSession *>(IOMallocZeroData(sizeof(CdspSession)));
+        if (gCompute) {
+            gCompute->ssr = Sm8750CdspSsr{};
+            gCompute->policy = Sm8750CdspPowerPolicy{};
+        }
+    }
+    if (!gCompute) return;
+    auto &edge = gCompute->edge;
+    auto &owner = gCompute->owner;
+    if (!gCdspTxLock) gCdspTxLock = IOLockAlloc();
+    if (!gCdspPolicyLock) gCdspPolicyLock = IOLockAlloc();
+    edge.rxStorage = gCompute->rxIntents;
+    edge.rxIntentSize = kCdspRxIntentSize;
+    edge.rxIntentCount = kCdspRxIntentCount;
+    edge.rxClient = {nullptr, cdspGlinkReceive};
+    edge.rxContext = gCompute;
+    say("CDSP bringup starting (mode %u, PAS %u->%u)", request, ERHAI_CDSP_DTB_PAS, ERHAI_CDSP_PAS);
+    if (!edge.boot(owner, ERHAI_CDSP_VERIFIED)) {
+        publishComputeState(edge);
+        say("CDSP boot failed in state %u (avail=%u ownDtb=%u ownImg=%u proxy=%u)",
+            unsigned(edge.state), owner.available(), edge.ownDtb, edge.ownImage, edge.proxy);
+        return;
+    }
+    edge.handshake(owner);
+    if (edge.state == Sm8750Cdsp::Online) {
+        gCompute->ssr.markOnline(edge.generation);
+        if (gCdspPolicyLock) {
+            IOLockLock(gCdspPolicyLock);
+            gCompute->policy.start(nowMs());
+            IOLockUnlock(gCdspPolicyLock);
+        }
+    }
+    publishComputeState(edge);
+    uint32_t inBytes = 0, rxBytes = 0;
+    auto *rawIn = itemIn(owner.part, ERHAI_CDSP_SMP2P_IN, &inBytes);
+    (void)itemIn(owner.part, ERHAI_CDSP_GLINK_RX, &rxBytes);
+    const uint32_t inMagic = (rawIn && inBytes >= 4u) ? *reinterpret_cast<volatile uint32_t *>(rawIn) : 0u;
+    const int slaveIdx = edge.signals.in ? qcom_smp2p_find_in(&edge.signals, "slave-kernel") : -1;
+    const uint32_t slaveVal = slaveIdx >= 0 ? qcom_smp2p_in_value(&edge.signals, slaveIdx) : 0u;
+    char cdspCrash[80] = {};
+    if (edge.state != Sm8750Cdsp::Online) readCrashReasonItem(Sm8750Cdsp::kCrashReasonSmemItem, cdspCrash, sizeof cdspCrash);
+    say("CDSP handshake ended in state %u gen %llu handover %u GLINK v1 %u channel up %u (smp2pIn=%u magic=%#x slave=%#x glinkRx=%u crash=\"%s\")",
+        unsigned(edge.state), (unsigned long long)edge.generation, edge.handed,
+        edge.link.version_agreed, edge.channel && edge.channel->up,
+        inBytes, inMagic, slaveVal, rxBytes, cdspCrash);
+}
+
+void runComputeSsr(Sm8750CdspSsr::Reason reason) {
+    if (!gCompute) return;
+    auto &edge = gCompute->edge;
+    auto &ssr = gCompute->ssr;
+    auto &owner = gCompute->owner;
+    auto faultCb = __atomic_load_n(&gCdspSsrFaultCb, __ATOMIC_ACQUIRE);
+    auto rebuiltCb = __atomic_load_n(&gCdspSsrRebuiltCb, __ATOMIC_ACQUIRE);
+
+    const uint64_t tStart = nowMs();
+    const bool tripped = ssr.trip(reason, tStart, [&](uint64_t faultGen) {
+        say("CDSP SSR trip: reason=%u faultGen=%llu (blocking new RPCs and draining in-flight)",
+            unsigned(reason), (unsigned long long)faultGen);
+        if (faultCb) faultCb(faultGen);
+        if (gCdspTxLock) {
+            IOLockLock(gCdspTxLock);
+            gCdspTxHead = 0;
+            gCdspTxCount = 0;
+            IOLockUnlock(gCdspTxLock);
+        }
+        if (gCdspPolicyLock) {
+            IOLockLock(gCdspPolicyLock);
+            (void)gCompute->policy.onSsrStart(gCompute->voteOps);
+            IOLockUnlock(gCdspPolicyLock);
+        }
+    });
+    if (!tripped) {
+        say("CDSP SSR trip ignored: phase=%u state=%u", unsigned(ssr.phase), unsigned(edge.state));
+        return;
+    }
+    publishComputeState(edge);
+
+    struct LiveSsrClients {
+        CdspSession *sess;
+        CdspSsrRebuiltCb onRebuiltCb;
+        bool readyForPasShutdown(uint64_t) { return true; }
+        bool onRemoteStopped(uint64_t faultGen) {
+            say("CDSP SSR PAS 18->37 shutdown complete (faultGen=%llu, mxc.lvl preserved); resetting SMEM for rebuild",
+                (unsigned long long)faultGen);
+            // Reset SMEM SMP2P inbound item & GLINK descriptor while CDSP is powered off
+            // so the rebuilt CDSP starts with a clean cold-boot handshake.
+            QcomSmemPartition part = {};
+            if (!qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_APPS, ERHAI_CDSP_REMOTE_PID, &part)) {
+                uint32_t inBytes = 0;
+                if (auto *inData = itemIn(part, ERHAI_CDSP_SMP2P_IN, &inBytes); inData && inBytes >= 20u) {
+                    auto *w = reinterpret_cast<volatile uint32_t *>(inData);
+                    for (uint32_t i = 0; i < inBytes / 4u; ++i) w[i] = 0u;
+                }
+                uint32_t descBytes = 0;
+                if (auto *descData = itemIn(part, ERHAI_CDSP_GLINK_DESC, &descBytes); descData && descBytes >= 16u) {
+                    auto *d = reinterpret_cast<volatile uint32_t *>(descData);
+                    for (uint32_t i = 0; i < descBytes / 4u; ++i) d[i] = 0u;
+                }
+                __asm__ volatile("dmb oshst" ::: "memory");
+            }
+            bzero(&sess->owner, sizeof(sess->owner));
+            return true;
+        }
+        void onRebuilt(uint64_t newGen) {
+            if (onRebuiltCb) onRebuiltCb(newGen);
+        }
+    } clients{gCompute, rebuiltCb};
+
+    const bool rebuilt = ssr.step(edge, owner, clients, nowMs(), ERHAI_CDSP_VERIFIED);
+    if (!rebuilt) {
+        say("CDSP SSR rebuild detail: state=%u avail=%u ownDtb=%u ownImg=%u proxy=%u aux=%u handed=%u v1=%u chUp=%u",
+            unsigned(edge.state), owner.available(), edge.ownDtb, edge.ownImage,
+            edge.proxy, edge.auxHeld, edge.handed, edge.link.version_agreed,
+            edge.channel && edge.channel->up);
+    }
+    if (gCdspPolicyLock) {
+        IOLockLock(gCdspPolicyLock);
+        (void)gCompute->policy.onSsrComplete(gCompute->voteOps, rebuilt, nowMs());
+        IOLockUnlock(gCdspPolicyLock);
+    }
+    publishComputeState(edge);
+    say("CDSP SSR finished: rebuilt=%u state=%u gen=%llu restarts=%u phase=%u took=%llu ms",
+        rebuilt ? 1u : 0u, unsigned(edge.state), (unsigned long long)edge.generation,
+        ssr.totalRestarts, unsigned(ssr.phase), (unsigned long long)(nowMs() - tStart));
+}
+
+// Only the outer worker loop transitions power. Nested waitUntil calls still
+// pump ADSP and IPCC but cannot recursively start or stop compute.
+void computePower() {
+    if (computeTransition(ComputeRequested, ComputeActive)) startCompute();
+    if (__atomic_exchange_n(&gCdspSsrReq, 0u, __ATOMIC_ACQ_REL) != 0u) {
+        runComputeSsr(Sm8750CdspSsr::ReasonWatchdog);
+        if (gCdspSsrLock) {
+            IOLockLock(gCdspSsrLock);
+            gCdspSsrNewGen = gCompute ? gCompute->edge.generation : 0u;
+            gCdspSsrRestarts = gCompute ? gCompute->ssr.totalRestarts : 0u;
+            gCdspSsrOnline = (gCompute && gCompute->edge.state == Sm8750Cdsp::Online) ? 1u : 0u;
+            gCdspSsrPhase = gCompute ? unsigned(gCompute->ssr.phase) : 0u;
+            gCdspSsrRc = gCdspSsrOnline ? 0 : EIO;
+            gCdspSsrDone = 1u;
+            IOLockWakeup(gCdspSsrLock, &gCdspSsrDone, false);
+            IOLockUnlock(gCdspSsrLock);
+        }
+    }
+    if (__atomic_load_n(&gComputePower, __ATOMIC_ACQUIRE) != ComputeStopping) return;
+    if (gCompute) gCompute->edge.suspend(gCompute->owner);
+    bool safe = !gCompute || gCompute->edge.state != Sm8750Cdsp::Quarantined;
+    __atomic_store_n(&gComputePower, ComputeAsleep, __ATOMIC_RELEASE);
+    erhai_cdsp_ack(safe);
+}
+
 int openFirmware(Image &dtb, Image &adsp, const char *&name) {
     static const uint32_t pauses[] = {1, 2, 4, 8, 16, 30, 30, 30};
     for (unsigned i = 0;; ++i) {
@@ -1171,9 +1773,14 @@ void adspThread(void *, wait_result_t) {
     // Interrupt-driven loop: wait without a periodic poll timer unless a TX retry or tracked
     // control reply carries a bounded deadline.
     for (;;) {
+        if (ERHAI_CDSP_VERIFIED) {
+            computePower();
+            tickComputeIdle();
+        }
         bool pending = gGlinkStarted && gGlink.retry_pending;
         for (unsigned i = 0; i < gClientCount; ++i) pending |= gClients[i].count != 0;
-        service(waitEvents(pending ? 1000 : 0) | (pending ? kEvSend : 0));
+        const uint32_t waitMs = pending ? 1000u : (ERHAI_CDSP_VERIFIED && computeNeedsIdleTick() ? 250u : 0u);
+        service(waitEvents(waitMs) | (pending ? kEvSend : 0));
     }
 }
 
@@ -1281,6 +1888,197 @@ extern "C" int sm8750_adsp_on_thread(void) {
     return current_thread() == __atomic_load_n(&gThread, __ATOMIC_ACQUIRE);
 }
 
+// The PM callback only posts work. An off racing the initial start either
+// cancels the request before it runs or gets an asynchronous acknowledgement.
+extern "C" bool sm8750_cdsp_power(bool on) {
+    if (!ERHAI_CDSP_VERIFIED) return false;
+    if (on) {
+        if (computeTransition(ComputeAsleep, ComputeRequested)) wake(kEvCdspPower);
+    } else if (!computeTransition(ComputeRequested, ComputeAsleep) &&
+               computeTransition(ComputeActive, ComputeStopping)) {
+        wake(kEvCdspPower);
+        return true;
+    }
+    return false;
+}
+
+extern "C" bool sm8750_cdsp_request_on_demand(void) {
+    if (!ERHAI_CDSP_VERIFIED) return false;
+    __atomic_store_n(&gComputeDemand, 1u, __ATOMIC_RELEASE);
+    if (computeTransition(ComputeAsleep, ComputeRequested) ||
+        computeTransition(ComputeActive, ComputeRequested)) {
+        wake(kEvCdspPower);
+    }
+    return true;
+}
+
+extern "C" bool sm8750_cdsp_snapshot(uint32_t *state, uint64_t *generation, bool *handed,
+                                     bool *versionAgreed, bool *channelUp) {
+    if (!gCompute) {
+        if (state) *state = 0;
+        if (generation) *generation = 0;
+        if (handed) *handed = false;
+        if (versionAgreed) *versionAgreed = false;
+        if (channelUp) *channelUp = false;
+        return false;
+    }
+    const auto &edge = gCompute->edge;
+    if (state) *state = unsigned(edge.state);
+    if (generation) *generation = edge.generation;
+    if (handed) *handed = edge.handed;
+    if (versionAgreed) *versionAgreed = edge.link.version_agreed != 0;
+    if (channelUp) *channelUp = edge.channel && edge.channel->up;
+    return edge.state == Sm8750Cdsp::Online;
+}
+
+extern "C" void sm8750_cdsp_glink_register_rx(CdspRxCallback cb) {
+    __atomic_store_n(&gCdspRxCb, cb, __ATOMIC_RELEASE);
+}
+
+extern "C" int sm8750_cdsp_assign_mem(uint64_t phys, uint64_t size, bool toCdsp) {
+    if (!gStarted || !phys || !size || (phys & 0xfffu) || (size & 0xfffu)) return -22;
+    auto *desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task, (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous,
+        4096, 0xfffffffffffff000ull);
+    if (!desc || desc->prepare() != kIOReturnSuccess) {
+        if (desc) desc->release();
+        return -12;
+    }
+    auto *buf = static_cast<Sm8750DspAssignMemBuf *>(desc->getBytesNoCopy());
+    bzero(buf, 4096);
+    const uint64_t bufPhys = desc->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+    bool ok = false;
+    if (bufPhys && !(bufPhys & 0xfffu)) {
+        const uint32_t src = toCdsp ? Sm8750Cdsp::kVmidHlos : Sm8750Cdsp::kVmidCdsp;
+        const uint32_t dst = toCdsp ? Sm8750Cdsp::kVmidCdsp : Sm8750Cdsp::kVmidHlos;
+        sm8750_dsp_prepare_assign_single(buf, bufPhys, phys, size, src, dst, Sm8750Cdsp::kPermRwx);
+        cleanToPoc(buf, sizeof(*buf));
+        sm8750_scm_kernel_take(&gScmShared);
+        ok = secure(toCdsp ? "MP assign (CDSP init_mem)" : "MP unassign (CDSP init_mem)",
+                    [&](Sm8750SmcResult *out) { return sm8750_dsp_assign_shared(&gScm, bufPhys, out); });
+        sm8750_scm_kernel_give(&gScmShared);
+    }
+    desc->complete();
+    desc->release();
+    return ok ? 0 : -5;
+}
+
+extern "C" int sm8750_cdsp_glink_send(const void *data, uint32_t bytes) {
+    if (!data || !bytes || bytes > kCdspTxMaxBytes) return QcomGlinkArgument;
+    if (!gCompute || gCompute->edge.state != Sm8750Cdsp::Online) return QcomGlinkNotOpen;
+    if (!gCdspTxLock) return QcomGlinkNotOpen;
+    IOLockLock(gCdspTxLock);
+    if (gCdspTxCount >= kCdspTxDepth) {
+        IOLockUnlock(gCdspTxLock);
+        return QcomGlinkAgain;
+    }
+    const uint32_t tail = (gCdspTxHead + gCdspTxCount) % kCdspTxDepth;
+    gCdspTxQueue[tail].bytes = bytes;
+    memcpy(gCdspTxQueue[tail].data, data, bytes);
+    ++gCdspTxCount;
+    IOLockUnlock(gCdspTxLock);
+    wake(kEvCdsp);
+    return QcomGlinkOk;
+}
+
+extern "C" int sm8750_cdsp_power_control(uint32_t sessionId, uint32_t req, uint32_t perfLevel,
+                                         uint32_t latencyUs, uint32_t *outActiveLevel,
+                                         uint32_t *outVoteCount, uint32_t *outIdleSuspended,
+                                         uint32_t *outStateFlags) {
+    if (!gCompute || !gCdspPolicyLock) return ENODEV;
+    IOLockLock(gCdspPolicyLock);
+    auto &pol = gCompute->policy;
+    auto &ops = gCompute->voteOps;
+    const uint64_t tNow = nowMs();
+    pol.tickIdle(ops, tNow);
+    struct { uint32_t activePerfLevel; uint32_t dvfsVoteCount; uint32_t idleSuspended; uint32_t reserved; } out{};
+    int rc = 0;
+    uint32_t extraFlags = 0u;
+    if (req == 6u) {
+        if (perfLevel == 0u) {
+            pol.tickIdle(ops, tNow + latencyUs);
+            out = {pol.heldNspLevel, pol.activeVoteCount, pol.state == Sm8750CdspPowerPolicy::IdleSuspended ? 1u : 0u, 0u};
+        } else if (perfLevel == 1u) {
+            const bool sleepOk = pol.beginSleep(ops, tNow);
+            const bool zeroDuringSleep = pol.hasZeroResidualVotes();
+            const bool wakeOk = pol.completeWake(ops, tNow + 10u);
+            say("CDSP policy controlled sleep/wake self-test: sleepOk=%u zeroVotes=%u wakeOk=%u state=%u nsp=%u",
+                sleepOk ? 1u : 0u, zeroDuringSleep ? 1u : 0u, wakeOk ? 1u : 0u,
+                unsigned(pol.state), pol.heldNspLevel);
+            if (sleepOk && zeroDuringSleep && wakeOk) extraFlags |= 0x200u;
+            else rc = EIO;
+            out = {pol.heldNspLevel, pol.activeVoteCount, pol.state == Sm8750CdspPowerPolicy::IdleSuspended ? 1u : 0u, 0u};
+        } else {
+            rc = EINVAL;
+        }
+    } else {
+        Sm8750CdspPowerPolicy::ControlReq in{req, perfLevel, latencyUs, 0u};
+        rc = pol.handleControl(ops, sessionId, in, tNow, out);
+    }
+    const uint32_t flags = static_cast<uint32_t>(pol.state) | (pol.hasZeroResidualVotes() ? 0x100u : 0u) | extraFlags;
+    IOLockUnlock(gCdspPolicyLock);
+    if (outActiveLevel) *outActiveLevel = out.activePerfLevel;
+    if (outVoteCount) *outVoteCount = out.dvfsVoteCount;
+    if (outIdleSuspended) *outIdleSuspended = out.idleSuspended;
+    if (outStateFlags) *outStateFlags = flags;
+    wake(kEvCdsp);
+    return rc;
+}
+
+extern "C" void sm8750_cdsp_power_release_session(uint32_t sessionId) {
+    if (!gCompute || !gCdspPolicyLock || !sessionId) return;
+    IOLockLock(gCdspPolicyLock);
+    (void)gCompute->policy.releaseSession(gCompute->voteOps, sessionId, nowMs());
+    IOLockUnlock(gCdspPolicyLock);
+    wake(kEvCdsp);
+}
+
+extern "C" bool sm8750_cdsp_power_begin_invoke(void) {
+    if (!gCompute || !gCdspPolicyLock) return true;
+    IOLockLock(gCdspPolicyLock);
+    const bool ok = gCompute->policy.beginInvoke(gCompute->voteOps, nowMs());
+    IOLockUnlock(gCdspPolicyLock);
+    return ok;
+}
+
+extern "C" void sm8750_cdsp_power_end_invoke(void) {
+    if (!gCompute || !gCdspPolicyLock) return;
+    IOLockLock(gCdspPolicyLock);
+    gCompute->policy.endInvoke(gCompute->voteOps, nowMs());
+    IOLockUnlock(gCdspPolicyLock);
+}
+
+extern "C" void sm8750_cdsp_register_ssr_cb(CdspSsrFaultCb onFault, CdspSsrRebuiltCb onRebuilt) {
+    __atomic_store_n(&gCdspSsrFaultCb, onFault, __ATOMIC_RELEASE);
+    __atomic_store_n(&gCdspSsrRebuiltCb, onRebuilt, __ATOMIC_RELEASE);
+}
+
+extern "C" int sm8750_cdsp_trigger_ssr(uint64_t *outNewGen, uint32_t *outRestarts,
+                                       uint32_t *outOnline, uint32_t *outPhase) {
+    if (!ERHAI_CDSP_VERIFIED || !gCompute || gCompute->edge.state != Sm8750Cdsp::Online) return ENODEV;
+    if (!gCdspSsrLock) gCdspSsrLock = IOLockAlloc();
+    if (!gCdspSsrLock) return ENOMEM;
+    IOLockLock(gCdspSsrLock);
+    gCdspSsrDone = 0u;
+    gCdspSsrRc = ETIMEDOUT;
+    __atomic_store_n(&gCdspSsrReq, 1u, __ATOMIC_RELEASE);
+    wake(kEvCdspPower);
+    AbsoluteTime deadline = 0;
+    clock_interval_to_deadline(15000u, kMillisecondScale, &deadline);
+    while (!gCdspSsrDone) {
+        if (IOLockSleepDeadline(gCdspSsrLock, &gCdspSsrDone, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
+            break;
+        }
+    }
+    const int rc = gCdspSsrDone ? gCdspSsrRc : ETIMEDOUT;
+    if (outNewGen) *outNewGen = gCdspSsrNewGen;
+    if (outRestarts) *outRestarts = gCdspSsrRestarts;
+    if (outOnline) *outOnline = gCdspSsrOnline;
+    if (outPhase) *outPhase = gCdspSsrPhase;
+    IOLockUnlock(gCdspSsrLock);
+    return rc;
+}
+
 extern "C" void sm8750_adsp_wake(void) {wake(kEvSend);}
 
 extern "C" uint64_t sm8750_adsp_now_ms(void) {return nowMs();}
@@ -1312,7 +2110,7 @@ extern "C" void sm8750_adsp_health(Sm8750AdspHealth *out) {
 // Unconditionally wake the ADSP thread on system resume to drain any GLINK FIFO
 // messages whose IPCC doorbell was cleared in s2idle.
 extern "C" void sm8750_adsp_wake_drain(void) {
-    if (gStarted) wake(kEvGlink | kEvSmp2p | kEvAop);
+    if (gStarted) wake(kEvGlink | kEvSmp2p | kEvAop | (ERHAI_CDSP_VERIFIED ? kEvCdsp : 0));
 }
 
 extern "C" void sm8750_adsp_start(void) {
