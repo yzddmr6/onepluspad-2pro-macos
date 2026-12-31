@@ -12,9 +12,7 @@
  *   s32 pid, s32 tid, u64 ctx, u32 handle, u32 sc, u64 addr, u64 size
  * answered by { u64 ctx, s32 retval } (longer forms exist; the first twelve bytes are the same). ctx: our number << 8 | the PD (2: the
  * sensors PD). sc: attr << 29 | method << 24 | in buffers << 16 | out buffers << 8 | in handles << 4 | out handles. addr: the buffer of the
- * invoke's metadata: the context bank in bits 39:32 (compute-cb@2 of the 13T's devicetree: reg 4, pd-type 3 for the sensors PD, stream
- * ids 0x1004/0x1044 in the apps SMMU) over the DMA address, which is the physical address here: those streams are in pass-through
- * (the same planner as UFS, touch and speaker) and the DSP takes 32-bit addresses, so the arena lies below 4 GiB, outside XNU's memory.
+ * invoke's metadata: compute-cb in bits 39:32 over the stage-1 IOVA.
  * The metadata, for n = in + out buffers (each array packed):
  *   n { u64 pv, u64 len }, n { u32 num, u32 pgidx }, n { u64 addr, u64 size }, 16 u64 fds, 64 u32 crcs
  * a buffer's pages are { addr & ~0xfff, whole 4 KiB pages }, the low twelve bits of pv its offset in the first one.
@@ -130,7 +128,7 @@ typedef struct {
 
 typedef struct {
     uint8_t *arena;                    /* mapped uncached: everything the DSP sees */
-    uint64_t arena_pa;                 /* physical, below 4 GiB */
+    uint64_t arena_pa;                 /* DSP IOVA, below 4 GiB */
     uint32_t arena_size;
     uint8_t *bounce;                   /* SSR_BOUNCE bytes of normal memory */
     uint32_t process;                  /* our process id on the DSP */

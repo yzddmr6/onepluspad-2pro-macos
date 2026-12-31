@@ -753,17 +753,14 @@ static void health_arena(void)
     d = sensors_dsp_of(&h);
     CHECK(d.fatal && !d.dsp_up);
     const char *why = NULL;
-    // the default: the sensors' slice of the CDSP carveout, exactly the arena's size, the whole of it
-    CHECK(PS_ARENA_DEFAULT == 0x9d200000ull && SM8750_DSP_MEMORY_SENSORS_BYTES == SSR_ARENA_BYTES);
-    CHECK(ps_arena_check(PS_ARENA_DEFAULT, SSR_ARENA_BYTES, &why) == 0 && !why);
-    CHECK(SM8750_DSP_MEMORY_SENSORS + SM8750_DSP_MEMORY_SENSORS_BYTES == SM8750_DSP_MEMORY_AUDIO);
-    CHECK(SM8750_DSP_MEMORY_AUDIO + SM8750_DSP_MEMORY_AUDIO_BYTES == SM8750_DSP_MEMORY_SPARE);
-    CHECK(SM8750_DSP_MEMORY_SPARE + SM8750_DSP_MEMORY_SPARE_BYTES == SM8750_DSP_MEMORY_BASE + SM8750_DSP_MEMORY_BYTES);
-    CHECK(ps_arena_check(PS_ARENA_DEFAULT + 0x1000, SSR_ARENA_BYTES, &why) && strstr(why, "audio slice"));
-    CHECK(ps_arena_check(SM8750_DSP_MEMORY_SPARE, 0x1000, &why) && strstr(why, "spare slice"));
+    CHECK(ps_arena_check(0x8c0000000ull, SSR_ARENA_BYTES, &why) == 0 && !why);
+    CHECK(ps_arena_check(0x9d200000ull, SSR_ARENA_BYTES, &why) && !strcmp(why, "cdsp"));
+    CHECK(ps_arena_check(0x9eaff000ull, 0x1000, &why) && !strcmp(why, "cdsp"));
+    CHECK(ps_arena_check(0x9eb00000ull, 0x80000, &why) && !strcmp(why, "q6-cdsp-dtb"));
+    CHECK(ps_arena_check(0xfffffffffffff000ull, 0x1000, &why) && strstr(why, "overflow"));
     // the users named in the task: the console mailbox, the GPU's ZAP, Sm8750Video, the ADSP's carveouts
     CHECK(ps_arena_check(0x9cb00000ull, SSR_ARENA_BYTES, &why) && strstr(why, "cvp"));
-    CHECK(ps_arena_check(0x9d1ff000ull, 0x2000, &why) && strstr(why, "cvp"));   // the page below the default
+    CHECK(ps_arena_check(0x9d1ff000ull, 0x2000, &why) && strstr(why, "cvp"));
     CHECK(ps_arena_check(0x9b09a000ull, 0x1000, &why) && strstr(why, "gpu-micro-code"));
     CHECK(ps_arena_check(0x9c300000ull, SSR_ARENA_BYTES, &why) && strstr(why, "video"));
     CHECK(ps_arena_check(0x9ee00000ull, SSR_ARENA_BYTES, &why) && strstr(why, "adspslpi"));
@@ -771,16 +768,16 @@ static void health_arena(void)
     CHECK(ps_arena_check(0x82380000ull, 0x1000, &why) && strstr(why, "adsp-mhi"));
     // and the rest of the table
     CHECK(ps_arena_check(0xa0000800ull, SSR_ARENA_BYTES, &why) && !strcmp(why, "not whole 4 KiB pages"));
-    CHECK(ps_arena_check(0x40000000ull, SSR_ARENA_BYTES, &why) && !strcmp(why, "below DRAM"));
-    CHECK(ps_arena_check(0xfff00000ull, SSR_ARENA_BYTES, &why) && strstr(why, "4 GiB"));
-    CHECK(ps_arena_check(0x8c0000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "4 GiB"));
+    CHECK(ps_arena_check(0x40000000ull, SSR_ARENA_BYTES, &why) && !strcmp(why, "outside XNU DMA window"));
+    CHECK(ps_arena_check(0xfff00000ull, SSR_ARENA_BYTES, &why) && strstr(why, "llcc-lpi"));
+    CHECK(ps_arena_check(0x1000000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "outside XNU DMA window"));
     CHECK(ps_arena_check(0x80800000ull, SSR_ARENA_BYTES, &why) && !strcmp(why, "gunyah-hyp"));
     CHECK(ps_arena_check(0xfc000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "vm"));
     CHECK(ps_arena_check(0xf3900000ull, SSR_ARENA_BYTES, &why) && strstr(why, "trust-ui-vm"));
-    CHECK(ps_arena_check(0xa7000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "outside sensor allocation"));
-    CHECK(ps_arena_check(0xa9000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "outside sensor allocation"));
+    CHECK(ps_arena_check(0xa7000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "outside XNU DMA window"));
+    CHECK(ps_arena_check(0xa9000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "outside XNU DMA window"));
     CHECK(ps_arena_check(0x9b300000ull, SSR_ARENA_BYTES, &why) && !strcmp(why, "camera"));
-    CHECK(ps_arena_check(0xe0000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "outside sensor allocation"));
+    CHECK(ps_arena_check(0xe0000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "outside XNU DMA window"));
     CHECK(ps_arena_check(0xa0000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "adspslpi"));
     for (unsigned i = 0; i < ps_reserved_count; ++i) {          // each entry refuses its own first page, and none touches the default
         CHECK(ps_arena_check(ps_reserved[i].base & ~0xfffull, 0x1000, &why) && why);

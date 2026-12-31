@@ -838,3 +838,9 @@ Apple inputs (never included)
   (pins/kernel-build.lock.toml). They stay in the external cache and build
   directories. Only their names, download locations and digests are
   recorded in this repository.
+
+SM8750 CDSP mxc.lvl guardrail design reference (MIT / BSD-2-Clause-Patent)
+  drivers/soc/power/Sm8750Power/Sm8750Cdsp.h and Sm8750Adsp.cpp reference the
+  shared global mxc.lvl non-zero drop guardrail protecting VPU/display studied
+  from sqlsec/Snapdragon-Hackintosh@8fc4b0a (root MIT license, individual files
+  SPDX-License-Identifier: BSD-2-Clause-Patent). No code was copied verbatim.

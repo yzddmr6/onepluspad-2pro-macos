@@ -2018,3 +2018,32 @@ done
 name = "gunyah-abi"
 paths = ["drivers/soc/virt/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/virt drivers/soc/virt/tests/abi_host.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "dsp-stage1"
+paths = ["drivers/common/smmu/", "drivers/common/include/Sm8750DspMemory.h", "drivers/soc/wifi/Sm8750Wifi/WifiSmmuWindow.h"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/common/include drivers/common/smmu/tests/dsp_domain_host.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "cdsp-board"
+paths = ["boards/erhai/board.toml", "drivers/soc/adsp/"]
+run = "python3 drivers/soc/adsp/tests/cdsp_board.py"
+
+[[test]]
+name = "cdsp-lifecycle"
+paths = ["boards/erhai/board.toml", "drivers/soc/adsp/", "drivers/soc/power/Sm8750Power/", "drivers/common/mdt/", "drivers/common/scm/"]
+run = '''
+p=drivers/soc/power/Sm8750Power
+python3 -c 'import runpy,tomllib; print(runpy.run_path("drivers/soc/adsp/cdsp-board.py")["header"](tomllib.load(open("boards/erhai/board.toml","rb"))))' >"$OUT/ErhaiCdspBoard.h"
+flags="-O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all"
+for src in "$p/QcomGlink.c" "$p/QcomSmp2p.c" drivers/common/mdt/QcomMdt.c drivers/common/scm/Sm8750Scm.c; do
+    cc -std=c11 $flags -c "$src" -o "$OUT/$(basename "$src").o"
+done
+c++ -std=c++17 $flags -I"$OUT" -I"$p" -Idrivers/common/mdt -Idrivers/common/scm "$p/tests/cdsp_host.cpp" "$OUT"/*.o -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "cdsp-fw-verify"
+paths = ["boards/erhai/board.toml", "drivers/soc/adsp/cdsp-fw-verify.py", "drivers/soc/adsp/tests/cdsp_fw_verify.py"]
+run = "python3 drivers/soc/adsp/tests/cdsp_fw_verify.py"

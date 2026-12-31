@@ -79,6 +79,7 @@ typedef struct {
     void (*kick)(void *context);
     void *kick_context;
     uint32_t features;
+    uint8_t require_v1;  /* Reject channel traffic before VERSION on a compute edge. */
     uint8_t version_sent, version_agreed, broken, kick_pending, notify_sent;
     uint16_t next_lcid;
     QcomGlinkChannel channel[QCOM_GLINK_MAX_CHANNELS];

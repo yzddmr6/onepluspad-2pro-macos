@@ -295,6 +295,52 @@ size = 6241
 sha256 = "17a855ff76656f3f8ea2571e2523a52a20d0ce036f42bd5728dcae49425ad889"
 
 # Linux sm8750-erhai.dts and the ABL reserved-memory and audio endpoints.
+# Linux-sm8750 v7.2.6 sm8750.dtsi:593-616,5826-5876. The second
+# compatible selects qcom_q6v5_pas.c:1567-1583,1712. Verify against live DT
+# and the stock modem before allowing writes, including global-sync ownership.
+[cdsp]
+# OPD2413 linux.dtb, remoteproc@32300000, glink-edge/fastrpc/compute-cb@*.
+# Each row is [reg, [SID, mask], ...] on the same Apps SMMU. CB13/14
+# intersect at 0xc2e. These are raw observations, not binding permission.
+wdog_spi = 0x242
+clocks = ["xo"]
+interconnects = [[0x166, 0, 7], [0x19, 1, 7]]
+stop_bit = 0
+stop_ack_bit = 3
+dma_coherent = true
+compute_cb = [
+    [1, [0x19c1, 0x0], [0xc21, 0x0], [0xc01, 0x40]],
+    [2, [0x1962, 0x0], [0xc02, 0x20], [0xc42, 0x0], [0x19c2, 0x0]],
+    [3, [0x1963, 0x0], [0xc23, 0x0], [0xc03, 0x40], [0x19c3, 0x0]],
+    [4, [0x1964, 0x0], [0xc24, 0x0], [0xc04, 0x40], [0x19c4, 0x0]],
+    [5, [0x1965, 0x0], [0xc25, 0x0], [0xc05, 0x40], [0x19c5, 0x0]],
+    [6, [0x1966, 0x0], [0xc06, 0x20], [0xc46, 0x0], [0x19c6, 0x0]],
+    [7, [0x1967, 0x0], [0xc27, 0x0], [0xc07, 0x40], [0x19c7, 0x0]],
+    [8, [0x1968, 0x0], [0xc08, 0x20], [0xc48, 0x0], [0x19c8, 0x0]],
+    [12, [0x196c, 0x0], [0xc2c, 0x20], [0xc0c, 0x40], [0x19cc, 0x0]],
+    [13, [0x196d, 0x0], [0xc0d, 0x20], [0xc2e, 0x0], [0xc4d, 0x0], [0x19cd, 0x0]],
+    [14, [0x196e, 0x0], [0xc0e, 0x20], [0x19ce, 0x0]],
+]
+live_verified = true
+image = "cdsp"
+dtb = "q6-cdsp-dtb"
+shared = "global-sync"
+pas = 18
+dtb_pas = 37
+power_domains = ["cx", "mxc", "nsp"]
+remote_pid = 5
+smp2p_in = 94
+smp2p_out = 432
+# qcom-ipcc.h:10-12,22. SMEM, mutex and IPCC controller shared with [adsp].
+ipcc_client = 6
+smp2p_signal = 2
+glink_signal = 0
+# qcom_glink_smem.c:34-36,299-306
+glink_desc = 478
+glink_tx = 479
+glink_rx = 480
+channel = "fastrpcglink-apps-dsp"
+
 [adsp]
 image_base = 0x9ee00000
 image_size = 0x05080000

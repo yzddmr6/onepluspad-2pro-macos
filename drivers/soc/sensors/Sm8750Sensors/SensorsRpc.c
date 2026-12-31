@@ -964,7 +964,7 @@ static int attach(SsrCore *c)
     if (!c->cfg.shadow) return stop(c, SsrStSmmu, SSR_ENOMEMORY, "no normal memory for the DSP's calls (SsrConfig.shadow)");
     if (!c->prepared) {
         const int error = c->ops->prepare ? c->ops->prepare(CTX) : 0;
-        if (error) return stop(c, SsrStSmmu, error, "the sensors PD's stream stays out of pass-through");
+        if (error) return stop(c, SsrStSmmu, error, "sensor stage-1 window unavailable");
         c->prepared = 1;
         c->status.stage = SsrStSmmu;
     }
@@ -987,7 +987,7 @@ static int attach(SsrCore *c)
         c->attached_ms = now(c);
         if (ordinary(c)) {
             begin(c, &t, "attached to the sensors PD");
-            snt_kx(&t, "pa", c->cfg.arena_pa);
+            snt_kx(&t, "iova", c->cfg.arena_pa);
             snt_kd(&t, "bank", c->cfg.bank);
             snt_kd(&t, "ms", (int64_t)(at - c->started_ms));
             snt_ks(&t, "frame", ssr_frame_name(c->frame));

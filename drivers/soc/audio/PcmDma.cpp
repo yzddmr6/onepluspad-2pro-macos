@@ -3,7 +3,7 @@
 // Stream identity comes from the audio IOMMU groups in the board device tree.
 #include "Hardware.h"
 #include "ErhaiAudioBoard.h"
-#include "StreamMap.h"
+#include "../../common/smmu/Sm8750Dsp/Sm8750DspDomain.h"
 #include <Sm8750SmmuLock.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 namespace erhai {
@@ -12,18 +12,8 @@ namespace {
 Mmio mmu;
 IOBufferMemoryDescriptor *pcm, *tables;
 constexpr unsigned page = 4096;
-Match matches[count];
-unsigned nMatches, nWritten, bank, cb;
-bool bankTouched;
 bool windowPrepared;
 bool speakerPinsPrepared;
-bool sync() {
-    mmu.write(kTlbiAllNsNh, ~0u);
-    mmu.write(kTlbGSync, ~0u);
-    const uint64_t deadline = nowMs() + 100;
-    while (mmu.read(kTlbGStatus) & 1) if (nowMs() >= deadline) return false;
-    return true;
-}
 IOBufferMemoryDescriptor *allocate(unsigned bytes) {
     auto *b = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
         IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous), bytes, 0x0000000ffffff000ULL);
@@ -32,38 +22,6 @@ IOBufferMemoryDescriptor *allocate(unsigned bytes) {
 }
 void drop(IOBufferMemoryDescriptor *&buffer) {
     if (buffer) { buffer->complete(); buffer->release(); buffer = nullptr; }
-}
-bool bind(uint64_t tablePa, unsigned oas) {
-    Match verify[count];
-    unsigned found=0, b=0, context=0, size=0;
-    if(!findAudioBank(mmu,verify,found,b,context,size) || b!=bank || context!=cb || size!=oas || found!=nMatches ||
-       memcmp(verify,matches,found*sizeof(Match))) return false;
-    bankTouched = true;
-    mmu.write(cba2rOffset(bank), 1);
-    mmu.write(cbarOffset(bank), kCbarStage1);
-    mmu.write(cb+kCbTcr2, tcr2Window(oas));
-    mmu.write(cb+kCbTcr, kTcrWindow);
-    mmu.write(cb+kCbTtbr0Lo, uint32_t(tablePa));
-    mmu.write(cb+kCbTtbr0Hi, ttbr0Hi(tablePa,bank));
-    mmu.write(cb+kCbTtbr1Lo, 0); mmu.write(cb+kCbTtbr1Lo+4, 0);
-    mmu.write(cb+kCbContextIdr, 0); mmu.write(cb+kCbMair0, kMair0Nc); mmu.write(cb+kCbMair1, 0);
-    mmu.write(cb+kCbTlbiAll, ~0u); mmu.write(cb+kCbTlbSync, ~0u);
-    const uint64_t deadline = nowMs()+100;
-    while (mmu.read(cb+kCbTlbStatus) & 1) if (nowMs() >= deadline) return false;
-    if (unsigned fsr = mmu.read(cb+kCbFsr) & kFsrFaults) mmu.write(cb+kCbFsr,fsr);
-    mmu.write(cb+kCbSctlr,kSctlrWindow);
-    if ((mmu.read(cb+kCbSctlr)&kSctlrRequired)!=kSctlrRequired || mmu.read(cba2rOffset(bank))!=1 ||
-        mmu.read(cbarOffset(bank))!=kCbarStage1 || mmu.read(cb+kCbTtbr0Lo)!=uint32_t(tablePa) ||
-        mmu.read(cb+kCbTtbr0Hi)!=ttbr0Hi(tablePa,bank) || mmu.read(cb+kCbTcr)!=kTcrWindow) return false;
-    for (unsigned i=0; i<nMatches; ++i) {
-        const Match &m = matches[i];
-        if (mmu.read(smrOffset(m.slot))!=m.oldSmr || mmu.read(s2crOffset(m.slot))!=m.oldS2cr) return false;
-        ++nWritten;
-        mmu.write(s2crOffset(m.slot), bank);
-        if (m.oldSmr!=m.desired) mmu.write(smrOffset(m.slot), m.desired);
-        if ((mmu.read(s2crOffset(m.slot))&0x300ffu)!=bank || mmu.read(smrOffset(m.slot))!=m.desired) return false;
-    }
-    return sync();
 }
 }
 template<bool invalidate>
@@ -79,27 +37,11 @@ static void syncCache(void *p, unsigned bytes) {
 void dmaClean(void *p, unsigned bytes) { syncCache<false>(p,bytes); }
 void dmaInvalidate(void *p, unsigned bytes) { syncCache<true>(p,bytes); }
 void *pcmAt(unsigned offset) { return static_cast<uint8_t *>(pcm->getBytesNoCopy())+offset; }
-// This rollback runs with the Apps SMMU lock held before a DSP graph has received the IOVA.
-static bool rollbackSmmu() {
-    if (bankTouched) {
-        for (unsigned i=nWritten; i>0; --i) {
-            const Match &m=matches[i-1];
-            mmu.write(smrOffset(m.slot),m.oldSmr); mmu.write(s2crOffset(m.slot),m.oldS2cr);
-            if (mmu.read(smrOffset(m.slot))!=m.oldSmr || mmu.read(s2crOffset(m.slot))!=m.oldS2cr) return false;
-        }
-        if (!sync()) return false;
-        mmu.write(cb+kCbSctlr,0);
-        if (mmu.read(cb+kCbSctlr)&kSctlrM) return false;
-        mmu.write(cb+kCbTtbr0Lo,0); mmu.write(cb+kCbTtbr0Hi,0);
-        bankTouched = false;
-    }
-    nWritten = 0;
-    return true;
-}
 bool preparePcmWindow() {
     if (windowPrepared) return true;
     if (pcm || tables || mmu.map) return false;
-    unsigned oas = 0;
+    sm8750dsp::Domain<Mmio, sizeof(erhai_audio_sids)/sizeof(*erhai_audio_sids)> domain{
+        mmu, erhai_audio_sids, ERHAI_AUDIO_SMMU_SIZE, nowMs};
     bool ok = mmu.open(ERHAI_AUDIO_SMMU, ERHAI_AUDIO_SMMU_SIZE);
     if (ok) {
         tables=allocate(3*page); pcm=allocate(pcmBytes);
@@ -122,10 +64,10 @@ bool preparePcmWindow() {
             dmaClean(t,3*page); dmaClean(pcmAt(0),pcmBytes);
             {
                 Sm8750AppsSmmuGuard smmuGuard(0x41554430u);
-                ok = smmuGuard.held && findAudioBank(mmu,matches,nMatches,bank,cb,oas) && bind(pa,oas);
-                if (!ok) rolledBack = rollbackSmmu();
+                ok = smmuGuard.held && domain.bind(pa);
+                if (!ok) rolledBack = domain.rollbackSmmu();
             }
-            IOLog("ErhaiAudio: PCM SMMU bank %u matches %u IOVA %#x PA %#llx bytes %u ok %d\n",bank,nMatches,pcmIova,data,pcmBytes,ok);
+            IOLog("ErhaiAudio: PCM SMMU bank %u matches %u IOVA %#x PA %#llx bytes %u ok %d\n",domain.bank,domain.nMatches,pcmIova,data,pcmBytes,ok);
         }
     }
     if (!ok) {
