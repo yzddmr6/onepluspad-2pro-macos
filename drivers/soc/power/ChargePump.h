@@ -53,6 +53,7 @@ struct PumpWant {
     uint16_t ppsMv = 0, ppsMa = 0; // the request the firmware acknowledged last
     bool ppsRefused = false;       // the last request was refused
     bool bypass = false;           // SUPERVOOC at the charge limit: carry the tablet, hold the battery current near zero
+    bool confirmed = false;        // the model holds PHY-confirmed SUPERVOOC evidence for this source
 };
 
 // Field-wise equality: a change on either side wakes the other side.
@@ -70,7 +71,8 @@ inline bool operator==(const PumpWant &a, const PumpWant &b) {
         a.online == b.online && a.attachment == b.attachment && a.sequence == b.sequence &&
         a.kind == b.kind && a.ppsMinMv == b.ppsMinMv && a.ppsMaxMv == b.ppsMaxMv &&
         a.ppsLimitMa == b.ppsLimitMa && a.ppsEntered == b.ppsEntered && a.ppsMv == b.ppsMv &&
-        a.ppsMa == b.ppsMa && a.ppsRefused == b.ppsRefused && a.bypass == b.bypass;
+        a.ppsMa == b.ppsMa && a.ppsRefused == b.ppsRefused && a.bypass == b.bypass &&
+        a.confirmed == b.confirmed;
 }
 inline bool operator!=(const PumpWant &a, const PumpWant &b) { return !(a == b); }
 }

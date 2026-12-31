@@ -389,6 +389,53 @@ void slowAdapter() {
     assert(sim.out.status.responded);
 }
 
+// 4b. Confirmed SUPERVOOC source after detached() (VBUS reset): retries up to kIdentifyRetries without
+// fabricating responded, and stays single-window when want.confirmed is cleared (even without !online).
+void confirmedIdentify() {
+    Sim sim;
+    sim.deliver();
+    sim.in.want.session = false;
+    sim.in.want.attachment++;
+    sim.stepNow();
+    assert(!sim.out.status.responded);
+
+    // Silent across the first two 4 s windows, then answers during the third.
+    const unsigned beforeDeliver = sim.routes(true);
+    sim.in.want.confirmed = true;
+    sim.open();
+    sim.run(10000);
+    assert(sim.out.status.end == PumpStatus::Running && sim.routed && sim.routes(true) == beforeDeliver + 3);
+    sim.handshake();
+    sim.flow(250);
+    assert(sim.out.status.responded && sim.out.status.delivering);
+
+    // Completely silent confirmed reopen declines after 4 windows with responded still false.
+    sim.in.want.session = false;
+    sim.in.want.attachment++;
+    sim.stepNow();
+    const unsigned beforeSilent = sim.routes(true);
+    const uint64_t tSilent = sim.now;
+    sim.in.want.confirmed = true;
+    sim.open();
+    while (sim.out.status.end == PumpStatus::Running) sim.run(10);
+    assert(sim.out.status.end == PumpStatus::Declined && !strcmp(sim.s.lastExit, "no-vooc-response"));
+    assert(!sim.out.status.responded && sim.routes(true) == beforeSilent + 4);
+    assert(sim.now - tSilent >= 300 + 4 * 4000 && sim.now - tSilent <= 300 + 4 * 4000 + 260);
+
+    // Without want.confirmed (new source after sleep/replug without an offline step), strictly one 4 s window.
+    sim.in.want.session = false;
+    sim.in.want.attachment++;
+    sim.stepNow();
+    const unsigned beforeUnconfirmed = sim.routes(true);
+    const uint64_t tUnconfirmed = sim.now;
+    sim.in.want.confirmed = false;
+    sim.open();
+    while (sim.out.status.end == PumpStatus::Running) sim.run(10);
+    assert(sim.out.status.end == PumpStatus::Declined && !strcmp(sim.s.lastExit, "no-vooc-response"));
+    assert(!sim.out.status.responded && sim.routes(true) == beforeUnconfirmed + 1);
+    assert(sim.now - tUnconfirmed >= 4300 && sim.now - tUnconfirmed <= 4310 + 250);
+}
+
 // 5. In delivery: frame gap, quick failures, leg current, the secondary.
 void delivering() {
     {   // L374, L2812-2816, L2990-2994: a gap over 200 ms re-handshakes; L372, L2605-2606: the fifth gives up.
@@ -1729,6 +1776,7 @@ int main() {
     notSvooc();
     armFailure();
     slowAdapter();
+    confirmedIdentify();
     delivering();
     full();
     protections();

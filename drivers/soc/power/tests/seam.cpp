@@ -103,6 +103,7 @@ struct World {
     unsigned curCode = 0;
     bool needCur = false;
     bool adapterSvooc = true;
+    uint64_t answerAfter = 0;              // adapter stays silent until this timestamp (0: answer on arm)
     bool ccFromVbus = false;               // a USB-A brick: the cable pulls CC up from VBUS, so a cut reads as unplugged
     uint64_t quitMs = 0, runAt = 0;        // the adapter goes silent this long into a session, 0 never
     unsigned cuts = 0;
@@ -371,8 +372,15 @@ struct World {
             if (as == ARun || as == ACur || as == AVbus) cutVbus();
             as = AIdle; nextFrame = now + 20; return;
         }
-        if (armGen != armSeen) {
+        if (answerAfter && now < answerAfter) {
+            if (as == ARun || as == ACur || as == AVbus) { cutVbus(); as = AIdle; }
             armSeen = armGen;
+            nextFrame = now + 20;
+            return;
+        }
+        if (armGen != armSeen || (answerAfter && as == AIdle)) {
+            armSeen = armGen;
+            answerAfter = 0;
             if (as == ARun || as == ACur || as == AVbus) { cutVbus(); as = AIdle; return; }   // it resets from a raised VBUS
             as = AHand; si = 0; nextFrame = now + 100;
             vbusMv = 5000;
@@ -1066,6 +1074,88 @@ int main(int argc, char **argv) {
                "chg %d, bypass %d (seamless %d), light %d (code %u), heavy %d (code %u), paused %d (held80 %d), resumed %d, slept %d (off %d), woke %d, overlap %llu ms",
                chg, inBypass, seamless, lightReg, lightCode, heavyReg, heavyCode, paused, heldAtLimit, resumed, slept, stayedOff, woke,
                (unsigned long long)w.overlapMs);
+    }
+    if (want("confirmed-reset-retry")) {
+        // A PHY-confirmed BrickID (9/9) SUPERVOOC charger exits bypass on warm cell, cuts VBUS 1.15 s,
+        // waits at 5 V while warm, and answers 10 s into the reopened identify window (past 4 s, within 16 s).
+        World w; w.adapterType = w.realType = 9; w.usbMaxUA = 2000000; w.ccFromVbus = true;
+        w.limit = 95; w.soc = 95; w.cellMv = 4250; w.loadMa = 2200;
+        const bool inBypass = w.until([&] { return w.m.bypassActive && w.st.delivering && w.pumpOn(); }, 15000);
+        const uint32_t att0 = w.m.pumpWant.attachment;
+        w.tempDdc = 450;
+        const bool paused = w.until([&] {
+            return w.m.pumpWant.attachment > att0 && !w.pumpOn() && !w.routed && w.online() && !w.m.pumpWant.session;
+        }, 15000);
+        const bool keptAfterDip = paused && w.m.online && w.m.supply.pump.evidence && !w.st.responded;
+        w.run(30000);
+        const unsigned routesBefore = w.routedToPump;
+        w.tempDdc = 350; w.soc = 88; w.cellMv = 4150;
+        const bool reopened = w.until([&] { return w.routed; }, 10000);
+        w.answerAfter = w.now + 10000;
+        const bool resumed = reopened && w.until([&] { return w.chip[0].on() && w.chip[1].on() && w.st.delivering; }, 25000);
+        if (verbose) w.dump();
+        report("confirmed-reset-retry", inBypass && keptAfterDip && reopened && resumed &&
+               w.routedToPump >= routesBefore + 3 && w.m.supply.pump.evidence && !w.m.supply.pump.backoff && !w.overlapMs,
+               "confirmed BrickID keeps evidence across VBUS dip, retries identify past 4 s, and resumes dual delivery",
+               "bypass %d, kept %d, reopened %d, resumed %d, route claims %u, evidence %d, backoff %d, exit %s",
+               inBypass, keptAfterDip, reopened, resumed, w.routedToPump - routesBefore, w.m.supply.pump.evidence,
+               w.m.supply.pump.backoff, w.s->lastExit ? w.s->lastExit : "-");
+    }
+    if (want("confirmed-far-end-swap")) {
+        // Cable far end swapped from a confirmed BrickID brick to a silent computer within the 3 s hold:
+        // retries 4 windows (~16.3 s), then declines, clears evidence, and never reclaims D+/D-.
+        World w; w.adapterType = w.realType = 9; w.usbMaxUA = 2000000; w.ccFromVbus = true;
+        const bool first = w.delivering();
+        w.run(1000);
+        w.cutVbus();
+        w.adapterSvooc = false; w.adapterType = 1; w.realType = 1;
+        const bool claimed = w.until([&] { return w.online() && w.routed; }, 10000);
+        const uint64_t armAt = w.now;
+        const unsigned routesAtArm = w.routedToPump;
+        const bool released = claimed && w.until([&] { return !w.routed; }, 17000);
+        const uint64_t held = w.now - armAt;
+        const unsigned routesAfter = w.routedToPump;
+        w.run(120000);
+        if (verbose) w.dump();
+        report("confirmed-far-end-swap", first && claimed && released && held >= 16000 && held <= 16500 &&
+               routesAfter == routesAtArm + 3 && w.routedToPump == routesAfter && !w.m.supply.pump.evidence &&
+               !w.st.responded && w.m.computerPort(w.facts()) && !w.m.pumpWant.session,
+               "4 bounded identify windows after 3 s hold, then evidence cleared and 120 s with no reclaims",
+               "first %d, claimed %d, released %d after %llu ms, retries %u, extra %u, evidence %d, responded %d, comp %d",
+               first, claimed, released, (unsigned long long)held, routesAfter - routesAtArm,
+               w.routedToPump - routesAfter, w.m.supply.pump.evidence, w.st.responded, w.m.computerPort(w.facts()));
+    }
+    if (want("sleep-replug-mac")) {
+        // Confirmed BrickID brick unplugged and replaced with a silent BrickID Mac while the pump is suspended
+        // (PumpSession never observes !in.want.online): still bounded to one 4 s probe on wake.
+        World w; w.adapterType = w.realType = 9; w.usbMaxUA = 2000000;
+        const bool first = w.delivering();
+        uint64_t again;
+        w.s->suspend(&again);
+        w.st = w.s->currentStatus();
+        w.st.suspended = true;
+        w.pumpSuspended = true;
+        w.nextModel = w.now;
+        const bool slept = w.until([&] { return !w.pumpOn() && !w.m.pumpWant.session; }, 10000);
+        w.plugged = false; w.vbusMv = 0; w.as = World::AIdle;
+        w.run(5000);
+        w.plugged = true; w.vbusMv = 4865; w.adapterSvooc = false;
+        w.run(1000);
+        const unsigned routesBefore = w.routedToPump;
+        w.pumpSuspended = false; w.st.suspended = false; w.nextPump = w.now; w.nextModel = w.now; w.m.wake(60000);
+        const bool claimed = w.until([&] { return w.routed; }, 10000);
+        const uint64_t armAt = w.now;
+        const bool released = claimed && w.until([&] { return !w.routed; }, 4251);
+        const uint64_t held = w.now - armAt;
+        w.run(120000);
+        if (verbose) w.dump();
+        report("sleep-replug-mac", first && slept && claimed && released && held >= 4000 &&
+               w.routedToPump == routesBefore + 1 && !w.m.supply.pump.evidence && !w.st.responded &&
+               !w.routed && !w.m.pumpWant.session,
+               "replug to BrickID Mac during sleep stays bounded to one 4 s probe and 120 s with no reclaims",
+               "first %d, slept %d, claimed %d, released %d after %llu ms, route claims %u, evidence %d, responded %d",
+               first, slept, claimed, released, (unsigned long long)held, w.routedToPump - routesBefore,
+               w.m.supply.pump.evidence, w.st.responded);
     }
     if (failed) { printf("FAIL: %u scenario(s)\n", failed); return 1; }
     puts("PASS: pump session and charge model through the seam");

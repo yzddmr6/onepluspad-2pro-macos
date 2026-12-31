@@ -305,6 +305,7 @@ private:
         pumpWant.ppsMa = pumpWant.ppsEntered && ma.known ? uint16_t(ma.value) : 0;
         pumpWant.ppsRefused = pps && r.pps.refused;
         pumpWant.bypass = bypass;
+        pumpWant.confirmed = online && r.evidence;
         pumpWant.buckSampled = false;
         pumpWant.buckUA = 0;
     }

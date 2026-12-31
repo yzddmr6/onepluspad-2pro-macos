@@ -1451,10 +1451,11 @@ private:
         state_ = Identify;
         identifyDeadline_ = now_ + kIdentifyMs;
     }
-    // A slow adapter: re-arm the identify window only after PHY activity.
-    bool autoIdentifyRetry() {
+    // A slow adapter: re-arm the identify window after PHY activity, or when
+    // the model still holds PHY-confirmed SUPERVOOC evidence across a VBUS reset.
+    bool autoIdentifyRetry(bool confirmed) {
         if (identRetries_ >= kIdentifyRetries) return false;
-        if (!responded_ && !sawAny_) return false;
+        if (!responded_ && !sawAny_ && !confirmed) return false;
         identRetries_++;
         voocArmHw();
         if (state_ == Done) return false;
@@ -1462,10 +1463,10 @@ private:
         identifyDeadline_ = now_ + kIdentifyMs;
         return true;
     }
-    void autoIdentifyTick(int gret, int soc, int temp, int cellMv) {
+    void autoIdentifyTick(int gret, int soc, int temp, int cellMv, bool confirmed) {
         if (!checkOk_ || !modelReceived_) {
             if (now_ < identifyDeadline_) return;
-            if (autoIdentifyRetry()) return;
+            if (autoIdentifyRetry(confirmed)) return;
             autoDecline("no-vooc-response");
             return;
         }
@@ -1581,7 +1582,7 @@ private:
             armed_ = true;
             identifyDeadline_ = now_ + kIdentifyMs;
         }
-        if (armed_ && state_ == Identify) autoIdentifyTick(gret, gsoc, gtemp, gvbat);
+        if (armed_ && state_ == Identify) autoIdentifyTick(gret, gsoc, gtemp, gvbat, in.want.confirmed);
         if (state_ == Deliver) deliverTick(in, gret, gsoc, gtemp, gvbat, ibat, vbus);
     }
     // The delivery backstop: feed, hard-stop on a fault or over-limit reading, judge full, keep the pair sharing.
