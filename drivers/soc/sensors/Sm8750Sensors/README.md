@@ -13,7 +13,7 @@ hangs off the audio DSP's sensor hub (the SSC in `msm/adsp/sensor_pd`), so this 
   curve and the rotation (`SensorsPolicy.c`), the streams' off/on lifecycle (Sm8750Rotate's `AutoStream.c`, `SensorsStream.c`).
 
 A non-zero `sm8750-sensors` starts the driver; without it the driver declines in probe(). It reads the pack from the ESP, serves it to the
-sensor PD (its arena is the CDSP carveout's sensors slice, `Sm8750DspMemory.h`), lists the sensors and streams the ambient light on
+sensor PD (its arena backed by XNU pages through a stage-1 SMMU window), lists the sensors and streams the ambient light on
 change and the accelerometer at 10 Hz, each on a QMI client of its own and only while a consumer needs it, published as
 `sm8750-sensors-lux`, `-light`, `-edge`, `-seq`. The accelerometer's axes and the light sensor come from the board file
 (`../board-header.py`).
@@ -31,7 +31,7 @@ change and the accelerometer at 10 Hz, each on a QMI client of its own and only 
 | `SensorsStream.c/.h` | new: the streams, each on its own QRTR port: the requests (514 / 513 / 10), the reports (1025, 768, 130), Sm8750Rotate's AutoStream rules, the outputs, the sleep teardown, a rate-limited log |
 | `SensorsColour.h` | new: the XYZ of light known by its lux and colour temperature, for the HID event True Tone reads |
 | `SensorsLoad.c/.h`, `FatVolume.c/.h` | new: the pack read whole from the ESP and checked; Sm8750Power's FAT reader (copy) |
-| `SmmuStream.h` | Sm8750Dwc3's bypass-bank planner (copy) for the sensors PD's four stream ids |
+| `Sm8750DspDomain.h` | shared stage-1 bank planner for all four sensor stream IDs |
 | `SensorsPolicy.c/.h` | new: piano's facts, the light curve with smoothing and hysteresis, panel edge and rotation with the cover lock |
 | `tests/` | `run-host-tests.py`: PaganiSensors' wire/fixed/orient/rpc tests, `bringup.c` (the file service's first messages), `erhai_board.c` (guard, policy, cross-checks against libqmi, libssc, Linux fastrpc.c and qualcomm/fastrpc), `streams.c` (the streams against a simulated hub sending the service's message shapes), `load.c` (the pack on the ESP) |
 

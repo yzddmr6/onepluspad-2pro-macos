@@ -5,8 +5,6 @@
 
 const PsRange ps_reserved[] = {
     PS_RESERVED_RANGES,
-    {SM8750_DSP_MEMORY_AUDIO, SM8750_DSP_MEMORY_AUDIO_BYTES, "audio slice"},
-    {SM8750_DSP_MEMORY_SPARE, SM8750_DSP_MEMORY_SPARE_BYTES, "spare slice"},
 };
 const unsigned ps_reserved_count = sizeof ps_reserved / sizeof ps_reserved[0];
 
@@ -14,12 +12,10 @@ int ps_arena_check(uint64_t pa, uint64_t bytes, const char **why)
 {
     const char *reason = 0;
     if (!bytes || (pa & 0xfff) || (bytes & 0xfff)) reason = "not whole 4 KiB pages";
-    else if (pa < 0x80000000ull) reason = "below DRAM";
-    else if (pa + bytes > 0x100000000ull || pa + bytes < pa) reason = "not below 4 GiB (the DSP takes 32-bit addresses)";
+    else if (bytes > UINT64_MAX - pa) reason = "physical overflow";
     for (unsigned i = 0; !reason && i < ps_reserved_count; ++i)
         if (pa < ps_reserved[i].base + ps_reserved[i].bytes && ps_reserved[i].base < pa + bytes) reason = ps_reserved[i].owner;
-    if (!reason && (pa < PS_ARENA_DEFAULT || pa + bytes > PS_ARENA_DEFAULT + SM8750_DSP_MEMORY_SENSORS_BYTES))
-        reason = "outside sensor allocation";
+    if (!reason && (pa < (1ull << 32) || pa + bytes > (1ull << 36))) reason = "outside XNU DMA window";
     if (why) *why = reason;
     return reason ? -1 : 0;
 }
