@@ -48,6 +48,7 @@ struct ChargeModel {
     uint64_t holdSince = 0;           // a pump source's VBUS reset, 0 none
     uint64_t voocOnlineKeepUntil = 0; // 3 s vooc_online_keep deadline across SUPERVOOC VBUS dips, 0 none
     bool detaching = false;           // the source went away: the attachment ends once the session closed
+    bool voocKeepReturned = false;    // VBUS returned within voocOnlineKeepUntil while detaching waited for close
     bool attachmentEnded = false;     // the attachment counter moved during this offline period
     unsigned pumpCloseTimeouts = 0;   // withdrawn sessions taken as closed without a report (telemetry)
     unsigned ppsRevertRefusals = 0;   // PPS reverts with a refused step (telemetry)
@@ -175,7 +176,7 @@ struct ChargeModel {
         const bool hold = edges(f, s, now);
         if (detaching && f.usb.known && !supply.pump.open && !supply.pump.closing) {
             if (!keepTail()) endAttachment(f, now);
-            else if (!holdSince) detaching = false;    // back, with its tail
+            else if (!holdSince) { detaching = false; voocKeepReturned = false; }    // back, with its tail
         }
         ppsCaps(f, s);
         if (hold) { bypassActive = false; publish(now); return {}; }
@@ -448,12 +449,13 @@ private:
         r.blocked = old.blocked;
         r.backoff = old.backoff; r.failures = old.failures; r.retryAt = old.retryAt;
         r.detected = old.detected; r.detectedAt = old.detectedAt;
-        r.evidence = old.evidence && voocKeepActive(f, now);
+        r.evidence = old.evidence && (voocKeepActive(f, now) || voocKeepReturned);
         // ... and its retry, also from 9 V where only a reason brings the pump back.
         r.once = old.backoff;
         nextAttachment(now);
         attachmentEnded = holdSince != 0;
         detaching = false;
+        voocKeepReturned = false;
     }
 
     // The cell side lets the pump start or keep running (can_probe).
@@ -802,11 +804,12 @@ private:
             fcc = {}; correctAt[1] = now + Levers::retryMs;
         }
         const bool out = unplugged(f);
-        if (out) voocOnlineKeepUntil = 0;
+        if (out) { voocOnlineKeepUntil = 0; voocKeepReturned = false; }
         if (!f.usb.known) return holdSince != 0;
         if (s.online == online) {
             // VBUS is back after a pump source's reset; the firmware saw a removal.
             if (holdSince) {
+                voocKeepReturned = detaching && voocKeepActive(f, now);
                 holdSince = 0;
                 voocOnlineKeepUntil = 0;
                 levers.forget();
@@ -827,6 +830,7 @@ private:
         if (online && !holdSince && (svoocHold || r.open || r.closing)) {
             holdSince = now;
             if (svoocHold) voocOnlineKeepUntil = now + PumpRoute::voocOnlineKeepMs;
+            voocKeepReturned = false;
             levers.forget();
             detaching = true;
             withdraw(now);
@@ -834,6 +838,7 @@ private:
         if (online && holdSince && (voocKeepActive(f, now) || r.closing)) return true;
         holdSince = 0;
         voocOnlineKeepUntil = 0;
+        voocKeepReturned = false;
         levers.forget();
         stallOff = false;
         online = s.online;
