@@ -1110,7 +1110,7 @@ def boot_arguments(output, data, development=False, reset_after=300, boot_args=(
         args += ''.join(f' sm8750-sleep-{pin}-gpio={sleep_cfg[f"{pin}_gpio"]}' for pin in ('hall', 'kbd') if f'{pin}_gpio' in sleep_cfg)
         args += (' sm8750-gpu-suspend=1 native-ufs-suspend=1 sm8750-wifi-sleepoff=2 sm8750-bt=1'
                  ' bt_pcie_srs=2 bt-transport-override=3')
-        args += ' sm8750-dpu=2 sm8750-dpu-flip=4 native-gop-display-flip=1 sm8750-dpu-ahb-vote=1 native-gop-display-night-shift=1 native-gop-display-shot=1 sm8750-torch=2'
+        args += ' sm8750-dpu=2 sm8750-dpu-panel=1 sm8750-dpu-flip=4 native-gop-display-flip=1 sm8750-dpu-ahb-vote=1 native-gop-display-night-shift=1 native-gop-display-shot=1 sm8750-torch=2'
         # Publish the SM8750 Iris VPU 3.5 decoder to VideoToolbox at boot (allocates ~6 MiB core UC/SMMU
         # tables and registers kern.sm8750_video_vt at stage 2; per-session DMA arenas are allocated
         # dynamically and freed on clean close). Set sm8750-video-vt=0 to stay on software decode.

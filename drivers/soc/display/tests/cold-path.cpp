@@ -45,6 +45,7 @@ constexpr uint32_t kDmaCmdOffset = 0x048, kDmaCmdOffsetBoot = 0xd3611000;
 struct Model {
   std::map<uint64_t, uint32_t> reg;
   uint64_t now = 0;
+  uint32_t commandUs = 0;
   bool mmcx = true, vddioOn = true;
   bool ucscWriteOnly = false;   // the UCSC's coefficients read as 0: nothing says that they read back
   bool failDsiPll = false, failVbif = false, failDcs = false;
@@ -193,6 +194,7 @@ struct Model {
       return;
     }
     dcs[l].push_back(b);
+    if (l == 1) now += commandUs;   // The two links transfer together.
     reg[d + kDsiIntrCtrl] |= 1u;   // CMD_DMA_DONE
   }
   bool pllRuns(unsigned p) const { return pllRunning(get(kDispCc + kCcPll[p] + kPllMode), get(kDispCc + kCcPll[p] + kPllOpmode)); }
@@ -314,7 +316,7 @@ constexpr uint32_t kCtrlOn = kPanelCommand ? 0x175 : 0x1f7, kPathPipes = kPanelC
                    kPathDsc = kPanelCommand ? 1 : 3;
 
 constexpr uint32_t kMdpCfg = 0x00100105;                    // the boot readout's: PLL0, divider 3
-constexpr uint32_t kAhbOnXo = 0x00000000, kAhbOnPll1 = 0x41f;   // XO; PLL1 main / 16 (dispcc-sm8750's 37.5 MHz)
+constexpr uint32_t kAhbOnXo = 0x00000000;
 
 static Boot boot(Model &m, uint32_t ahbCfg = kAhbOnXo)
 {
@@ -486,6 +488,7 @@ int main()
   return gFailures ? 1 : 0;
 }
 #else
+constexpr uint32_t kAhbOnPll1 = 0x41f;   // PLL1 main / 16 (dispcc-sm8750's 37.5 MHz)
 static void packets()
 {
   panel::Packet p;
@@ -510,7 +513,7 @@ static void guard()
   CHECK(storeAllowed(kDsiPll[1] + kPllSystemMuxes) && storeAllowed(kDsiPhy[1] + kDsiPhyLanes + 4 * kDsiPhyLaneStride + 0x18));
 }
 
-static void cycle(uint32_t ahbCfg)
+static void cycle(uint32_t ahbCfg, bool retained = false)
 {
   Model m;
   Boot b = boot(m, ahbCfg);
@@ -520,7 +523,12 @@ static void cycle(uint32_t ahbCfg)
   const char *why = "";
   CHECK(capture(m, s, &why) && s.valid);
   CHECK(s.ccUse == (pll1 ? 3u : 1u) && s.ccRefused < 0);
-  const Report off = powerOff(m, s);
+  if (retained) {
+    CHECK(retain(m, s).ok && m.vddioOn);
+    for (unsigned g : kPins) CHECK(m.get(pinIo(g)) & kPinOut);
+    CHECK(m.events.empty() && !m.storesIn(kVbif, kVbif + 0x1000));
+  }
+  const Report off = powerOff(m, s, retained);
   CHECK(off.ok && off.reached == kMdssOff && !off.refused);
   CHECK(!m.vddioOn);
   for (unsigned g : kPins) CHECK(!(m.get(pinIo(g)) & kPinOut));
@@ -569,7 +577,7 @@ static void cycle(uint32_t ahbCfg)
 }
 
 // True Tone's matrix on through a sleep: every pipe's UCSC comes back as the driver wrote it, also if only its control word reads back.
-static void ucscKept()
+static void ucscKept(bool retained)
 {
   Model m;
   Boot b = boot(m);
@@ -584,8 +592,10 @@ static void ucscKept()
   Snapshot s;
   const char *why = "";
   CHECK(capture(m, s, &why));
+  if (retained) CHECK(retain(m, s).ok);
   s.setUcsc(words);
-  CHECK(powerOff(m, s).ok);
+  CHECK(powerOff(m, s, retained).ok);
+  for (const auto &link : m.dcs) CHECK(link == std::vector<Bytes>({{panel::kDcsDisplayOff}, {panel::kDcsSleepIn}}));
   m.collapseMmcx();
   CHECK(powerOn(m, s, kMdssOff).ok && differences(m, b, true) == 0);
   noViolations(m);
@@ -729,13 +739,70 @@ static void refusals()
   }
 }
 
+static void retainedWake()
+{
+  Model m;
+  const Boot b = boot(m);
+  Snapshot s;
+  const char *why = "";
+  CHECK(!wakeRetained(m, s).ok && !retain(m, s).ok && m.events.empty());
+  CHECK(capture(m, s, &why));
+  const Report off = retain(m, s);
+  CHECK(off.ok && off.dcsSent == 2 && m.vddioOn);
+  for (unsigned gpio : kPins) CHECK(!m.storesIn(pinIo(gpio), pinIo(gpio) + 4));
+  for (auto &link : m.dcs) {
+    CHECK(link == std::vector<Bytes>({{panel::kDcsDisplayOff}, {panel::kDcsSleepIn}}));
+    link.clear();
+  }
+  // Individually fast transfers can still outlast the old copy-worker deadline.
+  m.commandUs = panel::kDmaDoneTimeoutUs / 2;
+  const Report wake = wakeRetained(m, s);
+  CHECK(wake.ok && m.vddioOn && differences(m, b, true) == 0);
+  CHECK(wake.us > panel::kPanelReplyTimeoutMs * 1000 && wake.us < kVideoPanelHandoffUs);
+  for (auto &link : m.dcs) CHECK(link == expectedOn());
+  CHECK(m.storesIn(pinIo(kPanelResetGpio), pinIo(kPanelResetGpio) + 4) == 3);
+  for (unsigned gpio : {kPanelVspGpio, kPanelVsnGpio}) CHECK(!m.storesIn(pinIo(gpio), pinIo(gpio) + 4));
+  noViolations(m);
+}
+
+static void testSleepGate()
+{
+  panel::RequestGate gate;
+  gate.ready = true;
+  int queued = 0, ref = 1;
+  auto log = [](const char *) {};
+  CHECK(gate.idle() && gate.admit(false, log));
+  CHECK(!gate.block(queued, &ref) && queued < 0 && !gate.idle());
+  CHECK(!gate.admit(false, log) && gate.admit(true, log) && !gate.idle());
+  gate.blocked = false;
+  // A wake queued just before WillSleep must still be there on cancellation or resume.
+  queued = 1;
+  CHECK(!gate.block(queued, &ref) && queued == 1 && !gate.idle());
+  gate.blocked = false;
+  CHECK(gate.idle() && queued == 1);
+  queued = 0;
+  CHECK(gate.admit(false, log));
+  gate.inFlight = true;
+  gate.sleepTimedOut(queued);
+  CHECK(!gate.idle() && gate.block(queued, &ref));
+  CHECK(gate.undoLateSleep(0, true) && !gate.undoLateSleep(0, false));
+  CHECK(gate.complete() == &ref && !gate.inFlight && gate.complete() == nullptr);
+  CHECK(!gate.idle() && !gate.admit(true, log)); // No new dispatch in fallback, even after the worker finished.
+  gate.blocked = false;
+  CHECK(gate.idle() && !gate.admit(false, log)); // A caller timeout still latches backlight-only power.
+}
+
 int main()
 {
+  testSleepGate();
+  retainedWake();
   packets();
   guard();
   cycle(kAhbOnXo);
   cycle(kAhbOnPll1);
-  ucscKept();
+  cycle(kAhbOnXo, true);
+  ucscKept(false);
+  ucscKept(true);
   slavePll();
   pllFails();
   offFailsUndo();

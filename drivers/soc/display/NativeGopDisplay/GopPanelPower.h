@@ -31,11 +31,11 @@ struct PanelPower {
         return true;
     }
 
-    // Both a panel wake and a backlight-only wake release presentation.
-    void finish(bool on)
+    // Both outcomes reach the work loop. Only a successful wake releases presentation.
+    void finish(bool on, bool ok)
     {
-        ready = on;
-        wakeComplete = ready && wantedOn && !pending;
+        ready = on && ok;
+        wakeComplete = on && wantedOn && !pending;
     }
 
     bool canPresent() const { return wantedOn && !pending && ready; }

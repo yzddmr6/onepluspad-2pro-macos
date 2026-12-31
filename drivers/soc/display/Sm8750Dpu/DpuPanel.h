@@ -37,14 +37,40 @@ constexpr uint32_t kDmaCtrl1Bit = 1u << 1;
 constexpr uint32_t kDmaDoneTimeoutUs = 50000, kDmaBusyTimeoutUs = 20000;
 constexpr uint32_t kPanelReplyTimeoutMs = 1500;
 
-// Owned by the request lock. Once a request missed its deadline or a wake failed, the display follows its backlight alone.
+// Owned by the request lock. If a dispatched transition failed, the caller may still have a wake to complete.
 struct RequestGate {
   bool ready = false;
+  bool wakePending = false;
   bool fallback = false;
+  bool blocked = false, inFlight = false;
+  void *sleepRef = nullptr;
+
+  // A caller under the request lock may inspect power only while both owners are idle.
+  bool idle() const { return !blocked && !inFlight; }
+
+  // The caller can time out while a dispatched transition is still being
+  // undone. Only the worker can release that transition to platform sleep.
+  bool block(int &queued, void *ref)
+  {
+    // Platform sleep takes over an off request. Keep a wake for the worker after thaw:
+    // the copy thread waits for its answer and coalesces any further on requests.
+    blocked = true;
+    if (queued == 0) queued = -1;
+    if (inFlight) sleepRef = ref;
+    return inFlight;
+  }
+
+  void *complete()
+  {
+    inFlight = false;
+    void *ref = sleepRef;
+    sleepRef = nullptr;
+    return ref;
+  }
 
   void latchFallback()
   {
-    ready = false;
+    ready = wakePending = false;
     fallback = true;
   }
 
@@ -59,8 +85,8 @@ struct RequestGate {
   template <class Log>
   bool admit(bool on, Log log) const
   {
-    if (fallback) return false;
-    if (ready) return true;
+    if ((!on && blocked) || fallback) return false;
+    if (ready || (on && wakePending)) return true;
     log(on ? "panel: wake refused: panel sleep unavailable" : "panel: sleep refused: panel sleep unavailable");
     return false;
   }

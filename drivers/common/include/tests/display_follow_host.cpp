@@ -9,11 +9,14 @@ namespace {
 struct Harness {
 	sm8750display::Follow *follow = nullptr;
 	int powerCalls = 0;
+	int wakeRequests = 0;
 	int lastState = sm8750display::kUnknown;
 	int publishCalls = 0;
 	int stateAtPublish = sm8750display::kUnknown;
 	IOService *lastDisplay = nullptr;
 	std::string lastUuid;
+
+	static void onWakeRequest(void *ctx) { ++static_cast<Harness *>(ctx)->wakeRequests; }
 
 	static void onPower(void *ctx, int state)
 	{
@@ -64,7 +67,7 @@ testAlreadyPublishedBeforePower()
 	Harness h;
 	sm8750display::Follow follow;
 	h.follow = &follow;
-	assert(follow.start(&Harness::onPower, &h, &Harness::onPublish));
+	assert(follow.start(&Harness::onPower, &h, &Harness::onPublish, &Harness::onWakeRequest));
 	assert(follow.found());
 	assert(follow.interested());
 	assert(follow.evented());
@@ -92,6 +95,14 @@ testAlreadyPublishedBeforePower()
 	assert(follow.state() == sm8750display::kOff && follow.dark());
 	assert(h.powerCalls == 2 && h.lastState == sm8750display::kOff && follow.changes() == 2);
 
+	// The request must disarm touch before the panel wakes, without publishing an early power-on.
+	panel->setProp(sm8750display::kRequestKey, new OSBoolean(false));
+	panel->messagePropertyChange(sm8750display::kRequestKey);
+	assert(!h.wakeRequests);
+	panel->setProp(sm8750display::kRequestKey, new OSBoolean(true));
+	panel->messagePropertyChange(sm8750display::kRequestKey);
+	assert(h.wakeRequests == 1 && follow.dark() && follow.changes() == 2 && h.powerCalls == 2);
+
 	follow.stop();
 	follow.stop(); // idempotent
 	assert(panel->interestCount() == 0);
@@ -110,13 +121,18 @@ testNamedService()
 	host_iokit::publishService(display);
 	Harness h;
 	sm8750display::Follow follow{"sm8750-keyboard", key};
-	assert(follow.start(&Harness::onPower, &h));
+	assert(follow.start(&Harness::onPower, &h, nullptr, &Harness::onWakeRequest));
 	assert(!follow.found() && !follow.dark() && h.powerCalls == 0);
 
 	// Not read yet: not closed.
 	auto *keyboard = new IOService("sm8750-keyboard");
 	host_iokit::publishService(keyboard);
 	assert(follow.found() && follow.state() == sm8750display::kUnknown && !follow.dark() && h.powerCalls == 0);
+	IOService *source = follow.copySource();
+	assert(source == keyboard && source->retainCount() == 3);
+	keyboard->setProp(sm8750display::kRequestKey, new OSBoolean(true));
+	keyboard->messagePropertyChange(sm8750display::kRequestKey);
+	assert(h.wakeRequests == 0 && follow.changes() == 0);
 
 	keyboard->setProp(key, new OSNumber(0));
 	keyboard->messagePropertyChange(sm8750display::kPowerKey);
@@ -127,11 +143,34 @@ testNamedService()
 	keyboard->messagePropertyChange(key);
 	assert(!follow.dark() && h.powerCalls == 2 && h.lastState == sm8750display::kOn);
 
+	keyboard->message(kIOMessageServiceIsTerminated, nullptr);
+	assert(h.powerCalls == 3 && h.lastState == sm8750display::kUnknown && !follow.copySource());
+	keyboard->messagePropertyChange(key);
+	assert(h.powerCalls == 3 && follow.state() == sm8750display::kUnknown);
 	follow.stop();
-	assert(keyboard->interestCount() == 0);
+	assert(keyboard->interestCount() == 0 && source->retainCount() == 2);
+	source->release();
 	keyboard->release();
 	display->release();
 	assert(host_iokit::liveLocks == 0 && host_iokit::liveNotifiers == 0 && host_iokit::liveObjects == 0);
+
+	for (bool fail : {false, true}) {
+		host_iokit::reset();
+		host_iokit::failInterest = fail;
+		keyboard = new IOService("sm8750-keyboard");
+		keyboard->setProp(key, new OSNumber(fail ? 1 : 0));
+		host_iokit::publishService(keyboard);
+		assert(follow.start(&Harness::onPower, &h));
+		if (fail) {
+			assert(follow.state() == sm8750display::kOn && !follow.copySource());
+		} else {
+			keyboard->message(kIOMessageServiceIsTerminated, nullptr);
+			assert(follow.dark());
+		}
+		follow.stop();
+		keyboard->release();
+		assert(host_iokit::liveLocks == 0 && host_iokit::liveNotifiers == 0 && host_iokit::liveObjects == 0);
+	}
 }
 
 void

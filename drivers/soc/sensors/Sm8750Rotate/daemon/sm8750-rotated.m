@@ -17,6 +17,9 @@
 //   sm8750-rotate=1   observe: inputs and decisions logged, nothing changed
 //   sm8750-rotate=2   + WindowServer's rotation
 //   sm8750-rotate=3   + ErhaiTouch, ErhaiAudio and ErhaiButtons told
+// In the active user's session, disable display-off double tap with
+// `defaults write org.erhai.sm8750-rotated DoubleTapWakeDisabled -bool true` and
+// `notifyutil -p org.erhai.sm8750-rotated.prefs`. Use false to re-enable on the next display-off edge.
 // The user's rotation lock (ErhaiStatus's Lock Rotation sets it the same way): `defaults write org.erhai.sm8750-rotated Locked
 // -bool true`, then `notifyutil -p org.erhai.sm8750-rotated.prefs` (or SIGHUP). Command line, for the USB root shell: --probe
 // (what it sees; changes nothing), --set DEGREES [--touch] (one rotation, read back; --touch also tells the three drivers;
@@ -410,6 +413,23 @@ static void readInputs(void)
     par_edge(&gAgent, edge, now);
 }
 
+// LoginWindow and inactive users also run this agent. Only the active user owns the touch setting.
+static void syncDoubleTap(void)
+{
+    if (!gRunning || gLevel < 3 || !gTouch.service) return;
+    NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+    if (![session[(__bridge NSString *)kCGSessionOnConsoleKey] boolValue] ||
+        ![session[(__bridge NSString *)kCGSessionLoginDoneKey] boolValue]) return;
+    if (!CFPreferencesAppSynchronize(CFSTR(APP))) return;
+    Boolean valid = false;
+    const bool disabled = CFPreferencesGetAppBooleanValue(CFSTR("DoubleTapWakeDisabled"), CFSTR(APP), &valid) && valid;
+    long current;
+    if (readNumber(gTouch.service, CFSTR("ErhaiDoubleTapWake"), &current) && current == !disabled) return;
+    const kern_return_t kr = IORegistryEntrySetCFProperty(gTouch.service, CFSTR("ErhaiDoubleTapWake"),
+                                                         disabled ? kCFBooleanFalse : kCFBooleanTrue);
+    if (kr != KERN_SUCCESS) note("double tap to wake refused (%#x)", kr);
+}
+
 static void reloadPrefs(void)
 {
     CFPreferencesAppSynchronize(CFSTR(APP));
@@ -417,6 +437,7 @@ static void reloadPrefs(void)
     const int locked = CFPreferencesGetAppBooleanValue(CFSTR("Locked"), CFSTR(APP), &valid) && valid;
     if (locked != gAgent.locked) note("rotation lock %s", locked ? "on" : "off");
     par_lock(&gAgent, locked);
+    syncDoubleTap();
 }
 
 static void interest(void *ctx, io_service_t service, natural_t type, void *argument)
@@ -430,7 +451,7 @@ static void interest(void *ctx, io_service_t service, natural_t type, void *argu
         if (w->service) IOObjectRelease(w->service);
         w->interest = w->service = 0;
     }
-    if (w == &gAudio || w == &gButtons) return;
+    if (w == &gAudio || w == &gButtons || w == &gTouch) return;
     if (w == &gDisplay) {
         if (gRunning && type == kIOMessageDeviceHasPoweredOn) {
             gWokeAt = nowMs();
@@ -454,9 +475,10 @@ static void matched(void *ctx, io_iterator_t iterator)
             continue;
         }
         w->service = s;
-        if (w != &gTouch) IOServiceAddInterestNotification(gPort, s, kIOGeneralInterest, interest, w, &w->interest);
+        IOServiceAddInterestNotification(gPort, s, kIOGeneralInterest, interest, w, &w->interest);
         note("found %s", w->service_name);
     }
+    if (w == &gTouch) syncDoubleTap();
     if (gRunning) {
         readInputs();
         runPolicy();
@@ -473,7 +495,7 @@ static void watch(Watched *w)
                 continue;
             }
             w->service = s;
-            if (w != &gTouch) IOServiceAddInterestNotification(gPort, s, kIOGeneralInterest, interest, w, &w->interest);
+            IOServiceAddInterestNotification(gPort, s, kIOGeneralInterest, interest, w, &w->interest);
             note("found %s", w->service_name);
         }
     }
@@ -614,6 +636,7 @@ int main(int argc, char **argv)
         notify_register_dispatch(kCGNotifyGUIConsoleSessionChanged, &consoleToken, dispatch_get_main_queue(), ^(int t) {
             (void)t;
             if (gRunning) {
+                syncDoubleTap();
                 readInputs();
                 runPolicy();
             }
@@ -633,7 +656,14 @@ int main(int argc, char **argv)
             readInputs();
             runPolicy();
         });
+        // An Aqua session can become the console before LoginDone turns true.
+        int loginToken = 0;
+        notify_register_dispatch(kCGNotifyGUISessionUserChanged, &loginToken, dispatch_get_main_queue(), ^(int t) {
+            (void)t;
+            syncDoubleTap();
+        });
         gRunning = 1;
+        syncDoubleTap();
         readInputs();
         runPolicy();
         CFRunLoopRun();

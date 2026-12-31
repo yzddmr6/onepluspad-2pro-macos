@@ -8,10 +8,10 @@ namespace sm8750dpu::slices {
 
 struct SliceArgs {
   unsigned level = 0;
-  bool nightShift = false;
+  bool nightShift = false, panel = kPanelCommand;
   unsigned ahbVote = 0;   // sm8750-dpu-ahb-vote: 1 = the gate's Linux rule for GCC's display AHB (DpuAhbVote.h)
 
-  bool wanted() const { return kPanelCommand || nightShift; }
+  bool wanted() const { return panel || nightShift; }
 };
 
 template <class ReadNumber>
@@ -27,7 +27,8 @@ SliceArgs readStartupArgs(ReadNumber readNumber)
   uint32_t nightShift = 0;
   readNumber("native-gop-display-night-shift", &nightShift, sizeof nightShift);
   args.nightShift = nightShift == 1;
-  args.ahbVote = argNumber("sm8750-dpu-ahb-vote", (args.nightShift || kPanelCommand) && args.level >= 2 ? 1 : 0, 0, 2);
+  args.panel = kPanelCommand || (args.level >= 2 && argNumber("sm8750-dpu-panel", 0, 0, UINT32_MAX) == 1);
+  args.ahbVote = argNumber("sm8750-dpu-ahb-vote", (args.nightShift || args.panel) && args.level >= 2 ? 1 : 0, 0, 2);
   return args;
 }
 

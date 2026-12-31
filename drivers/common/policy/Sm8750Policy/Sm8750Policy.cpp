@@ -29,6 +29,7 @@
 //                                consumed (sleep now, or a display wake), kIOReturnUnsupported: send macOS the HID Power usage
 //   "sm8750-policy-keyboard-wake" param1 = bool *: a key of the cover may end a system sleep (the wake mask's bit 16);
 //                                param2 = bool *: gpio95 may wake the display now
+//   "sm8750-policy-touch-wake"    param1 = watched hall service, param2 = null to query or a synchronous WakeGrant *
 // Properties: sm8750-policy, -close (sleep/lock/none), -profile, -gpu-khz, -keyboard-wake, -keyboard-latch, -lpm, -changes, each
 // change a kIOMessageServicePropertyChange. sysctl machdep.sm8750_policy: the state, decisions and counters.
 //
@@ -207,7 +208,7 @@ class Sm8750Policy : public IOService {
   void adoptDisplay(IOService *service);
   IOService *copyDisplay(bool *marked);
   Inputs gather();
-  void perform(const Actions &a, const Inputs &in, bool fromThread);
+  bool perform(const Actions &a, const Inputs &in, bool fromThread, const erhaitouch::WakeGrant *grant = nullptr);
   Result call(const char *service, const char *function, uint32_t value, uint32_t client = 0);
   void describe(const Inputs &in, const View &v);
   void publishView(const View &v, const Inputs &in);
@@ -448,8 +449,6 @@ Inputs Sm8750Policy::gather()
 {
   Inputs in;
   IOService *kb = __atomic_load_n(&fKeyboard, __ATOMIC_ACQUIRE);
-  const int hall = numberProperty(kb, "erhai-keyboard-hall");
-  in.lid = hall < 0 ? Lid::unknown : hall ? Lid::open : Lid::closed;
   in.attached = numberProperty(kb, "erhai-keyboard-attached") == 1;
   IOService *ps = __atomic_load_n(&fPowerSource, __ATOMIC_ACQUIRE);
   const int ext = numberProperty(ps, "ExternalConnected");
@@ -469,6 +468,10 @@ Inputs Sm8750Policy::gather()
   in.displayEvents = displayEvents(marked, __atomic_load_n(&fDisplayMessages, __ATOMIC_ACQUIRE));
   in.sleepOn = fSleepOn;
   in.wakeMask = fWakeMask;
+  // Read the lid after display discovery. The policy decision sees this sample plus any
+  // revocation delivered before the grant check, not a later property change still in flight.
+  const int hall = numberProperty(kb, "erhai-keyboard-hall");
+  in.lid = hall < 0 ? Lid::unknown : hall ? Lid::open : Lid::closed;
   in.lpm = __atomic_load_n(&gLpm, __ATOMIC_ACQUIRE) != 0;
   return in;
 }
@@ -484,7 +487,7 @@ Result Sm8750Policy::call(const char *service, const char *function, uint32_t va
   return r == kIOReturnSuccess ? Result::taken : Result::unsupported;
 }
 
-void Sm8750Policy::perform(const Actions &a, const Inputs &in, bool fromThread)
+bool Sm8750Policy::perform(const Actions &a, const Inputs &in, bool fromThread, const erhaitouch::WakeGrant *grant)
 {
   IOPMrootDomain *root = getPMRootDomain();
   const char *would = fConfig.act ? "" : "would send ";
@@ -497,9 +500,14 @@ void Sm8750Policy::perform(const Actions &a, const Inputs &in, bool fromThread)
         note("root domain: %s%s (%s)", would, rootName(x.value), x.why);
         break;
       case Kind::userActive:
-        __atomic_add_fetch(&fUserActive, 1u, __ATOMIC_RELAXED);
+        // ErhaiKeyboard.cpp publishes the lid before notifying us. After the
+        // root lookup check both the property and any revocation already delivered.
+        if (grant && (!root || numberProperty(__atomic_load_n(&fKeyboard, __ATOMIC_ACQUIRE), "erhai-keyboard-hall") != 1 ||
+                      !grant->valid())) return false;
         if (fConfig.act && root) root->requestUserActive(this, x.why);
-        note("root domain: %s (%s): the display wakes", fConfig.act ? "user active requested" : "would request user active", x.why);
+        __atomic_add_fetch(&fUserActive, 1u, __ATOMIC_RELAXED);
+        note("root domain: %s (%s)", !fConfig.act ? "would request user active" :
+             root ? "user active requested" : "user active unavailable", x.why);
         break;
       case Kind::thermalProfile: {
         ++fProfileCalls;
@@ -531,6 +539,7 @@ void Sm8750Policy::perform(const Actions &a, const Inputs &in, bool fromThread)
     }
   }
   (void)in;
+  return true;
 }
 
 void Sm8750Policy::describe(const Inputs &in, const View &v)
@@ -668,6 +677,17 @@ IOReturn Sm8750Policy::callPlatformFunction(const OSSymbol *functionName, bool w
            k == Key::passThrough ? " (macOS's HID Power usage)" : "");
     perform(out, in, false);
     return k == Key::passThrough ? kIOReturnUnsupported : kIOReturnSuccess;
+  }
+  if (functionName && functionName->isEqualTo("sm8750-policy-touch-wake")) {
+    auto *grant = static_cast<erhaitouch::WakeGrant *>(param2);
+    IOService *kb = __atomic_load_n(&fKeyboard, __ATOMIC_ACQUIRE);
+    Inputs in;
+    Actions out;
+    if (!kb || kb != param1 || !touchWake(fConfig, grant, [this] { return gather(); }, in, out) ||
+        kb->isInactive())
+      return kIOReturnNotReady;
+    if (!grant) return getPMRootDomain() ? kIOReturnSuccess : kIOReturnNotReady;
+    return perform(out, in, false, grant) ? kIOReturnSuccess : kIOReturnNotReady;
   }
   if (functionName && functionName->isEqualTo("sm8750-policy-keyboard-wake")) {
     const Inputs in = gather();

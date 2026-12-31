@@ -15,7 +15,7 @@
 // start. Use it from one translation unit of a kext (its functions are inline).
 //
 // Follow(service, key) follows a boolean or number property of a board's own driver the same way: the driver sets it, then sends its
-// name.
+// name. A board service that goes away no longer vouches for an on state.
 #ifndef SM8750_DISPLAY_FOLLOW_H
 #define SM8750_DISPLAY_FOLLOW_H
 
@@ -30,6 +30,7 @@ namespace sm8750display {
 
 enum : int { kUnknown = -1, kOff = 0, kOn = 1 };
 constexpr const char *kPowerKey = "sm8750-display-power";
+constexpr const char *kRequestKey = "sm8750-display-power-request";
 constexpr const char *kMessagesKey = "sm8750-display-power-messages";
 
 // The property as a state: -1 absent (no NativeGopDisplay, or before WindowServer's first power call), 0 off, 1 on.
@@ -62,6 +63,7 @@ marked(IOService *display)
 class Follow {
 public:
 	using Callback = void (*)(void *context, int state);
+	using WakeRequest = void (*)(void *context);
 	using PublishedCallback = void (*)(void *context, IOService *display);
 
 	constexpr Follow() = default;
@@ -70,13 +72,14 @@ public:
 
 	// Once, thread context. False when nothing could be set up (no lock, no notification): state() then stays unknown.
 	bool
-	start(Callback callback, void *context, PublishedCallback onPublished = nullptr)
+	start(Callback callback, void *context, PublishedCallback onPublished = nullptr, WakeRequest wakeRequested = nullptr)
 	{
 		if (lock_ != nullptr) {
 			return true;
 		}
 		callback_ = callback;
 		onPublished_ = onPublished;
+		wakeRequested_ = wakeRequested;
 		context_ = context;
 		__atomic_store_n(&stopped_, 0u, __ATOMIC_RELEASE);
 		lock_ = IOLockAlloc();
@@ -87,6 +90,7 @@ public:
 		if (match == nullptr) {
 			callback_ = nullptr;
 			onPublished_ = nullptr;
+			wakeRequested_ = nullptr;
 			context_ = nullptr;
 			IOLockFree(lock_);
 			lock_ = nullptr;
@@ -134,6 +138,7 @@ public:
 		__atomic_store_n(&gen_, 0u, __ATOMIC_RELEASE);
 		callback_ = nullptr;
 		onPublished_ = nullptr;
+		wakeRequested_ = nullptr;
 		context_ = nullptr;
 		IOLock *lock = lock_;
 		lock_ = nullptr;
@@ -148,6 +153,18 @@ public:
 	bool evented() const { return __atomic_load_n(&marked_, __ATOMIC_ACQUIRE) != 0 || changes() != 0; }
 	uint32_t changes() const { return __atomic_load_n(&messages_, __ATOMIC_ACQUIRE); }
 
+	// Between start and stop, in thread context. Hand the policy the very service whose changes we receive.
+	IOService *
+	copySource() const
+	{
+		if (!lock_) return nullptr;
+		IOLockLock(lock_);
+		IOService *source = interest_ && !display_->isInactive() ? display_ : nullptr;
+		if (source) source->retain();
+		IOLockUnlock(lock_);
+		return source;
+	}
+
 private:
 	static bool
 	published(void *target, void *, IOService *service, IONotifier *)
@@ -159,20 +176,48 @@ private:
 	static IOReturn
 	interest(void *target, void *, UInt32 type, IOService *provider, void *arg, vm_size_t)
 	{
+		Follow *self = static_cast<Follow *>(target);
+		if (self->service_ && type == kIOMessageServiceIsTerminated) {
+			self->sampleBoard(provider, true);
+			return kIOReturnSuccess;
+		}
 		if (type != kIOMessageServicePropertyChange) {
 			return kIOReturnUnsupported;
 		}
 		const char *name = static_cast<const char *>(arg);
-		Follow *self = static_cast<Follow *>(target);
-		if (name == nullptr || strcmp(name, self->key_) != 0) {
+		if (name == nullptr) {
 			return kIOReturnSuccess;
 		}
 		if (__atomic_load_n(&self->stopped_, __ATOMIC_ACQUIRE) != 0) {
 			return kIOReturnSuccess;
 		}
+		if (strcmp(name, self->key_) != 0) {
+			// Never report a pending wake as a powered panel. Touch must stop before the shared reset.
+			if (!self->service_ && self->wakeRequested_ && !strcmp(name, kRequestKey) && readState(provider, kRequestKey) == kOn) {
+				self->wakeRequested_(self->context_);
+			}
+			return kIOReturnSuccess;
+		}
 		__atomic_add_fetch(&self->messages_, 1u, __ATOMIC_ACQ_REL);
-		self->update(readState(provider, self->key_));
+		if (self->service_) self->sampleBoard(provider, false);
+		else self->update(readState(provider));
 		return kIOReturnSuccess;
+	}
+
+	// A cover change can race the first read after subscribing. Commit the sample before letting a
+	// later message through. Losing the provider must neither open a closed cover nor allow gestures.
+	void
+	sampleBoard(IOService *service, bool terminated)
+	{
+		IOLockLock(lock_);
+		if (service != display_ || __atomic_load_n(&stopped_, __ATOMIC_ACQUIRE)) {
+			IOLockUnlock(lock_);
+			return;
+		}
+		const int s = terminated || service->isInactive() ? (dark() ? kOff : kUnknown) : readState(service, key_);
+		const int before = __atomic_exchange_n(&state_, s, __ATOMIC_ACQ_REL);
+		IOLockUnlock(lock_);
+		if (before != s && callback_) callback_(context_, s);
 	}
 
 	void
@@ -211,11 +256,15 @@ private:
 			oldInterest->remove();
 		}
 		OSSafeReleaseNULL(old);
-		const int s = readState(service, key_);
-		if (__atomic_load_n(&stopped_, __ATOMIC_ACQUIRE) != 0 || __atomic_load_n(&gen_, __ATOMIC_ACQUIRE) != gen) {
-			return;
+		if (service_) {
+			sampleBoard(service, false);
+		} else {
+			const int s = readState(service);
+			if (__atomic_load_n(&stopped_, __ATOMIC_ACQUIRE) != 0 || __atomic_load_n(&gen_, __ATOMIC_ACQUIRE) != gen) {
+				return;
+			}
+			update(s);
 		}
-		update(s);
 		if (__atomic_load_n(&stopped_, __ATOMIC_ACQUIRE) != 0 || __atomic_load_n(&gen_, __ATOMIC_ACQUIRE) != gen) {
 			return;
 		}
@@ -230,6 +279,7 @@ private:
 	IOService *display_ = nullptr;
 	Callback callback_ = nullptr;
 	PublishedCallback onPublished_ = nullptr;
+	WakeRequest wakeRequested_ = nullptr;
 	void *context_ = nullptr;
 	int state_ = kUnknown;
 	uint32_t marked_ = 0, found_ = 0, interested_ = 0, messages_ = 0, gen_ = 0, stopped_ = 0;

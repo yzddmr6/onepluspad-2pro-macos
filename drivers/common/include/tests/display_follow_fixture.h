@@ -16,9 +16,10 @@ using IOReturn = int;
 using UInt32 = uint32_t;
 using vm_size_t = size_t;
 
-// XNU IOKit/IOReturn.h (iokit_common_err(0x2c7)) and IOKit/IOMessage.h (iokit_common_msg(0x130)).
+// XNU IOKit/IOReturn.h (iokit_common_err(0x2c7)) and IOKit/IOMessage.h (iokit_common_msg(0x010), iokit_common_msg(0x130)).
 constexpr IOReturn kIOReturnSuccess = 0;
 constexpr IOReturn kIOReturnUnsupported = static_cast<IOReturn>(0xe00002c7u);
+constexpr UInt32 kIOMessageServiceIsTerminated = 0xe0000010u;
 constexpr UInt32 kIOMessageServicePropertyChange = 0xe0000130u;
 
 class OSSymbol {};
@@ -296,6 +297,7 @@ public:
 
 	IOReturn message(UInt32 type, const char *key)
 	{
+		if (type == kIOMessageServiceIsTerminated) inactive_ = true;
 		IOReturn last = kIOReturnSuccess;
 		auto copy = interests_;
 		for (auto *reg : copy) {
@@ -309,6 +311,7 @@ public:
 	void messagePropertyChange(const char *key) { (void)message(kIOMessageServicePropertyChange, key); }
 
 	size_t interestCount() const { return interests_.size(); }
+	bool isInactive() const { return inactive_; }
 
 	static OSDictionary *serviceMatching(const char *name) { return new OSDictionary(name); }
 	static OSDictionary *nameMatching(const char *name) { return new OSDictionary(name); }
@@ -340,6 +343,7 @@ private:
 	IOService *provider_ = nullptr;
 	std::map<std::string, OSObject *> props_;
 	std::vector<host_iokit::InterestReg *> interests_;
+	bool inactive_ = false;
 };
 
 namespace host_iokit {

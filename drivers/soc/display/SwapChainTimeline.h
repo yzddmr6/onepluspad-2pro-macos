@@ -28,6 +28,12 @@ constexpr bool isPowerWaitOption(uint32_t options)
     return mode == kSwapWaitPowerOn || mode == kSwapWaitPowerOff;
 }
 
+// With a target ID even a VBlank flag waits for that swap's retirement, not an edge.
+constexpr bool isVblankMode(uint32_t targetSwapID, uint32_t options)
+{
+    return !targetSwapID && (options & kSwapWaitModeMask) > kSwapWaitPowerOff;
+}
+
 // Wrap-safe 32-bit sequence ordering across IOMobileFramebufferLegacy::swap_start_gated wraparound (UINT32_MAX -> 1).
 constexpr bool seqAtLeast(uint32_t a, uint32_t b)
 {
@@ -68,6 +74,7 @@ struct SwapChainTimeline {
     uint64_t lastVblankTimestampNs = 0;
     uint32_t shownSwapID = 0;      // the swap whose frame the display reads
     uint32_t forgottenSwapID = 0;  // the last one submitted when the client forgot its buffers' swaps
+    uint32_t vblankWaiters = 0;
     bool hasSubmitted = false;
     bool forgotten = false;        // none of the frames submitted since is on screen yet
 
@@ -174,8 +181,24 @@ struct SwapChainTimeline {
         return hasSubmitted && seqAtLeast(submittedSwapID, swapID) && !isOutstanding(swapID);
     }
 
-    constexpr void noteVblank(uint64_t hwSeq, uint64_t edgeTimestampNs)
+    // Changes hold the wait lock. The work loop reads demand without taking it. One edge serves
+    // all current clients, even if they do not get scheduled before the next one registers.
+    bool requestVblank()
     {
+        return __atomic_fetch_add(&vblankWaiters, 1u, __ATOMIC_RELEASE) == 0;
+    }
+
+    bool needsVblank() const { return __atomic_load_n(&vblankWaiters, __ATOMIC_ACQUIRE) != 0; }
+
+    void endVblankWait(uint64_t entry)
+    {
+        if (entry == vblankCount)
+            __atomic_fetch_sub(&vblankWaiters, 1u, __ATOMIC_RELEASE);
+    }
+
+    void noteVblank(uint64_t hwSeq, uint64_t edgeTimestampNs)
+    {
+        __atomic_store_n(&vblankWaiters, 0u, __ATOMIC_RELEASE);
         if (hwSeq > vblankCount)
             vblankCount = hwSeq;
         else
@@ -249,7 +272,7 @@ private:
             return out;
         }
 
-        if (mode > kSwapWaitPowerOff) {
+        if (isVblankMode(targetSwapID, options)) {
             if (nonBlocking) {
                 out.verdict = pipelineIdle ? WaitVerdict::CompleteNow : WaitVerdict::NonBlockingBusy;
                 return out;

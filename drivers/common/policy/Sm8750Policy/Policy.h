@@ -24,6 +24,7 @@
 #define SM8750_POLICY_POLICY_H
 
 #include <stdint.h>
+#include <ErhaiTouchWakeGrant.h>
 
 namespace sm8750policy {
 
@@ -135,6 +136,18 @@ struct Actions {
     if (n < kMax) a[n++] = Action{k, v, why};
   }
 };
+
+// Reserve before sampling: ErhaiKeyboard publishes the closed property before delivering
+// its message. Check cancellation again after the read. A null grant only queries eligibility.
+template<class Sample>
+inline bool touchWake(const Config &c, erhaitouch::WakeGrant *grant, Sample sample, Inputs &in, Actions &out)
+{
+  if (!c.act || (grant && !grant->consume())) return false;
+  in = sample();
+  if (in.lid != Lid::open || in.screen != Screen::off || (grant && !grant->valid())) return false;
+  if (grant) out.add(Kind::userActive, 0, "double tap");
+  return true;
+}
 
 // What the shell reports back for a call to another driver.
 enum class Result : uint8_t { taken, absent, unsupported };

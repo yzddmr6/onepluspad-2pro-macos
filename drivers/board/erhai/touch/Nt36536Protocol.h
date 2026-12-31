@@ -138,7 +138,7 @@ static inline unsigned nt36536_start_step(struct touch_spi *spi, const uint8_t *
         {0, 0x250, 0x1fe44, 0xa6b863ae}, {0x100000, 0x22000, 0x159f8, 0xdf14ad7e},
         {0x1159f8, 0, 0x100, 0}, {0x115af8, 0x100, 0x100, 0},
     };
-    enum { BLOCK_BYTES = 1024 };
+    const uint32_t BLOCK_BYTES = 1024;
     uint8_t *state = start->reply.bytes;
 
     switch (start->step) {
@@ -230,6 +230,14 @@ static inline int nt36536_watchdog_report(const uint8_t *report)
 {
     for (unsigned i = 0; i < 6; ++i)
         if (report[i] != 0xfd && report[i] != 0xfe) return 0;
+    return 1;
+}
+
+static inline int nt36536_needs_recovery(const uint8_t *report, uint32_t *watchdog_reports)
+{
+    *watchdog_reports = nt36536_watchdog_report(report) ? *watchdog_reports + 1 : 0;
+    if (!nt36536_recovery_report(report) && *watchdog_reports < NT36536_WATCHDOG_REPORTS) return 0;
+    *watchdog_reports = 0;
     return 1;
 }
 

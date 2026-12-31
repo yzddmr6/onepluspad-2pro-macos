@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "SwapChainTimeline.h"
+#include "NativeGopDisplay/GopPanelPower.h"
 
 #include <chrono>
 #include <condition_variable>
@@ -216,6 +217,36 @@ void testOptionsAndBudgetBounds()
           WaitVerdict::CompleteNow);
 }
 
+void testVblankWithoutSwaps()
+{
+    SwapChainTimeline tl;
+    CHECK(isVblankMode(0, kSwapWaitForVblank | kSwapWaitCompleted));
+    CHECK(!isVblankMode(1, kSwapWaitForVblank));
+    CHECK(!isVblankMode(0, kSwapWaitPowerOff));
+    CHECK(!isVblankMode(0, kSwapWaitNonBlocking | kSwapWaitAllCompleted));
+
+    // A wake with no swap, only two next-edge clients. One times out before scanout resumes.
+    const auto entry = tl.vblankCount;
+    CHECK(!tl.needsVblank());
+    CHECK(tl.requestVblank());
+    CHECK(!tl.requestVblank());
+    CHECK(tl.evaluate(0, kSwapWaitForVblank, 8, entry, false, true).verdict == WaitVerdict::TimedOut);
+    tl.endVblankWait(entry);
+    CHECK(tl.needsVblank());
+    CHECK(tl.evaluate(0, kSwapWaitForVblank, 0, entry, false).verdict == WaitVerdict::BlockForRetirement);
+    tl.noteVblank(1, kVblank120HzNs);
+    CHECK(!tl.needsVblank());
+    CHECK(tl.evaluate(0, kSwapWaitForVblank, 0, entry, false).verdict == WaitVerdict::CompleteNow);
+
+    // A late exit from the first edge cannot withdraw the next client's demand.
+    const auto next = tl.vblankCount;
+    CHECK(tl.requestVblank());
+    tl.endVblankWait(entry);
+    CHECK(tl.needsVblank());
+    tl.endVblankWait(next);
+    CHECK(!tl.needsVblank());
+}
+
 void testConcurrentInFlightWakeup()
 {
     std::mutex lock;
@@ -419,15 +450,44 @@ void testModeChangeKeepsShownBuffer()
 
 }  // namespace
 
+static void testWakePublication()
+{
+  gopcompose::PanelPower power;
+  bool on = false;
+  CHECK(power.request(false) && power.begin(on) && !on);
+  power.finish(on, true);
+  CHECK(!power.canPresent());
+  CHECK(power.request(true) && power.begin(on) && on);
+  power.finish(on, false);  // The original touch worker or the panel did not confirm the wake.
+  // The work loop must make swap_wait see the failed wake even though it cannot present.
+  CHECK(!power.canPresent() && power.wakeComplete && !power.request(true));
+  CHECK(power.request(false) && !power.wakeComplete && power.begin(on));
+  power.finish(on, true);
+  CHECK(power.request(true) && power.begin(on) && on);
+  CHECK(power.request(false) && power.request(true));
+  power.finish(on, false);  // The next wake superseded the failed one before it returned.
+  CHECK(!power.canPresent() && !power.wakeComplete);
+  CHECK(power.begin(on) && on && power.request(false));
+  power.finish(on, true);
+  CHECK(!power.canPresent() && !power.wakeComplete);
+  CHECK(power.begin(on) && !on);
+  power.finish(on, true);
+  CHECK(power.request(true) && power.begin(on) && on);
+  power.finish(on, true);
+  CHECK(power.canPresent() && power.wakeComplete);
+}
+
 int main()
 {
     testShownBufferStaysTaken();
     testModeChangeKeepsShownBuffer();
+  testWakePublication();
     testTripleBuffered();
     testCompletionOutOfSubmissionOrder();
     testWraparoundAndRollback();
     testAbortEvictionAndIdleReconciliation();
     testOptionsAndBudgetBounds();
+    testVblankWithoutSwaps();
     testConcurrentInFlightWakeup();
     return 0;
 }

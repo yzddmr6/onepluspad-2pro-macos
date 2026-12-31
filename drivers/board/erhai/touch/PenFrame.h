@@ -5,6 +5,7 @@
 #ifndef ERHAI_TOUCH_PEN_FRAME_H
 #define ERHAI_TOUCH_PEN_FRAME_H
 
+#include "Nt36536Command.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -122,12 +123,7 @@ template<class Write,class Read,class Sleep>
 bool scanModeCommand(uint8_t penType,Write write,Read read,Sleep sleep){
     const uint8_t sub=penScanSubcmd(penType);
     if(!sub)return false;
-    uint8_t state=0;
-    for(unsigned i=0;i<5;++i){
-        if(state!=0x7f)write(uint16_t(0x7f)|(uint16_t(sub)<<8));
-        sleep(20);state=read();if(!state)return true;
-    }
-    return false;
+    return hostCommand(uint16_t(0x7f)|(uint16_t(sub)<<8),write,read,sleep);
 }
 } // namespace erhaitouch::stylus
 #endif

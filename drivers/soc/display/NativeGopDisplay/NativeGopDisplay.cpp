@@ -56,6 +56,7 @@
 #include "GopDensity.h"
 #include "GopPanelPower.h"
 #include "ErhaiBacklightClient.h"
+#include "Sm8750PowerContract.h"
 #include "GopFrameInfo.h"                      // FrameInfo key enumeration (tests/gop_host.cpp)
 #include "GopRefresh.h"                        // the fixed refresh contract (tests/gop_host.cpp)
 #include "SwapChainTimeline.h"                 // swap_wait retirement & VBlank timeline
@@ -465,7 +466,7 @@ private:
     uint32_t fAuditShown, fAuditWanted, fAuditBad, fAuditCount;
     void publishDisplayPower(bool on);
     void backlightCallout(bool on);
-    void setPanelPower(bool on, uintptr_t system, uintptr_t api);
+    bool setPanelPower(bool on, uintptr_t system, uintptr_t api);
     void swapBrightness(const uint8_t *rec);   // 2026-11-21: the swap's nits to ErhaiBacklight
     int32_t fSwapNitsLast = -1;
     uint32_t fSwapNitsSent = 0;
@@ -488,7 +489,7 @@ private:
     void setFlippedSurface(IOSurface *surface, const gopcompose::BaseGeometry &geometry);
     bool dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request, bool producerComplete = false,
                  const gopcompose::BaseGeometry *geometry = nullptr, bool keepBase = false, const Pointer *pointer = nullptr);
-    // sm8750-dpu-panel=1: each display power change handed to Sm8750Dpu (Sm8750DpuPanel: a command-mode panel off and on).
+    // sm8750-dpu-panel=1: each display power change handed to Sm8750Dpu (Sm8750DpuPanel: the internal panel off and on).
     // The service is found by class like the backlight's (no link dependency), retained once found, in fields of their own.
     bool fDpuPanel;
     IOService *fDpuSlices;            // retained once found (the flip's fDpu is the copy thread's)
@@ -516,6 +517,8 @@ private:
     uint64_t fCalibratedPeriodAbs = 0;
     uint64_t fLastVsyncNotifyAbs = 0;
     uint64_t fPendingRelbufAbs = 0;
+    uint64_t fPanelVsyncAfter = 0;   // on the work loop: physical wake or the last IRQ consumed since then
+    IOReturn scheduleVbl_gated(bool drew, bool timedHeld);
     bool vsyncClientsWanted() const;
     uint64_t effectivePeriodAbs() const;
     void dispatchVsyncNotify(uint64_t edgeAbs, uint64_t periodAbs);
@@ -1114,8 +1117,14 @@ IOReturn NativeGopDisplay::swap_begin_gated()
         findGpu();
         queueRefresh(refresh);
     }
-    const bool vsyncClients = vsyncClientsWanted();
-    const bool hasActivity = fFrames != frames ||
+    return scheduleVbl_gated(fFrames != frames, timedHeld);
+}
+
+// A synchronous waiter needs the same frame source as a subscription, without consuming a queue or refresh tick.
+IOReturn NativeGopDisplay::scheduleVbl_gated(bool drew, bool timedHeld)
+{
+    const bool vsyncClients = vsyncClientsWanted() || fSwapTimeline.needsVblank();
+    const bool hasActivity = drew ||
                              at<IOMFBSwapIORequest *>(this, kSwapQueueFirst) != nullptr ||
                              !fInFlight.empty() || fPipe.refreshLeft != 0 ||
                              __atomic_load_n(&fUnfinished, __ATOMIC_ACQUIRE) ||
@@ -1137,6 +1146,7 @@ IOReturn NativeGopDisplay::swap_begin_gated()
         fVBLDue = 0;
         return kIOReturnSuccess;
     }
+    IOReturn result;
     if (timedHeld) {
         const uint64_t effPeriod = effectivePeriodAbs();
         uint64_t periodNs = 0;
@@ -1147,12 +1157,16 @@ IOReturn NativeGopDisplay::swap_begin_gated()
         if (waitUs > 16000ull)
             waitUs = 16000ull;
         fVBLDue = mach_absolute_time() + effPeriod / 2;
-        return fVBL->setTimeoutUS(static_cast<UInt32>(waitUs));
+        result = fVBL->setTimeoutUS(static_cast<UInt32>(waitUs));
+    } else {
+        uint64_t period;
+        nanoseconds_to_absolutetime(1000000000ULL / fRefreshHz, &period);
+        fVBLDue = goprefresh::nextDeadline(fVBLDue, mach_absolute_time(), period);   // a submission mid-period keeps the phase
+        result = fVBL->wakeAtTime(fVBLDue);
     }
-    uint64_t period;
-    nanoseconds_to_absolutetime(1000000000ULL / fRefreshHz, &period);
-    fVBLDue = goprefresh::nextDeadline(fVBLDue, mach_absolute_time(), period);   // a submission mid-period keeps the phase
-    return fVBL->wakeAtTime(fVBLDue);
+    if (result != kIOReturnSuccess)
+        fVBLDue = 0;
+    return result;
 }
 
 bool NativeGopDisplay::vsyncClientsWanted() const
@@ -1254,7 +1268,8 @@ void NativeGopDisplay::ensureDpuVsync()
 
 void NativeGopDisplay::dpuVsyncActivity()
 {
-    if (!fDpuVsyncSymbol)
+    // Without the IRQ event source only the software timer can deliver the edge.
+    if (!fDpuVsyncSymbol || !fVsyncEvent)
         return;
     IOService *dpu = lookupDpuForVsync(true);
     if (!dpu)
@@ -1307,6 +1322,12 @@ void NativeGopDisplay::vsyncAction(OSObject *owner, IOInterruptEventSource *, in
     auto *display = static_cast<NativeGopDisplay *>(owner);
     const uint64_t edgeAbs = __atomic_load_n(&display->fVsyncAbs, __ATOMIC_ACQUIRE);
     const uint64_t edgeSeq = __atomic_load_n(&display->fVsyncSeq, __ATOMIC_ACQUIRE);
+    if (display->fDpuPanel) {
+        // An IRQ queued before blanking can run after wake, even with a newer IRQ already in the shared slot.
+        if ((display->fPowerPublished && !display->fPowerPublishedOn) || edgeAbs <= display->fPanelVsyncAfter)
+            return;
+        display->fPanelVsyncAfter = edgeAbs;
+    }
     uint64_t nominalAbs = 0;
     nanoseconds_to_absolutetime(1000000000ULL / (display->fRefreshHz ? display->fRefreshHz : 60u), &nominalAbs);
     if (edgeAbs && display->fPeriodTracker.record(edgeAbs, nominalAbs))
@@ -1433,23 +1454,51 @@ IOReturn NativeGopDisplay::swap_wait(IOMobileFramebufferUserClient *client, unsi
         return familyResult;
     }
 
-    if ((options & gopswap::kSwapWaitNonBlocking) == 0)
-        dpuVsyncActivity();
-
     IOReturn result = kIOReturnSuccess;
     bool unexpectedFailure = false;
     bool delegateOffline = false;
-    IOLockLock(waitLock);
-    if (fSwapWaitStopping) {
-        IOLockUnlock(waitLock);
-        return kIOReturnOffline;
-    }
-    ++fSwapWaitActive;
-    const uint64_t entryVblanks = fSwapTimeline.vblankCount;
     uint64_t deadlineAbs = 0;   // timeout 0: none, as the family
     if (timeout)
         clock_interval_to_deadline(timeout, kMillisecondScale, &deadlineAbs);
-    for (;;) {
+    uint64_t entryVblanks = 0;
+    const bool blocking = !(options & gopswap::kSwapWaitNonBlocking);
+    const bool panelVblank = fDpuPanel && blocking && gopswap::isVblankMode(swapID, options);
+    if (panelVblank) {
+        // Enter the gate before counting a waiter: stop can hold the gate while draining active waits.
+        // With the panel still dark, jobDoneAction will see this demand when it publishes the wake.
+        const IOReturn registered = getWorkLoop()->runAction([](OSObject *owner, void *lock, void *entry, void *arm, void *) -> IOReturn {
+            auto *display = static_cast<NativeGopDisplay *>(owner);
+            IOLock *const current = __atomic_load_n(&display->fSwapWaitLock, __ATOMIC_ACQUIRE);
+            if (!display->fVBL || current != lock)
+                return kIOReturnOffline;
+            IOLockLock(current);
+            if (display->fSwapWaitStopping) {
+                IOLockUnlock(current);
+                return kIOReturnOffline;
+            }
+            ++display->fSwapWaitActive;
+            *static_cast<uint64_t *>(entry) = display->fSwapTimeline.vblankCount;
+            const bool first = display->fSwapTimeline.requestVblank();
+            IOLockUnlock(current);
+            if (first && !display->fVBLDue && (!display->fPowerPublished || display->fPowerPublishedOn))
+                *static_cast<IOReturn *>(arm) = display->scheduleVbl_gated(false, false);
+            return kIOReturnSuccess;
+        }, this, waitLock, &entryVblanks, &result);
+        if (registered != kIOReturnSuccess)
+            return registered;
+        IOLockLock(waitLock);
+    } else {
+        if (blocking)
+            dpuVsyncActivity();
+        IOLockLock(waitLock);
+        if (fSwapWaitStopping) {
+            IOLockUnlock(waitLock);
+            return kIOReturnOffline;
+        }
+        ++fSwapWaitActive;
+        entryVblanks = fSwapTimeline.vblankCount;
+    }
+    while (result == kIOReturnSuccess) {
         if (fSwapWaitStopping) {
             result = kIOReturnOffline;
             break;
@@ -1496,6 +1545,8 @@ IOReturn NativeGopDisplay::swap_wait(IOMobileFramebufferUserClient *client, unsi
             break;
         }
     }
+    if (panelVblank)
+        fSwapTimeline.endVblankWait(entryVblanks);
     --fSwapWaitActive;
     if (fSwapWaitStopping && fSwapWaitActive == 0)
         IOLockWakeup(waitLock, &fSwapWaitActive, true);
@@ -1579,6 +1630,11 @@ IOReturn NativeGopDisplay::do_power_state_change_gated()
         if (on != fDisplayOn)
             askDisplayPort(kSm8750DpPower, on);
     } else if (fDpuPanel) {
+        // An on request can be superseded before the copy worker publishes the physical wake.
+        if (on != fDisplayOn) {
+            setProperty("sm8750-display-power-request", on);
+            messageClients(kIOMessageServicePropertyChange, const_cast<char *>("sm8750-display-power-request"));
+        }
         if (!on) {
             publishDisplayPower(false);
             if (fBacklightCallout)
@@ -1662,6 +1718,14 @@ void NativeGopDisplay::publishDisplayPower(bool on)
         return;
     fPowerPublished = true;
     fPowerPublishedOn = on;
+    if (fDpuPanel) {
+        if (on) {
+            fPanelVsyncAfter = mach_absolute_time();
+        } else if (fVBL) {
+            fVBL->cancelTimeout();
+            fVBLDue = 0;
+        }
+    }
     messageClients(kIOMessageServicePropertyChange, const_cast<char *>("sm8750-display-power"));
 }
 
@@ -1737,43 +1801,52 @@ void NativeGopDisplay::backlightCallout(bool on)
 
 // The copy worker drains the in-flight job before it gets here. On wake the
 // work loop publishes display power and allows the backlight to light again.
-void NativeGopDisplay::setPanelPower(bool on, uintptr_t system, uintptr_t api)
+bool NativeGopDisplay::setPanelPower(bool on, uintptr_t system, uintptr_t api)
 {
     void *const enable = reinterpret_cast<void *>(uintptr_t(on));
     if (on) {
         if (fPanelNeedsWake) {
-            fPanelNeedsWake = false;
             IOService *dpu = dpuService(true);
             const IOReturn result = dpu ? dpu->callPlatformFunction("Sm8750DpuPanel", false, enable, nullptr, nullptr, nullptr)
                                         : kIOReturnNotReady;
             if (result != kIOReturnSuccess) {
                 fPanelBacklightOnly = true;
+                if (!sm8750dpu::kPanelCommand) {
+                    GOPLOG("panel wake unconfirmed (%#x), keeping display dark\n", result);
+                    return false;
+                }
                 GOPLOG("panel wake failed (%#x), using backlight-only power for this boot\n", result);
             }
+            fPanelNeedsWake = false;
+        } else if (!sm8750dpu::kPanelCommand && sm8750power::panelFault(dpuService(true))) {
+            GOPLOG("panel fault after platform resume, keeping display dark\n");
+            return false;
         } else if (fDpuNightShift) {
             // Backlight-only wake still needs the PCC replay.
             nightShiftCall("Sm8750DpuNightShiftModeSet");
         }
-        return;
+        return true;
     }
 
     if (fPanelBacklightOnly)
-        return;   // the display gate has already queued the backlight blank
+        return true;   // the display gate has already queued the backlight blank
     IOService *dpu = dpuService(true);
     IOService *backlight = erhaibacklight::service();
     if (!dpu || !backlight || !fBacklightCallout || backlight->callPlatformFunction(
             erhaibacklight::kFunctionDisplay, false, nullptr, reinterpret_cast<void *>(system), reinterpret_cast<void *>(api),
             this) != kIOReturnSuccess) {
         GOPLOG("panel sleep refused: DPU service or confirmed backlight blank unavailable\n");
-        return;
+        return true;
     }
     const IOReturn result = dpu->callPlatformFunction("Sm8750DpuPanel", false, nullptr, nullptr, nullptr, nullptr);
     if (result == kIOReturnTimeout)
         fPanelBacklightOnly = true;
     // A refusal after DCS started still needs the wake call to check whether the panel recovered.
-    fPanelNeedsWake |= result == kIOReturnSuccess || result == kIOReturnIOError;
+    fPanelNeedsWake |= result == kIOReturnSuccess || result == kIOReturnIOError ||
+                       (!sm8750dpu::kPanelCommand && result == kIOReturnTimeout);
     if (result != kIOReturnSuccess && result != kIOReturnNotReady)
         GOPLOG("panel sleep refused by Sm8750Dpu (%#x)\n", result);
+    return true;
 }
 
 // AppleParavirtDisplay::program_hardware_gated (its slot 473): show the swap, then complete it. Every layer the swap hands over goes into
@@ -2017,13 +2090,18 @@ void NativeGopDisplay::jobDoneAction(OSObject *owner, IOInterruptEventSource *, 
 {
     auto *display = static_cast<NativeGopDisplay *>(owner);
     IOLockLock(display->fCopyLock);
-    const bool wake = display->fPanelPower.wakeComplete;
+    const bool completed = display->fPanelPower.wakeComplete;
+    const bool wake = completed && display->fPanelPower.canPresent();
     display->fPanelPower.wakeComplete = false;
     IOLockUnlock(display->fCopyLock);
     if (wake) {
         display->publishDisplayPower(true);
         if (display->fBacklightCallout)
             display->backlightCallout(true);
+    } else if (completed) {
+        // No VBlank can be promised. Let swap_wait see the hardware off even though the API still wants it on.
+        __atomic_store_n(&at<uint32_t>(display, kHardwarePowered), 0u, __ATOMIC_RELEASE);
+        display->wakeSwapWaiters();
     }
     if (display->completeInFlight() || wake)
         display->swap_begin_gated();
@@ -2548,9 +2626,9 @@ void NativeGopDisplay::copyLoop()
         if (fPanelPower.begin(on)) {
             const uint32_t system = fPanelSystem, api = fPanelAPI;
             IOLockUnlock(fCopyLock);
-            setPanelPower(on, system, api);
+            const bool ok = setPanelPower(on, system, api);
             IOLockLock(fCopyLock);
-            fPanelPower.finish(on);
+            fPanelPower.finish(on, ok);
             if (fPanelPower.wakeComplete) {
                 IOLockUnlock(fCopyLock);
                 fJobDone->interruptOccurred(nullptr, nullptr, 0);

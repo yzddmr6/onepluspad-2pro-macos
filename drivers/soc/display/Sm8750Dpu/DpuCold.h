@@ -43,6 +43,15 @@
 namespace sm8750dpu {
 namespace cold {
 
+#if !SM8750_DPU_COMMAND_PANEL
+// A wake can wait for a late sleep and its undo. Allow ErhaiTouch's 5 s sleep budget
+// (Nt36536.cpp at 5bea1c18) for two DpuPanel.h kPanelReplyTimeoutMs waits and fixed
+// delays. Add FIFO busy + done for 28/10, board init and 11/29.
+constexpr uint32_t kVideoPanelHandoffUs = 5000000 + (kPanelOnCount + 4) *
+                                                    (panel::kDmaBusyTimeoutUs + panel::kDmaDoneTimeoutUs);
+
+#endif
+
 enum Stage : unsigned { kHosts, kPanel, kLink, kMdssOff };   // kHosts: only the hosts' mode was changed
 
 // ------------------------------------------------------------------------------------------------------------ the facts
@@ -466,7 +475,7 @@ struct Run {
       io.delayUs(stepUs);
     }
   }
-  void ms(uint32_t n) { io.delayUs(1000 * n); }
+  void ms(uint32_t n) { io.sleepMs(n); }
 
   // ----------------------------------------------------------------------------------------------------- the hosts
   // dsi_sw_reset: the clocks forced on, RESET held 20 ms (both hosts together, the bonded pair).
@@ -543,7 +552,7 @@ struct Run {
   void pin(unsigned gpio, bool high) { wr(pinIo(gpio), high ? kPinOut : 0); }
   // msm_dsi_host_disable (op mode off, dsi_sw_reset: the stopped INTF leaves the video engine holding the command engine), then
   // csot_xn242_unprepare. A display-off or sleep-in that does not go out stops here, before any supply changes.
-  bool panelOff()
+  bool sleepIn()
   {
     at("hosts disabled");
     for (unsigned l = 0; l < kPanelLinks; ++l) wr(kDsi[l] + kDsiCtrl, s.dsiWord(l, kDsiCtrl) & ~panel::kCtrlRun);
@@ -555,6 +564,13 @@ struct Run {
     at("sleep-in");
     if (!dcs1(panel::kDcsSleepIn)) return fail("sleep-in was not sent");
     ms(kPanelSleepInMs);
+    return r.ok;
+  }
+
+  // OPPO sm8750@01bbab9d oplus_display_notify_tp.c:45-143. With the in-cell
+  // controller listening, stop before asserting reset or removing LCD bias.
+  bool railsOff()
+  {
     at("panel power off");
     r.reached = kPanel;
     pin(kPanelResetGpio, false);
@@ -577,6 +593,11 @@ struct Run {
     ms(kPanelOnMs[1]);
     pin(kPanelVsnGpio, true);
     ms(kPanelOnMs[2]);
+    return panelResetAndInit();
+  }
+
+  bool panelResetAndInit()
+  {
     pin(kPanelResetGpio, true);
     ms(kPanelResetMs[0]);
     pin(kPanelResetGpio, false);
@@ -911,16 +932,54 @@ struct Run {
   }
 };
 
-// Power-off; the caller stopped both timing engines and holds every other display access off.
-// Stops at the first failure: Report::reached says what the undo (powerOn from it) has to bring back.
+#if !SM8750_DPU_COMMAND_PANEL
+// A video panel listening for a gesture stops before reset and bias-off.
 template <class Io>
-Report powerOff(Io &io, const Snapshot &s)
+Report retain(Io &io, const Snapshot &s)
 {
   Report r;
   {
     Run<Io> run(io, s, r);
     if (!s.valid) run.fail("no capture");
+    else run.sleepIn();
+  }
+  return r;
+}
+
+// XN242 wake with the bias rails already up. Reuse the board reset and
+// command sequence, including the DSC settings, before restoring video.
+template <class Io>
+Report wakeRetained(Io &io, const Snapshot &s)
+{
+  Report r;
+  {
+    Run<Io> run(io, s, r);
+    if (!s.valid) run.fail("no capture");
+    else {
+      run.resetHosts();
+      run.at("panel reset");
+      run.panelResetAndInit();
+    }
+  }
+  return r;
+}
+#endif
+
+// Power-off; the caller stopped both timing engines and holds every other display access off.
+// Stops at the first failure: Report::reached says what the undo (powerOn from it) has to bring back.
+template <class Io>
+Report powerOff(Io &io, const Snapshot &s, bool retained = false)
+{
+  Report r;
+  {
+    Run<Io> run(io, s, r);
+    if (!s.valid) run.fail("no capture");
+#if SM8750_DPU_COMMAND_PANEL
+    else if (retained) run.fail("not a video panel");
     else if (run.panelOff() && run.linkOff()) run.mdssOff();
+#else
+    else if ((retained || run.sleepIn()) && run.railsOff() && run.linkOff()) run.mdssOff();
+#endif
   }
   return r;
 }

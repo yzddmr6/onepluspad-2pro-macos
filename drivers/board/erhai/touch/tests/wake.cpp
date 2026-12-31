@@ -10,7 +10,7 @@ namespace {
 
 struct FakeTouchHw {
     bool firmwareAlive = true;
-    bool reloadOk = true;
+    bool reloadOk = true, defer = false;
     bool gpioRestingLow = true;   // Physical GPIO162 rests LOW between falling-edge pulses!
     unsigned pendingEdges = 0;    // Latched falling edges visible via TLMM kCfgRawStatus INTR_STATUS
     bool raceEdgeAfterDrain = false;  // Latched right after drain clears, before/at armIrq
@@ -38,12 +38,13 @@ struct FakeTouchHw {
         return firmwareAlive;
     }
 
-    bool reloadFirmware()
+    sm8750touch::ReloadResult reloadFirmware()
     {
         ++reloadCalls;
-        if (!reloadOk) return false;
+        if (defer) return sm8750touch::ReloadResult::Deferred;
+        if (!reloadOk) return sm8750touch::ReloadResult::Failed;
         firmwareAlive = true;
-        return true;
+        return sm8750touch::ReloadResult::Ready;
     }
 
     bool irqLatched() const { return pendingEdges > 0; }
@@ -149,6 +150,20 @@ int main()
         hw.reloadOk = true;
         assert(m.step(hw, false, true) == kActiveIdleWaitMs);
         assert(m.phase == WakePhase::Active && m.reloads == 1 && !m.forceReload && hw.irqArmed);
+    }
+
+    // A new sleep before the first reset parks immediately. Do not report a failed reload.
+    {
+        FakeTouchHw hw;
+        TouchWakeMachine m;
+        m.step(hw, true, true);
+        hw.defer = true;
+        assert(m.step(hw, false, true) == kAsleepWaitMs);
+        assert(m.asleep() && m.forceReload && hw.sleepCalls == 2 && !hw.irqArmed);
+        assert(!m.wakes && !m.reloadFailures && !m.reloads && !hw.syncCalls);
+        hw.defer = false;
+        assert(m.step(hw, false, true) == kActiveIdleWaitMs);
+        assert(m.reloads == 1 && m.wakes == 1 && hw.irqArmed);
     }
 
     // 4. Six-0x77 ESD recovery frame in Active transitions to FwCheckOrReload and reloads firmware.

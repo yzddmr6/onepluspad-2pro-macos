@@ -117,8 +117,14 @@ run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sa
 
 [[test]]
 name = "touch-wake"
-paths = ["drivers/board/erhai/touch/", "drivers/common/touch/"]
-run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/board/erhai/touch -Idrivers/common/touch drivers/board/erhai/touch/tests/wake.cpp -o $OUT/t && $OUT/t"
+paths = ["drivers/board/erhai/touch/", "drivers/common/touch/", "drivers/common/include/ErhaiTouchWakeGrant.h"]
+run = '''
+for test in wake gesture; do
+  c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -Idrivers/board/erhai/touch -Idrivers/common/touch -Idrivers/common/include "drivers/board/erhai/touch/tests/$test.cpp" -o "$OUT/t"
+  "$OUT/t"
+done
+'''
 
 [[test]]
 name = "touch-display-sync"
@@ -191,10 +197,10 @@ c++ -std=c++17 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-
 
 [[test]]
 name = "sm8750-policy"
-paths = ["drivers/common/policy/"]
+paths = ["drivers/common/policy/", "drivers/common/include/ErhaiTouchWakeGrant.h"]
 run = '''
 c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-  -Idrivers/common/policy/Sm8750Policy drivers/common/policy/Sm8750Policy/tests/policy_host.cpp -o "$OUT/t"
+  -Idrivers/common/include -Idrivers/common/policy/Sm8750Policy drivers/common/policy/Sm8750Policy/tests/policy_host.cpp -o "$OUT/t"
 "$OUT/t"
 '''
 
@@ -1289,7 +1295,7 @@ run = "python3 tests/boot/test_boot_hook.py"
 
 [[test]]
 name = "display"
-paths = ["drivers/soc/display/", "pins/turnipmetal.lock.toml", "tools/build-support/turnipmetal.py", "drivers/common/include/Sm8750DpuOutput.h", "drivers/soc/frametrace/", "boards/erhai/board.toml", "boards/erhai/gop.toml", "userland/gop-shot/"]
+paths = ["drivers/soc/display/", "pins/turnipmetal.lock.toml", "tools/build-support/turnipmetal.py", "drivers/common/include/Sm8750DpuOutput.h", "drivers/common/include/Sm8750PowerContract.h", "drivers/soc/frametrace/", "boards/erhai/board.toml", "boards/erhai/gop.toml", "userland/gop-shot/"]
 needs = ["TURNIPMETAL"]
 run = '''
 t=$(tools/build-support/turnipmetal.py "$OUT")

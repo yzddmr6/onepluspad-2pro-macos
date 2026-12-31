@@ -95,6 +95,17 @@ constexpr IOReturn kAckNow = kIOPMAckImplied;
 // follow at once (a normal wake, reason "erhai_board.cancelled"). Only for a state the system must not sleep in (a disk link that would not
 // come back, data not yet safe), not for a lost saving: a cancelled sleep costs the whole suspend.
 
+// The bandwidth vote stays conservative on a fault. It cannot tell the backlight whether the panel came back.
+inline bool
+panelFault(IOService *dpu)
+{
+	OSObject *value = dpu ? dpu->copyProperty("sm8750-dpu-panel") : nullptr;
+	OSString *panel = OSDynamicCast(OSString, value);
+	const bool fault = panel && panel->isEqualTo("fault");
+	OSSafeReleaseNULL(value);
+	return fault;
+}
+
 // Whether the ADSP's slice of the system cache (ISLAND1, SCID 12) is reserved, which releasing the LPASS votes needs. The kernel
 // reserves it at boot; Sm8750Gpu reads it. False without Sm8750Gpu. Lock-free, any thread.
 inline bool

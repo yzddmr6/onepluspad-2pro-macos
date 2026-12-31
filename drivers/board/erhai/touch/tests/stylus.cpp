@@ -56,16 +56,16 @@ int main(){
 
     const uint16_t expectedCmds[]={0x117f,0x107f,0x127f,0x137f,0x157f,0x187f,0x197f};
     for(uint8_t mode=0;mode<=kPenTypeMax;++mode){unsigned writes=0,reads=0;
-        assert(scanModeCommand(mode,[&](uint16_t c){assert(c==expectedCmds[mode]);++writes;},
+        assert(scanModeCommand(mode,[&](uint16_t c){assert(c==expectedCmds[mode]);++writes;return true;},
                                [&](){return ++reads==2?0:0x7f;},[](unsigned ms){assert(ms==20);}));
         assert(writes==1 && reads==2);
     }
-    assert(!scanModeCommand(kPenTypeMax+1,[](uint16_t){assert(false);},[](){return uint8_t(0);},[](unsigned){}));
+    assert(!scanModeCommand(kPenTypeMax+1,[](uint16_t){assert(false);return false;},[](){return uint8_t(0);},[](unsigned){}));
     {
         // Rewrite when firmware has not latched 0x7f yet (read returns non-0, non-0x7f).
         unsigned writes=0,reads=0;
         const uint8_t seq[]={0x01,0x7f,0x00};
-        assert(scanModeCommand(3,[&](uint16_t c){assert(c==0x137f);++writes;},
+        assert(scanModeCommand(3,[&](uint16_t c){assert(c==0x137f);++writes;return true;},
                                [&](){return seq[reads++];},[](unsigned ms){assert(ms==20);}));
         assert(writes==2 && reads==3);
     }
@@ -79,6 +79,17 @@ int main(){
         range.frame(9000);
         assert(range.near && range.longestGapMs==16);
     }
-    unsigned polls=0;assert(!scanModeCommand(1,[](uint16_t){},[&](){++polls;return 0x7f;},[](unsigned){}));assert(polls==5);
+    {
+        // A wake cancels the rewrite after the first unlatched reply. No further bus access or delay.
+        unsigned attempts=0,writes=0,reads=0,waits=0;
+        assert(!scanModeCommand(kPenTypeOff,[&](uint16_t c){
+            assert(c==0x117f);
+            if(++attempts!=1)return false;
+            ++writes;
+            return true;
+        },[&](){++reads;return 0x01;},[&](unsigned ms){assert(ms==20);++waits;}));
+        assert(attempts==2 && writes==1 && reads==1 && waits==1);
+    }
+    unsigned polls=0;assert(!scanModeCommand(1,[](uint16_t){return true;},[&](){++polls;return 0x7f;},[](unsigned){}));assert(polls==5);
     puts("stylus frame, rotation and scan command PASS");
 }

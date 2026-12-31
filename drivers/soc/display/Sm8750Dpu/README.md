@@ -23,6 +23,9 @@ flips, a ladder of four steps (`sm8750-dpu-flip=1..4`), the last of which serves
 - Night Shift and True Tone (`native-gop-display-night-shift=1`: their matrix in the pipes' UCSC, the brightness correction in the PCC) and a command-mode panel (`DpuCommandPanel.h`: its
   refresh rate, brightness, off and on over the DSI command FIFO). One thread, its own page maps and a store guard that cannot reach
   TLMM.
+- On Erhai, `sm8750-dpu-panel=1` lets the video panel stop after display-off and sleep-in when NT36536 acknowledges gesture mode.
+  The timing engines stop, but reset stays high and bias and vddio stay on. A display wake ends the gesture, resets the panel and
+  restores video. System sleep instead continues from that capture through the full power-off below. Touch adds no system wake source.
 - System sleep (`DpuCold.h`). CX collapses in every system sleep and takes the display's power with it, so the display powers down first, the
   way Linux does: the timing engines, the panel (display-off, sleep-in, reset, LCD bias, vddio), both DSI hosts' link clocks, the DSI
   PLL and both PHYs, then MDSS (VBIF halted, its clocks, the GDSC, the DISPCC PLLs) with MMCX's sleep vote at 0. At wake MMCX is voted

@@ -101,6 +101,35 @@ static void table()
                     // open and attached, system sleep on and its bit 16.
                     CHECK(v.keyboardWake == (screen == Screen::off && lid == Lid::open && attached));
                     CHECK(v.keyboardLatch == (lid == Lid::open && attached && sleep > 0));
+                    // The cover sensor also works on a bare tablet. Unknown display or lid is never consent.
+                    const bool tap = screen == Screen::off && lid == Lid::open;
+                    erhaitouch::WakeGrant grant;
+                    CHECK(grant.displayOff(true) && grant.request() && grant.begin() && grant.prepared() && grant.arm(1, 2));
+                    Inputs fresh;
+                    Actions wake;
+                    auto sample = [&] { return in; };
+                    CHECK(touchWake(c, nullptr, sample, fresh, wake) == tap && !wake.n);
+                    CHECK(touchWake(c, &grant, sample, fresh, wake) == tap);
+                    CHECK(str(wake) == (tap ? "user" : ""));
+                    Actions duplicate;
+                    CHECK(!touchWake(c, &grant, sample, fresh, duplicate) && !duplicate.n);
+                    grant.displayOff(false);
+                    CHECK(grant.displayOff(true) && grant.request() && grant.begin() && grant.prepared() && grant.arm(1, 2));
+                    CHECK(!touchWake(Config{}, &grant, sample, fresh, duplicate) && !duplicate.n);
+                    CHECK(grant.consume()); // Observation alone cannot reserve.
+                    grant.displayOff(false);
+                    CHECK(grant.displayOff(true) && grant.request() && grant.begin() && grant.prepared() && grant.arm(1, 2));
+                    auto closing = [&] { grant.revoke(); return in; };
+                    CHECK(!touchWake(c, &grant, closing, fresh, duplicate) && !duplicate.n);
+                    grant.displayOff(false);
+                    CHECK(grant.displayOff(true) && grant.request() && grant.begin() && grant.prepared() && grant.arm(1, 2));
+                    auto published = [&] {
+                      Inputs now = in;
+                      CHECK(!grant.consume()); // Reservation must precede the sample.
+                      now.lid = Lid::closed; // The property changed, the notification has not arrived.
+                      return now;
+                    };
+                    CHECK(!touchWake(c, &grant, published, fresh, duplicate) && !duplicate.n);
                     // The power key: sleep with the display on or unknown, a display wake with it off, macOS's without sleep.
                     Engine e(c);
                     Actions out;

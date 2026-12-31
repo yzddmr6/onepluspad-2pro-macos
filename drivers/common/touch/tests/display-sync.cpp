@@ -30,6 +30,8 @@ struct TouchHarness {
     int screenUpdates = 0;
     int uuidOnService = -1;
 
+    unsigned wakeRequests = 0;
+    static void onWakeRequest(void *ctx) { ++static_cast<TouchHarness *>(ctx)->wakeRequests; }
     static void onPower(void *, int) {}
 
     static void onDisplayPublished(void *ctx, IOService *display)
@@ -75,7 +77,7 @@ testLatePublishAndInvalidUuidRejection()
     host_iokit::reset();
     TouchHarness th;
     th.lock = IOLockAlloc();
-    assert(th.follow.start(&TouchHarness::onPower, &th, &TouchHarness::onDisplayPublished));
+    assert(th.follow.start(&TouchHarness::onPower, &th, &TouchHarness::onDisplayPublished, &TouchHarness::onWakeRequest));
 
     // Before NativeGopDisplay publishes, no screen is published (no 60 s fallback without displayUUID).
     th.sync();
@@ -99,6 +101,15 @@ testLatePublishAndInvalidUuidRejection()
     assert(readPropString(th.screen, "displayUUID") == "4E474F50-4449-5350-0000-000000008750");
     assert(readPropString(th.eventService, "displayUUID") == "4E474F50-4449-5350-0000-000000008750");
     assert(th.uuidOnService == 1 && !th.latch.hasPending());
+
+    panel->setProperty(sm8750display::kPowerKey, false);
+    panel->messagePropertyChange(sm8750display::kPowerKey);
+    const unsigned changes = th.follow.changes();
+    for (bool on : {true, false}) {
+        panel->setProperty(sm8750display::kRequestKey, on);
+        panel->messagePropertyChange(sm8750display::kRequestKey);
+        assert(th.follow.dark() && th.follow.changes() == changes && th.wakeRequests == 1);
+    }
 
     th.teardown();
     bad->release();
