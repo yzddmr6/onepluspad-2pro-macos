@@ -73,13 +73,17 @@ PROBES = {
     'macho-inventory': (['/tmp'], 'inventory: 0 files'), 'erhai-installer-ui': (['--help'], 'usage: erhai-installer-ui'),
     'reboot-bootloader': None,   # it only restarts the machine it runs on
 }
-# What the backend loads before its first write, as Python on the tablet starts it: the server, the installation and the
-# assembly's preflight, then one AES-GCM operation (cryptography needs OpenSSL's legacy provider).
+# What the backend loads before its first write, as Python on the tablet starts it: the server, the installation, the
+# assembly's preflight and firmware lists, then one AES-GCM operation (cryptography needs OpenSSL's legacy provider).
 PYTHON_CHECK = '''
 import runpy, sys
 sys.path.insert(0, '/opt/erhai/src/tools/installer')
 import setup_server, tablet
 runpy.run_path('/opt/erhai/src/tools/build-support/tablet.py')['preflight']()
+desktop = runpy.run_path('/opt/erhai/src/tools/build-support/desktop.py')
+list(desktop['firmware_entries']())
+list(desktop['driver_firmware']())
+runpy.run_path('/opt/erhai/src/tools/build-support/wifi.py')['firmware']()
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 AESGCM(bytes(32)).encrypt(bytes(12), b'', b'')
 '''
