@@ -612,7 +612,7 @@ public:
 // With no Secure Enclave, a password is checked as OpenDirectory checks it (shadowhash_helpers_verify), against
 // the SALTED-SHA512-PBKDF2 entry of the user's local record; nothing of it is kept.
 constexpr char kUsersDirectory[] = "/private/var/db/dslocal/nodes/Default/users";
-constexpr size_t kMaxRecordBytes = 1u << 20;  // a record with its jpegphoto: tens of KiB
+constexpr size_t kMaxRecordBytes = 8u << 20;  // with the account's JPEGPhoto, seen at 1.9 MB
 constexpr size_t kMaxShadowBytes = 4096;      // SALTED-SHA512-PBKDF2 and SRP-RFC5054-4096-SHA512-PBKDF2: under 1 KiB
 // shadowhash_helpers_verify: CCKeyDerivationPBKDF derivedKeyLen 0x80, saltLen 0x20.
 constexpr size_t kEntropyBytes = 128, kSaltBytes = 32;

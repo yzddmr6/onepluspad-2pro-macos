@@ -276,6 +276,32 @@ std::vector<uint8_t> sample(const std::string &name)
     return {};
 }
 
+// Make a valid record larger without changing any object offset: add unreferenced bytes before the offset table,
+// then move the table offset in the trailer to its new position.
+std::vector<uint8_t> growRecord(std::vector<uint8_t> bytes, size_t size)
+{
+    assert(size > bytes.size() && bytes.size() >= 40);
+    const size_t trailer = bytes.size() - 32;
+    auto read = [&](const uint8_t *p) {
+        uint64_t value = 0;
+        for (int i = 0; i < 8; ++i)
+            value = (value << 8) | p[i];
+        return value;
+    };
+    auto write = [](uint8_t *p, uint64_t value) {
+        for (int i = 7; i >= 0; --i) {
+            p[i] = static_cast<uint8_t>(value);
+            value >>= 8;
+        }
+    };
+    const uint64_t table = read(bytes.data() + trailer + 24);
+    assert(table < trailer);
+    const size_t padding = size - bytes.size();
+    bytes.insert(bytes.begin() + static_cast<std::ptrdiff_t>(table), padding, 0);
+    write(bytes.data() + bytes.size() - 8, table + padding);
+    return bytes;
+}
+
 const std::string kUsers = "/private/var/db/dslocal/nodes/Default/users";
 
 // The service account also carries uid 501: underscore names are not user records.
@@ -655,14 +681,17 @@ int main()
         }
         installUsers(sample("NoShadow"));
         assert(unlockDevice(lw, -3, "secret") == kIOReturnNotPermitted);
+        // A local record carrying a multi-megabyte JPEGPhoto still contains the same password hash.
+        installUsers(growRecord(sample("User"), 2u << 20));
+        assert(unlockDevice(lw, -3, "secret") == kIOReturnSuccess && lockState(widgets, -3) == kUnlocked);
+        relock();
         installUsers(sample("User"));
         gFiles[kUsers + "/erhai.plist"].uid = 501;
         assert(unlockDevice(lw, -3, "secret") == kIOReturnNotPermitted);
         installUsers(sample("User"));
         gFiles[kUsers + "/erhai.plist"].mode = 0620;
         assert(unlockDevice(lw, -3, "secret") == kIOReturnNotPermitted);
-        installUsers(sample("User"));
-        gFiles[kUsers + "/erhai.plist"].bytes.resize(kMaxRecordBytes + 1);
+        installUsers(growRecord(sample("User"), kMaxRecordBytes + 1));
         assert(unlockDevice(lw, -3, "secret") == kIOReturnNotPermitted);
         installUsers(sample("User"));
         gFiles[kUsers + "/twin.plist"] = MockFile{sample("User")};
