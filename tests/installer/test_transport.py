@@ -276,12 +276,35 @@ class TransportTest(unittest.TestCase):
                 ui = Path(directory) / 'erhai-installer-ui'
                 ui.write_text(f'#!/bin/sh\necho "ui $*"\nexit {status}\n')
                 ui.chmod(0o755)
-                script = (f'PATH={directory}:$PATH\n'
-                          'poweroff() { echo "poweroff $*"; exit; }\nreboot() { echo "reboot $*"; exit; }\n' +
-                          init.replace('/proc/cmdline', f'{directory}/cmdline').replace('/dev/fb0', '/dev/null') +
+                for tool in ('poweroff', 'reboot'):
+                    stub = Path(directory) / tool
+                    stub.write_text(f'#!/bin/sh\necho "{tool} $*"\n')
+                    stub.chmod(0o755)
+                script = (f'PATH={directory}:$PATH\n' +
+                          init.replace('/proc/cmdline', f'{directory}/cmdline').replace('/dev/fb0', '/dev/null')
+                              .replace('/bin/poweroff', f'exec {directory}/poweroff')
+                              .replace('/bin/reboot', f'exec {directory}/reboot') +
                           'echo installer\n')
                 run = subprocess.run(['sh', '-c', script], check=True, capture_output=True, text=True)
                 self.assertEqual(run.stdout, want)
+
+    def test_normal_exit_uses_explicit_bin_paths(self):
+        init = (REPO / 'boot/installer/init').read_text()
+        self.assertIn('/bin/reboot-bootloader', init)
+        self.assertIn('/bin/reboot -f', init)
+        self.assertIn('/bin/poweroff -f', init)
+        sys.path.insert(0, str(REPO / 'tools/installer'))
+        import setup_server
+        with unittest.mock.patch.object(setup_server.subprocess, 'run') as run:
+            server = setup_server.Server(lambda _: None)
+            server.reboot_command('reboot')
+            server.reboot_command('poweroff')
+            server.reboot_command('reboot-bootloader')
+        self.assertEqual([call.args[0] for call in run.call_args_list], [
+            ['sh', '-c', 'sync; /bin/reboot -f'],
+            ['sh', '-c', 'sync; /bin/poweroff -f'],
+            ['sh', '-c', 'sync; /bin/reboot-bootloader -f'],
+        ])
 
     def test_init_keeps_pid1_alive_across_tty_hangup(self):
         init_src = (REPO / 'boot/installer/init').read_text()

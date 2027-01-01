@@ -29,10 +29,13 @@ installer-mark
         [ -e /run/installer-hold ] || [ -z "$last" ] || [ "$((${up%.*} - last))" -lt "$SESSION_SECONDS" ] || break
     done
     sync
+    # A board may place its last steps before a normal exit in /bin/reboot and /bin/poweroff (for instance clearing a
+    # bootloader restart reason); failures and host timeouts still go through /bin/reboot-bootloader. Explicit /bin paths
+    # bypass BusyBox sh's built-in applets.
     if [ -e /run/installer-host ] || ! pidof erhai-installer-ui >/dev/null; then
-        reboot-bootloader
+        /bin/reboot-bootloader
     fi
-    reboot -f
+    /bin/reboot -f
 ) &
 for wd in /sys/class/watchdog/watchdog*; do
     [ -f "$wd/identity" ] || continue
@@ -47,8 +50,8 @@ if grep -qw erhai.charging /proc/cmdline; then
         i=$((i+1)); sleep 1
     done
     erhai-installer-ui --charging
-    [ "$?" -ne 3 ] || poweroff -f
-    reboot -f
+    [ "$?" -ne 3 ] || /bin/poweroff -f
+    /bin/reboot -f
 fi
 # The bootloader's identity arguments (serial number, lock state, project): on the kernel command line after
 # ABL, in /chosen/erhai,abl-bootargs after the boot menu, which copies them from ABL's device tree.

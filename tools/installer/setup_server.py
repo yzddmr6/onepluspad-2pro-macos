@@ -168,7 +168,9 @@ class Server(tablet.Events):
         self.options = installer_options or {}
         self.net = net
         self.release = release or {}
-        self.reboot_command = reboot or (lambda action: subprocess.run(['sh', '-c', f'sync; {action} -f']))
+        # Explicit /bin paths bypass BusyBox sh's built-in applets so a board may place its last steps before a normal exit
+        # in /bin/reboot and /bin/poweroff; failures and timeouts still go through /bin/reboot-bootloader.
+        self.reboot_command = reboot or (lambda action: subprocess.run(['sh', '-c', f'sync; /bin/{action} -f']))
         self.latest_release = latest_release or tablet.latest_release
         self.log = Log()
         self.lock = threading.Lock()
