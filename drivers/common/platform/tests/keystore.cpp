@@ -380,6 +380,10 @@ int main()
     assert(lockState(widgets, -3) == kUnlocked && lockState(btState, -6) == kUnlocked);
     assert((takeMessages(service) == Messages{kChanged, kFirstUnlock}));
     assert(service->start(nullptr) && service->publications == 1);
+    // apfs.kext waits for good for a name that is missing, and XNU calls the service behind one that has it. Not
+    // AKSKernelServices: AppleMobileFileIntegrity panics when that lookup is refused.
+    assert((IOService::resources == std::map<std::string, OSObject *>{{"AKSFileSystemKeyServices", nullptr},
+                                                                      {"AKSFileVaultServices", nullptr}}));
 
     // Every other caller opens, as on macOS. Without a policy row it reads the device keybag's lock state, a
     // -uid state query answers as for bluetoothd, and key wrapping, the keybag lifecycle and the system bag's

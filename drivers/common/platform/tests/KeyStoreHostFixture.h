@@ -405,6 +405,8 @@ public:
     void setName(const char *) {}
     bool setProperty(const char *, bool) { return true; }
     void registerService() { ++publications; }
+    static inline std::map<std::string, OSObject *> resources;  // what IOResources holds, by name
+    static void publishResource(const char *name, OSObject *value = nullptr) { resources[name] = value; }
     virtual IOReturn newUserClient(task_t, void *, UInt32, OSDictionary *, IOUserClient **) { return kIOReturnUnsupportedMode; }
     virtual IOReturn newUserClient(task_t, void *, UInt32, IOUserClient **) { return kIOReturnUnsupportedMode; }
 };
