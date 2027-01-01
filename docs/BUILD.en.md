@@ -548,12 +548,12 @@ The installer stops at the first error and does not retry writes. Judge from the
 | Stage | Where the tablet is | How to return |
 | --- | --- | --- |
 | Preview, or execution before the first write | RAM installer environment; it returns to fastboot after 900 seconds without a command from the computer | Nothing changed. Once it is back in fastboot, `fastboot -s SERIAL reboot` returns to the previous system |
-| `boot_a` holds the RAM installer environment, the partition table is unchanged | Every restart enters the RAM installer environment and then fastboot | Flash back the saved `boot_a` (commands below) |
+| `boot_a` holds the RAM installer environment, the partition table is unchanged | Every restart enters the RAM installer environment and then fastboot | Use only the copy of `boot_a` saved before the installer replaced it (see below) |
 | The partition table is changed, erasing or flashing unfinished | As above | `resume` with the same bundle and `--work` (commands below) |
 | The trial boot failed | As above; `boot_a` still holds the RAM installer environment | Run `resume` once; if it fails again, [restore Android](#restoring-android-from-a-computer) and open an issue |
 | The partition table is incomplete | As above | `resume` refuses. Write no partition, keep the whole `--work` and open an issue with the installer's full output |
 
-While the partition table is unchanged, flash back the saved `boot_a`:
+Use the following commands only if the partition table is unchanged and the file comes from the `--work` that saved this tablet’s `boot_a` before the installer replaced it. A later attempt may have backed up the installer itself. If unsure, stop and keep every work directory.
 
 ```sh
 fastboot -s SERIAL flash boot_a ~/erhai-macos/install-1/backup/current/boot_a.img
@@ -670,7 +670,7 @@ When the installer fails after starting the RAM installer environment (a preview
 | `Backup already exists; choose a new --work directory and retain the old backup` | This `--work` has been used | Use a new directory and keep the old one |
 | `Reinstallation needs the original --android-backup triplet` | The tablet has no stock Android boot partitions to take | Add `--android-backup` pointing to the earlier installation's `--work/backup/android`; see [Preview first](#preview-first) |
 | `Supply a full original boot_a.img in --android-backup` (or `init_boot_a`, `vendor_boot_a`) | A file is missing from `--android-backup`, or its size differs from the partition | Use full-size stock partition images |
-| `boot_a holds the RAM installer that an earlier installation put there before it stopped` | An earlier installation stopped midway; `boot_a` is not stock | Use that installation's `--android-backup` as printed, or flash its `backup/current/boot_a.img` first |
+| `boot_a holds the RAM installer and is not the original Android boot.` | A computer installation may have stopped or the installer may have been flashed manually | Choose a new `--work`. Point `--android-backup` at the matching stock `backup/android` saved before `boot_a` was overwritten. A retry's `backup/current/boot_a.img` may contain the installer. If no stock backup is available, see [Preview first](#preview-first) |
 | `Current boot is Linux; supply --android-backup`, `Current boot already carries Stage 0; supply --android-backup` | `boot_a` is not stock Android | Add `--android-backup` |
 | `RuntimeError` right after `SERIAL installer-device android-archive` | The Linux partition has no stock Android boot partitions saved by Ubuntu's switcher | Use a new `--work` and add `--android-backup` |
 | `Android is in slot B …`, `Android has not finished a system update …` | Android would not start after the installation | Nothing was written. See the [FAQ](FAQ.en.md#the-installer-says-that-android-is-in-slot-b-or-has-not-finished-an-update) |

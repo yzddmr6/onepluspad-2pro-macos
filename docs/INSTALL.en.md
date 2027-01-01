@@ -73,6 +73,10 @@ fastboot -s SERIAL boot installer.img
 
 This only starts the installation environment in memory; it writes nothing to the tablet. A few seconds later the tablet shows the installer. You can then unplug the data cable and connect the charger. The computer's part is done.
 
+**Boot `installer.img` temporarily. Never flash it to a partition.** Writing it to `boot_a` replaces the Android boot image and can send the tablet back to the installer on every reboot. The installer refuses to save itself as a stock backup.
+
+If an installation from a computer stopped, keep the original backup made before `boot_a` was overwritten. See the [build guide](BUILD.en.md#preview-first). If you manually flashed the installer to `boot_a`, first check that the other Android partitions are intact and that you can enter bootloader fastboot. Only then use a computer to restore `boot_a` with the stock `boot.img` for this tablet's exact Android build. If unsure, stop and report the exact error.
+
 `installer.img` installs the version of its own Release only: it carries the SHA-256 list of that version's other prebuilt archives and checks each download against it.
 
 ### Installing on the tablet

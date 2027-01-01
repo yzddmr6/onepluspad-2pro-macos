@@ -594,10 +594,20 @@ class TabletInstaller(main.Installer):
         text = main.menu_config.set_debug_channel(menu.read_text(), self.state.get('debug_channel', False))
         self.put_bytes(root, main.MENU, main.menu_config.set_installer(text, self.environment).encode())
 
+    installer_advice = ('PC install stopped? Keep its original backup. Only if you manually flashed it and '
+                        'other Android partitions are intact, use a computer and bootloader fastboot to restore boot_a from '
+                        'your exact Android build\'s stock boot.img.')
+    backup_advice = 'use a computer with the original Android boot images for this tablet'
+
     def no_android_backup(self, refusal):
         if refusal:
             raise refusal
         print('WARNING No original Android boot is on this tablet; restore-android stays unavailable', flush=True)
+
+    def no_update_backup(self):
+        raise ValueError('boot_a holds the RAM installer or an image that failed validation. '
+                         'If an update from a computer stopped, retry there with the original update backup. '
+                         'Otherwise stop and report this error before changing boot_a.')
 
     def prepare_backup(self, esp):
         """The host's backup. The ESP's from an earlier installation stays the one to keep, unless Android was installed again."""

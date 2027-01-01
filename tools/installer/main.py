@@ -375,17 +375,17 @@ class Installer:
         except (ValueError, struct.error, zlib.error):
             return False, None
 
-    @staticmethod
-    def check_original_boot(raw_boot):
+    installer_advice = ('Retry in a new --work with --android-backup EARLIER_WORK/backup/android if it holds the matching '
+                        'stock images saved before boot_a was overwritten. Otherwise see docs/BUILD.en.md for obtaining them.')
+    backup_advice = 'supply --android-backup'
+
+    def check_original_boot(self, raw_boot):
         """A stock GPT alone does not prove a stock boot. Refuse installer, Linux and Stage 0 markers."""
         head = raw_boot[:4096]
         need(INSTALLER_MARK not in head,
-             'boot_a holds the RAM installer that an earlier installation put there before it stopped; it is not '
-             'the original Android boot. Run again with that installation\'s Android backup, '
-             '--android-backup EARLIER_WORK/backup/android, or first flash EARLIER_WORK/backup/current/boot_a.img '
-             'to boot_a')
-        need(b'erhai.boot=mainline' not in head, 'Current boot is Linux; supply --android-backup')
-        need(STAGE0_META_MAGIC not in raw_boot, 'Current boot already carries Stage 0; supply --android-backup')
+             'boot_a holds the RAM installer and is not the original Android boot. ' + self.installer_advice)
+        need(b'erhai.boot=mainline' not in head, 'Current boot is Linux; ' + self.backup_advice)
+        need(STAGE0_META_MAGIC not in raw_boot, 'Current boot already carries Stage 0; ' + self.backup_advice)
 
     def fetch_switch_archive(self, android, info):
         """The original Android triplet Ubuntu's boot switcher keeps in linux_rootfs.
@@ -490,12 +490,16 @@ class Installer:
                 need(digest(path.with_name('boot_a.img')) == record['current']['boot_a']['sha256'],
                      f'{path.with_name("boot_a.img")} differs from its record')
                 return path.parent
+        return self.no_update_backup()
+
+    def no_update_backup(self):
         restore = shlex.join([*self.fb.base, 'flash', 'boot_a', 'EARLIER_WORK/update-backup/TIME/boot_a.img'])
         raise ValueError(
-            f'boot_a holds the RAM installer, or part of an image, from a run that did not finish, and '
-            f'{self.work / "update-backup"} has no boot_a of this tablet. An installation goes on with resume. An update goes on '
-            'when it is run again with the --work directory it was started with; if that is refused too, put back the boot_a it '
-            f'saved there, in bootloader fastboot, and run update again:\n  {restore}')
+            'boot_a holds the RAM installer or an image that failed validation. '
+            f'{self.work / "update-backup"} has no boot_a of this tablet. For an interrupted installation use resume. '
+            'For an interrupted update, run update again with its original --work. Only if that fails and you have this '
+            'tablet\'s matching pre-update backup, restore its boot_a in bootloader fastboot and retry update.\n'
+            f'  {restore}')
 
     def keeps_boot(self, boot):
         """Keep a matching boot_a. Only installation can start from an unhooked image."""
@@ -1229,7 +1233,7 @@ class Installer:
                  'boot_a transfer mismatch while checking Stage 0')
             earlier = self.unfinished_update(boot_copy)
             if earlier:
-                print(f'boot_a: an update stopped before it wrote it; going on from {earlier}', flush=True)
+                print(f'boot_a: going on from {earlier}', flush=True)
             boot_ok = self.keeps_boot(earlier / 'boot_a.img' if earlier else boot_copy) and not earlier
             if not self.apply:
                 print('boot_a: unchanged' if boot_ok else 'boot_a: re-hook required')

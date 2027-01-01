@@ -1637,8 +1637,11 @@ class Acceptance(unittest.TestCase):
         second = self.app(apply=True, table=stock_table())
         second.args.work = second.work = self.root / 'second'
         second.channel.live = dict(first.channel.live)
-        with self.assertRaisesRegex(ValueError, 'RAM installer .* not the original Android boot.*--android-backup'):
+        with self.assertRaisesRegex(ValueError, 'RAM installer .* not the original Android boot.*--android-backup') as refused:
             self.run_app(second)
+        self.assertIn('new --work', str(refused.exception))
+        self.assertIn('EARLIER_WORK/backup/android', str(refused.exception))
+        self.assertNotIn('backup/current', str(refused.exception))
         self.assertFalse(self.writes(second))
         self.assertFalse((second.work / 'backup/android/boot_a.img').exists())
 
@@ -2139,8 +2142,11 @@ class Acceptance(unittest.TestCase):
                     if case == 'no record':
                         (backup / 'backup.json').unlink()
                     again = self.again(cut, bundle, self.root / 'elsewhere' if case == 'another directory' else None)
-                    with self.assertRaisesRegex(ValueError, 'has no boot_a of this tablet(.|\n)*flash boot_a EARLIER_WORK/update-b'):
+                    message = 'has no boot_a of this tablet(.|\n)*flash boot_a EARLIER_WORK/update-b'
+                    with self.assertRaisesRegex(ValueError, message) as refused:
                         self.run_app(again)
+                    self.assertIn('original --work', str(refused.exception))
+                    self.assertNotIn('from a run that did not finish', str(refused.exception))
                     self.assertFalse(self.writes(again))
 
             # As the refusal says: the saved boot_a written back, then update; the menu of a trial goes.

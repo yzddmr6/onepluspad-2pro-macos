@@ -548,12 +548,12 @@ python3 tools/install --serial SERIAL --bundle ~/erhai-macos/build/bundle-androi
 | 进行到哪一步 | 平板停在哪 | 怎么回来 |
 | --- | --- | --- |
 | 预览，或执行时还没开始写 | RAM 安装环境；900 秒内电脑没有新命令就自动回到 fastboot | 什么都没改。等它回到 fastboot 后，`fastboot -s SERIAL reboot` 回到原来的系统 |
-| `boot_a` 已换成 RAM 安装环境，分区表还没改 | 每次重启都进 RAM 安装环境，之后回到 fastboot | 刷回备份的 `boot_a`（命令见下） |
+| `boot_a` 已换成 RAM 安装环境，分区表还没改 | 每次重启都进 RAM 安装环境，之后回到 fastboot | 只用安装器覆盖前保存的 `boot_a`（见下文） |
 | 分区表已改好，擦除或刷写没做完 | 同上 | 用同一个安装包和 `--work` 运行 `resume`（命令见下） |
 | 试启动没有通过 | 同上，`boot_a` 仍是 RAM 安装环境 | 运行一次 `resume`；再失败就[恢复 Android](#从电脑恢复-android)并提 Issue |
 | 分区表没写完整 | 同上 | `resume` 会拒绝。不要再写任何分区，保留整个 `--work`，提 Issue 并附上安装器的完整输出 |
 
-分区表还没改时，刷回备份的 `boot_a`：
+执行下面的命令前，请确认分区表还没改，并且使用的是首次覆盖这台平板的 `boot_a` 前保存备份的 `--work` 目录。后来重试时备份的可能是安装器本身。无法确认时请停下并保留所有工作目录。
 
 ```sh
 fastboot -s SERIAL flash boot_a ~/erhai-macos/install-1/backup/current/boot_a.img
@@ -670,7 +670,7 @@ python3 tools/install restore-android --serial SERIAL \
 | `Backup already exists; choose a new --work directory and retain the old backup` | 这个 `--work` 用过了 | 换一个新目录，旧目录留着 |
 | `Reinstallation needs the original --android-backup triplet` | 平板上没有原厂 Android 启动分区可取 | 加 `--android-backup`，指向上次安装的 `--work/backup/android`，见[先预览](#先预览) |
 | `Supply a full original boot_a.img in --android-backup`（或 `init_boot_a`、`vendor_boot_a`） | `--android-backup` 目录里缺文件，或大小和分区不符 | 用完整分区大小的原厂镜像 |
-| `boot_a holds the RAM installer that an earlier installation put there before it stopped` | 上次安装中途停下，`boot_a` 不是原厂的 | 按提示用上次的 `--android-backup`，或先刷回上次的 `backup/current/boot_a.img` |
+| `boot_a holds the RAM installer and is not the original Android boot.` | `boot_a` 中是安装器，可能是电脑端安装中断或手动刷入 | 换一个新的 `--work`，用 `--android-backup` 指向覆盖前保存的、与当前 Android 版本匹配的 `backup/android`。重试生成的 `backup/current/boot_a.img` 可能仍是安装器。没有原厂备份时见[先预览](#先预览) |
 | `Current boot is Linux; supply --android-backup`、`Current boot already carries Stage 0; supply --android-backup` | `boot_a` 不是原厂 Android | 加 `--android-backup` |
 | `RuntimeError`，紧跟在 `SERIAL installer-device android-archive` 之后 | Linux 分区里没有 Ubuntu 切换器存的原厂 Android 启动分区 | 换一个新的 `--work`，加 `--android-backup` |
 | `Android is in slot B …`、`Android has not finished a system update …` | 装完后 Android 会起不来 | 没有写入任何内容。见[常见问题](FAQ.md#安装器说-android-在-b-槽或者系统更新没有完成) |

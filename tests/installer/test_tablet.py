@@ -621,6 +621,32 @@ class TabletFlows(unittest.TestCase):
         self.run_installer(app)
         return t, app
 
+    def test_refuse_non_android_boot_before_writing(self):
+        for marker, boot in (
+            ('RAM installer', self.fx.installer_bytes),
+            ('Linux', host.sealed_boot(b'erhai.boot=mainline', host.BOOT_BYTES)),
+            ('Stage 0', host.sealed_boot(b'ANDROID!' + main.STAGE0_META_MAGIC, host.BOOT_BYTES)),
+        ):
+            with self.subTest(marker=marker):
+                t = self.tablet(boot=boot, name=marker.replace(' ', '-'))
+                app = self.installer(t, 'install', 'android-macos')
+                with self.assertRaisesRegex(ValueError, marker) as refused:
+                    self.run_installer(app)
+                self.assertFalse(self.tablet_writes(t))
+                self.assertEqual(t.table, host.stock_table())
+                self.assertEqual(self.boot_a(t), boot)
+                detail = str(refused.exception)
+                self.assertLessEqual(len(detail), 300)   # setup_server.fail
+                self.assertNotIn('EARLIER_WORK', detail)
+                self.assertNotIn('--android-backup', detail)
+                self.assertIn('computer', detail)
+                if marker == 'RAM installer':
+                    for text in ('original backup', 'manually', 'other Android partitions', 'bootloader fastboot',
+                                 'stock boot.img', 'exact Android build'):
+                        self.assertIn(text, detail)
+                else:
+                    self.assertNotIn('boot.img', detail)
+
     def test_install_writes_as_the_host_route_with_the_documented_differences(self):
         for layout in LAYOUT_SYSTEMS:
             with self.subTest(layout=layout):
@@ -1107,6 +1133,25 @@ class TabletFlows(unittest.TestCase):
                 self.run_installer(self.installer(t, mode))
                 self.assertEqual(t.table, table)
                 self.assertFalse([event for event in t.events if event[0] in ('erase', 'format', 'table')])
+
+    def test_update_refuses_a_complete_installer_in_boot_a_without_host_commands(self):
+        t, _ = self.install('android-macos')
+        raw = HOOK['write_v2_boot'](self.fx.android_kernel, b'initramfs', host.FDT_12, OWN.encode(), 0, (0xA8000000, 0, 0, 0))
+        image = self.dir / 'installer.img'
+        HOOK['seal_boot_image'](raw, host.BOOT_BYTES, None, host.AVBTOOL, image)
+        boot = image.read_bytes()
+        (t.root / 'dev/disk/by-partlabel/boot_a').write_bytes(boot)
+        t.events.clear()
+        with self.assertRaisesRegex(ValueError, 'boot_a') as refused:
+            self.run_installer(self.installer(t, 'update'))
+        self.assertEqual(self.boot_a(t), boot)
+        self.assertNotIn(('flash', 'boot_a'), t.events)
+        detail = str(refused.exception)
+        self.assertLessEqual(len(detail), 300)
+        self.assertIn('computer', detail)
+        self.assertIn('backup', detail)
+        for text in ('--work', 'update-backup', 'local flash', 'EARLIER_WORK'):
+            self.assertNotIn(text, detail)
 
     def test_update_writes_the_esp_files_and_keeps_boot_a_and_the_system(self):
         t, _ = self.install('android-macos')
