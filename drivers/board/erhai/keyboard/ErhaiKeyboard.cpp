@@ -605,8 +605,9 @@ bool touchEnabled() {
     return enabled;
 }
 void sendKeys() {
-    uint8_t k[9],m[5];session.keys.reports(k,m);
-    if(auto *h=devices[0]) h->delivered.publish(k,m,deliverKey);
+    uint8_t k[9],m[5];
+    const auto tap=session.keys.reports(k,m);
+    if(auto *h=devices[0]) h->delivered.publish(k,m,tap,deliverKey);
     if(gInjectLock){
         IOLockLock(gInjectLock);
         memcpy(gInjectKeys,k,sizeof(k));

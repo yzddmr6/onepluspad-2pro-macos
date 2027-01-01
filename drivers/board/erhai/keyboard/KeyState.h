@@ -7,11 +7,16 @@
 #include "PogoProtocol.h"
 #include "KeyboardBoard.h"
 namespace erhaiwire {
+struct Shortcut { uint8_t modifiers, key; };
+// macOS full-screen screenshot and Lock Screen (Apple Support 102646 and 102650).
+constexpr Shortcut screenshot{0x0a,0x20}, lockScreen{0x09,0x14};
+
 // The two top-row packets describe one physical keyboard. Interpret Fn on the
 // original press; a held key must not change its usage until it is released.
 struct KeyState {
     uint8_t boot[8], mapped[256], previous[8];
     uint16_t media[2], oldMedia[2], mediaAsKey[2], mediaAsConsumer[2];
+    Shortcut pending;
     static uint8_t fnKeyboard(uint8_t v) {
         for(const auto &e:erhaiboard::fn_keys) if(e[0]==v) return e[1];
         return v;
@@ -37,12 +42,22 @@ struct KeyState {
         for(unsigned i=2;i<8;++i) if(boot[i]==erhaiboard::fn_key) return true;
         return media[0]==0x1d0 || media[1]==0x1d0;
     }
+    bool alone() const {
+        unsigned pressed=(media[0]!=0)+(media[1]!=0);
+        for(unsigned i=2;i<8;++i) pressed+=boot[i]!=0;
+        return !boot[0] && pressed==1;
+    }
     void keyboard(const uint8_t *d) {
         for(unsigned i=0;i<8;++i){previous[i]=boot[i];boot[i]=d[i];}
         for(unsigned i=2;i<8;++i) {
             uint8_t k=boot[i]; bool held=false;
             for(unsigned j=2;j<8;++j) held|=k==previous[j];
-            if(k && !held) mapped[k]=fn()?fnKeyboard(k):k;
+            if(!k || held) continue;
+            // Consume the bare key until key-up, even if another key joins it.
+            if((k==erhaiboard::screenshot_key || k==erhaiboard::lock_key) && alone()) {
+                mapped[k]=0;
+                pending=k==erhaiboard::screenshot_key?screenshot:lockScreen;
+            } else mapped[k]=fn()?fnKeyboard(k):k;
         }
     }
     void consumer(const uint8_t *d) {
@@ -57,6 +72,11 @@ struct KeyState {
             mediaAsKey[i]=k;
             const unsigned usage=consumerToUsage(v);
             mediaAsConsumer[i]=k || v==0x1d0 || usage>0x3ff ? 0 : usage;
+            // Only the cover's private key mapped to AL Terminal Lock, not a native usage.
+            if(usage==0x19e && v!=usage && alone()) {
+                mediaAsConsumer[i]=0;
+                pending=lockScreen;
+            }
         }
     }
     void release() { *this = {}; }
@@ -70,14 +90,17 @@ struct KeyState {
         consumer(d);
         return true;
     }
-    void reports(uint8_t (&keys)[9],uint8_t (&usage)[5]) const {
+    Shortcut reports(uint8_t (&keys)[9],uint8_t (&usage)[5]) {
         keys[0]=5; keys[1]=modifiers(boot[0]); keys[2]=fn();
         unsigned n=3;
-        for(unsigned i=2;i<8;++i) if(boot[i] && boot[i]!=erhaiboard::fn_key) keys[n++]=mapped[boot[i]];
+        for(unsigned i=2;i<8;++i) if(mapped[boot[i]] && boot[i]!=erhaiboard::fn_key) keys[n++]=mapped[boot[i]];
         for(unsigned i=0;i<2 && n<9;++i) if(mediaAsKey[i]) keys[n++]=uint8_t(mediaAsKey[i]);
         while(n<9) keys[n++]=0;
         usage[0]=6;
         for(unsigned i=0;i<2;++i){usage[1+2*i]=uint8_t(mediaAsConsumer[i]);usage[2+2*i]=mediaAsConsumer[i]>>8;}
+        const Shortcut tap=pending;
+        pending={};
+        return tap;
     }
 };
 
@@ -87,11 +110,21 @@ struct KeyDelivery {
     uint8_t keys[9], media[5];
 
     template<class Send>
-    void publish(const uint8_t (&k)[9], const uint8_t (&m)[5], Send send) {
-        if (__builtin_memcmp(k, keys, sizeof(k)) && send(k, sizeof(k)))
-            __builtin_memcpy(keys, k, sizeof(k));
-        if (__builtin_memcmp(m, media, sizeof(m)) && send(m, sizeof(m)))
-            __builtin_memcpy(media, m, sizeof(m));
+    void publish(const uint8_t (&k)[9], const uint8_t (&m)[5], Shortcut tap, Send send) {
+        auto deliver=[&](auto &last, const auto &report) {
+            if (!__builtin_memcmp(report, last, sizeof(last))) return true;
+            if (!send(report, sizeof(last))) return false;
+            __builtin_memcpy(last, report, sizeof(last));
+            return true;
+        };
+        const bool keyboardReady=deliver(keys,k);
+        const bool mediaReady=deliver(media,m);
+        if (tap.key && keyboardReady && mediaReady) {
+            // As in TouchKeys.h, press modifiers before the key and release them last.
+            const uint8_t modifiers[9]={5,tap.modifiers}, chord[9]={5,tap.modifiers,0,tap.key};
+            if (deliver(keys,modifiers) && deliver(keys,chord)) deliver(keys,modifiers);
+            deliver(keys,k);
+        }
     }
 };
 

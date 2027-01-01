@@ -3,28 +3,30 @@
 #include "../KeyState.h"
 #include "../BleReports.h"
 #include "../HidReports.h"
+#include <array>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
 #include <string>
+#include <vector>
 
 using erhaiwire::KeyState;
 
-struct Out { uint8_t keys[9], usage[5]; };
+struct Out { uint8_t keys[9], usage[5]; erhaiwire::Shortcut tap; };
 
 static Out boot(KeyState &s, uint8_t modifiers, std::initializer_list<uint8_t> pressed) {
     uint8_t d[8]={modifiers,0};
     unsigned i=2;
     for(auto k:pressed) d[i++]=k;
     s.keyboard(d);
-    Out o; s.reports(o.keys,o.usage);
+    Out o; o.tap=s.reports(o.keys,o.usage);
     return o;
 }
 static Out media(KeyState &s, uint16_t a, uint16_t b=0) {
     const uint8_t d[4]={uint8_t(a),uint8_t(a>>8),uint8_t(b),uint8_t(b>>8)};
     s.consumer(d);
-    Out o; s.reports(o.keys,o.usage);
+    Out o; o.tap=s.reports(o.keys,o.usage);
     return o;
 }
 // The bit of input report 5 that the descriptor gives USAGE of PAGE, counted from the byte after the report ID.
@@ -94,7 +96,7 @@ int main() {
         assert(keys(boot(s,0,{0x50,0x72}),0,{0x4a},fnDown)); // Left and Fn pressed in same report: Home
         assert(keys(boot(s,0,{}),0,{}));
         const uint8_t nav[][2]={{0x4f,0x4d},{0x52,0x4b},{0x51,0x4e},{0x2a,0x4c},{0x68,0x3c},{0x6b,0x3d},
-                                {0x6c,0x3d},{0x46,0x3e},{0x73,0x3f},{0x04,0x04}};
+                                {0x6c,0x3d},{0x04,0x04}};
         for(auto &e:nav) {
             assert(keys(boot(s,0,{0x72,e[0]}),0,{e[1]},fnDown));
             assert(keys(boot(s,0,{}),0,{}));
@@ -105,6 +107,109 @@ int main() {
         assert(keys(boot(s,0,{0x39}),0,{0x39}));             // Caps Lock unchanged
         assert(keys(boot(s,0,{0x4c}),0,{0x4c}));             // dedicated Forward Delete unchanged
         assert(keys(boot(s,0,{}),0,{}));
+    }
+    // Only a fresh, bare Print Screen press consumes the key, regardless of its boot slot.
+    {
+        KeyState s{};
+        assert(keys(boot(s,0,{0x72,0x46}),0,{0x3e},fnDown));
+        assert(keys(boot(s,0,{0x46}),0,{0x3e}));
+        boot(s,0,{});
+        assert(keys(boot(s,1,{0x46}),1,{0x46}));
+        assert(keys(boot(s,0,{0x46}),0,{0x46}));
+        boot(s,0,{});
+        assert(keys(boot(s,0,{0x46,0x04}),0,{0x46,0x04}));
+        boot(s,0,{});
+        media(s,0,0x224);
+        assert(keys(boot(s,0,{0x46}),0,{0x46,0x29}));
+        assert(keys(media(s,0),0,{0x46}));
+        boot(s,0,{});
+        Out o=boot(s,0,{0,0,0,0,0,0x46});
+        assert(o.tap.modifiers==0x0a && o.tap.key==0x20 && keys(o,0,{}));
+        o=media(s,0x224);
+        assert(!o.tap.key && keys(o,0,{0x29}));
+        o=boot(s,0,{0x46,4,5,6,7,8});
+        assert(!o.tap.key && keys(o,0,{4,5,6,7,8,0x29}));
+        media(s,0);
+        o=boot(s,0,{0x46,0x72});
+        assert(!o.tap.key && keys(o,0,{},fnDown));
+    }
+    // Both F24 and the private consumer usage are the cover's lock key.
+    {
+        KeyState s{};
+        assert(keys(boot(s,0,{0x72,0x73}),0,{0x3f},fnDown));
+        assert(keys(boot(s,0,{0x73}),0,{0x3f}));
+        boot(s,0,{});
+        Out o=boot(s,0,{0x73});
+        assert(o.tap.modifiers==9 && o.tap.key==0x14 && keys(o,0,{}));
+        assert(!boot(s,0,{0x73}).tap.key);
+        boot(s,0,{});
+        o=media(s,0,0x38e);
+        assert(o.tap.modifiers==9 && o.tap.key==0x14 && !consumer(o,1));
+        o=media(s,0x38e,0xe9);
+        assert(!o.tap.key && !consumer(o) && consumer(o,1)==0xe9);
+        media(s,0);
+        o=media(s,0x38e,0xe9);
+        assert(!o.tap.key && consumer(o)==0x19e && consumer(o,1)==0xe9);
+        assert(consumer(media(s,0x38e))==0x19e);
+    }
+    // If Volume Up has not been released, do not start Control-Command-Q or replay it later.
+    for(bool fail : {false,true}) {
+        KeyState s{};
+        erhaiwire::KeyDelivery child{};
+        Out o=media(s,0xe9);
+        child.publish(o.keys,o.usage,o.tap,[](const uint8_t *, unsigned){return true;});
+        unsigned n=0;
+        const uint8_t expected[][9]={{6},{5,9},{5,9,0,0x14},{5,9},{5}};
+        auto send=[&](const uint8_t *data, unsigned size) {
+            assert(n<5 && size==(n?9u:5u) && !memcmp(data,expected[n],size));
+            return ++n!=1 || !fail;
+        };
+        o=media(s,0x38e);
+        child.publish(o.keys,o.usage,o.tap,send);
+        assert(n==(fail?1u:5u));
+        n=0;
+        o=media(s,0x38e);
+        child.publish(o.keys,o.usage,o.tap,[&](const uint8_t *data,unsigned size) {
+            assert(size==5 && !memcmp(data,expected[0],size));
+            ++n;
+            return true;
+        });
+        assert(n==unsigned(fail));
+    }
+    // A bare screenshot key taps Shift-Command-3 once. Reject each step in turn,
+    // including releasing the previous key, and check the next frame can clear it.
+    {
+        using Report=std::array<uint8_t,9>;
+        const Report up{5}, mods{5,0x0a}, chord{5,0x0a,0,0x20}, a{5,0,0,0x04};
+        const std::vector<Report> tap{up,mods,chord,mods,up};
+        auto check=[&](unsigned reject, const std::vector<Report> &attempts, const Report &accepted) {
+            KeyState s{};
+            erhaiwire::KeyDelivery child{};
+            const auto down=boot(s,0,{0x04});
+            child.publish(down.keys,down.usage,down.tap,[](const uint8_t *, unsigned){return true;});
+            std::vector<Report> sent;
+            auto publish=[&](const Out &o) {
+                child.publish(o.keys,o.usage,o.tap,[&](const uint8_t *data, unsigned n) {
+                    assert(n==up.size());
+                    memcpy(sent.emplace_back().data(),data,n);
+                    return sent.size()!=reject;
+                });
+            };
+            publish(boot(s,0,{0x46}));
+            assert(sent==attempts && !memcmp(child.keys,accepted.data(),up.size()));
+            publish(boot(s,0,{0x46}));
+            publish(boot(s,0,{}));
+            assert(sent.size()==attempts.size()+(accepted!=up));
+            if(accepted!=up) assert(sent.back()==up);
+            assert(!memcmp(child.keys,up.data(),up.size()));
+            assert(boot(s,0,{0x46}).tap.key==0x20);
+        };
+        check(0,tap,up);
+        check(1,{up},a);
+        check(2,{up,mods},up);
+        check(3,{up,mods,chord,up},up);
+        check(4,tap,up);
+        check(5,tap,mods);
     }
     // Top row consumer usages: media without Fn, F keys with Fn; Escape and private usages.
     {
@@ -140,7 +245,10 @@ int main() {
         boot(s,0,{});
         assert(keys(media(s,0),0,{}));
         // Private consumer usages without Fn (sourced from [keyboard.layout] consumer_map).
-        assert(consumer(media(s,0x38e))==0x19e);             // AL Terminal Lock
+        assert(consumer(media(s,0x19e))==0x19e);             // native AL Terminal Lock
+        boot(s,1,{});
+        assert(consumer(media(s,0x38e))==0x19e);             // modified cover lock
+        boot(s,0,{});
         assert(consumer(media(s,0x393))==0x221);             // AC Search
         o=media(s,0x394);
         assert(consumer(o)==0x29f && keys(o,0,{}));          // AC Desktop Show All Windows (Mission Control)
@@ -193,12 +301,12 @@ int main() {
         boot(s,0,{0x39});
         Out down=media(s,0xe9);
         s.release();
-        Out up; s.reports(up.keys,up.usage);
+        Out up; up.tap=s.reports(up.keys,up.usage);
         erhaiwire::KeyDelivery child{};
         unsigned received=0;
         auto publish=[&](const Out &now, unsigned reject=0) {
             unsigned attempts=0;
-            child.publish(now.keys,now.usage,[&](const uint8_t *data, unsigned n) {
+            child.publish(now.keys,now.usage,now.tap,[&](const uint8_t *data, unsigned n) {
                 assert((data[0]==5 && n==9) || (data[0]==6 && n==5));
                 unsigned bit=1u<<(data[0]-5);
                 assert(!(attempts&bit));
@@ -228,15 +336,21 @@ int main() {
             for(auto b:raw) r[i++]=b;
             assert(r[0]==1 && i==erhaible::reportSize(1));
             assert(erhaible::applyKeys(s,r));
-            Out o; s.reports(o.keys,o.usage);
+            Out o; o.tap=s.reports(o.keys,o.usage);
             return o;
         };
         auto bleMedia=[&s](uint8_t lo, uint8_t hi) {
             const uint8_t r[3]={2,lo,hi};
             assert(erhaible::applyKeys(s,r));
-            Out o; s.reports(o.keys,o.usage);
+            Out o; o.tap=s.reports(o.keys,o.usage);
             return o;
         };
+        Out shot=ble({1,0,0,0x46,0,0,0,0,0});
+        assert(shot.tap.key==0x20 && keys(shot,0,{}));
+        assert(!ble({1,0,0,0x46,0,0,0,0,0}).tap.key);
+        assert(keys(ble({1,0,0,0,0,0,0,0,0}),0,{}));
+        assert(ble({1,0,0,0x73,0,0,0,0,0}).tap.key==0x14);
+        assert(keys(ble({1,0,0,0,0,0,0,0,0}),0,{}));
         // Magnifier alone is the Globe key, as attached.
         assert(keys(ble({1,0,0,0x72,0,0,0,0,0}),0,{},fnDown));
         // Magnifier + microphone (0x68) is F3, as attached; it stays F3 until released.

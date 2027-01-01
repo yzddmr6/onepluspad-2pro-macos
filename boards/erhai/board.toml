@@ -487,6 +487,9 @@ modifiers = { 0xe2 = 0xe3, 0xe3 = 0xe2, 0xe6 = 0xe7, 0xe7 = 0xe6, 0xe4 = 0xe6 }
 # The cover has no dedicated Fn key; the bottom-row magnifier key sends HID Keyboard 0x72 (F23,
 # POGO_KB_HID_FN in oneplus-pogo-keyboard.c, linux-sm8750 658c139dd9f3).
 fn_key = 0x72
+# Bare top-row keys (Print Screen and F24, oneplus-pogo-keyboard.c:170-190, linux-sm8750 e87020348141).
+screenshot_key = 0x46
+lock_key = 0x73
 # Keyboard usages while fn_key is held. The top row keys that send keyboard usages become their
 # F key by position (microphone F3, touchpad F4, screenshot F5, lock F6; oneplus-pogo-keyboard.c,
 # linux-sm8750 658c139dd9f3). Delete and arrows become forward delete, Home, End, Page Up and
