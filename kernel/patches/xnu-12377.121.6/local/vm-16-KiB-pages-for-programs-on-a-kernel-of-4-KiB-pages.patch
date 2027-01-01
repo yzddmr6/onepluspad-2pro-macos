@@ -771,6 +771,21 @@ index 7164c49..6cc74a3 100644
  #include <kern/debug.h>
  #include <vm/vm_memtag.h>
  
+diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
+index c2f712b..50ccc17 100644
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -646,8 +646,8 @@ vm_wants_task_throttled(task_t task)
+ 		if ((vm_compressor_low_on_space() || HARD_THROTTLE_LIMIT_REACHED())) {
+ 			ledger_get_balance(task->ledger,
+ 			    task_ledgers.internal_compressed, LEO_SETTLE, &compressed);
+-			compressed >>= VM_MAP_PAGE_SHIFT(task->map);
+-			if ((unsigned int)compressed > (c_segment_pages_compressed / 4)) {
++			compressed >>= PAGE_SHIFT;
++			if (compressed > (c_segment_pages_compressed / 4)) {
+ 				return 1;
+ 			}
+ 		}
 diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
 index 79f983b..9c410b9 100644
 --- a/osfmk/vm/vm_fault.c
