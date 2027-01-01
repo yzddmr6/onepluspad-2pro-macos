@@ -209,6 +209,19 @@ index 7afe53d..39828da 100644
  
  #if HAS_MTE
  // number of tagged pages ever sent to the compressor
+diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
+index 79f983b..9a40d05 100644
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -236,7 +236,7 @@ vm_fault_get_disabled(void)
+ #define SOFT_THROTTLE_DELAY     200     /* 200 us == .2 ms */
+ 
+ #define VM_PAGE_CREATION_THROTTLE_PERIOD_SECS   6
+-#define VM_PAGE_CREATION_THROTTLE_RATE_PER_SEC  20000
++#define VM_PAGE_CREATION_THROTTLE_RATE_PER_SEC  ((PAGE_SHIFT == 12) ? 80000 : 20000)
+ 
+ 
+ #define VM_STAT_DECOMPRESSIONS()        \
 diff --git a/osfmk/vm/vm_kern.c b/osfmk/vm/vm_kern.c
 index e71e45b..4cd0e24 100644
 --- a/osfmk/vm/vm_kern.c
@@ -247,6 +260,19 @@ index e71e45b..4cd0e24 100644
  	/*
  	 * Determine size of data and pointer kmem_ranges
  	 */
+diff --git a/osfmk/vm/vm_page.h b/osfmk/vm/vm_page.h
+index 08f5e0c..6ff54e7 100644
+--- a/osfmk/vm/vm_page.h
++++ b/osfmk/vm/vm_page.h
+@@ -1440,7 +1440,7 @@ extern
+ bool        vm_page_donate_queue_ripe;
+ 
+-#define VM_PAGE_BACKGROUND_TARGET_MAX   50000
++#define VM_PAGE_BACKGROUND_TARGET_MAX   ((PAGE_SHIFT == 12) ? 200000 : 50000)
+ #define VM_PAGE_BG_DISABLED     0
+ #define VM_PAGE_BG_ENABLED     1
+ 
+ extern
 diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
 index c082d1a..bbdd879 100644
 --- a/osfmk/vm/vm_pageout.c
