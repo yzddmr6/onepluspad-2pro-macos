@@ -656,6 +656,7 @@ struct TimingIo {
   uint64_t nowUs() { return sm8750dpu::nowUs(); }
   uintptr_t irqOff() { return uintptr_t(ml_set_interrupts_enabled(FALSE)); }
   void irqRestore(uintptr_t s) { ml_set_interrupts_enabled(boolean_t(s)); }
+  void restoreBandwidth(uint32_t kbps) { panelBandwidth(kbps); }
   bool bandwidth(uint32_t kbps)
   {
     panelBandwidth(kbps);

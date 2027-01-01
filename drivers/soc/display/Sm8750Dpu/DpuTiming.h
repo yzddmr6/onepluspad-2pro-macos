@@ -5,6 +5,7 @@
 // with, instead of its guard,
 //   void wr(uint64_t pa, uint32_t v)      a 32-bit store, done before the next one
 //   bool bandwidth(uint32_t kbps)         the panel's scanout reads this much of the DRAM from now on; false when that is not granted
+//   void restoreBandwidth(uint32_t kbps)  restore demand without synchronously retrying the higher vote
 #pragma once
 #include "DpuColdLink.h"
 #include "DpuSlices.h"
@@ -70,14 +71,20 @@ const char *change(Io &io, unsigned ctl, const Mode &from, const Mode &to)
   cold::Image now, next;
   if (!cold::image(from, &now) || !cold::image(to, &next)) return "no link timing for the mode";
   if (waitFlush(io, ctl, ~0u, kLatchUs) < 0) return "an earlier flush is still pending";
-  if (scanoutKbps(to) > scanoutKbps(from) && !io.bandwidth(scanoutKbps(to))) return "no DRAM bandwidth";
+  const bool raise = scanoutKbps(to) > scanoutKbps(from);
+  const auto refused = [&](const char *why) {
+    if (raise) io.restoreBandwidth(scanoutKbps(from));
+    return why;
+  };
+  if (raise && !io.bandwidth(scanoutKbps(to))) return refused("no DRAM bandwidth");
 
   // All words in one frame: from the first half of its picture there is time for them before it ends.
   const cold::LinkTiming &t = now.timing;
   const unsigned first = t.vsync + t.vbp, last = first + t.vactive / 2;
   uintptr_t interrupts;
   for (;;) {
-    if (!waitLines(io, first, last, t.vtotal, kLatchUs, uint32_t(t.htotal * 1000000000ull / now.rate.pclkHz))) return "the panel is not scanned";
+    if (!waitLines(io, first, last, t.vtotal, kLatchUs, uint32_t(t.htotal * 1000000000ull / now.rate.pclkHz)))
+      return refused("the panel is not scanned");
     interrupts = io.irqOff();
     const uint32_t line = io.rd(intfReg(1, kIntfLineCount));
     if (line >= first && line <= last) break;

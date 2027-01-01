@@ -29,7 +29,8 @@ struct Lit {
   uint32_t frames = 7, flush = 0;
   unsigned mixed = 0;       // frames whose words are not one mode's, and flushes on top of a pending one
   unsigned stores = 0;
-  bool deaf = false, granted = true, lateOnce = false;
+  bool deaf = false, granted = true, lateOnce = false, frozen = false;
+  unsigned settles = 0;
   std::vector<std::pair<uint32_t, unsigned>> votes;   // and the stores before each
 
   static void words(std::map<uint64_t, uint32_t> &r, const Mode &m)
@@ -100,7 +101,7 @@ struct Lit {
   uint32_t rd(uint64_t pa)
   {
     pass(200);
-    if (pa == intfReg(1, kIntfLineCount)) return line();
+    if (pa == intfReg(1, kIntfLineCount)) return frozen ? 0 : line();
     if (pa == intfReg(1, kIntfFrameCount) || pa == intfReg(2, kIntfFrameCount)) return frames;
     if (pa == ctlReg(kCtl, kCtlFlush)) return flush;
     return regs[pa];
@@ -131,9 +132,11 @@ struct Lit {
     return 0;
   }
   void irqRestore(uintptr_t) {}
+  void restoreBandwidth(uint32_t kbps) { votes.push_back({kbps, stores}); }
   bool bandwidth(uint32_t kbps)
   {
     votes.push_back({kbps, stores});
+    ++settles;
     return granted;
   }
 };
@@ -176,9 +179,29 @@ static void testModes()
         else CHECK(p.votes.size() == 1 && p.votes[0].first == to && p.votes[0].second == (to > from ? 0 : p.stores));
       }
 
-  Lit refused(0);
-  refused.granted = false;
-  CHECK(timing::change(refused, kCtl, kModes[0], kModes[1]) && !refused.stores);
+  for (const Mode &from : kModes)
+    for (const Mode &to : kModes) {
+      const bool raise = scanoutKbps(to) > scanoutKbps(from);
+      for (bool frozen : {false, true}) {
+        if (!raise && !frozen) continue;
+        Lit p(0);
+        if (&from != kModes) CHECK(!timing::change(p, kCtl, kModes[0], from));
+        p.stores = p.settles = 0;
+        p.votes.clear();
+        if (frozen) p.frozen = true;
+        else p.granted = false;
+        const char *why = timing::change(p, kCtl, from, to);
+        CHECK(why && !std::strcmp(why, frozen ? "the panel is not scanned" : "no DRAM bandwidth"));
+        CHECK(!p.stores && p.scans(from));
+        if (raise) {
+          CHECK(p.settles == 1 && p.votes.size() == 2 && p.votes.front().first == scanoutKbps(to) &&
+                p.votes.back().first == scanoutKbps(from));
+        } else {
+          CHECK(!p.settles && p.votes.empty());
+        }
+      }
+    }
+
   Lit deaf(0);
   deaf.deaf = true;
   CHECK(timing::change(deaf, kCtl, kModes[0], kModes[1]) && !deaf.regs[dsiReg(0, kDsiTimingDb)]);
