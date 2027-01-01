@@ -33,6 +33,8 @@ for i in range(count):
     profiles[channel]=regs
 if set(profiles)!=set(range(len(profiles))) or len(set(map(len,profiles.values())))!=1:
     raise ValueError('incomplete music profiles')
+if any(ch not in profiles for group in board['CONFIG']['audio']['amp_channels'] for ch in group):
+    raise ValueError('ACF profiles do not cover every amp_channels slot')
 rows = [', '.join(f'{{0x{r:02x},0x{v:04x}}}' for r,v in profiles[ch]) for ch in range(len(profiles))]
 Path(sys.argv[1]).write_text('// SPDX-License-Identifier: LicenseRef-OnePlus-C34-Stock\n'
     'static const struct { unsigned short reg, value; } profile[]['+str(len(profiles[0]))+'] = {\n'

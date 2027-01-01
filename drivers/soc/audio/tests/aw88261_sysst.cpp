@@ -21,6 +21,8 @@ int main() {
     CHECK(!erhai::ampReady(0x0000, aw88261_ready));
     CHECK(!erhai::ampReady(0x0001, aw88261_ready));  // PLL locked, clock not yet stable
     CHECK(!erhai::ampReady(0x0810, aw88261_ready));  // clock stable, PLL not locked
+    static_assert(sizeof(erhai_amp_attenuation) / sizeof(*erhai_amp_attenuation) == ERHAI_AUDIO_LINK_SLOTS,
+                  "amp attenuation table must be indexed by slot");
     std::puts("aw88261 sysst: 6 checks");
     return 0;
 }
