@@ -769,7 +769,7 @@ class Installer:
         self.preview('sha256sum /run/sensors/persist.tar')
         self.preview('make-erhai-sensor-pack.py -> ' + str(self.work / 'sensors/erhai-sensors.pack'))
 
-    def sensor_pack(self):
+    def sensor_pack(self, existing=False):
         """This tablet's sensor pack, built on the host from its persist registry and SoC identity; the RAM
         environment mounts persist read-only and ends the read within its own deadline. None for a board without the
         sensor driver; None, with a warning, when the pack cannot be built: macOS still installs and runs, without
@@ -785,14 +785,17 @@ class Installer:
             need(digest(stage / 'persist.tar') == self.channel.run('sha256sum /run/sensors/persist.tar').split()[0],
                  'Sensor registry transfer mismatch')
             return sensors.build(text, stage)
-        except (RuntimeError, ValueError, tarfile.TarError) as error:
+        except (RuntimeError, ValueError, OSError, tarfile.TarError) as error:
             shutil.rmtree(stage, ignore_errors=True)
             print('WARNING No sensor pack was built: ' + ' '.join(str(error).split()), flush=True)
-            print('WARNING macOS works without it, but automatic brightness and automatic rotation stay off. '
-                  'To add it later, run update with this bundle; it builds the pack when the ESP has none:', flush=True)
-            print('WARNING   ' + shlex.join(['python3', 'tools/install', 'update', '--serial', self.args.serial,
-                                           '--bundle', str(self.bundle), '--work', '/path/to/new-private-work',
-                                           '--execute']), flush=True)
+            if existing:
+                print('WARNING The sensor pack on the ESP was kept unchanged.', flush=True)
+            else:
+                print('WARNING macOS works without it, but automatic brightness and automatic rotation stay off. '
+                      'To add it later, run update with this bundle; it builds the pack:', flush=True)
+                print('WARNING   ' + shlex.join(['python3', 'tools/install', 'update', '--serial', self.args.serial,
+                                               '--bundle', str(self.bundle), '--work', '/path/to/new-private-work',
+                                               '--execute']), flush=True)
             return None
 
     def identity_file(self):
@@ -922,7 +925,9 @@ class Installer:
             self.channel.upload(local, staged)
             need(self.channel.run('sha256sum ' + staged).split()[0] == digest(local), f'{target} transfer mismatch')
         with self.mounted_esp(esp, write=True):
-            self.channel.run('rm -f ' + ' '.join(f'/run/esp/{rel}.NEW' for _, rel, _ in ESP_FILES))
+            esp_paths = ([sensors.PACK] if HAS_SENSORS else []) + [rel for _, rel, _ in ESP_FILES]
+            staged_paths = esp_paths + [target for _, target in files if target not in esp_paths]
+            self.channel.run('rm -f ' + ' '.join(f'/run/esp/{rel}.NEW' for rel in staged_paths))
             for local, target in files:
                 path = '/run/esp/' + target
                 self.channel.run(f'mkdir -p {quote(str(PurePosixPath(path).parent))} && '
@@ -962,7 +967,8 @@ class Installer:
             staged, named = (system_disk.system_volumes(read(rel)) for rel in (disk + '.NEW', disk))
             if not staged or staged != system.system(system.installed) or staged == named:
                 return [], None
-            files = [rel for _, rel, _ in ESP_FILES if self.esp_has(rel + '.NEW')]
+            files = [rel for rel in (([sensors.PACK] if HAS_SENSORS else []) + [r for _, r, _ in ESP_FILES])
+                     if self.esp_has(rel + '.NEW')]
             version = 'EFI/DARWIN/VERSION'
             return files, read(version + '.NEW' if version in files else version)
 
@@ -1226,17 +1232,23 @@ class Installer:
         self.preview(f'mkdir -p /run/esp; mount -t vfat -o ro {esp_device} /run/esp')
         for _, rel, _ in managed:
             self.preview(f'if [ -f /run/esp/{rel} ]; then sha256sum /run/esp/{rel}; fi')
-        self.preview(f'test -f /run/esp/{sensors.PACK}')
+        if HAS_SENSORS:
+            self.preview(f'if [ -f /run/esp/{sensors.PACK} ]; then sha256sum /run/esp/{sensors.PACK}; fi')
         self.preview('umount /run/esp')
         if HAS_SENSORS:
-            self.preview('when the ESP has no sensor pack:')
             self.preview_sensor_read()
+            pack_name = PurePosixPath(sensors.PACK).name
+            self.preview(f'when /run/esp/{sensors.PACK} changes: upload {self.work / "sensors" / pack_name} -> /run/{pack_name}; '
+                         f'sha256sum /run/{pack_name}; cp /run/{pack_name} /run/esp/{sensors.PACK}.NEW && sync; '
+                         f'sha256sum /run/esp/{sensors.PACK}.NEW')
         for role, rel, prev_rel in managed:
             name = PurePosixPath(rel).name
             self.preview(f'when /run/esp/{rel} changes: upload {self.file(role)} -> /run/{name}; sha256sum /run/{name}; '
                          f'cp /run/{name} /run/esp/{rel}.NEW && sync; sha256sum /run/esp/{rel}.NEW')
         if replace:
             self.preview('the system images (above), once every file is staged')
+        if HAS_SENSORS:
+            self.preview(f'when /run/esp/{sensors.PACK} changes: mv /run/esp/{sensors.PACK}.NEW /run/esp/{sensors.PACK} && sync')
         for _, rel, prev_rel in managed:
             keep = f'mv /run/esp/{rel} /run/esp/{prev_rel} && sync; ' if prev_rel else ''
             self.preview(f'when /run/esp/{rel} changes: {keep}mv /run/esp/{rel}.NEW /run/esp/{rel} && sync')
@@ -1298,30 +1310,49 @@ class Installer:
                     live[role] = self.channel.run(f'sha256sum /run/esp/{rel}').split()[0]
             changed = [(role, rel, prev_rel) for role, rel, prev_rel in managed
                        if live.get(role) != self.manifest['files'][role]['sha256']]
-            has_pack = self.esp_has(sensors.PACK)
+            live_pack = (self.channel.run(f'sha256sum /run/esp/{sensors.PACK}').split()[0]
+                         if HAS_SENSORS and self.esp_has(sensors.PACK) else None)
             # What an unfinished update saved is from before it: the ESP files here now, and its trial menu, are not.
-            saved = {rel: backup / PurePosixPath(rel).name for _, rel, _ in managed}
+            saved = {sensors.PACK: backup / PurePosixPath(sensors.PACK).name} if HAS_SENSORS else {}
+            saved.update({rel: backup / PurePosixPath(rel).name for _, rel, _ in managed})
             before = {rel for rel, dst in saved.items() if dst.is_file()}
             for role, rel, _ in changed:
                 if role in live and rel not in before:
                     self.channel.download('/run/esp/' + rel, saved[rel])
                     need(digest(saved[rel]) == live[role], f'{rel} backup transfer mismatch')
-            backed_up = [(dst, rel) for rel, dst in saved.items() if dst.is_file()]
             if boot_target is not None and not earlier and self.esp_has(MENU):
                 self.fetch_menu(backup / 'unixnu.toml')
 
         # Everything the ESP needs is on it before the system is committed: after that, a cut leaves only names to give.
-        pack = None if has_pack else self.sensor_pack()
-        if pack:
-            self.install_files([(pack, sensors.PACK)], esp_device)
-        if changed:
-            self.stage_files([(self.file(role), rel) for role, rel, _ in changed], esp_device)
+        pack = self.sensor_pack(existing=live_pack is not None)
+        pack_changed = pack is not None and digest(pack) != live_pack
+        if pack_changed and live_pack is not None:
+            # Always compare against the live ESP pack (never a pre-first-run backup on resume).
+            live_copy = self.work / 'sensors/live.pack' if sensors.PACK in before else saved[sensors.PACK]
+            live_copy.parent.mkdir(parents=True, exist_ok=True)
+            with self.mounted_esp(esp_device):
+                self.channel.download('/run/esp/' + sensors.PACK, live_copy)
+                need(digest(live_copy) == live_pack, f'{sensors.PACK} live read mismatch' if sensors.PACK in before
+                     else f'{sensors.PACK} backup transfer mismatch')
+            live_entries = sensors.pack_entries(live_copy.read_bytes()) or set()
+            new_entries = sensors.pack_entries(pack.read_bytes()) or set()
+            lost = {p for p in live_entries - new_entries if p.startswith('/mnt/vendor/persist/')}
+            if lost:
+                print('WARNING Built sensor pack is missing persist entries present on the ESP; '
+                      'the sensor pack on the ESP was kept unchanged.', flush=True)
+                pack_changed = False
+        backed_up = [(dst, rel) for rel, dst in saved.items() if dst.is_file()]
+        stage_list = ([(pack, sensors.PACK)] if pack_changed else []) + [(self.file(role), rel) for role, rel, _ in changed]
+        name_list = ([(sensors.PACK, None)] if pack_changed else []) + [
+            (rel, prev_rel if role in live and rel not in before else None) for role, rel, prev_rel in changed]
+        if stage_list:
+            self.stage_files(stage_list, esp_device)
         trial = boot_target is not None and not self.write_boot_first(boot_target, backup)
         if new_system:
             self.write_system(new_system)
+        if name_list:
+            self.name_files(name_list, esp_device, replace)
         if changed:
-            self.name_files([(rel, prev_rel if role in live and rel not in before else None) for role, rel, prev_rel in changed],
-                            esp_device, replace)
             # At once: with the new BOOT.BIN in place, the count of the old one would start BOOT.PREV.BIN.
             self.channel.run('installer-device clear-guard')
 
@@ -1341,8 +1372,8 @@ class Installer:
         self.to_bootloader()
         boot_note = ('boot_a (Stage 0/UEFI) and ESP' if boot_target is not None
                      else ('ESP boot components' if changed else 'ESP'))
-        print(boot_note + (' updated' if (changed or boot_target is not None) else ' unchanged') +
-              ('; sensor pack added' if pack else '') +
+        print(boot_note + (' updated' if (changed or pack_changed or boot_target is not None) else ' unchanged') +
+              (('; sensor pack updated' if live_pack else '; sensor pack added') if pack_changed else '') +
               ('; the System and Preboot volumes replaced' if replace else '') +
               ('. The Data volume was not written.' if boot_target is not None
                else '. boot_a and the Data volume were not written.'))

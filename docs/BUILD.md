@@ -462,7 +462,8 @@ python3 tools/install update --serial SERIAL --bundle ~/erhai-macos/build/bundle
 | ESP 上的 `BOOT.BIN`、`UniXNU.efi` | 旧的先改名为 `BOOT.PREV.BIN`、`UniXNU.prev.efi`，新的再换上来；换了系统时改为删掉 `BOOT.PREV.BIN`（它配的是旧系统）；旧的 `BOOT.BIN` 上次启动没到桌面、又有 `BOOT.PREV.BIN` 时，它不留，`BOOT.PREV.BIN` 不动 |
 | ESP 上的 `VERSION`、`Ext4Dxe.efi`、`EFI/DARWIN/scan/`（系统扫描结果） | 换成新的 |
 | `boot_a` | 与新安装包相同时不动；不同时先试启动新的启动镜像，确认能进系统后再写入并整分区读回核对，失败时恢复原来的 `boot_a` 和 ESP 文件。两种情况都[标记为“启动成功”](INSTALL.md#会写哪些分区) |
-| 菜单配置 `EFI/UniXNU/unixnu.toml`、本机身份、传感器校准包 | 保留；没有传感器校准包时补上 |
+| 菜单配置 `EFI/UniXNU/unixnu.toml`、本机身份 | 保留 |
+| 传感器校准包 | 没有时补上，内容变化时更新；读取失败时保留原有的 |
 | Data 卷（你的文件和设置）、NVRAM、Android、Linux、分区布局 | `update` 不动。新系统第一次启动时，Data 卷跟上系统自带的 Data 模板：系统完整性保护留给 Apple 安装程序的路径（如 `/Library/Apple`）换成模板里的，其他地方只补 Data 卷还没有的条目，已有的一律不改 |
 
 被替换的 ESP 文件先备份到 `--work/update-backup/<时间>/`，同一个 `--work` 可以反复用于升级。完成时打印例如 `ESP boot components updated. boot_a and the Data volume were not written.`，平板重启进入新版本。中途断了，再运行一次同样的命令。新的 ESP 文件在切换系统之前就以 `.NEW` 放在旧文件旁边；切换之后断的，下一次 `update` 找到它们，只需改名。在换 `boot_a` 的途中断的，`boot_a` 里是安装环境或只写了一半的镜像，它从同一个 `--work` 的备份取回原来的 `boot_a`，接着做完。换了 `--work` 就会拒绝，并打印怎样把备份刷回去。

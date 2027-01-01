@@ -8,6 +8,7 @@ from pathlib import Path, PurePosixPath
 import re
 import runpy
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -84,3 +85,14 @@ def build(text, stage):
     need(result.returncode == 0, 'Sensor pack: ' + result.stdout.strip())
     print(result.stdout.strip(), flush=True)
     return pack
+
+
+def pack_entries(blob):
+    """Paths carried in an SSCPACK1 blob (make-erhai-sensor-pack.py), or None when unreadable."""
+    if len(blob) < 32 or blob[:8] != b'SSCPACK1':
+        return None
+    count, names_len, total, _, _ = struct.unpack_from('<IIQII', blob, 8)
+    names_at = 32 + 24 * count
+    if total != len(blob) or names_at + names_len > len(blob):
+        return None
+    return {name.decode('utf-8', 'replace') for name in blob[names_at:names_at + names_len].split(b'\0') if name}

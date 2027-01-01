@@ -1287,6 +1287,31 @@ class TabletFlows(unittest.TestCase):
                 self.assertEqual(installed(), (True, 'update') if whole else stopped)
                 self.assertEqual(t.failed_starts, 0 if whole else 2)
 
+    def test_update_refreshes_a_stale_sensor_pack(self):
+        t, _ = self.install('android-macos')
+        stale = host.sensor_pack_bytes({k: v for k, v in host.PERSIST.items() if not k.startswith('media/')})
+        current = host.sensor_pack_bytes()
+        pack = t.root / 'espfs' / f'sda{t.table.part("macos_esp").number}' / main.sensors.PACK
+        pack.write_bytes(stale)
+        app = self.installer(t, 'update')
+        self.run_installer(app)
+        self.assertEqual(pack.read_bytes(), current)
+        self.assertIn(b'/mnt/vendor/persist/media/aw_cali.bin\0', pack.read_bytes())
+
+        pack.write_bytes(stale)
+        app_fail = self.installer(t, 'update')
+        orig_run = app_fail.channel.run
+
+        def fail_sensors(command, **kw):
+            if command == 'installer-device sensors':
+                raise RuntimeError('Sensor read did not finish within 60 seconds')
+            return orig_run(command, **kw)
+
+        app_fail.channel.run = fail_sensors
+        self.run_installer(app_fail)
+        self.assertEqual(pack.read_bytes(), stale)
+        self.assertIn('The sensor pack on the ESP was kept unchanged.', self.log.getvalue())
+
     def test_the_fat_is_repaired_once_before_the_first_write(self):
         t, _ = self.install('android-macos')
         lost = t.root / 'espfs' / f'sda{t.table.part("macos_esp").number}' / 'FSCK0000.REC'
