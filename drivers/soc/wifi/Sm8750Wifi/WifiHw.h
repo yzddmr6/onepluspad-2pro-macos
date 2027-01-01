@@ -938,6 +938,10 @@ constexpr uint32_t kWmiStaPsRxWakePolicyWake = 0, kWmiStaPsTxWakeThresholdAlways
 // with the SAR reason 1 (the value the vendor host sends at every start).
 constexpr uint32_t kWmiPdevParamTxPowerLimit2g = 0x03, kWmiPdevParamTxPowerLimit5g = 0x04;
 constexpr uint32_t kWmiTxPowerLimitValue = 30u | 1u << 8;
+// Bluetooth on the same chip (WMI_COEX_CONFIG: device, type, six arguments). The LE scan policy is a hint to favour the scan's
+// results (0) or Wi-Fi (1): fw-api wmi_unified.h:36207; the vendor host sends it in hdd_send_coex_config_params.
+constexpr uint32_t kWmiCmdCoexConfig = 0x29003, kWmiTagCoexConfigCmd = 0x20a;
+constexpr uint32_t kWmiCoexLeScanPolicy = 48, kWmiCoexLeScanFavoursWlan = 1;
 // The peer's data set-up: WMI_PEER_SET_PARAM "default routing" = hash steering on (bit 0) and the receive ring the peer's
 // frames go to in 3:1 (the ring's number counts from 1: radio 0's ring is 1); then WMI_PEER_REORDER_QUEUE_SETUP for each
 // traffic identifier 0-16 (16 is the non-QoS one): the device, the peer's address, the identifier, the queue descriptor's bus
