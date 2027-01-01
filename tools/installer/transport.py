@@ -351,6 +351,7 @@ class LocalFastboot:
         self.shell = shell
         self.disk = disk
         self.base = ['local']
+        self.unlocked = []
 
     def run(self, *args):
         args = tuple(map(str, args))
@@ -407,12 +408,19 @@ class LocalFastboot:
         node = re.search(r'^DEVNAME=(\S+)$', self.sysfs(name).joinpath('uevent').read_text(), re.M)[1]
         return '/dev/' + node
 
+    def unlock(self, device):
+        disk = re.sub(r'[0-9]+$', '', device)
+        self.shell.run('blockdev --setrw ' + quote(disk))
+        if disk not in self.unlocked:
+            self.unlocked.append(disk)
+
     def erase(self, name):
-        self.shell.run('blockdev --setrw ' + self.disk)
-        self.shell.run('blkdiscard ' + quote(self.device(name)))
+        device = self.device(name)
+        self.unlock(device)
+        self.shell.run('blkdiscard ' + quote(device))
 
     def flash(self, name, path):
-        self.shell.run('blockdev --setrw ' + self.disk)
         device = self.device(name)
+        self.unlock(device)
         print(f'LOCAL flash {name} ({device}): {sparse_write(path, self.shell.path(device))} bytes written and read back',
               flush=True)

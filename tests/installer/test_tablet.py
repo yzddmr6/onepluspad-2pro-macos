@@ -1774,6 +1774,28 @@ class TabletFlows(unittest.TestCase):
         (t.root / 'sys/class/power_supply/usb/online').write_text('1\n')
         self.assertEqual(app.power(), (None, True))
 
+    def test_local_fastboot_unlocks_target_disk_and_run_relocks_it(self):
+        t = self.tablet()
+        shell = FakeShell(t)
+        fb = LocalFastboot(shell, CFG['disk'])
+        image = self.dir / 'boot.img'
+        image.write_bytes(b'\xaa' * 4096)
+        fb.flash('boot_a', image)
+        fb.erase('userdata')
+        self.assertEqual(fb.unlocked, ['/dev/sde', '/dev/sda'])
+        self.assertIn('blockdev --setrw /dev/sde', shell.commands)
+        self.assertIn('blockdev --setrw /dev/sda', shell.commands)
+        self.assertNotIn('blockdev --setrw ' + CFG['disk'], shell.commands)
+        self.assertFalse(any(cmd.startswith('blockdev --setro ') for cmd in shell.commands))
+
+        t2 = self.tablet(name='tablet2')
+        app = self.installer(t2, 'install', 'macos', run=1)
+        self.run_installer(app)
+        commands = app.channel.commands
+        self.assertIn('blockdev --setrw /dev/sde', commands)
+        self.assertIn('blockdev --setro /dev/sde', commands)
+        self.assertEqual(commands[-1], 'blockdev --setro ' + CFG['disk'])
+
 
 def collapse(items):
     out = []

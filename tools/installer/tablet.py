@@ -1169,6 +1169,9 @@ class TabletInstaller(main.Installer):
                 getattr(self, self.mode.replace('-', '_').replace('reinstall_macos', 'install'))()
             finally:
                 # The installer's init keeps the disk read-only but while a transaction writes.
+                for disk in getattr(self.fb, 'unlocked', ()):
+                    if disk != CFG['disk']:
+                        self.channel.run('blockdev --setro ' + quote(disk))
                 self.channel.run('blockdev --setro ' + CFG['disk'])
         finally:
             self.cleanup()
