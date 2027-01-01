@@ -855,7 +855,20 @@ index 01b5e3a..0f306d5 100644
  	// Sort in descending order of segment length.  LUT traversal is linear, so largest (most likely used)
  	// segments should be placed earliest in the table to optimize lookup performance.
  	qsort(temp_ptov_table, PTOV_TABLE_SIZE, sizeof(temp_ptov_table[0]), cmp_ptov_entries);
-@@ -1911,6 +2244,21 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -1840,7 +2173,11 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	 * in units of the hardware page size and should not need similar treatment.
+ 	 */
+ 	gPhysSize = mem_size = ((gPhysBase + args->memSize) & ~PAGE_MASK) - gPhysBase;
+-	mem_actual = args->memSizeActual ? args->memSizeActual : mem_size;
++	/*
++	 * The loader puts the main span's usable size in args->memSizeActual (keeping
++	 * ml_get_booter_memory_size() unchanged) and installed DRAM in /chosen/dram-size (gDramSize).
++	 */
++	mem_actual = gDramSize;
+ 
+ 	if ((memory_size != 0) && (mem_size > memory_size)) {
+ 		mem_size = memory_size;
+@@ -1911,6 +2248,21 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  #else
  	static_memory_end = physmap_base + mem_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE); // worst possible case for block alignment
  	physmap_end = physmap_base + real_phys_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE);
@@ -877,7 +890,7 @@ index 01b5e3a..0f306d5 100644
  #endif // ARM_LARGE_MEMORY
  #endif
  
-@@ -1963,6 +2311,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -1963,6 +2315,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  	 * to trampoline to KVA. this requires only 3 pages to stay resident.
  	 */
  	first_avail_phys = avail_start = args->topOfKernelData;
@@ -885,7 +898,7 @@ index 01b5e3a..0f306d5 100644
  
  #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR)
  	arm_replace_identity_map();
-@@ -2210,6 +2559,9 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2210,6 +2563,9 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  	// global table pointers may need to be different due to physical aperture remapping
  	cpu_tte = (tt_entry_t*)(phystokv(cpu_ttep));
  	invalid_tte = (tt_entry_t*)(phystokv(invalid_ttep));
@@ -895,7 +908,7 @@ index 01b5e3a..0f306d5 100644
  
  	// From here on out, we're off the bootstrap translation tables.
  
-@@ -2258,8 +2610,9 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2258,8 +2614,9 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  		flush_mmu_tlb();
  	}
  
@@ -907,7 +920,7 @@ index 01b5e3a..0f306d5 100644
  	vm_kernel_slid_base = segLOWESTTEXT;
  	// vm_kernel_slide is set by arm_init()->arm_slide_rebase_and_sign_image()
  	vm_kernel_stext = segTEXTB;
-@@ -2432,6 +2785,10 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2432,6 +2789,10 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  	port_crumb = 42;
  #endif
  	first_avail = avail_start;
@@ -922,7 +935,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 index 3b1963d..5f9fbf8 100644
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
-@@ -3660,6 +3660,101 @@ ml_release_deferred_pages(void)
+@@ -3660,6 +3660,98 @@ ml_release_deferred_pages(void)
  	ml_static_mfree_queue_up = false;
  }
  
@@ -930,8 +943,8 @@ index 3b1963d..5f9fbf8 100644
 + * The free memory outside the managed span (arm_vm_init.c, arm_vm_outside_base: a DRAM bank below the span) becomes
 + * VM pages, as pages below the page array do when ml_static_mfree returns them: each is mapped in the physical
 + * aperture and marked managed in the pmap, then gets a vm_page and goes to the free list. The pages were never
-+ * wired or counted, so only the memory sizes grow. vm.outside_memory reports the pages adopted and the pages the
-+ * pmap refused.
++ * wired or counted, so only the managed memory sizes grow; mem_actual, max_mem_actual and machine_info.max_mem
++ * keep gDramSize. vm.outside_memory reports the pages adopted and the pages the pmap refused.
 + */
 +uint32_t ml_outside_memory_pages;
 +uint32_t ml_outside_memory_refused;
@@ -1010,10 +1023,7 @@ index 3b1963d..5f9fbf8 100644
 +		const uint64_t bytes = ptoa_64(adopted);
 +
 +		max_mem += bytes;
-+		max_mem_actual += bytes;
-+		mem_actual += bytes;
 +		sane_size += bytes;
-+		machine_info.max_mem += bytes;
 +	}
 +	ml_outside_memory_pages = adopted;
 +	ml_outside_memory_refused = refused;
