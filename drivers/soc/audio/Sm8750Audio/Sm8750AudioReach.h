@@ -44,6 +44,7 @@ extern "C" {
 #define AR_MOD_I2S_SINK 0x0700100Au
 #define AR_MOD_I2S_SOURCE 0x0700100Bu
 #define AR_MOD_TDM_SINK 0x0700100Eu
+#define AR_MOD_TDM_SOURCE 0x0700100Fu             /* Linux audioreach.h:26 MODULE_ID_TDM_SOURCE */
 #define AR_MOD_MFC 0x07001015u
 #define AR_MOD_LOG 0x0700101Au
 #define AR_MOD_CODEC_DMA_SOURCE 0x07001024u
@@ -105,7 +106,7 @@ typedef struct {
  * and which LPAIF interface it is. */
 typedef struct {
     uint32_t i2s_line;       /* AudioReach's data line, 1 for SD0; 0: TDM */
-    uint32_t feedback_line;  /* the line the amplifiers' current and voltage come back on */
+    uint32_t feedback_line;  /* I2S data line, or TDM lane_mask (PARAM_ID_TDM_LANE_CFG 0x0800106a, 1 = first lane) */
     uint32_t lpaif_type;     /* 0 LPAIF */
     uint32_t intf_idx;       /* 1 secondary */
     uint16_t sync_src;       /* 1 internal (the SoC drives bit clock and frame sync) */
@@ -127,9 +128,10 @@ unsigned ar_channel_map(unsigned channels, uint8_t map[8]);
 /* protection: the speaker's sink behind the tuning and the protection. */
 uint32_t ar_open_playback_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArPlayback *g, int protection);
 uint32_t ar_config_device_logger(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArPlayback *g);
-/* f: the device's format (the speaker's slots: 48000, 32, 4); the MFC's output channel map is the default map of f->channels. The
- * speaker's has the board's mix too. */
-uint32_t ar_config_playback_mfc(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArPlayback *g, const ArFormat *f);
+/* f: the device's format (the speaker's slots: 48000, 32, ERHAI_AUDIO_LINK_SLOTS). Non-speaker MFCs use ar_channel_map(f->channels);
+ * the speaker MFC uses erhai_speaker_mix's output channel types (0x08001024) and mixing matrix (0x0800101f), zeroing
+ * ERHAI_AUDIO_FEEDFORWARD_MASK rows when protection == 0. */
+uint32_t ar_config_playback_mfc(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArPlayback *g, const ArFormat *f, int protection);
 /* The link's interface, the hardware endpoint's media format (f) and its frame size factor, in one packet. */
 uint32_t ar_config_speaker_link(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArLink *t, const ArFormat *f);
 /* The DisplayPort sink on the link's one stream, its endpoint's media format (f, two channels) and frame size factor, in one packet. */
@@ -142,16 +144,16 @@ uint32_t ar_open_speaker_feedback(uint8_t *out, uint32_t capacity, uint32_t port
 uint32_t ar_config_feedback_link(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArLink *t);
 /* Parameter blocks in mapped memory (address: ar_dsp_address), for what one packet does not hold. */
 uint32_t ar_config_shared(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint64_t address, uint32_t handle, uint32_t bytes);
-/* What the protection must know of one unit, by channel. */
-#define AR_SPEAKERS 2u
+/* What the protection must know of one unit, by channel (link slot). */
+#define AR_SPEAKERS ERHAI_AUDIO_LINK_SLOTS
 typedef struct {
     uint32_t resistance[AR_SPEAKERS];     /* of the voice coil at rest, milliohm */
     uint32_t resonance[AR_SPEAKERS];      /* Hz */
     int32_t voltage_offset[AR_SPEAKERS];  /* the amplifier's voltage sense at zero, as the DSP takes it */
 } ArSpeakerUnit;
 uint32_t ar_config_speaker_unit(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArSpeakerUnit *u);
-/* The protection's own state by channel, word 0 the resistance it measures in ohm * 4096. It refuses the question while no feedback
- * arrives. The answer: 0, or -1 for a refusal or another packet. */
+/* The protection's own state for channels 0..1 (PARAM_AW_STATE + 0..1), word 0 the resistance it measures in ohm * 4096. It refuses
+ * the question while no feedback arrives. The answer: 0, or -1 for a refusal or another packet. */
 #define AR_SPEAKER_STATE_WORDS 6u
 uint32_t ar_get_speaker_state(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
 int ar_speaker_state(const uint8_t *in, uint32_t length, int32_t state[AR_SPEAKERS][AR_SPEAKER_STATE_WORDS]);

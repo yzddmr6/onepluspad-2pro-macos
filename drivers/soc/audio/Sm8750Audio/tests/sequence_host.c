@@ -14,6 +14,10 @@ static uint32_t le32(const uint8_t *p) {return (uint32_t)p[0] | (uint32_t)p[1] <
 // ---- what happened, one line per command or local action
 static char lg[64][40];
 static unsigned lines;
+#if ERHAI_AUDIO_FEEDFORWARD_MASK
+static uint8_t last_mfc[GPR_MAX_PACKET];
+static uint32_t last_mfc_bytes;
+#endif
 static void note(const char *s) {if (lines < 64) snprintf(lg[lines++], sizeof lg[0], "%s", s);}
 
 struct Owner {int amps_on_fails, amps_off_calls, amps_on_calls;};
@@ -42,7 +46,15 @@ static void describe(const uint8_t *b, uint32_t n)
     case AR_OP_GRAPH_CLOSE: snprintf(s, sizeof s, "CLOSE %#x", le32(p.payload + 36)); break;
     case AR_OP_SET_CFG:
         if (p.payload_bytes == 16) snprintf(s, sizeof s, "SHARED %#x%08x %#x %u", le32(p.payload + 4), le32(p.payload), le32(p.payload + 8), le32(p.payload + 12));
-        else snprintf(s, sizeof s, "CFG %#x", le32(p.payload + 16));
+        else {
+#if ERHAI_AUDIO_FEEDFORWARD_MASK
+            if (p.payload_bytes > 16 && le32(p.payload + 16) == AR_IID_SPK_MFC) {
+                memcpy(last_mfc, b, n);
+                last_mfc_bytes = n;
+            }
+#endif
+            snprintf(s, sizeof s, "CFG %#x", le32(p.payload + 16));
+        }
         break;
     case AR_OP_MEM_MAP: snprintf(s, sizeof s, "MAP %#x%08x", le32(p.payload + 12), le32(p.payload + 8)); break;
     case AR_OP_MEM_UNMAP: snprintf(s, sizeof s, "UNMAP %#x", le32(p.payload)); break;
@@ -90,7 +102,7 @@ static void drive(ArSeq *s, struct Dsp *d)
     CHECK(0);   // never more than 100 packets
 }
 
-#if ERHAI_AUDIO_FEEDBACK_LINE
+#if ERHAI_AUDIO_I2S_LINE
 #define CLOCK "0x102"
 #define CLOCK_ON "PRM REQ 0x102 3072000"
 #else
@@ -152,15 +164,53 @@ static void expect_unwind(unsigned from, unsigned upto, int with_dsp)
     CHECK(at == lines);
 }
 
+#if ERHAI_AUDIO_FEEDFORWARD_MASK
+static void check_mfc_feedforward(int muted)
+{
+    GprPacket p;
+    CHECK(last_mfc_bytes > 0 && gpr_decode(last_mfc, last_mfc_bytes, &p) == GprOk);
+    uint32_t pos = 16;   /* skip APM command header */
+    int saw_mix = 0, saw_nonzero_ff = 0;
+    while (pos + 16 <= p.payload_bytes) {
+        const uint32_t iid = le32(p.payload + pos), pid = le32(p.payload + pos + 4), sz = le32(p.payload + pos + 8);
+        if (iid == AR_IID_SPK_MFC && pid == 0x0800101fu) {
+            saw_mix = 1;
+            const uint8_t *mix = p.payload + pos + 16;
+            const unsigned num_out = erhai_speaker_mix[1] & 0xffffu, num_in = erhai_speaker_mix[1] >> 16;
+            const unsigned hdr_u16 = 4u + num_out + num_in;
+            for (unsigned row = 0; row < num_out; ++row) {
+                const int ff = (int)((ERHAI_AUDIO_FEEDFORWARD_MASK >> row) & 1u);
+                for (unsigned col = 0; col < num_in; ++col) {
+                    const unsigned u = hdr_u16 + row * num_in + col;
+                    const uint32_t got = (uint32_t)mix[2u * u] | (uint32_t)mix[2u * u + 1u] << 8;
+                    const uint32_t exp = (erhai_speaker_mix[u / 2u] >> (16u * (u & 1u))) & 0xffffu;
+                    if (ff && muted) CHECK(got == 0);
+                    else CHECK(got == exp);
+                    if (ff && exp != 0) saw_nonzero_ff = 1;
+                }
+            }
+        }
+        pos += 16 + ((sz + 7u) & ~7u);
+    }
+    CHECK(saw_mix && saw_nonzero_ff);
+}
+#endif
+
 static void testUpAndStop(void)
 {
     ArSeq s;
     setup(&s);
+#if ERHAI_AUDIO_FEEDFORWARD_MASK
+    last_mfc_bytes = 0;
+#endif
     struct Dsp d = healthy();
     drive(&s, &d);
     CHECK(s.state == ArSeqUp && s.error == ArSeqOk && s.handle == 0x77 && s.done == kSteps && s.failed_step == -1);
     CHECK(lines == kSteps);
     for (unsigned i = 0; i < kSteps; ++i) CHECK(!strcmp(lg[i], kUp[i]));
+#if ERHAI_AUDIO_FEEDFORWARD_MASK
+    check_mfc_feedforward(0);
+#endif
     CHECK(owner.amps_on_calls == 1 && owner.amps_off_calls == 0 && s.answers == kSteps - 1);
     uint8_t pkt[GPR_MAX_PACKET];
     CHECK(ar_seq_next(&s, pkt, sizeof pkt) == 0);   // up: nothing to send
@@ -358,10 +408,16 @@ static void testWithoutProtection(void)
     const ArStep *steps = ar_speaker_steps(&count);
     ar_seq_init(&s, steps, count, AR_PORT_APM, AR_PORT_PRM, 0x100, &plan);
     lines = 0;
+#if ERHAI_AUDIO_FEEDFORWARD_MASK
+    last_mfc_bytes = 0;
+#endif
     struct Dsp d = healthy();
     drive(&s, &d);
     CHECK(s.state == ArSeqUp && lines == kSteps);
     for (unsigned i = 0; i < kSteps; ++i) CHECK(!strcmp(lg[i], kUp[i]));
+#if ERHAI_AUDIO_FEEDFORWARD_MASK
+    check_mfc_feedforward(1);
+#endif
     ar_seq_stop(&s);
     drive(&s, &d);
     CHECK(s.state == ArSeqDown && !s.undo_errors);

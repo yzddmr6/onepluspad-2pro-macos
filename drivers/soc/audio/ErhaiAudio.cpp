@@ -172,6 +172,7 @@ struct Speaker {
         return protection.use()?ar_get_speaker_state(out,capacity,AR_PORT_APM,token):0;
     }
     bool answered(const uint8_t *bytes,unsigned size) {
+        static_assert(!ERHAI_AUDIO_FEEDBACK_LINE || AR_SPEAKERS==2u, "answered() reads two speakers");
         int32_t state[AR_SPEAKERS][AR_SPEAKER_STATE_WORDS];
         const auto was=protection.state;
         const bool read=!ar_speaker_state(bytes,size,state), goOn=protection.answered(read?state:nullptr);

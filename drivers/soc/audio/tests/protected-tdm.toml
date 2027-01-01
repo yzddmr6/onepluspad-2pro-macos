@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# A board for the host tests: six speakers on an 8-slot TDM link with four closed-loop woofers and two feedforward tweeters.
+[audio]
+tlmm = 0x0f100000
+smmu = 0x15000000
+smmu_size = 0x100000
+pcm_stream_groups = [[0x1001, 0x80]]
+i2c_pins = [[72, 73], [80, 81]]
+amp_channels = [[3, 1, 5], [0, 2, 6]]
+link_pins = [121, 122, 123, 124]
+link_slots = 8
+slot_width = 32
+sample_rate = 48000
+# Stock OPD2413 A.25 acdb_cal.acdb 0x4026 RX output channel map {1, 2, 3, 4, 5, 7, 8, 9}.
+speaker_mix = [
+    0x00000001, 0x00040008, 0x00020001, 0x00040003,
+    0x00070005, 0x00090008, 0x00020001, 0x00050004,
+    0x00004000, 0x00000000, 0x00000000, 0x40000000,
+    0x00000000, 0x00004000, 0x40000000, 0x00000000,
+    0x00000000, 0x00000000, 0x20000000, 0x20000000,
+    0x00002000, 0x00002000, 0x00000000, 0x00000000,
+]
+speaker_route = [[0, 1, 0, 1], [1, 1, 0, 0], [1, 0, 1, 0], [0, 0, 1, 1]]
+
+[audio.protection]
+# Stock OPD2413 A.25 acdb_cal.acdb 0x4308 (TDM_SOURCE) PARAM_ID_TDM_LANE_CFG (0x0800106a) lane_mask = 1 (first lane).
+feedback_line = 1
+# Stock OPD2413 A.25 dtbo.img (MTP,erhai) aw-re-min / aw-re-max / aw-re-default across all six aw882xx_smartpa nodes.
+resistance = [6000, 8500]
+resistance_default = 7000
+hold_db = 12
+tuning = false
+closed_loop_channels = [0, 1, 2, 3]
+# Stock OPD2413 A.25 acdb_cal.acdb VI container 0xE0000122 PROP_CONT_STACK and 0x4308 PARAM_ID_HW_EP_SRC_CHANNEL_MAP (0x0800108A).
+feedback_stack = 0x1e000
+feedback_channel_map = [48, 49, 50, 51, 52, 54, 55, 56]
