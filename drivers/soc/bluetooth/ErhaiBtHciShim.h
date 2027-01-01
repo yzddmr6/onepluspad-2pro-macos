@@ -9,7 +9,7 @@
 //     never reach WCN7860, full-MTU A2DP L2CAP/ACL frames stay intact, and unknown H4
 //     indicators or oversized frames are drained and dropped without losing frame sync.
 //   - Local Command Complete replies for Broadcom/Apple/SRS vendor commands (OGF 0x3f:
-//     0xfc79/0xfc5a identify BCM4388C2 0xb8, 0xfdd0 sub (0x01, 0x17) returns 0x79b8 (matching BCM4388C2 0xb8 / SRS_7932),
+//     0xfc79/0xfc5a identify BCM4377 0x92, 0xfdd0 sub (0x01, 0x17) returns 0x7992,
 //     0xfc01/0xfc1a acknowledge BD_ADDR, 0xfc1c/0xfc1e/0xfc7e/0xfd02 acknowledge Broadcom SCO/PCM/WBS
 //     setup so HFP proceeds to standard HCI SCO, 0xfdd0 sub 0x04 and 0xfe29 become standard scan
 //     commands, remaining 0xfc00..0xffff return Unknown HCI Command 0x01 and the first two
@@ -38,8 +38,9 @@ struct ErhaiBtHciShim {
   // H4 wire frame bound: 1-byte H4 indicator + 4-byte ACL/ISO header + 2064-byte payload (1 + H4Decoder::kMax).
   static constexpr size_t kMaxRxFrameBytes = 5u + kTxBufBytes;
   static constexpr size_t kMaxLeHandles = 32;
-  // macOS 27.3 bluetoothd Broadcom/SRS vendor parser accepts 0xb8 (BCM_4388C2) in 0xfc79/0xfc5a/0xfdd0 replies.
-  static constexpr uint8_t kBcm4388C2ChipId = 0xb8;
+  // By this chip id macOS 27.3 bluetoothd picks the AirPods voice codec: for BCM_4388C2 (0xb8) stereo AAC-ELD in 2-EV5 only,
+  // which WCN7860 lacks (LMP feature 47) and refuses with 0x11; for BCM_4377 (0x92) mono, which 2-EV3 carries.
+  static constexpr uint8_t kBcm4377ChipId = 0x92;
 
   uint8_t txBuf[kTxBufBytes] = {};
   size_t txHave = 0;
@@ -1119,7 +1120,7 @@ struct ErhaiBtHciShim {
       break;
     case 0xfc79u:
       ev[2] = 10u;
-      ev[7] = kBcm4388C2ChipId;
+      ev[7] = kBcm4377ChipId;
       ev[8] = 0x01u;
       ev[9] = 0x00u;
       ev[10] = 0x01u;
@@ -1129,7 +1130,7 @@ struct ErhaiBtHciShim {
       break;
     case 0xfc5au:
       ev[2] = 12u;
-      ev[7] = kBcm4388C2ChipId;
+      ev[7] = kBcm4377ChipId;
       ev[8] = 0x01u;
       evLen = 15u;
       break;
@@ -1144,13 +1145,12 @@ struct ErhaiBtHciShim {
       break;
     case 0xfdd0u:  // SRS multiplexed VSC: _SRS_SubOpcodeChecker requires echoing [sub1, sub2] after status.
       if (plen >= 2u && params[0] == 0x01u && params[1] == 0x17u) {
-        // _SRS_ReadVerboseConfigVersionInfo: ev[9] = kBcm4388C2ChipId (0xb8) satisfies the
-        // Broadcom callback (w1 -> chipset 0x18 BCM_4388C2 when customization falls back on UART)
-        // while w3 = 0x79b8 satisfies the SRS callback (keeps SRS_7932 0x1389).
+        // _SRS_ReadVerboseConfigVersionInfo: ev[9] satisfies the Broadcom callback (w1 -> chipset 0x13 BCM_4377 when
+        // customization falls back on UART), w3 = 0x7992 the SRS callback.
         ev[2] = 9u;
         ev[7] = 0x01u;
         ev[8] = 0x17u;
-        ev[9] = kBcm4388C2ChipId;
+        ev[9] = kBcm4377ChipId;
         ev[10] = 0x79u;
         ev[11] = 0x01u;
         evLen = 12u;

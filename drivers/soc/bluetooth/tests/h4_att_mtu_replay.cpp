@@ -351,7 +351,7 @@ static void testTxShortWritesAndRxBackpressure()
   assert(frames.size() == 80u);
   for (const auto &f : frames) {
     assert(f.size() == 13u && f[0] == 0x04u && f[1] == 0x0eu && f[4] == 0x79u && f[5] == 0xfcu &&
-           f[7] == ErhaiBtHciShim::kBcm4388C2ChipId);
+           f[7] == ErhaiBtHciShim::kBcm4377ChipId);
   }
 
   // Short-write forwardRealRx across 0x1002 (byte-25 patch) and 0x1005 (scoMtu byte-9 capture).
