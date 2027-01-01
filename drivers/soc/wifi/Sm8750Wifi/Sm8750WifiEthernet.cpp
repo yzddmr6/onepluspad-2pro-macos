@@ -367,10 +367,10 @@ UInt32 Sm8750WifiEthernet::sendPacket(mbuf_t packet, bool queued)
     if (demand & kChecksumUDPIPv6) csumFlags |= SM8750_WIFI_CSUM_UDP6;
   }
   const int rc = length <= SM8750_WIFI_NET_FRAME_MAX
-                     ? sm8750_wifi_net_send_mbuf(this, packet, uint32_t(length), queued, csumFlags)
+                     ? sm8750_wifi_net_enqueue_mbuf(this, packet, uint32_t(length), queued, csumFlags)
                      : EMSGSIZE;
   if (queued && rc == EAGAIN) return kIOReturnOutputStall;  // only the family owns this mbuf
-  freePacket(packet);
+  if (rc) freePacket(packet);
   if (!rc) {
     if (ifnet_t ifp = fInterface ? fInterface->getIfnet() : nullptr) {
       if (ifnet_capabilities_supported(ifp) & IFCAP_SKYWALK)

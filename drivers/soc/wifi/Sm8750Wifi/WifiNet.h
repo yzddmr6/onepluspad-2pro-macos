@@ -390,10 +390,11 @@ inline const char *netEapolMessageName(uint32_t message)
 
 // ---------------------------------------------------------------------------------------------- the frame queue
 // Frames handed in by other threads (en0's output, the 802.1X port's EAPOL_TX) for the ladder's thread to send; a fixed ring
-// of copies. EAPOL frames may go out before the port is open; the others only after. Sized to SM8750_WIFI_NET_QUEUE_SLOTS
+// of owned mbufs or inline copies. EAPOL frames may go out before the port is open; the others only after. Sized to SM8750_WIFI_NET_QUEUE_SLOTS
 // (512, matching kDpTclEntries) so burst uploads do not stall IOBasicOutputQueue prematurely.
 constexpr uint32_t kNetQueueSlots = SM8750_WIFI_NET_QUEUE_SLOTS;
 struct NetFrame {
+  __mbuf *packet = nullptr;
   uint16_t length = 0;
   uint8_t csumFlags = 0;
   NetTraffic traffic = NetTraffic::data;
@@ -467,9 +468,14 @@ inline bool netQueueResume(NetQueue &q)
 
 inline const NetFrame *netQueuePeek(const NetQueue &q) { return q.head == q.tail ? nullptr : &q.slot[q.tail]; }
 
-inline void netQueuePop(NetQueue &q, bool sent)
+template <class Retire>
+inline void netQueuePop(NetQueue &q, bool sent, Retire retire)
 {
   if (q.head == q.tail) return;
+  if (auto *packet = q.slot[q.tail].packet) {
+    q.slot[q.tail].packet = nullptr;
+    retire(packet);
+  }
   if (!q.slot[q.tail].isControl()) --q.dataCount;
   q.slot[q.tail].length = 0;
   q.slot[q.tail].csumFlags = 0;
@@ -479,10 +485,11 @@ inline void netQueuePop(NetQueue &q, bool sent)
   else ++q.dropped;
 }
 
-inline void netQueueClear(NetQueue &q)
+template <class Retire>
+inline void netQueueClear(NetQueue &q, Retire retire)
 {
   q.stalled = false;
-  while (q.head != q.tail) netQueuePop(q, false);
+  while (q.head != q.tail) netQueuePop(q, false, retire);
 }
 
 // The owner returns to RX, completions and station control between slices. A blocked head

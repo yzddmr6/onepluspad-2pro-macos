@@ -11,7 +11,7 @@
 using namespace sm8750wifi;
 
 static_assert(kNetQueueSlots == SM8750_WIFI_NET_QUEUE_SLOTS, "TX queue size must match Sm8750WifiNet.h");
-static_assert(SM8750_WIFI_NET_VERSION == 3u, "network client ABI v3 carries three-state link (down/data/eap), flush, link speed, and checksum flags");
+static_assert(SM8750_WIFI_NET_VERSION == 4u, "network client ABI v4 transfers mbuf ownership on enqueue success");
 static_assert(SM8750_WIFI_NET_QUEUE_SLOTS == 512u, "TX queue depth matches TCL ring");
 
 namespace {
@@ -47,7 +47,7 @@ void pressure()
     if (!netQueuePeek(q)) return TxStep::empty;
     assert(netQueuePeek(q)->isControl() == (processed == 6));
     assert(netQueuePeek(q)->bytes[0] == processed++);
-    netQueuePop(q, true);
+    netQueuePop(q, true, [](__mbuf *) { assert(false); });
     return TxStep::advanced;
   };
   netDrain(2, send);
@@ -70,7 +70,7 @@ void pressure()
   small.q.slots = 2;  // minimum usable allocation
   assert(small.offer(0) == NetOffer::queued && small.offer(1) == NetOffer::retry);
   assert(!netQueueResume(small.q));
-  netQueuePop(small.q, true);
+  netQueuePop(small.q, true, [](__mbuf *) { assert(false); });
   assert(netQueueResume(small.q));
 
   // Checksum offload flags: masked on data frames, stripped on control/EAPOL, cleared on pop.
@@ -80,7 +80,7 @@ void pressure()
     assert(netOffer(csum.q, true, NetTraffic::data, true, 64, [](NetFrame &) { return true; }, allPlusJunk) == NetOffer::queued);
     assert(netQueuePeek(csum.q)->csumFlags == (SM8750_WIFI_CSUM_IP4 | SM8750_WIFI_CSUM_TCP4));
     assert(netOffer(csum.q, true, NetTraffic::handshake, false, 64, [](NetFrame &) { return true; }, allPlusJunk) == NetOffer::queued);
-    netQueuePop(csum.q, true);
+    netQueuePop(csum.q, true, [](__mbuf *) { assert(false); });
     assert(csum.slots[0].csumFlags == 0);
     assert(netQueuePeek(csum.q)->isControl() && netQueuePeek(csum.q)->csumFlags == 0);
   }
@@ -96,10 +96,10 @@ void pressure()
       assert(netOffer(fq, true, NetTraffic::data, true, 64, [](NetFrame &) { return true; }) == NetOffer::queued);
     assert(netOffer(fq, true, NetTraffic::data, true, 64, [](NetFrame &) { return true; }) == NetOffer::retry && fq.stalled);
     for (unsigned i = 0; i < 254u; ++i) {
-      netQueuePop(fq, true);
+      netQueuePop(fq, true, [](__mbuf *) { assert(false); });
       assert(!netQueueResume(fq));
     }
-    netQueuePop(fq, true);
+    netQueuePop(fq, true, [](__mbuf *) { assert(false); });
     assert(netQueueCount(fq) == 255u && netQueueResume(fq) && !netQueueResume(fq));
   }
 }
@@ -181,7 +181,7 @@ void wakeAndClose()
     while (!netQueueCount(test.q))
       assert(cv.wait_for(guard, std::chrono::seconds(2)) != std::cv_status::timeout);
     assert(test.q.stalled);
-    netQueueClear(test.q);
+    netQueueClear(test.q, [](__mbuf *) { assert(false); });
     open = false;
     complete = true;
     cv.notify_all();
