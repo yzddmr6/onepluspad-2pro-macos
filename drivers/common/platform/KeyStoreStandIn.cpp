@@ -4109,6 +4109,10 @@ public:
             IOService::stop(provider);
             return false;
         }
+        // apfs.kext looks these up with waitForFunction, which waits without a limit for the name (xnu
+        // IOPlatformExpert.cpp:1566). FileVault is not supported: a name without a service refuses the lookup at once.
+        publishResource("AKSFileVaultServices");
+        publishResource("AKSFileSystemKeyServices");
         registerService();
         return true;
     }
