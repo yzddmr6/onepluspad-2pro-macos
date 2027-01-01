@@ -671,27 +671,49 @@ void testDatapathEventTransitions()
   act = planDatapathSync(true, true, true, false);
   assert(!act.enableQueues && !act.disableQueues && act.reportLinkUp && !act.reportLinkDown);
 
-  // disable() fires while enabled and link up: disable queues and report link down.
-  act = planDatapathSync(false, true, true, true);
+  // disable() fires while enabled and link up: disable queues, report link down, and push radio config off.
+  act = planDatapathSync(false, true, true, true, true);
   assert(!act.enableQueues && act.disableQueues && !act.reportLinkUp && act.reportLinkDown);
+  assert(!act.pushRadioOn && act.pushRadioOff);
 
   // Duplicate disable() when already torn down: no-op.
-  act = planDatapathSync(false, true, false, false);
+  act = planDatapathSync(false, true, false, false, false);
   assert(!act.enableQueues && !act.disableQueues && !act.reportLinkUp && !act.reportLinkDown);
+  assert(!act.pushRadioOn && !act.pushRadioOff);
 
-  // Exhaustive invariant check across all 16 reachable post-BSD-attach boolean combinations.
-  for (unsigned mask = 0u; mask < 16u; ++mask) {
+  // Radio role gate across activate() -> configureIfnet() -> ifconfig awdl0 down/up with syncEnabled=1.
+  assert(!radioRoleAllowed(false, false) && !radioRoleAllowed(false, true) && !radioRoleAllowed(true, false));
+  assert(radioRoleAllowed(true, true));
+  {
+    State activeSync{};
+    activeSync.syncEnabled = 1u;
+    activeSync.masterChannel = 6u;
+    activeSync.secondaryMasterChannel = 149u;
+    const uint8_t mac[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee};
+    sm8750_wifi_awdl_config cfg{};
+    buildRadioConfig(activeSync, mac, radioRoleAllowed(true, false), cfg);
+    assert(cfg.enabled == 0u && cfg.sync_enabled == 1u);
+    buildRadioConfig(activeSync, mac, radioRoleAllowed(true, true), cfg);
+    assert(cfg.enabled == 1u && cfg.sync_enabled == 1u);
+  }
+
+  // Exhaustive invariant check across all 32 post-BSD-attach boolean combinations.
+  for (unsigned mask = 0u; mask < 32u; ++mask) {
     const bool ifaceEnabled = (mask & 1u) != 0u;
     const bool radioReady = (mask & 2u) != 0u;
     const bool queuesEnabled = (mask & 4u) != 0u;
     const bool linkUp = (mask & 8u) != 0u;
-    act = planDatapathSync(ifaceEnabled, radioReady, queuesEnabled, linkUp);
+    const bool radioActive = (mask & 16u) != 0u;
+    act = planDatapathSync(ifaceEnabled, radioReady, queuesEnabled, linkUp, radioActive);
     assert(!(act.enableQueues && act.disableQueues));
     assert(!(act.reportLinkUp && act.reportLinkDown));
+    assert(!(act.pushRadioOn && act.pushRadioOff));
     const bool nextQueues = (queuesEnabled || act.enableQueues) && !act.disableQueues;
     const bool nextLink = (linkUp || act.reportLinkUp) && !act.reportLinkDown;
+    const bool nextRadio = (radioActive || act.pushRadioOn) && !act.pushRadioOff;
     assert(nextQueues == ifaceEnabled);
     assert(nextLink == (ifaceEnabled && radioReady));
+    assert(nextRadio == ifaceEnabled);
   }
 }
 
