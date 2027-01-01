@@ -580,13 +580,27 @@ class TabletInstaller(main.Installer):
         """Where the assembly gets this release's archives."""
         return self.routed(assets() or self.own_env()[0]['url'].rpartition('/')[0])
 
+    def keep_own_env(self):
+        """Hold this environment in RAM before repartition() moves macos_esp, saving a 96 MiB download in fetch_env()."""
+        _, directory = self.own_env()
+        with self.esp() as root:
+            if self.channel.run(f'if erhai-self-image {quote(root / directory)}; then echo present; fi') == 'present':
+                kept = self.work / 'own-env'
+                kept.mkdir()
+                for name in ENV:
+                    shutil.copyfile(root / directory / name, kept / name)
+
     def fetch_env(self, table):
         """This release's installer environment on the ESP, started by the boot menu. It is fetched before the assembly, so that
         nothing after 13 GiB of downloads needs the network, and not when the ESP holds it."""
         own, directory = self.own_env()
+        kept = self.work / 'own-env'
         with self.esp(write=True, table=table) as root:
             if self.channel.run(f'if erhai-self-image {quote(root / directory)}; then echo present; fi') == 'present':
                 self.start_env(root, directory)
+            elif kept.is_dir():
+                self.start_env(root, directory, kept)
+                shutil.rmtree(kept)
             else:
                 self.download_env(root, own['version'], own['url'])
 
@@ -772,6 +786,8 @@ class TabletInstaller(main.Installer):
             stays = bool(esp) and place(self.table) == place(new)
             if keep:
                 self.keep_installed_files(self.work / 'kept')
+            if esp.get('environment') and not stays:
+                self.keep_own_env()
             self.sensor_pack()
             self.identity_file()
             record = self.prepare_backup(esp)

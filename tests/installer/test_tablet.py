@@ -1774,6 +1774,26 @@ class TabletFlows(unittest.TestCase):
         (t.root / 'sys/class/power_supply/usb/online').write_text('1\n')
         self.assertEqual(app.power(), (None, True))
 
+    def test_moved_esp_keeps_verified_running_environment_without_downloading(self):
+        t, _ = self.install('macos')
+        before_downloads = t.events.count(('download', 'installer.img'))
+        app = self.installer(t, 'install', 'android-macos', run=1)
+        self.run_installer(app)
+        self.assertEqual(t.events.count(('download', 'installer.img')), before_downloads)
+        self.assertFalse((app.work / 'own-env').exists())
+        self.check_installed(t, 'android-macos')
+
+    def test_moved_esp_redownloads_corrupt_running_environment(self):
+        t, _ = self.install('macos')
+        env_dir = tablet.env_directory('0.16.0', OWN)
+        corrupt = t.root / f'espfs/sda{t.table.part("macos_esp").number}' / env_dir / 'Image'
+        corrupt.write_bytes(b'corrupt')
+        before_downloads = t.events.count(('download', 'installer.img'))
+        app = self.installer(t, 'install', 'android-macos', run=1)
+        self.run_installer(app)
+        self.assertEqual(t.events.count(('download', 'installer.img')), before_downloads + 1)
+        self.check_installed(t, 'android-macos')
+
 
 def collapse(items):
     out = []
