@@ -949,6 +949,19 @@ class TabletFlows(unittest.TestCase):
                 self.assertEqual(HOOK['parse_avb_footer'](self.boot_a(t))['props']['com.android.build.boot.security_patch'],
                                  '2026-11-05')
 
+    def test_reinstall_checks_the_copied_android_backup_before_writing(self):
+        t, _ = self.install('android-macos')
+        esp = t.root / 'espfs' / f'sda{t.table.part("macos_esp").number}'
+        boot = esp / tablet.BACKUP / 'android/boot_a.img'
+        data = bytearray(boot.read_bytes())
+        data[len(data) // 2] ^= 1
+        boot.write_bytes(data)
+        t.events.clear()
+        app = self.installer(t, 'install', 'android-macos', run=1, sizes=dict(android=96))
+        with self.assertRaisesRegex(ValueError, 'Android backup differs from its record'):
+            self.run_installer(app)
+        self.assertEqual(t.events, [])
+
     def test_a_later_installation_keeps_the_first_backup(self):
         first, _ = self.install('android-macos', self.tablet(name='first'))
         for stop in (None, 'flash:macos_nvram'):

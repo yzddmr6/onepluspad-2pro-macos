@@ -606,6 +606,8 @@ class TabletInstaller(main.Installer):
             self.earlier_backup, kept = self.load_backup()
         made = self.backup(self.boot_info())
         record = json.loads((made / RECORD).read_text())
+        if record['android_source'] == 'earlier-backup':
+            need(record['android'] == kept['android'], 'The Android backup differs from its record on the ESP')
         renewed = record['android_source'] == 'current-stock-layout' and kept and record['android'] != kept['android']
         self.backup_source = self.earlier_backup if kept and not renewed else made
         return record
