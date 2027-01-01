@@ -69,10 +69,11 @@ inline bool same(const uint8_t *a, const uint8_t *b)
 
 // A management frame: a block-ack action of the network's, addressed to us. Returns its action (kBaAddbaRequest with `req`
 // filled, kBaDelba with `del`, kBaAddbaResponse) or kBaNone; every field is checked against the frame's length.
-// Under PMF (`pmfActive`), requires Protected=1, 8-byte CCMP IV, 8-byte MIC tailroom, and strictly increasing PN.
+// Under PMF (`pmfActive`), requires Protected=1, 8-byte CCMP/GCMP IV, `micBytes` (8 for CCMP-128, 16 for GCMP-256)
+// MIC tailroom, and strictly increasing PN.
 inline uint8_t baParse(const uint8_t *f, uint32_t length, const uint8_t *own, const uint8_t *bssid, BaRequest &req,
                        BaDelbaInfo &del, bool pmfActive = false, uint64_t *rxMgmtPn = nullptr,
-                       bool *rxMgmtPnSet = nullptr)
+                       bool *rxMgmtPnSet = nullptr, uint32_t micBytes = kCcmpMicBytes)
 {
   using namespace badetail;
   if (!f || !own || !bssid || length < kDot11HeaderBytes + 2) return kBaNone;
@@ -84,9 +85,9 @@ inline uint8_t baParse(const uint8_t *f, uint32_t length, const uint8_t *own, co
   uint32_t n = length - kDot11HeaderBytes;
   uint64_t pn = 0;
   if (pmfActive) {
-    if (n < kCcmpHdrBytes + 2 + kCcmpMicBytes || !dot11CcmpReadPn(b, pn)) return kBaNone;
+    if (n < kCcmpHdrBytes + 2 + micBytes || !dot11CcmpReadPn(b, pn)) return kBaNone;
     b += kCcmpHdrBytes;
-    n -= kCcmpHdrBytes + kCcmpMicBytes;
+    n -= kCcmpHdrBytes + micBytes;
   }
   if (b[0] != kBaCategory) return kBaNone;
   uint8_t result = kBaNone;
@@ -160,14 +161,15 @@ inline BaAnswer baDecide(const BaRequest &r, bool he)
 }
 
 // Our ADDBA response: the request's dialog token, TID, policy and timeout; the status; the window and A-MSDU bit we accept.
-// When `protect` is set (PMF after PTK install), sets Protected=1, writes the 8-byte CCMP IV header with an incremented PN,
-// places the 9-byte ADDBA response after the IV, and leaves 8 zero bytes of HW MIC tailroom (49 bytes total).
+// When `protect` is set (PMF after PTK install), sets Protected=1, writes the 8-byte CCMP/GCMP IV header with an
+// incremented PN, places the 9-byte ADDBA response after the IV, and leaves `micBytes` zero bytes of HW MIC tailroom
+// (49 bytes total for CCMP-128, 57 bytes total for GCMP-256).
 inline uint32_t baBuildResponse(uint8_t *f, uint32_t capacity, const uint8_t *own, const uint8_t *bssid, uint16_t seq,
                                 const BaRequest &r, const BaAnswer &a, bool protect = false,
-                                uint64_t *txMgmtPn = nullptr)
+                                uint64_t *txMgmtPn = nullptr, uint32_t micBytes = kCcmpMicBytes)
 {
   using namespace badetail;
-  const uint32_t bytes = kDot11HeaderBytes + kBaResponseBody + (protect ? kCcmpHdrBytes + kCcmpMicBytes : 0);
+  const uint32_t bytes = kDot11HeaderBytes + kBaResponseBody + (protect ? kCcmpHdrBytes + micBytes : 0);
   if (!f || capacity < bytes || !own || !bssid || (protect && !txMgmtPn)) return 0;
   for (uint32_t i = 0; i < bytes; ++i) f[i] = 0;
   f[0] = kDot11Action;

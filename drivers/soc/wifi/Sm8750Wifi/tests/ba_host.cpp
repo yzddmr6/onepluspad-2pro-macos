@@ -281,6 +281,22 @@ int main()
     for (uint32_t i = 41; i < 49; ++i) CHECK(pResp[i] == 0);
     CHECK(baBuildResponse(pResp, 48, kOwn, kAp, 55, r, pAns, true, &txPn) == 0);
     CHECK(baBuildResponse(pResp, sizeof pResp, kOwn, kAp, 55, r, pAns, true, nullptr) == 0);
+
+    // GCMP-256 protected Block Ack RX/TX: 16-byte MIC tailroom (57 bytes total for ADDBA Response)
+    std::memcpy(prot, plain, kDot11HeaderBytes);
+    prot[1] |= 0x40u;
+    dot11CcmpWriteIv(prot + kDot11HeaderBytes, 200);
+    std::memcpy(prot + kDot11HeaderBytes + kCcmpHdrBytes, plain + kDot11HeaderBytes, 6);
+    std::memset(prot + kDot11HeaderBytes + kCcmpHdrBytes + 6, 0xbb, kGcmpMicBytes);
+    const uint32_t gcmpDelLen = kDot11HeaderBytes + kCcmpHdrBytes + 6 + kGcmpMicBytes;
+    CHECK(baParse(prot, gcmpDelLen - 1, kOwn, kAp, r, d, true, &rxPn, &rxPnSet, kGcmpMicBytes) == kBaNone);
+    CHECK(baParse(prot, gcmpDelLen, kOwn, kAp, r, d, true, &rxPn, &rxPnSet, kGcmpMicBytes) == kBaDelba);
+    CHECK(rxPn == 200);
+    std::memset(pResp, 0xee, sizeof pResp);
+    const uint32_t gn = baBuildResponse(pResp, sizeof pResp, kOwn, kAp, 56, r, pAns, true, &txPn, kGcmpMicBytes);
+    CHECK(gn == 57 && txPn == 43);
+    for (uint32_t i = 41; i < 57; ++i) CHECK(pResp[i] == 0);
+    CHECK(baBuildResponse(pResp, 56, kOwn, kAp, 56, r, pAns, true, &txPn, kGcmpMicBytes) == 0);
   }
 
   if (failures) return 1;

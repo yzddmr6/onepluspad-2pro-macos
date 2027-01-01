@@ -865,13 +865,14 @@ constexpr uint32_t kWmiPeerParamAuthorize = 3;
 // and four arrays of structures (HE rate sets, multi-link parameters, EHT rate sets, multi-link partners), all empty here.
 constexpr uint32_t kWmiPeerAssocWords = 61, kWmiVhtRateSetWords = 5;
 // The keys (WMI_VDEV_INSTALL_KEY): the fixed structure is 25 words after its header — the device (0), the peer's address
-// (1-2), the key's index (3), its kind (4: 0 pairwise, 1 group), the cipher (5: 0 none, 2 TKIP, 4 CCMP, 7 CMAC), the receive
+// (1-2), the key's index (3), its kind (4: 0 pairwise, 1 group), the cipher (5: 0 none, 2 TKIP, 4 CCMP, 7 CMAC, 9 GCMP), the receive
 // sequence counter as 64 bits (6-7), the group one (8-9) and the transmit one (10-11), two 16-byte WAPI counters (12-19), the
 // key's length (20), the two TKIP microcode lengths (21, 22), and whether a group-key identifier follows and that identifier
 // (23, 24). Then the key itself as a byte array, padded to a whole word (its real length is word 20).
 constexpr uint32_t kWmiInstallKeyWords = 25;
 constexpr uint32_t kWmiKeyPairwise = 0, kWmiKeyGroup = 1;
-constexpr uint32_t kWmiCipherNone = 0, kWmiCipherTkip = 2, kWmiCipherCcmp = 4, kWmiCipherCmac = 7;
+constexpr uint32_t kWmiCipherNone = 0, kWmiCipherTkip = 2, kWmiCipherCcmp = 4, kWmiCipherCmac = 7,
+                   kWmiCipherGcmp = 9;   // Linux ath12k/wmi.h:4962 WMI_CIPHER_AES_GCM = 9
 constexpr uint32_t kWmiTkipMicBytes = 8;   // each Michael key of a TKIP key (transmit, then receive)
 constexpr uint32_t kWmiPeerFlagAuth = 0x1, kWmiPeerFlagQos = 0x2, kWmiPeerFlagNeedPtk4Way = 0x4, kWmiPeerFlagNeedGtk2Way = 0x10,
                    kWmiPeerFlagPmf = 0x08000000;
@@ -896,14 +897,20 @@ constexpr uint8_t kRsnxeSaeH2e = 0x20;
 // IEEE 802.11-2020 table 9-49.
 constexpr uint16_t kDot11ReasonLeaving = 3, kDot11ReasonClass2 = 6, kDot11ReasonClass3 = 7,
                    kDot11ReasonGroupKeyTimeout = 16;
-// RSN suites: the 00-0F-AC organisation; ciphers 2 TKIP, 4 CCMP; key management 2 PSK, 6 PSK with SHA-256, 8 SAE. RSN
-// capability bits 6 (management frame protection required) and 7 (capable).
-constexpr uint8_t kRsnCipherTkip = 2, kRsnCipherCcmp = 4, kRsnAkm8021x = 1, kRsnAkmPsk = 2, kRsnAkm8021xSha256 = 5,
-                  kRsnAkmPskSha256 = 6, kRsnAkmSae = 8;
+// RSN suites: the 00-0F-AC organisation; ciphers 2 TKIP, 4 CCMP, 9 GCMP-256 (IEEE 802.11-2020 table 9-149);
+// key management 1 802.1X, 2 PSK, 5 802.1X-SHA256, 6 PSK-SHA256, 8 SAE. RSN capability bits 6 (MFPR) and 7 (MFPC).
+constexpr uint8_t kRsnCipherTkip = 2, kRsnCipherCcmp = 4, kRsnCipherGcmp256 = 9,
+                  kRsnAkm8021x = 1, kRsnAkmPsk = 2, kRsnAkm8021xSha256 = 5, kRsnAkmPskSha256 = 6, kRsnAkmSae = 8;
 constexpr uint8_t kRsnMgmtCipherBipCmac128 = 6;
 constexpr uint16_t kRsnCapMfpRequired = 1u << 6, kRsnCapMfpCapable = 1u << 7;
-constexpr uint32_t kCcmpHdrBytes = 8, kCcmpMicBytes = 8;
+// IEEE 802.11-2020 sections 12.5.3.2 & 12.5.5.2: CCMP-128 and GCMP share an 8-byte ExtIV header;
+// CCMP-128 appends an 8-byte MIC, while GCMP-128/GCMP-256 append a 16-byte MIC.
+constexpr uint32_t kCcmpHdrBytes = 8, kCcmpMicBytes = 8, kGcmpMicBytes = 16;
 constexpr uint8_t kCcmpExtIv = 0x20;
+inline constexpr uint32_t rsnCipherMicBytes(uint8_t cipher)
+{
+  return cipher == kRsnCipherGcmp256 ? kGcmpMicBytes : kCcmpMicBytes;
+}
 // How long level 7 waits.
 constexpr uint32_t kAssocProfileWaitMs = 600000;  // for the join profile; our choice
 constexpr uint32_t kAssocFrameWaitMs = 500, kAssocFrameTries = 3;   // an authentication or association answer, and retries

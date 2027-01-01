@@ -3043,7 +3043,7 @@ bool baEvent(uint32_t id, const uint8_t *payload, uint32_t length)
   BaRequest r;
   BaDelbaInfo d;
   const uint8_t what = baParse(rx.frame, rx.bytes, gSta.env.ownMac, gSta.bssid, r, d, staPmfActive(gSta),
-                               &gSta.pmf.rxMgmtPn, &gSta.pmf.rxMgmtPnSet);
+                               &gSta.pmf.rxMgmtPn, &gSta.pmf.rxMgmtPnSet, staMgmtMicBytes(gSta));
   if (what == kBaAddbaRequest) {
     ++gBa.requests;
     const BaAnswer a = baDecide(r, gSta.phy.kind == kPhyHe);
@@ -5270,7 +5270,9 @@ void level8Requests(uint64_t now)
     k.vdevId = gLink.options.vdevId;
     k.index = next->index;
     k.group = next->group != 0;
-    k.cipher = next->cipher == kRsnCipherTkip ? kWmiCipherTkip : kWmiCipherCcmp;
+    k.cipher = next->cipher == kRsnCipherTkip    ? kWmiCipherTkip
+             : next->cipher == kRsnCipherGcmp256 ? kWmiCipherGcmp
+                                                 : kWmiCipherCcmp;
     for (unsigned i = 0; i < 6; ++i) k.peer[i] = gSta.bssid[i];
     // A TKIP group key comes as the GTK KDE carries it: the key, the authenticator's transmit Michael key, its receive one.
     // The firmware takes the station's view (its transmit Michael key, then its receive one), so the two halves change
@@ -5298,7 +5300,8 @@ void level8Requests(uint64_t now)
       ++gL8.keyCommands;
       gL8.keyAnswered = false;
       note("level 8: the %s key sent to the firmware (index %u, %u bytes, %s)", group ? "group" : "pairwise", k.index,
-           k.keyBytes, k.cipher == kWmiCipherTkip ? "TKIP" : "CCMP-128");
+           k.keyBytes,
+           k.cipher == kWmiCipherTkip ? "TKIP" : k.cipher == kWmiCipherGcmp ? "GCMP-256" : "CCMP-128");
       return;
     }
     IOLockUnlock(gPortLock);
@@ -5920,7 +5923,7 @@ __attribute__((noinline)) void baTurn(uint64_t now, bool stopping)
     const bool protect = staPmfActive(gSta) && gSta.pmf.txProtected;
     uint64_t nextPn = gSta.pmf.txMgmtPn;
     const uint32_t length = baBuildResponse(f, kBaFrameSlot, gSta.env.ownMac, gSta.bssid, ++gSta.seq, t.req, t.ans,
-                                            protect, protect ? &nextPn : nullptr);
+                                            protect, protect ? &nextPn : nullptr, staMgmtMicBytes(gSta));
     MgmtTx tx;
     tx.vdevId = gSta.options.vdevId;
     tx.descId = kBaDescBase | ((++gBa.responses & 0xfffffu));

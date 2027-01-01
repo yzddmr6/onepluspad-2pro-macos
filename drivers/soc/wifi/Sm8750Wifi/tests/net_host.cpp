@@ -97,8 +97,29 @@ int main()
     bad.key_len = 32;
     CHECK(refused(bad));
     bad = k;
-    bad.cipher = 9;
+    bad.cipher = kRsnCipherGcmp256;   // GCMP-256 requires a 32-byte key (16 rejected)
     CHECK(refused(bad));
+    bad = k;
+    bad.cipher = 10;   // unsupported cipher
+    CHECK(refused(bad));
+    // GCMP-256 pairwise (32 B, index 0) and group (32 B, index 1..3)
+    sm8750_wifi_8021x_key gcmp = {};
+    gcmp.generation = 3;
+    gcmp.cipher = kRsnCipherGcmp256;
+    gcmp.key_len = 32;
+    for (unsigned i = 0; i < 32; ++i) gcmp.key[i] = uint8_t(0xc0 + i);
+    m = message(SM8750_WIFI_8021X_KEY, 6, gcmp);
+    r = netParseRequest(m.data(), uint32_t(m.size()));
+    CHECK(r.kind == kNetReqKey && !r.key.group && r.key.cipher == kRsnCipherGcmp256 && r.key.key_len == 32 &&
+          r.key.key[31] == uint8_t(0xc0 + 31));
+    netWipeRequest(r);
+    gcmp.group = 1;
+    gcmp.index = 1;
+    m = message(SM8750_WIFI_8021X_KEY, 6, gcmp);
+    r = netParseRequest(m.data(), uint32_t(m.size()));
+    CHECK(r.kind == kNetReqKey && r.key.group && r.key.index == 1 && r.key.cipher == kRsnCipherGcmp256 &&
+          r.key.key_len == 32);
+    netWipeRequest(r);
     sm8750_wifi_8021x_key g = k;
     g.group = 1;
     g.index = 2;
