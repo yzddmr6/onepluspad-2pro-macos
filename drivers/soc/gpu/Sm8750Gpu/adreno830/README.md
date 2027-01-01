@@ -34,6 +34,7 @@ S9, the registry property `Adreno830Status` of `NativeAdrenoGpuPublished`. After
 (`A830PowerState`) and the recovery (`A830Recovery`) re-run the stage bodies through the operations the orchestrator binds.
 The default power policy is P0 (no slumber, no IFPC); `pagani-gpu-slumber=1|2` (P1, full collapse or keeping CX),
 `pagani-gpu-ifpc=1` (P2) and `pagani-gpu-ahbto=1` (CX_AHB timeout detection) switch the M13 single-variable cases on.
+The erhai board passes `pagani-gpu-ifpc=1`.
 The board-wide `pagani-screenoff` (default 0) adds the screen rule with its bit 1: while the system keeps the display off
 (PaganiPanel's `pagani_screen_state`) and the GPU has been quiet for 1 s, the GPU slumbers (CX kept; bit 3: the full
 collapse); submissions wake it as always, the display coming back wakes it at once, touches on the dark

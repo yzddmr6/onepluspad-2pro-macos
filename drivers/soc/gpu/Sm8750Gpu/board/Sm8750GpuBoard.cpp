@@ -124,8 +124,10 @@ bool bootArgument(void *, const char *name, uint32_t *value)
     name = piano;
   }
   if (PE_parse_boot_argn(name, value, sizeof *value)) return true;
-  if (!strcmp(name, "sm8750-gpu-speedbin") || !strcmp(name, "sm8750-gpu-acd") || !strcmp(name, "sm8750-gpu-irq")) {
-    *value = 1;   // Fuse-selected OPPs, AOSS/GMU ACD handshake, interrupt-driven fences.
+  if (!strcmp(name, "sm8750-gpu-speedbin") || !strcmp(name, "sm8750-gpu-acd") || !strcmp(name, "sm8750-gpu-irq") ||
+      !strcmp(name, "sm8750-gpu-ifpc")) {
+    // Fuse-selected OPPs, AOSS/GMU ACD handshake, interrupt-driven fences, GX off between frames (ADRENO_IFPC in KGSL's adreno-gpulist.h).
+    *value = 1;
     return true;
   }
   if (!strcmp(name, "sm8750-gpu-status")) {
