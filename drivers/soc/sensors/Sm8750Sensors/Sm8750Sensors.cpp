@@ -6,7 +6,7 @@
 // Without a non-zero sm8750-sensors the driver declines in probe() and maps nothing. With it, in this order:
 //   the FastRPC channel registered (Sm8750Power answers the DSP's open, the state Linux keeps from boot) and a QRTR port following
 //   service 400; the sensor pack read from the ESP and checked;
-//   the FastRPC reverse file service (SensorsRpc.c): the arena mapped, the streams through a bypass bank, attach to the sensors PD, the
+//   the FastRPC reverse file service (SensorsRpc.c): the arena mapped, the streams through a stage-1 bank, attach to the sensors PD, the
 //   listener, every DSP file call answered from the pack in memory, writes declined; the guard's tokens before the attach, its decline
 //   while it waits; between the attach and the listening a deadline and, at any stop, the session released first (sensors.md §7 rule 7:
 //   the PD is never left waiting);
@@ -57,12 +57,12 @@ extern "C" {
 // NativeUfs (package/NativeUfs): GPT lookup by name and 4096-byte block reads of any LUN, read only.
 extern int native_ufs_part_find(const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks);
 extern int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, void *dst);
-extern unsigned long gPhysBase, gPhysSize;
 // Post-mortem breadcrumb (also in the console log): the last stage reached, negative when it failed there.
 volatile int32_t sm8750_sensors_stage = 0;
 }
-#include "Sm8750SmmuStream.h"
 #include <Sm8750SmmuLock.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include "../../../common/smmu/Sm8750Dsp/Sm8750DspDomain.h"
 
 class Sm8750AlsService : public IOHIDEventService {
   OSDeclareDefaultStructors(Sm8750AlsService)
@@ -215,46 +215,50 @@ bool mapSmmu()
   return true;
 }
 
-// The sensors PD's stream ids, both ids of each masked entry, the first required.
-constexpr uint16_t kStreams[4] = {PS_STREAM_A, PS_STREAM_A | PS_STREAM_A_MASK, PS_STREAM_B, PS_STREAM_B | PS_STREAM_B_MASK};
+// sm8750.dtsi:2270-2276. Expand both compute-cb@3 masks before checking
+// whether every SID covered by an existing match belongs to this domain.
+constexpr uint16_t sensorStreams[] = {
+  PS_STREAM_A, PS_STREAM_A | PS_STREAM_A_MASK, PS_STREAM_B, PS_STREAM_B | PS_STREAM_B_MASK
+};
 
 char gSmmuText[200] = "not read";
 
-// The plan only (every access a load).
+struct SensorRegisters {
+  unsigned read(unsigned at) {return smmuRead(at);}
+  void write(unsigned at, unsigned value) {wr32(gSmmuVa + at, value); dsb();}
+};
+struct SensorDomain {
+  SensorRegisters mmu;
+  const unsigned ids[4] = {sensorStreams[0], sensorStreams[1], sensorStreams[2], sensorStreams[3]};
+  sm8750dsp::Domain<SensorRegisters, 4> domain{mmu, ids, PS_SMMU_BYTES, nowMs};
+};
+
+uint64_t gTablePa;
+bool gBound, gQuarantined;
+
 void surveySmmu()
 {
-  if (!mapSmmu()) {strlcpy(gSmmuText, "cannot map the apps SMMU", sizeof gSmmuText); return;}
-  size_t n = 0;
-  gSmmuText[0] = 0;
-  for (unsigned i = 0; i < 4 && n < sizeof gSmmuText - 1; ++i) {
-    const sm8750smmu::SmmuPlan p = sm8750smmu::planSmmuStream(kStreams[i], kSmmuBytes, smmuRead);
-    note("SMMU stream %#x: %s slot %u (smr %08x s2cr %08x) bank %u%s%s%s", kStreams[i], p.reuse ? "existing entry" : "free", p.slot,
-         p.smr, p.s2cr, p.bank, p.keep ? ", already bypasses" : "", p.error ? ": " : "", p.error ? p.error : "");
-    n += size_t(snprintf(gSmmuText + n, sizeof gSmmuText - n, "%s%#x %s", i ? ", " : "", kStreams[i],
-                         p.error ? p.error : p.keep ? "bypass already" : p.reuse ? "entry to redirect" : "free"));
-  }
+  if (!gSmmuVa) {strlcpy(gSmmuText, "cannot map the apps SMMU", sizeof gSmmuText); return;}
+  Sm8750AppsSmmuGuard guard(0x53454e31u);
+  SensorDomain plan;
+  auto &domain = plan.domain;
+  unsigned oas;
+  if (guard.held && domain.find(domain.matches, domain.nMatches, domain.bank, domain.cb, oas))
+    snprintf(gSmmuText, sizeof gSmmuText, "stage-1 candidate bank %u matches %u", domain.bank, domain.nMatches);
+  else strlcpy(gSmmuText, "no stage-1 candidate", sizeof gSmmuText);
 }
 
-// The file service's prepare, just before the first attach: the streams through bypass banks.
 int applySmmu()
 {
-  if (!mapSmmu()) return -12;
+  if (!gTablePa || !gSmmuVa) return -12;
   Sm8750AppsSmmuGuard guard(0x53454e31u);
-  if (!guard.held) return -16;
-  int required = -19;
-  size_t n = 0;
-  for (unsigned i = 0; i < 4; ++i) {
-    const sm8750smmu::SmmuPlan p = sm8750smmu::planSmmuStream(kStreams[i], kSmmuBytes, smmuRead);
-    const uint64_t deadline = nowMs() + 100;
-    const char *failure = sm8750smmu::applySmmuStream(p, kStreams[i], smmuRead, [](uint32_t off, uint32_t v) { wr32(gSmmuVa + off, v); dsb(); },
-                                                         [deadline] { return nowMs() >= deadline; });
-    note("SMMU stream %#x: %s (slot %u bank %u)", kStreams[i], failure ? failure : p.keep ? "left as it was" : "bypass set", p.slot, p.bank);
-    if (n < sizeof gSmmuText - 1)
-      n += size_t(snprintf(gSmmuText + n, sizeof gSmmuText - n, "%s%#x %s", i ? ", " : "", kStreams[i], failure ? failure : p.keep ? "kept" : "bypass"));
-    if (n > sizeof gSmmuText - 1) n = sizeof gSmmuText - 1;
-    if (!i) required = failure ? -16 : 0;
-  }
-  return required;
+  if (!guard.held || gQuarantined) return -16;
+  if (gBound) return 0;
+  SensorDomain plan;
+  auto &domain = plan.domain;
+  gBound = domain.bind(gTablePa);
+  if (!gBound) gQuarantined = !domain.rollbackSmmu();
+  return gBound ? 0 : -16;
 }
 
 // ------------------------------------------------------------------------------------------------------------ the pack (the ESP)
@@ -356,10 +360,11 @@ void loadPack()
 // ------------------------------------------------------------------------------------------------------------ the file service
 SsrCore *gCore;
 Sm8750AdspChannel *gChannel;
+IOBufferMemoryDescriptor *gBacking, *gTables;
 IOMemoryMap *gArenaMap;
 uint8_t *gArena, *gBounce, *gShadow;   // gShadow: the DSP's calls served in normal memory (SensorsRpc.h, SSR_SHADOW_BYTES)
 volatile uint32_t gChannelUp, gChannelUps;
-char gArenaText[200] = "not mapped";
+char gArenaText[200] = "none";
 
 void channelState(void *, int up)   // Sm8750Power's DSP thread: record and wake only
 {
@@ -409,33 +414,61 @@ int opTellable(void *)
 const SsrOps kRpcOps = {nullptr, opNow, opSend, opWait, opTrace, opPublish, opPrepare, opPackSize, opPackRead, opAlloc, opAdmit,
                         opTellable};
 
-// The arena: checked against the known owners of low DRAM and XNU's window, mapped write-combined, zeroed with 8-byte stores. The mapping
-// takes an alignment fault for an unaligned access on the tablet (s1b, 2026-11-14), as device memory does: SensorsRpc.c touches it only
-// through SensorsArena.h's aligned or byte accesses and serves the DSP's calls in normal memory (gShadow).
+// Match the Wi-Fi DMA window's 36-bit mask and 2 MiB blocks. Keep both
+// allocations pinned for the service lifetime, including uncertain rollback.
+IOBufferMemoryDescriptor *allocateDma(unsigned bytes, uint64_t mask, uint64_t &pa)
+{
+  auto *b = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+      IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous), bytes, mask);
+  if (!b) return nullptr;
+  if (b->prepare() == kIOReturnSuccess) {
+    IOByteCount span = 0;
+    pa = b->getPhysicalSegment(0, &span, kIOMemoryMapperNone);
+    if (span >= bytes && b->getBytesNoCopy() && !(pa & ~mask) && !ps_arena_check(pa, bytes, nullptr)) return b;
+    b->complete();
+  }
+  b->release();
+  return nullptr;
+}
+
+void flushDma(void *ptr, unsigned bytes)
+{
+  uint64_t ctr;
+  asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
+  for (uintptr_t at = uintptr_t(ptr); at < uintptr_t(ptr) + bytes; at += 4ull << ((ctr >> 16) & 15))
+    asm volatile("dc civac, %0" :: "r"(at) : "memory");
+  dsb();
+}
+
 bool mapArena()
 {
-  const uint64_t pa = PS_ARENA_DEFAULT, bytes = SSR_ARENA_BYTES;
-  const char *why = nullptr;
-  if (ps_arena_check(pa, bytes, &why) == 0 && pa < uint64_t(gPhysBase) + gPhysSize && pa + bytes > uint64_t(gPhysBase)) why = "XNU's memory";
-  if (why) {
-    snprintf(gArenaText, sizeof gArenaText, "%#llx + %#llx refused: %s", (unsigned long long)pa, (unsigned long long)bytes, why);
-    return false;
+  using namespace sm8750wifi::iova;
+  uint64_t pa = 0, root = 0;
+  Window window;
+  gBacking = allocateDma(SSR_ARENA_BYTES, 0x0000000fffe00000ull, pa);
+  gTables = allocateDma(kTableBytes, 0x0000000ffffff000ull, root);
+  auto *words = gTables ? static_cast<uint64_t *>(gTables->getBytesNoCopy()) : nullptr;
+  if (gBacking && words && buildWindow(window, words, words + 512, root, pa, SSR_ARENA_BYTES, PS_ARENA_DEFAULT)) {
+    bzero(gBacking->getBytesNoCopy(), SSR_ARENA_BYTES);
+    flushDma(gBacking->getBytesNoCopy(), SSR_ARENA_BYTES);
+    flushDma(words, kTableBytes);
+    gArenaMap = gBacking->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+    gBounce = static_cast<uint8_t *>(IOMallocData(SSR_BOUNCE));
+    gShadow = static_cast<uint8_t *>(IOMallocData(SSR_SHADOW_BYTES));
+    if (gArenaMap && gArenaMap->getVirtualAddress() && gBounce && gShadow) {
+      gArena = reinterpret_cast<uint8_t *>(gArenaMap->getVirtualAddress());
+      gTablePa = root;
+      snprintf(gArenaText, sizeof gArenaText, "stage-1 IOVA %#x mapped write-combined", PS_ARENA_DEFAULT);
+      return true;
+    }
   }
-  IODeviceMemory *m = IODeviceMemory::withRange(pa, bytes);
-  gArenaMap = m ? m->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
-  if (m) m->release();
-  gBounce = static_cast<uint8_t *>(IOMallocData(SSR_BOUNCE));
-  gShadow = static_cast<uint8_t *>(IOMallocData(SSR_SHADOW_BYTES));
-  if (!gArenaMap || !gBounce || !gShadow) {
-    snprintf(gArenaText, sizeof gArenaText, "%#llx + %#llx: cannot map", (unsigned long long)pa, (unsigned long long)bytes);
-    return false;
-  }
-  gArena = reinterpret_cast<uint8_t *>(gArenaMap->getVirtualAddress());
-  volatile uint64_t *z = reinterpret_cast<volatile uint64_t *>(gArena);
-  for (uint64_t i = 0; i < bytes / 8; ++i) z[i] = 0;
-  dsb();
-  snprintf(gArenaText, sizeof gArenaText, "%#llx + %#llx mapped write-combined", (unsigned long long)pa, (unsigned long long)bytes);
-  return true;
+  if (gBounce) {IOFreeData(gBounce, SSR_BOUNCE); gBounce = nullptr;}
+  if (gShadow) {IOFreeData(gShadow, SSR_SHADOW_BYTES); gShadow = nullptr;}
+  if (gArenaMap) {gArenaMap->release(); gArenaMap = nullptr;}
+  if (gTables) {gTables->complete(); gTables->release(); gTables = nullptr;}
+  if (gBacking) {gBacking->complete(); gBacking->release(); gBacking = nullptr;}
+  strlcpy(gArenaText, "cannot allocate sensor DMA window", sizeof gArenaText);
+  return false;
 }
 
 // ------------------------------------------------------------------------------------------------------------ the SNS ports
@@ -848,6 +881,8 @@ bool Sm8750Sensors::start(IOService *provider)
   sg_init(&gGuard, nullptr);
   // The arena first, then the core with its final configuration, then the channel: an open the DSP made already is
   // answered at the registration, and its state must find the core ready.
+  mapSmmu();
+  surveySmmu();
   const bool arena = mapArena();
   const SsrConfig cfg = {gArena, PS_ARENA_DEFAULT, SSR_ARENA_BYTES, gBounce, 1 /* Linux's first client id */, PS_CONTEXT_BANK, 1 /* log, rationed */,
                          0 /* SSR_DEADLINE_MS */, gShadow};
@@ -972,7 +1007,6 @@ void Sm8750Sensors::publishTypes()
 void Sm8750Sensors::run()
 {
   stage(1, "survey: health, the channel, the SNS service, the SMMU entries (loads only), the pack");
-  surveySmmu();
   note("arena: %s", gArenaText);
   loadPack();
   stage(2, "survey done; the file service waits for the guard");

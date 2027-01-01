@@ -24,19 +24,15 @@ extern "C" {
 #define PS_TYPE_PROXIMITY "proximity"
 #define PS_TYPE_REGISTRY "registry"
 
-/* The disabled CDSP carveout is shared with audio. */
 #include <Sm8750DspMemory.h>
-#if PS_CDSP_BASE != SM8750_DSP_MEMORY_BASE || PS_CDSP_BYTES != SM8750_DSP_MEMORY_BYTES
-#error "DSP slice layout must match the board carveout"
-#endif
-#define PS_ARENA_DEFAULT SM8750_DSP_MEMORY_SENSORS
+#define PS_ARENA_DEFAULT SM8750_DSP_SENSOR_IOVA
 typedef struct {
     uint64_t base, bytes;
     const char *owner;
 } PsRange;
 extern const PsRange ps_reserved[];
 extern const unsigned ps_reserved_count;
-/* 0 when [pa, pa + bytes) may be the arena; else -1 and *why. */
+/* Check physical backing, never a DSP IOVA. */
 int ps_arena_check(uint64_t pa, uint64_t bytes, const char **why);
 
 /* ---- accelerometer -> panel edge -> display rotation ---- */

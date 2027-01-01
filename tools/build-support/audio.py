@@ -138,5 +138,5 @@ def version():
     digest.update(compiler_inputs('audio'))
     return pc['hash_paths'](digest, PROJECT, [
         board['PINS']/'vendor-firmware.lock.toml', Path(__file__), board['FIRMWARE']/board['CONFIG']['audio']['amp_profile'],
-        PROJECT/'drivers/soc/wifi/Sm8750Wifi/WifiSmmuWindow.h', AUDIO, CAPTURE, PROJECT/'drivers/soc/audio-output',
+        PROJECT/'drivers/common/smmu/Sm8750Dsp', PROJECT/'drivers/soc/wifi/Sm8750Wifi/WifiSmmuWindow.h', AUDIO, CAPTURE, PROJECT/'drivers/soc/audio-output',
         PROJECT/'drivers/soc/power/Sm8750Power']).hexdigest()

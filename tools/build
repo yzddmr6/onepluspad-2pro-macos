@@ -278,7 +278,7 @@ def board():
 
 def storage_version():
     return driver_key('storage', None, REPO / 'boot/stage0/handoff.h', REPO / 'boot/guard/boot_guard.h',
-                      REPO / 'drivers/common', REPO / 'drivers/soc/ufs')
+                      REPO / 'drivers/common', REPO / 'drivers/soc/ufs', REPO / 'drivers/soc/wifi/Sm8750Wifi/WifiSmmuWindow.h')
 
 
 def gpu_version():
@@ -326,7 +326,13 @@ def power_version():
 
 
 def adsp_version():
-    return driver_key('adsp', board()['adsp'], REPO / 'drivers/soc/adsp', REPO / 'drivers/soc/power/Sm8750Power')
+    return driver_key('adsp', [board()['adsp'], board()['cdsp'], board()['sensors']['reserved']],
+                       REPO / 'drivers/soc/adsp', REPO / 'drivers/soc/power/Sm8750Power',
+                       REPO / 'drivers/common/fastrpc',
+                       REPO / 'drivers/common/ane',
+                       REPO / 'drivers/common/smmu/Sm8750Dsp/CdspStage1.h',
+                       REPO / 'drivers/common/smmu/Sm8750SmmuLock.h',
+                       REPO / 'drivers/soc/wifi/Sm8750Wifi/WifiSmmuWindow.h')
 
 
 @functools.cache
@@ -354,7 +360,9 @@ def video_version():
 
 def sensors_version():
     audio = board()['audio']
-    return driver_key('sensors', [board()['sensors'], audio['smmu'], audio['smmu_size']], REPO / 'drivers/soc/sensors')
+    return driver_key('sensors', [board()['sensors'], audio['smmu'], audio['smmu_size']], REPO / 'drivers/soc/sensors',
+                      REPO / 'drivers/common/fastrpc/FastRpcWire.h',
+                      REPO / 'drivers/soc/wifi/Sm8750Wifi/WifiSmmuWindow.h', REPO / 'drivers/common/smmu/Sm8750Dsp')
 
 
 def bluetooth_version():
@@ -372,7 +380,8 @@ def extra_version(name):
         spec = 'external' in board()['display']
     elif name == 'torch':
         spec = board()['adt']['chosen']['erhai-torch']['u64']['channel-mask']
-    return driver_key(name, spec, REPO / 'drivers/soc' / name, REPO / 'drivers/common/smmu', *own)
+    return driver_key(name, spec, REPO / 'drivers/soc' / name, REPO / 'drivers/common/smmu',
+                      REPO / 'drivers/soc/wifi/Sm8750Wifi/WifiSmmuWindow.h', *own)
 
 
 # The shared drivers, by what is compiled together: the key of the sources and the modules.

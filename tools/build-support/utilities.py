@@ -24,7 +24,10 @@ BINARIES = ('usr/local/bin/gop-shot', 'usr/local/bin/erhai-torch', 'usr/local/bi
             'usr/local/libexec/ErhaiCameraExtension.systemextension/Contents/MacOS/ErhaiCameraExtension',
             'System/Library/Video/Plug-Ins/Sm8750VideoService.bundle/Contents/MacOS/Sm8750VideoService',
             'System/Library/Audio/Plug-Ins/HAL/ErhaiAOPAudioPlugin.driver/Contents/MacOS/ErhaiAOPAudioPlugin')
-DEV_BINARIES = ('usr/local/bin/erhai-bt-probe', 'usr/local/bin/erhai-abi-probe')
+DEV_BINARIES = ('usr/local/bin/erhai-bt-probe', 'usr/local/bin/erhai-abi-probe', 'usr/local/bin/erhai-npu-smoke',
+                'usr/local/bin/erhai-npu-bench', 'usr/local/bin/erhai-npu-llm', 'usr/local/bin/erhai-npu-n3-verify',
+                'usr/local/bin/erhai-npud', 'usr/local/bin/erhai-npu-ctl', 'usr/local/bin/erhai-npu-mil-bench',
+                'usr/local/bin/erhai-npu-hmx-probe', 'usr/local/bin/erhai-npu-ane-verify')
 REQUIRED_RELEASE = (*BINARIES, 'Applications/ErhaiCamera.app/Contents/Info.plist',
                     'Applications/ErhaiStatus.app/Contents/Info.plist',
                     'Applications/ErhaiStatus.app/Contents/Resources/AppIcon.icns',
@@ -111,7 +114,9 @@ def version():
         PROJECT / 'boot/guard/boot_guard.h',
         PROJECT / 'tools/boot-switch/boot-switch.c',
         PROJECT / 'tools/boot-switch/build.py',
-        *(PROJECT / 'userland' / name for name in ('gop-shot', 'torch', 'stylus', 'bench', 'camera', 'camera-extension', 'usb-shell', 'osk', 'panel-rate', 'cover', 'thermald', 'bt-probe', 'abi-probe', 'video-service', 'aop-audio-plugin')),
+        *(PROJECT / 'userland' / name for name in ('gop-shot', 'torch', 'stylus', 'bench', 'camera', 'camera-extension', 'usb-shell', 'osk', 'panel-rate', 'cover', 'thermald', 'bt-probe', 'abi-probe', 'video-service', 'aop-audio-plugin', 'fastrpc')),
+        PROJECT / 'drivers/common/fastrpc/FastRpcAbi.h',
+        PROJECT / 'drivers/common/ane/VirtualAneAbi.h',
         PROJECT / 'drivers/soc/frametrace/FrameTrace.h',
         PROJECT / 'drivers/common/include/Sm8750BoardServices.h',
         *pc['sources'](PROJECT / 'drivers/soc/camera', '*.h', recursive=False),
@@ -189,6 +194,8 @@ def _container_compile():
     subprocess.run([signer, 'sign', '--config-file', '/dev/null', '--binary-identifier',
                     'org.erhai.abi-probe', abi_bin], check=True)
     abi_bin.chmod(0o755)
+    subprocess.run([sys.executable, PROJECT / 'userland/fastrpc/build.py', work], check=True,
+                   env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
     subprocess.run([sys.executable, PROJECT / 'tools/boot-switch/build.py', work], check=True,
                    env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
 

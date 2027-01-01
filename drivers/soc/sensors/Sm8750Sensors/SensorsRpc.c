@@ -7,6 +7,8 @@
  * DSP call is copied into normal memory (SsrConfig.shadow), served there and its answer copied back before the next next2. The byte
  * helpers below are for normal memory only (the messages, the shadow, the bounce buffer). */
 #include "SensorsRpc.h"
+#include "../../../common/fastrpc/FastRpcWire.h"
+_Static_assert(SSR_MESSAGE == FrpcInvokeBytes, "FastRPC invoke length");
 #include "SensorsArena.h"
 #include "SensorsText.h"
 
@@ -23,7 +25,6 @@ enum {
     kLocalRemotectl = 0, kLocalStd = 1, kLocalMem = 2,
     kMethodAttach = 0, kMethodRelease = 1, kMethodMmap = 4, kMethodInit2 = 3, kMethodNext2 = 4, kMethodOpen = 0, kMethodClose = 1,
     kExtended = 31,                    /* the method id is the first word of in buffer 0 */
-    kFdBytes = 16 * 8, kCrcBytes = 64 * 4,
     kPage = 0x1000,
     kAddPages = 0x1000,                /* apps_mem rflags: the application processor gives the pages */
     kMapMethod = 2, kUnmapMethod = 3,
@@ -45,9 +46,7 @@ enum {InvokeOk = 0, InvokeRefused = -1, InvokeTimeout = -2, InvokeLink = -3};
 #define SC(method, in, out) ((uint32_t)(method) << 24 | (uint32_t)(in) << 16 | (uint32_t)(out) << 8)
 #define CTX (c->ops->context)
 
-typedef struct {
-    uint32_t offset, length;
-} Arg;
+typedef FrpcArg Arg;
 typedef struct {
     uint8_t *p;
     uint32_t n;
@@ -155,11 +154,9 @@ void ssr_core_channel(SsrCore *c, int up)
 
 void ssr_core_receive(SsrCore *c, const uint8_t *data, uint32_t length)
 {
-    if (length < 12) return;
-    uint64_t ctx = 0;
-    uint32_t value = 0;
-    for (unsigned i = 0; i < 8; ++i) ctx |= (uint64_t)data[i] << (8 * i);
-    for (unsigned i = 0; i < 4; ++i) value |= (uint32_t)data[8 + i] << (8 * i);
+    uint64_t ctx;
+    int32_t value;
+    if (!frpc_response(data, length, &ctx, &value)) return;
     __atomic_store_n(&c->response_value, (int32_t)value, __ATOMIC_RELEASE);
     __atomic_store_n(&c->response_ctx, ctx, __ATOMIC_RELEASE);
     __atomic_fetch_add(&c->responses, 1u, __ATOMIC_RELEASE);
@@ -167,25 +164,6 @@ void ssr_core_receive(SsrCore *c, const uint8_t *data, uint32_t length)
 
 /* ---- one invoke ---- */
 static uint64_t bus(const SsrCore *c, uint64_t pa) {return (uint64_t)c->cfg.bank << 32 | pa;}
-
-/* The metadata of n buffers at the start of the arena; the buffers (arena offsets) in place. */
-static void metadata(SsrCore *c, const Arg *args, uint32_t n)
-{
-    uint8_t *a = c->cfg.arena + kMeta;
-    const uint32_t list = n * 16, pages = list + n * 8;
-    sar_zero(a, pages + n * 16 + kFdBytes + kCrcBytes);
-    for (uint32_t i = 0; i < n; ++i) {
-        sar_put32(a + list + i * 8 + 4, i);
-        if (!args[i].length) continue;
-        const uint64_t pa = c->cfg.arena_pa + args[i].offset;
-        const uint64_t first = pa & ~(uint64_t)(kPage - 1), last = (pa + args[i].length - 1) & ~(uint64_t)(kPage - 1);
-        sar_put64(a + i * 16, pa);
-        sar_put64(a + i * 16 + 8, args[i].length);
-        sar_put32(a + list + i * 8, 1);
-        sar_put64(a + pages + i * 16, bus(c, first));
-        sar_put64(a + pages + i * 16 + 8, last - first + kPage);
-    }
-}
 
 /* kernel: the bring-up's invokes carry process id 0. timeout 0: as long as it takes (next2). */
 /* The framing (UPSTREAM, SensorsRpc.h): META a metadata page also with no buffers (Linux's fastrpc_get_args runs for every invoke: 16
@@ -196,14 +174,13 @@ static int invoke(SsrCore *c, int kernel, uint32_t handle, uint32_t sc, const Ar
     uint8_t message[SSR_MESSAGE];
     c->next_id = c->next_id >= 255 ? 1 : c->next_id + 1;
     const uint64_t ctx = (uint64_t)c->next_id << (c->frame & SSR_FRAME_CTX4 ? 4 : 8) | SSR_PD_SENSORS;
-    metadata(c, args, n);
-    put32(message, kernel ? 0 : c->cfg.process);
-    put32(message + 4, c->frame & SSR_FRAME_TID ? c->cfg.process + SSR_TID_OFFSET : c->cfg.process);
-    put64(message + 8, ctx);
-    put32(message + 16, handle);
-    put32(message + 20, sc);
-    put64(message + 24, bus(c, c->cfg.arena_pa + kMeta));
-    put64(message + 32, kPage);
+    static const FrpcWriter writer = {sar_zero, sar_put32, sar_put64};
+    if (!frpc_metadata(c->cfg.arena + kMeta, kPrimIn - kMeta, &writer, c->cfg.bank,
+                       c->cfg.arena_pa, SSR_ARENA_BYTES, args, n)) return InvokeRefused;
+    const FrpcInvoke call = {kernel ? 0 : c->cfg.process,
+        c->frame & SSR_FRAME_TID ? c->cfg.process + SSR_TID_OFFSET : c->cfg.process,
+        ctx, handle, sc, bus(c, c->cfg.arena_pa + kMeta), kPage};
+    if (!frpc_encode(message, sizeof message, &call)) return InvokeRefused;
     uint32_t seen = __atomic_load_n(&c->responses, __ATOMIC_ACQUIRE);
     if (c->ops->publish) c->ops->publish(CTX);
     if (c->ops->send(CTX, message, sizeof message)) return InvokeRefused;
@@ -964,7 +941,7 @@ static int attach(SsrCore *c)
     if (!c->cfg.shadow) return stop(c, SsrStSmmu, SSR_ENOMEMORY, "no normal memory for the DSP's calls (SsrConfig.shadow)");
     if (!c->prepared) {
         const int error = c->ops->prepare ? c->ops->prepare(CTX) : 0;
-        if (error) return stop(c, SsrStSmmu, error, "the sensors PD's stream stays out of pass-through");
+        if (error) return stop(c, SsrStSmmu, error, "sensor stage-1 window unavailable");
         c->prepared = 1;
         c->status.stage = SsrStSmmu;
     }
@@ -987,7 +964,7 @@ static int attach(SsrCore *c)
         c->attached_ms = now(c);
         if (ordinary(c)) {
             begin(c, &t, "attached to the sensors PD");
-            snt_kx(&t, "pa", c->cfg.arena_pa);
+            snt_kx(&t, "iova", c->cfg.arena_pa);
             snt_kd(&t, "bank", c->cfg.bank);
             snt_kd(&t, "ms", (int64_t)(at - c->started_ms));
             snt_ks(&t, "frame", ssr_frame_name(c->frame));

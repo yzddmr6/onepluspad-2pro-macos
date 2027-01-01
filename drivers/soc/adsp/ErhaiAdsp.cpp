@@ -7,7 +7,12 @@
 #include <libkern/c++/OSSymbol.h>
 #include <kern/thread_call.h>
 #include "Sm8750Adsp.h"
+#include "ErhaiCdspBoard.h"
+#include <Sm8750PowerContract.h>
+extern "C" bool sm8750_cdsp_power(bool on);
 extern "C" void sm8750_adsp_wake_drain(void);
+extern "C" void erhai_fastrpc_publish(IOService *provider);
+extern "C" void erhai_virtual_ane_publish(IOService *provider);
 
 namespace {
 constexpr char property[]="ErhaiChargerServiceState";
@@ -51,6 +56,18 @@ extern "C" void erhai_adsp_publish_irq(bool attached,uint32_t spi) {
     if(d)d->release();
     if(!ok)owner->removeProperty("ErhaiAdspIrq");
 }
+extern "C" void erhai_cdsp_publish_status(uint32_t state, uint64_t generation, bool handed,
+                                          bool versionAgreed, bool channelUp) {
+    if(!owner) return;
+    OSDictionary *d = OSDictionary::withCapacity(5);
+    bool ok = d && number(d, "State", state, 32) && number(d, "Generation", generation, 64) &&
+              d->setObject("Handover", handed ? kOSBooleanTrue : kOSBooleanFalse) &&
+              d->setObject("GlinkVersionAgreed", versionAgreed ? kOSBooleanTrue : kOSBooleanFalse) &&
+              d->setObject("GlinkChannelUp", channelUp ? kOSBooleanTrue : kOSBooleanFalse) &&
+              owner->setProperty("ErhaiCdspState", d);
+    if(d) d->release();
+    if(!ok) owner->removeProperty("ErhaiCdspState");
+}
 
 class ErhaiAdsp : public IOService {
     OSDeclareDefaultStructors(ErhaiAdsp);
@@ -63,9 +80,26 @@ public:
         if(!publish()){owner=nullptr;thread_call_free(notify);notify=nullptr;return false;}
         retain();
         setProperty("IOPlatformWakeAction", 80000u, 32);
+        unsigned request = 0;
+        if (PE_parse_boot_argn("sm8750-cdsp", &request, sizeof request) && (request == 1 || request == 2)) {
+            if (!ERHAI_CDSP_VERIFIED) IOLog("CDSP blocked: unverified board and firmware\n");
+            else {
+                if (sm8750power::join(this) != kIOReturnSuccess) IOLog("CDSP blocked: PM join failed\n");
+                erhai_fastrpc_publish(this);
+                unsigned aneReq = 1;
+                PE_parse_boot_argn("sm8750-ane", &aneReq, sizeof aneReq);
+                if (aneReq != 0) erhai_virtual_ane_publish(this);
+                else IOLog("ErhaiVirtualAne: disabled by boot-arg sm8750-ane=0\n");
+            }
+        }
         sm8750_adsp_start();
         registerService();
         return true;
+    }
+    IOReturn setPowerState(unsigned long state, IOService *) override {
+        // Sm8750PowerContract.h: async acknowledgement, 30 s watchdog.
+        if (sm8750_cdsp_power(state == sm8750power::kOn)) return 30000000;
+        return kIOPMAckImplied;
     }
     IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) override {
         if (name && name->isEqualTo("IOPlatformWakeAction")) {
@@ -76,3 +110,8 @@ public:
     }
 };
 OSDefineMetaClassAndStructors(ErhaiAdsp, IOService)
+
+extern "C" void erhai_cdsp_ack(bool safe) {
+    if (!safe) sm8750power::cancelSystemSleep("ErhaiAdsp", "CDSP shutdown unconfirmed");
+    owner->acknowledgeSetPowerState();
+}

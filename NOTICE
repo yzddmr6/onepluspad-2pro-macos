@@ -838,3 +838,27 @@ Apple inputs (never included)
   (pins/kernel-build.lock.toml). They stay in the external cache and build
   directories. Only their names, download locations and digests are
   recorded in this repository.
+
+SM8750 CDSP FastRPC ABI & userspace design reference (MIT / BSD-2-Clause-Patent)
+  drivers/common/fastrpc/FastRpcAbi.h, drivers/common/fastrpc/Sm8750FastRpcUserClient.h,
+  drivers/soc/power/Sm8750Power/Sm8750Cdsp.h, drivers/soc/power/Sm8750Power/Sm8750Adsp.cpp,
+  and userland/fastrpc/ reference design patterns (IOKit UserClient selector layout,
+  64-bit (cb << 32 | iova32) DSP address encoding, unsigned-module attribute flags,
+  whitelisted apps_std reverse file resolution, and the shared global mxc.lvl
+  non-zero drop guardrail protecting VPU/display) studied from
+  sqlsec/Snapdragon-Hackintosh@287888cab4aa6b9285dd2ace34a462cb0f1e3ffe
+  (tools/stage1-kc/native-cdsp/X1ECdspAbi.h#L11-L125 and
+  tools/cdsp-npu/libcdsprpc.c#L96-L160) and
+  sqlsec/Snapdragon-Hackintosh@8fc4b0a (mxc.lvl preservation on CDSP proxy release;
+  root MIT license, individual files SPDX-License-Identifier: BSD-2-Clause-Patent).
+  No code was copied verbatim.
+
+Hexagon HMX ISA bit-field encoding reference (GPL-2.0-or-later upstream reference)
+  userland/fastrpc/hexagon_hmx_isa.h cross-checks clean-room 32-bit Hexagon v79
+  HMX instruction bit-field encoding constants (mxclracc, activation/weight mxmem,
+  bias mxmem2, cvt=acc, mxmem=cvt) against upstream open-source QEMU
+  qualcomm/qemu@096b0687e608d8b29fb16768af27c46bb4a44da1
+  (target/hexagon/imported/hmx/{encode_ext.def,ext.idef}, SPDX-License-Identifier:
+  GPL-2.0-or-later) and the public Qualcomm Hexagon V81 HMX PRM (80-N2040-62).
+  Only clean-room encoding constants and original self-authored tests are included;
+  no QEMU source code or proprietary SDK binaries are copied.

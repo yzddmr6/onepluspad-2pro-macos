@@ -114,6 +114,7 @@ local/arm64-invalidate-TLB-ranges-with-one-instruction.patch
 local/vm-log-a-compressed-page-that-does-not-decode.patch
 local/mac-the-Darwin-26-service-port-derive-check.patch
 local/sysctl-tell-text-recognition-that-this-is-a-virtual-machine.patch
+local/sysctl-tell-apple-neural-engine-that-this-is-a-virtual-machine.patch
 local/vm-contiguous-pages-for-a-memory-entry.patch
 local/sched-tell-whether-every-runnable-thread-has-a-CPU.patch
 local/console-go-on-from-the-boot-loader-s-progress-bar.patch

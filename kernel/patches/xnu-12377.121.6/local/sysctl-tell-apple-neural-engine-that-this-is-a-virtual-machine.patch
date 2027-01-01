@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: deanu <deanu@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:15:00 +0800
+Subject: [PATCH] sysctl: route AppleNeuralEngine to virtual ANE unless disabled
+
+AppleNeuralEngine.framework queries kern.hv_vmm_present to decide whether
+to use AppleVirtIONeuralEngineDevice (_ANEVirtualClient) or the native
+H11ANEIn/aned .hwx microcode path. Hardened Runtime apps strip
+DYLD_INSERT_LIBRARIES, so userspace interposition cannot steer them.
+
+Answer 1 to kern.hv_vmm_present when the caller lies in
+AppleNeuralEngine.framework's shared-cache __TEXT range on macOS 26C91,
+unless the sm8750-ane=0 boot-arg disables Virtual ANE. All other callers
+continue to observe 0.
+
+Co-authored-by: Gemini <gemini@google.com>
+
+diff --git a/bsd/kern/hvg_sysctl.c b/bsd/kern/hvg_sysctl.c
+index deb540e..8a3b9c1 100644
+--- a/bsd/kern/hvg_sysctl.c
++++ b/bsd/kern/hvg_sysctl.c
+@@ -29,6 +29,7 @@
+ #include <sys/sysctl.h>
+ #include <libkern/libkern.h>
+ #include <kern/hvg_hypercall.h>
++#include <pexpert/pexpert.h>
+ #include <vm/vm_shared_region_xnu.h>
+ #include <stdbool.h>
+ 
+@@ -142,6 +143,14 @@ sysctl_get_bootsessionuuid(__unused struct sysctl_oid *oidp,
+ #define TEXT_RECOGNITION_START  0x1c2200000ULL
+ #define TEXT_RECOGNITION_SIZE   0x28f3c4ULL
+ 
++/*
++ * AppleNeuralEngine.framework __TEXT range in the macOS 27.3.1 (26C91) shared
++ * cache. Routing it to _ANEVirtualClient enables kernel-mediated Virtual ANE
++ * passthrough even for Hardened Runtime apps without DYLD_INSERT_LIBRARIES.
++ */
++#define APPLE_NEURAL_ENGINE_START 0x1974ef000ULL
++#define APPLE_NEURAL_ENGINE_SIZE  0x84198ULL
++
+ static int
+ sysctl_vmm_present(__unused struct sysctl_oid *oidp,
+     __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+@@ -152,6 +161,13 @@ sysctl_vmm_present(__unused struct sysctl_oid *oidp,
+ 	extern int IODTGetDefault(const char *key, void *infoAddr, unsigned int infoSize );
+ 	(void) IODTGetDefault("vmm-present", &vmm_present, sizeof(vmm_present));
+ 	vmm_present = vmm_present || vm_shared_region_caller_in(TEXT_RECOGNITION_START, TEXT_RECOGNITION_SIZE);
++	if (!vmm_present) {
++		unsigned int ane_en = 1;
++		(void) PE_parse_boot_argn("sm8750-ane", &ane_en, sizeof(ane_en));
++		if (ane_en != 0) {
++			vmm_present = vm_shared_region_caller_in(APPLE_NEURAL_ENGINE_START, APPLE_NEURAL_ENGINE_SIZE);
++		}
++	}
+ #elif defined(__x86_64__)
+ 	extern boolean_t cpuid_vmm_present(void);
+ 	vmm_present = cpuid_vmm_present();
