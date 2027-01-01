@@ -10,6 +10,10 @@ lines = ['// SPDX-License-Identifier: BSD-2-Clause-Patent', '#pragma once']
 audio = board['audio']
 for key in ('tlmm', 'smmu', 'smmu_size', 'link_slots', 'sample_rate', 'slot_width'):
     lines.append(f'#define ERHAI_AUDIO_{key.upper()} {audio[key]:#x}U')
+slots = audio['link_slots']
+channels = [ch for group in audio['amp_channels'] for ch in group]
+if any(ch < 0 or ch >= slots for ch in channels):
+    raise ValueError('amp_channels must be slot indices below link_slots')
 lines.append(f'#define ERHAI_AUDIO_I2S_LINE {audio.get("i2s_line", 0):#x}U')   # 0: a TDM link
 # The protection in the DSP: without it no line comes back and nothing is held down.
 protection = audio.get('protection', {'feedback_line': 0, 'resistance': [0, 0], 'hold_db': 0})
@@ -19,7 +23,10 @@ for key, value in (('FEEDBACK_LINE', protection['feedback_line']), ('RESISTANCE_
 lines.append(f'#define ERHAI_AUDIO_HOLD_Q15 {round(32768 * 10 ** (-protection["hold_db"] / 20))}')
 def array(key, values):
     lines.append(f'static const unsigned {key}[] = {{' + ', '.join(hex(v) for v in values) + '};')
-array('erhai_amp_attenuation', audio.get('amp_attenuation', [0] * sum(map(len, audio['amp_channels']))))
+attenuation = audio.get('amp_attenuation', [0] * slots)
+if len(attenuation) != slots:
+    raise ValueError('amp_attenuation must have one entry per link slot')
+array('erhai_amp_attenuation', attenuation)
 array('erhai_speaker_mix', audio['speaker_mix'])
 array('erhai_speaker_route', [v for row in audio['speaker_route'] for v in row])
 array('erhai_link_pins', audio['link_pins'])

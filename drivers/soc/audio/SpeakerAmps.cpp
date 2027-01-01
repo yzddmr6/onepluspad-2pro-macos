@@ -21,7 +21,7 @@ const AmpChip *const chips[]={&aw88261,&aw88461};
 const AmpChip *chip;   // the board has one kind; its id says which
 bool busMuxed;
 unsigned identified;
-int32_t offsets[kAmps];   // by channel
+int32_t offsets[ERHAI_AUDIO_LINK_SLOTS];   // by channel
 bool foreign(uint32_t ctl) {
     return (ctl & (1u << 11)) && !(ctl & (1u << 12));
 }
@@ -177,7 +177,7 @@ failed:
     identified=0;
     return false;
 }
-int32_t ampVoltageOffset(unsigned channel) { return channel<kAmps?offsets[channel]:0; }
+int32_t ampVoltageOffset(unsigned channel) { return channel<ERHAI_AUDIO_LINK_SLOTS?offsets[channel]:0; }
 int ampsOff(void *) {
     bool ok=true;
     for(unsigned n=0;n<identified;++n) {
