@@ -309,14 +309,21 @@ FDT_12 = fdt([(0x80000000, 0x380000000)], [(0x80000000, 0xC0000000), (0x10000000
 FDT_16 = fdt([(0x80000000, 0x480000000)], [(0x80000000, 0xC0000000), (0x100000000, 0x480000000)])
 
 
-def registry_tar():
+def registry_tar(entries=PERSIST):
     stream = io.BytesIO()
     with tarfile.open(fileobj=stream, mode='w') as archive:
-        for name, data in sorted(PERSIST.items()):
+        for name, data in sorted(entries.items()):
             info = tarfile.TarInfo(name)
             info.size = len(data)
             archive.addfile(info, io.BytesIO(data))
     return stream.getvalue()
+
+
+def sensor_pack_bytes(entries=PERSIST):
+    with tempfile.TemporaryDirectory() as stage:
+        stage = Path(stage)
+        (stage / 'persist.tar').write_bytes(registry_tar(entries))
+        return sensors.build(SOCINFO, stage).read_bytes()
 
 
 def abl_target(boot):
@@ -367,7 +374,7 @@ class FakeSerial:
         self.files['/run/esp/EFI/DARWIN/VERSION'] = json.dumps(version).encode()
         self.files['/run/esp/EFI/UniXNU/UniXNU.efi'] = b'old unixnu efi'
         self.files['/run/esp/EFI/UniXNU/unixnu.toml'] = b'# customized unixnu.toml\n'
-        self.files['/run/esp/' + sensors.PACK] = b'installed pack'
+        self.files['/run/esp/' + sensors.PACK] = sensor_pack_bytes()
         self.files['/run/esp/' + identity.FILE] = INSTALLED_IDENTITY
         self.files['/sys/firmware/fdt'] = FDT_12
         self.files[main.isc_volumes.TOOL] = b''
@@ -2102,9 +2109,11 @@ class Acceptance(unittest.TestCase):
         manifest['files']['uefi_esp']['sha256'] = sha(other_uefi)
         (bundle / 'install.json').write_text(json.dumps(manifest))
 
-        # Unhealthy trial boot rolls back both ESP updates and original boot_a.
+        # Unhealthy trial boot rolls back both ESP updates (including a replaced sensor pack) and original boot_a.
+        stale_pack = sensor_pack_bytes({k: v for k, v in PERSIST.items() if not k.startswith('media/')})
         app_trial_fail = self.app(action='update', apply=True, layout='macos', bundle=bundle)
         app_trial_fail.args.work = app_trial_fail.work = self.root / 'trial-fail'
+        app_trial_fail.channel.files['/run/esp/' + sensors.PACK] = stale_pack
         live_before = app_trial_fail.channel.live['boot_a']
         app_trial_fail.channel.files['/run/esp/' + main.STATE] = b'{"mode": "reinstall-macos"}'
         app_trial_fail.channel.trial_boot_mode = 'xnu_hang'
@@ -2113,11 +2122,13 @@ class Acceptance(unittest.TestCase):
         self.assertEqual(app_trial_fail.channel.live['boot_a'], live_before)
         self.assertEqual(app_trial_fail.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN'], b'old payload')
         self.assertIn('/run/esp/' + main.STATE, app_trial_fail.channel.files)
+        self.assertEqual(app_trial_fail.channel.files['/run/esp/' + sensors.PACK], stale_pack)
         self.assertEqual([c[-2] for c in app_trial_fail.fb.commands if 'flash' in c], ['boot_a', 'boot_a'])
 
         # boot_a readback mismatch restores backup boot_a and ESP files, then raises ValueError.
         app_readback_fail = self.app(action='update', apply=True, layout='macos', bundle=bundle)
         app_readback_fail.args.work = app_readback_fail.work = self.root / 'readback-fail'
+        app_readback_fail.channel.files['/run/esp/' + sensors.PACK] = stale_pack
         orig_ch_run = app_readback_fail.channel.run
 
         def wrong_readback(command, **kw):
@@ -2131,6 +2142,7 @@ class Acceptance(unittest.TestCase):
             self.run_app(app_readback_fail)
         self.assertEqual(app_readback_fail.channel.live['boot_a'], live_before)
         self.assertEqual(app_readback_fail.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN'], b'old payload')
+        self.assertEqual(app_readback_fail.channel.files['/run/esp/' + sensors.PACK], stale_pack)
         flashes = [c[-2] for c in app_readback_fail.fb.commands if 'flash' in c]
         self.assertEqual(flashes, ['boot_a', 'boot_a', 'boot_a'])
 
@@ -2176,10 +2188,12 @@ class Acceptance(unittest.TestCase):
         (bundle / 'install.json').write_text(json.dumps(manifest))
         return bundle
 
-    def cut_update(self, bundle, name, at, part=0):
+    def cut_update(self, bundle, name, at, part=0, pack=None):
         """An update cut off when PART of the image it writes to boot_a AT 'park' or 'write' is there, or as the trial starts."""
         app = self.app(action='update', apply=True, layout='android-macos', bundle=bundle)
         app.args.work = app.work = self.root / name
+        if pack is not None:
+            app.channel.files['/run/esp/' + sensors.PACK] = pack
         run, writes = app.fb.run, []
 
         def cut(*args):
@@ -2237,9 +2251,11 @@ class Acceptance(unittest.TestCase):
     @both_formats
     def test_a_resumed_update_that_fails_puts_back_what_was_there_before_the_first(self):
         bundle = self.rehook_bundle()
+        stale_pack = sensor_pack_bytes({k: v for k, v in PERSIST.items() if not k.startswith('media/')})
+        current_pack = sensor_pack_bytes()
         for name, code in (('same system', 'c' * 64), ('replaced system', 'd' * 64)):
             with self.subTest(case=name):
-                cut = self.cut_update(bundle, name, 'trial')
+                cut = self.cut_update(bundle, name, 'trial', pack=stale_pack)
                 backup, = (cut.work / 'update-backup').iterdir()
                 (backup / 'VERSION').write_text(json.dumps(dict(root_code_sha256=code)))
                 again = self.again(cut, bundle)
@@ -2249,7 +2265,22 @@ class Acceptance(unittest.TestCase):
                 self.assertEqual(again.channel.live['boot_a'], self.hooked_android_boot)
                 self.assertEqual(again.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN'],
                                  again.file('payload').read_bytes() if code[0] == 'd' else b'old payload')
+                self.assertEqual(again.channel.files['/run/esp/' + sensors.PACK],
+                                 current_pack if code[0] == 'd' else stale_pack)
                 self.assertEqual(again.channel.files['/run/esp/' + main.MENU], b'# customized unixnu.toml\n')
+
+        # On a resumed update, an incomplete persist read must compare against the live ESP pack (current_pack),
+        # not the pre-first-run backup (stale_pack), and preserve the backup untouched.
+        cut = self.cut_update(bundle, 'resume-incomplete', 'trial', pack=stale_pack)
+        backup, = (cut.work / 'update-backup').iterdir()
+        again = self.again(cut, bundle)
+        again.sensor_pack = lambda existing=False: self.root / 'incomplete.pack'
+        (self.root / 'incomplete.pack').write_bytes(stale_pack)
+        self.log = io.StringIO()
+        self.run_app(again)
+        self.assertEqual(again.channel.files['/run/esp/' + sensors.PACK], current_pack)
+        self.assertEqual((backup / 'erhai-sensors.pack').read_bytes(), stale_pack)
+        self.assertIn('missing persist entries present on the ESP', self.log.getvalue())
 
     @both_formats
     def test_an_update_rolled_back_onto_a_failed_boot_bin_keeps_the_one_that_starts(self):
@@ -2392,7 +2423,8 @@ class Acceptance(unittest.TestCase):
                 self.assertEqual(targets, ['boot_a', 'macos_esp', 'macos_nvram', MACOS_NAME, MACOS_NAME, 'boot_a'])
                 self.assertIn('device-files:macos_esp', app.state['completed'])
                 self.assertNotIn('/run/esp/' + sensors.PACK, app.channel.files)
-                self.assertFalse(any('erhai-sensors.pack' in c for c in app.channel.commands))
+                self.assertFalse(any('erhai-sensors.pack' in c and not c.startswith('rm -f ')
+                                     for c in app.channel.commands))
                 self.assertEqual(app.channel.files['/run/esp/' + identity.FILE],
                                  (app.work / 'identity/IDENTITY.BIN').read_bytes())
                 log = self.log.getvalue()
@@ -2401,24 +2433,77 @@ class Acceptance(unittest.TestCase):
                 self.assertIn('WARNING   python3 tools/install update --serial FIXTURE --bundle', log)
 
     @both_formats
-    def test_update_adds_a_missing_sensor_pack(self):
-        for fail in (False, True):
-            with self.subTest(fail=fail):
+    def test_update_refreshes_or_adds_sensor_pack(self):
+        stale = sensor_pack_bytes({k: v for k, v in PERSIST.items() if not k.startswith('media/')})
+        current = sensor_pack_bytes()
+        self.assertNotIn(b'/mnt/vendor/persist/media/aw_cali.bin\0', stale)
+        self.assertIn(b'/mnt/vendor/persist/media/aw_cali.bin\0', current)
+        for case, initial, fail, incomplete in (
+            ('missing-ok', None, False, False),
+            ('missing-fail', None, True, False),
+            ('stale-ok', stale, False, False),
+            ('stale-fail', stale, True, False),
+            ('current-ok', current, False, False),
+            ('incomplete-read', current, False, True),
+        ):
+            with self.subTest(case=case):
                 self.log = io.StringIO()
                 app = self.app(action='update', apply=True, layout='linux-macos')
-                app.args.work = app.work = self.root / f'update-pack-{fail}'
-                del app.channel.files['/run/esp/' + sensors.PACK]
+                app.args.work = app.work = self.root / f'update-pack-{case}'
+                if initial is None:
+                    del app.channel.files['/run/esp/' + sensors.PACK]
+                else:
+                    app.channel.files['/run/esp/' + sensors.PACK] = initial
                 app.channel.sensors_fail = fail
+                orig_run = app.channel.run
+                if incomplete:
+                    def partial_sensors(command, **kw):
+                        if command == 'installer-device sensors':
+                            app.channel.files['/run/sensors/persist.tar'] = registry_tar(
+                                {k: v for k, v in PERSIST.items() if not k.startswith('media/')})
+                            return SOCINFO
+                        return orig_run(command, **kw)
+                    app.channel.run = partial_sensors
                 self.run_app(app)
                 self.assertEqual(app.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN'], app.file('payload').read_bytes())
+                uploads = [c for c in app.channel.commands if c.startswith('UPLOAD ')]
+                log = self.log.getvalue()
                 if fail:
-                    self.assertNotIn('/run/esp/' + sensors.PACK, app.channel.files)
-                    self.assertIn('No sensor pack was built', self.log.getvalue())
+                    self.assertIn('No sensor pack was built', log)
+                    self.assertNotIn('UPLOAD /run/erhai-sensors.pack', uploads)
+                    if initial is None:
+                        self.assertNotIn('/run/esp/' + sensors.PACK, app.channel.files)
+                        self.assertIn('automatic brightness and automatic rotation stay off', log)
+                    else:
+                        self.assertEqual(app.channel.files['/run/esp/' + sensors.PACK], initial)
+                        self.assertIn('The sensor pack on the ESP was kept unchanged.', log)
+                        self.assertNotIn('automatic brightness and automatic rotation stay off', log)
+                elif incomplete:
+                    self.assertEqual(app.channel.files['/run/esp/' + sensors.PACK], current)
+                    self.assertNotIn('UPLOAD /run/erhai-sensors.pack', uploads)
+                    self.assertIn('missing persist entries present on the ESP', log)
+                elif initial == current:
+                    self.assertEqual(app.channel.files['/run/esp/' + sensors.PACK], current)
+                    self.assertNotIn('UPLOAD /run/erhai-sensors.pack', uploads)
+                    self.assertNotIn('sensor pack', log)
                 else:
-                    self.assertEqual(app.channel.files['/run/esp/' + sensors.PACK],
-                                     (app.work / 'sensors/erhai-sensors.pack').read_bytes())
+                    self.assertEqual(app.channel.files['/run/esp/' + sensors.PACK], current)
+                    self.assertIn('UPLOAD /run/erhai-sensors.pack', uploads)
+                    self.assertIn('; sensor pack updated' if initial else '; sensor pack added', log)
                 self.assertEqual(app.channel.commands[-7:], [*complete(app), 'reboot-bootloader'])
                 self.assertEqual(app.fb.commands[-1], ('reboot',))
+
+        # Pack-only update (all other ESP files already match the bundle) reports ESP updated, not unchanged.
+        self.log = io.StringIO()
+        only_pack = self.app(action='update', apply=True, layout='linux-macos')
+        only_pack.args.work = only_pack.work = self.root / 'update-pack-only'
+        for role, rel, _ in main.ESP_FILES:
+            if role in only_pack.manifest['files']:
+                only_pack.channel.files['/run/esp/' + rel] = only_pack.file(role).read_bytes()
+        only_pack.channel.files['/run/esp/' + sensors.PACK] = stale
+        self.run_app(only_pack)
+        self.assertEqual(only_pack.channel.files['/run/esp/' + sensors.PACK], current)
+        self.assertIn('ESP updated; sensor pack updated. boot_a and the Data volume were not written.', self.log.getvalue())
 
     def test_each_installation_generates_its_identity(self):
         kept = []
