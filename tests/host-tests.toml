@@ -446,18 +446,20 @@ run = "cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 
 [[test]]
 name = "audio-audioreach"
-paths = ["drivers/soc/audio/Sm8750Audio/Sm8750AudioReach.", "drivers/soc/audio/Sm8750Audio/Sm8750Gpr.", "drivers/soc/audio/board-header.py", "boards/erhai/board.toml", "drivers/soc/audio/Sm8750Audio/tests/audioreach_host.c"]
+paths = ["drivers/soc/audio/Sm8750Audio/Sm8750AudioReach.", "drivers/soc/audio/Sm8750Audio/Sm8750Gpr.", "drivers/soc/audio/board-header.py", "boards/erhai/board.toml", "drivers/soc/audio/Sm8750Audio/tests/audioreach_host.c", "drivers/soc/audio/tests/protected.toml", "drivers/soc/audio/tests/protected-tdm.toml"]
 run = '''
-python3 drivers/soc/audio/board-header.py boards/erhai/board.toml "$OUT/ErhaiAudioBoard.h"
-cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" drivers/soc/audio/Sm8750Audio/tests/audioreach_host.c drivers/soc/audio/Sm8750Audio/Sm8750AudioReach.c drivers/soc/audio/Sm8750Audio/Sm8750Gpr.c -o "$OUT/t"
-"$OUT/t"
+for board in boards/erhai/board.toml drivers/soc/audio/tests/protected.toml drivers/soc/audio/tests/protected-tdm.toml; do
+  python3 drivers/soc/audio/board-header.py $board "$OUT/ErhaiAudioBoard.h"
+  cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" drivers/soc/audio/Sm8750Audio/tests/audioreach_host.c drivers/soc/audio/Sm8750Audio/Sm8750AudioReach.c drivers/soc/audio/Sm8750Audio/Sm8750Gpr.c -o "$OUT/t"
+  "$OUT/t"
+done
 '''
 
 [[test]]
 name = "audio-sequence"
-paths = ["drivers/soc/audio/Sm8750Audio/Sm8750AudioReach.", "drivers/soc/audio/Sm8750Audio/Sm8750Gpr.", "drivers/soc/audio/board-header.py", "boards/erhai/board.toml", "drivers/soc/audio/Sm8750Audio/AudioSequence.", "drivers/soc/audio/Sm8750Audio/tests/sequence_host.c", "drivers/soc/audio/tests/protected.toml"]
+paths = ["drivers/soc/audio/Sm8750Audio/Sm8750AudioReach.", "drivers/soc/audio/Sm8750Audio/Sm8750Gpr.", "drivers/soc/audio/board-header.py", "boards/erhai/board.toml", "drivers/soc/audio/Sm8750Audio/AudioSequence.", "drivers/soc/audio/Sm8750Audio/tests/sequence_host.c", "drivers/soc/audio/tests/protected.toml", "drivers/soc/audio/tests/protected-tdm.toml"]
 run = '''
-for board in boards/erhai/board.toml drivers/soc/audio/tests/protected.toml; do
+for board in boards/erhai/board.toml drivers/soc/audio/tests/protected.toml drivers/soc/audio/tests/protected-tdm.toml; do
   python3 drivers/soc/audio/board-header.py $board "$OUT/ErhaiAudioBoard.h"
   cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" drivers/soc/audio/Sm8750Audio/tests/sequence_host.c drivers/soc/audio/Sm8750Audio/AudioSequence.c drivers/soc/audio/Sm8750Audio/Sm8750AudioReach.c drivers/soc/audio/Sm8750Audio/Sm8750Gpr.c -o "$OUT/t"
   "$OUT/t"
@@ -509,7 +511,7 @@ c++ -std=c++17 $F drivers/soc/audio/tests/playback.cpp "$OUT/AudioSequence.o" "$
 
 [[test]]
 name = "audio-speaker-protection"
-paths = ["drivers/soc/audio/SpeakerProtection.h", "drivers/soc/audio/Sm8750Audio/AudioSequence.h", "drivers/soc/audio/Sm8750Audio/Sm8750AudioReach.h", "drivers/soc/audio/board-header.py", "drivers/soc/audio/speaker-parameters.py", "drivers/soc/audio/tests/protected.toml", "drivers/soc/audio/tests/speaker_protection.cpp", "drivers/soc/audio/tests/test_speaker_parameters.py"]
+paths = ["drivers/soc/audio/SpeakerProtection.h", "drivers/soc/audio/Sm8750Audio/AudioSequence.h", "drivers/soc/audio/Sm8750Audio/Sm8750AudioReach.h", "drivers/soc/audio/board-header.py", "drivers/soc/audio/speaker-parameters.py", "drivers/soc/audio/tests/protected.toml", "drivers/soc/audio/tests/protected-tdm.toml", "drivers/soc/audio/tests/speaker_protection.cpp", "drivers/soc/audio/tests/test_speaker_parameters.py"]
 run = '''
 python3 drivers/soc/audio/board-header.py drivers/soc/audio/tests/protected.toml "$OUT/ErhaiAudioBoard.h"
 c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/audio -Idrivers/soc/audio/Sm8750Audio -I"$OUT" drivers/soc/audio/tests/speaker_protection.cpp -o "$OUT/t"
