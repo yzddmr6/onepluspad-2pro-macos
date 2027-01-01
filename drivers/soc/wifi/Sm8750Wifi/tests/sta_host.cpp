@@ -494,7 +494,7 @@ struct Model {
   uint64_t now = 1000;
   // what the firmware saw
   std::vector<uint32_t> commands;
-  std::vector<std::pair<uint32_t, uint32_t>> vdevParams, psParams, pdevParams;
+  std::vector<std::pair<uint32_t, uint32_t>> vdevParams, psParams, pdevParams, coexConfigs;
   struct Scan {
     bool passive = true;
     uint32_t channels = 0, ssids = 0, ieLength = 0;
@@ -776,6 +776,13 @@ struct Model {
       if (c) pdevParams.push_back({wmiGet(c, 1), wmiGet(c, 2)});
       return;
     }
+    case kWmiCmdCoexConfig: {
+      const uint8_t *c = wmiFind(tlvs, left, kWmiTagCoexConfigCmd, &size);
+      CHECK(c && size == 32 && wmiGet(c, 0) == 0);
+      for (uint32_t word = 3; c && word < 8; ++word) CHECK(wmiGet(c, word) == 0);
+      if (c) coexConfigs.push_back({wmiGet(c, 1), wmiGet(c, 2)});
+      return;
+    }
     case kWmiCmdStartScan: {
       ++scans;
       const uint8_t *c = wmiFind(tlvs, left, kWmiTagStartScanCmd, &size);
@@ -972,7 +979,7 @@ static void testJoinWpa2()
   // peer's association, the station up; then (the access point ended it) the station down, the peer deleted, the device stopped
   std::vector<uint32_t> want = {kWmiCmdVdevSetParam, kWmiCmdVdevSetParam, kWmiCmdVdevSetParam, kWmiCmdStaPowersaveParam,
                                 kWmiCmdStaPowersaveParam, kWmiCmdStaPowersaveParam, kWmiCmdStaPowersaveMode, kWmiCmdPdevSetParam,
-                                kWmiCmdPdevSetParam, kWmiCmdPeerCreate, kWmiCmdPeerSetParam};
+                                kWmiCmdPdevSetParam, kWmiCmdCoexConfig, kWmiCmdPeerCreate, kWmiCmdPeerSetParam};
   for (uint32_t t = 0; t < kStaTids; ++t) want.push_back(kWmiCmdPeerReorderQueueSetup);
   for (uint32_t c : {kWmiCmdVdevStart, kWmiCmdMgmtTxSend, kWmiCmdMgmtTxSend, kWmiCmdPeerAssoc, kWmiCmdVdevUp, kWmiCmdVdevDown,
                      kWmiCmdPeerDelete, kWmiCmdVdevStop})
@@ -988,6 +995,8 @@ static void testJoinWpa2()
   // the transmit power limits of both bands: 30 half-dB with the SAR reason (bit 8)
   CHECK(m.pdevParams.size() == 2 && m.pdevParams[0] == std::make_pair(kWmiPdevParamTxPowerLimit2g, 30u | 1u << 8));
   CHECK(m.pdevParams[1] == std::make_pair(kWmiPdevParamTxPowerLimit5g, 30u | 1u << 8));
+  // the coexistence with Bluetooth: type 48, the LE scan policy, at 1, Wi-Fi first
+  CHECK(m.coexConfigs.size() == 1 && m.coexConfigs[0] == std::make_pair(48u, 1u));
   // every frame checked out whole: the addresses, the type, the sequence, the command's fields
   CHECK(m.checks.size() == 2 && m.checks[0] == kStaFrameCheckAll && m.checks[1] == kStaFrameCheckAll);
   CHECK(m.hasReport(kStaRepCandidate, 1));
@@ -1145,7 +1154,7 @@ static void testFailures()
     CHECK(m.hasReport(kStaRepCandidate, 1) && m.hasReport(kStaRepCandidate, 2) && m.hasReport(kStaRepCandidateEnd, 2));
     CHECK(!m.down && m.peerDeleted && m.stopped);
     // the parameters went out once (they are the device's, not the candidate's)
-    CHECK(m.vdevParams.size() == 3 && m.pdevParams.size() == 2);
+    CHECK(m.vdevParams.size() == 3 && m.pdevParams.size() == 2 && m.coexConfigs.size() == 1);
   }
   {   // the 5 GHz access point is silent, the 2.4 GHz one answers: joined on the second candidate
     Model m;

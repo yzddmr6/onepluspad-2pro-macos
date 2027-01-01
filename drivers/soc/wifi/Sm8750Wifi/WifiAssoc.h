@@ -547,6 +547,20 @@ inline uint32_t assocBuildPowersaveOff(WmiWriter &w, uint8_t *buffer, uint32_t c
   return assocBuildPowersaveMode(w, buffer, capacity, vdevId, kWmiStaPsOff);
 }
 
+// One setting of the coexistence with Bluetooth: the device, the type, its first argument (the other five stay zero).
+inline uint32_t assocBuildCoexConfig(WmiWriter &w, uint8_t *buffer, uint32_t capacity, uint32_t vdevId, uint32_t type,
+                                     uint32_t value)
+{
+  wmiBegin(w, buffer, capacity, kWmiCmdCoexConfig);
+  uint8_t *cmd = wmiStruct(w, kWmiTagCoexConfigCmd, 8);
+  if (cmd) {
+    wmiPut(cmd, 0, vdevId);
+    wmiPut(cmd, 1, type);
+    wmiPut(cmd, 2, value);
+  }
+  return wmiEnd(w);
+}
+
 // One of the station's power-save parameters: the device, the parameter, the value.
 inline uint32_t assocBuildStaPsParam(WmiWriter &w, uint8_t *buffer, uint32_t capacity, uint32_t vdevId, uint32_t param,
                                      uint32_t value)

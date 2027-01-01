@@ -687,9 +687,10 @@ inline bool securityFits(Sta &s)
 }
 
 // The station's parameters, in the order this chip's own host sends them after a virtual device: the transmit
-// encapsulation, the receive decapsulation, the stream count, the three power-save parameters, power save off, and the radio's
-// transmit power limits for both bands (its value for this chip: 30 half-dB with the SAR reason).
-constexpr uint32_t kStaParamCount = 9;
+// encapsulation, the receive decapsulation, the stream count, the three power-save parameters, power save off, the radio's
+// transmit power limits for both bands (its value for this chip: 30 half-dB with the SAR reason), and the LE scan policy: Wi-Fi
+// first, because macOS keeps a passive LE scan going.
+constexpr uint32_t kStaParamCount = 10;
 
 inline bool postParam(Sta &s, uint32_t index)
 {
@@ -705,7 +706,8 @@ inline bool postParam(Sta &s, uint32_t index)
     case 5: return assocBuildStaPsParam(w, b, c, vdev, kWmiStaPsParamPspollCount, kWmiStaPsPspollCountNoMax);
     case 6: return assocBuildPowersaveOff(w, b, c, vdev);
     case 7: return assocBuildPdevSetParam(w, b, c, kWmiPdevParamTxPowerLimit2g, kWmiTxPowerLimitValue);
-    default: return assocBuildPdevSetParam(w, b, c, kWmiPdevParamTxPowerLimit5g, kWmiTxPowerLimitValue);
+    case 8: return assocBuildPdevSetParam(w, b, c, kWmiPdevParamTxPowerLimit5g, kWmiTxPowerLimitValue);
+    default: return assocBuildCoexConfig(w, b, c, vdev, kWmiCoexLeScanPolicy, kWmiCoexLeScanFavoursWlan);
     }
   });
 }
