@@ -859,6 +859,7 @@ type = "89A12DE1-5E41-4CB3-8B4C-B1441EB5DA38"
 [[variants]]
 name = "opd2413"
 product = "OnePlus Pad 2 Pro"
+product_zh = "一加平板 2 Pro"
 project_ids = ["24926", "24976"]
 super_last_lba = 3617585
 
@@ -868,6 +869,7 @@ super_last_lba = 3617585
 [[variants]]
 name = "opd2409"
 product = "OPPO Pad 4 Pro"
+product_zh = "OPPO Pad 4 Pro"
 products = { 24926 = "OnePlus Pad 2 Pro", 24976 = "OnePlus Pad 2 Pro" }
 project_ids = ["24924", "24926", "24976"]
 super_last_lba = 3643623
@@ -878,6 +880,7 @@ super_last_lba = 3643623
 [[variants]]
 name = "opd2415"
 product = "OnePlus Pad 3"
+product_zh = "OnePlus Pad 3"
 project_ids = ["24976", "24926"]
 super_last_lba = 3228633
 

@@ -164,6 +164,25 @@ def main():
                                text=True, capture_output=True)
         if check.returncode != 3:
             sys.exit(f'{gone} still shown after reboot started: exit {check.returncode}\n{check.stderr}')
+    # Default name and repo from startup flags (needed on error before device identification), then variant update on welcome.
+    branded = [*command, '--product-zh', '测试机型', '--product-en', 'Test Device', '--repo', 'github.com/yzddmr6/test-macos']
+    variant_welcome = dict(first['welcome'], device=dict(
+        first['welcome']['device'], model='OPD2409', product='OPPO Pad 4 Pro', product_zh='OPPO Pad 4 Pro'))
+    brand_steps = [
+        errors[1],
+        {'tap': '测试机型 · macOS 安装'},
+        {'tap': '© yzddmr6 · github.com/yzddmr6/test-macos'},
+        {'tap': '请到 github.com/yzddmr6/test-macos/issues 提 Issue，写上上面的原因。'},
+        variant_welcome,
+        {'tap': 'OPPO Pad 4 Pro · macOS 安装'},
+        {'tap': 'OPPO Pad 4 Pro · OPD2409'},
+        {'tap': 'English'},
+        {'tap': 'OPPO Pad 4 Pro · macOS Installer'},
+    ]
+    check = subprocess.run(branded, input='\n'.join(json.dumps(s, ensure_ascii=False) for s in brand_steps) + '\n',
+                           text=True, capture_output=True)
+    if check.returncode:
+        sys.exit(f'branded/variant check failed: exit {check.returncode}\n{check.stderr}')
     print(f'{len(feed)} lines, {len(got)} actions as expected')
 
 

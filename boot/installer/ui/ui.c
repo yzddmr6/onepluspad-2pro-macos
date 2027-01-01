@@ -32,7 +32,7 @@
 
 enum {
     S_HEADER, S_FOOTER, S_HERO, S_PROJECT_VERSION, S_START, S_OTHER_LANG, S_THIS_TABLET, S_MODEL,
-    S_PRODUCT, S_MEMORY, S_SYSTEMS, S_DEFAULT_SYSTEM, S_AUTO_SAVE, S_SAVED, S_RESTART_NOW, S_NONE,
+    S_MEMORY, S_SYSTEMS, S_DEFAULT_SYSTEM, S_AUTO_SAVE, S_SAVED, S_RESTART_NOW, S_NONE,
     S_BATTERY, S_PLUGGED, S_UNFINISHED,
     S_MAINTAIN, S_INSTALLED, S_THIS_RELEASE, S_LAYOUT_TITLE, S_RESIZE,
     S_RESIZE_TITLE, S_RESIZE_NOTE, S_RANGE, S_REST, S_REGION, S_CONTINUE, S_BACK, S_WIFI_TITLE,
@@ -50,15 +50,14 @@ enum {
 };
 
 static const char *const STR[S_COUNT][2] = {
-    [S_HEADER] = { "一加平板 2 Pro · macOS 安装", "OnePlus Pad 2 Pro · macOS Installer" },
-    [S_FOOTER] = { "© yzddmr6 · " REPO_URL, "© yzddmr6 · " REPO_URL },
+    [S_HEADER] = { "%s · macOS 安装", "%s · macOS Installer" },
+    [S_FOOTER] = { "© yzddmr6 · %s", "© yzddmr6 · %s" },
     [S_HERO] = { "在这台平板上安装 macOS", "Install macOS on this tablet" },
     [S_PROJECT_VERSION] = { "项目版本 %s", "Project version %s" },
     [S_START] = { "开始", "Start" },
     [S_OTHER_LANG] = { "English", "中文" },
     [S_THIS_TABLET] = { "这台平板", "This tablet" },
     [S_MODEL] = { "型号", "Model" },
-    [S_PRODUCT] = { "一加平板 2 Pro", "OnePlus Pad 2 Pro" },
     [S_MEMORY] = { "内存与存储", "Memory and storage" },
     [S_SYSTEMS] = { "现有系统", "Installed systems" },
     [S_DEFAULT_SYSTEM] = { "默认系统", "Default system" },
@@ -169,10 +168,10 @@ static const char *const STR[S_COUNT][2] = {
                    "run on a computer:\nfastboot --set-active=b\nfastboot reboot" },
     [S_ERR_TITLE] = { "安装没有完成", "Installation did not finish" },
     [S_ERR_STEP] = { "停在：%s", "Stopped at: %s" },
-    [S_ERR_HELP_LOG] = { "请到 " REPO_URL "/issues 提 Issue，并附上 ESP 分区里的 %s。",
-                         "Please open an issue at " REPO_URL "/issues and attach %s from the ESP partition." },
-    [S_ERR_HELP] = { "请到 " REPO_URL "/issues 提 Issue，写上上面的原因。",
-                     "Please open an issue at " REPO_URL "/issues with the reason above." },
+    [S_ERR_HELP_LOG] = { "请到 %s/issues 提 Issue，并附上 ESP 分区里的 %s。",
+                         "Please open an issue at %s/issues and attach %s from the ESP partition." },
+    [S_ERR_HELP] = { "请到 %s/issues 提 Issue，写上上面的原因。",
+                     "Please open an issue at %s/issues with the reason above." },
     [S_RETRY] = { "重试", "Try again" },
     [S_POWEROFF] = { "关机", "Power off" },
     [S_POWERING_OFF] = { "正在关机…", "Powering off…" },
@@ -225,8 +224,16 @@ static const struct name REGION_NAMES[] = {
 };
 
 static int lang;
+static char product_zh[128] = "一加平板 2 Pro";
+static char product_en[128] = "OnePlus Pad 2 Pro";
+static char repo_url[128] = REPO_URL;
 
 #define T(s) STR[s][lang]
+
+static const char *product_name(void)
+{
+    return lang ? product_en : product_zh;
+}
 
 static const char *name_of(const struct name *t, const char *id)
 {
@@ -363,10 +370,13 @@ static void hline(lv_obj_t *p, int w)
 
 static void frame(void)
 {
-    lv_obj_t *l = text(root, T(S_HEADER), F44, C_MUTED, 0);
+    char a[256];
+    snprintf(a, sizeof a, T(S_HEADER), product_name());
+    lv_obj_t *l = text(root, a, F44, C_MUTED, 0);
     lv_obj_set_pos(l, M, 38);
     box(root, 0, 138, W, 2, C_BDR, -1, 0, 0);
-    l = text(root, T(S_FOOTER), F44, C_MUTED, 0);
+    snprintf(a, sizeof a, T(S_FOOTER), repo_url);
+    l = text(root, a, F44, C_MUTED, 0);
     lv_obj_align(l, LV_ALIGN_BOTTOM_MID, 0, -48);
 }
 
@@ -581,7 +591,7 @@ static void build_welcome(const cJSON *m)
     lv_obj_align(card, LV_ALIGN_RIGHT_MID, -M, 0);
     lv_obj_t *t = text(card, T(S_THIS_TABLET), F44, C_MUTED, 0);
     lv_obj_set_style_pad_bottom(t, 24, 0);
-    snprintf(a, sizeof a, "%s · %s", T(S_PRODUCT), jstr(dev, "model") ? jstr(dev, "model") : "");
+    snprintf(a, sizeof a, "%s · %s", product_name(), jstr(dev, "model") ? jstr(dev, "model") : "");
     device_row(card, T(S_MODEL), a, C_FG);
     hline(card, 1112);
     snprintf(a, sizeof a, "%d GB · %d GB", (int)jnum(dev, "ram_gb", 0), (int)jnum(dev, "disk_gb", 0));
@@ -1634,9 +1644,9 @@ static void build_error(const cJSON *m)
     }
     const char *log = jstr(m, "log");
     if (log)
-        snprintf(a, sizeof a, T(S_ERR_HELP_LOG), log);
+        snprintf(a, sizeof a, T(S_ERR_HELP_LOG), repo_url, log);
     else
-        snprintf(a, sizeof a, "%s", T(S_ERR_HELP));
+        snprintf(a, sizeof a, T(S_ERR_HELP), repo_url);
     text(card, a, F44, C_MUTED, 2008);
     box(card, 0, 0, 1, 40, -1, -1, 0, 0);
     lv_obj_t *row = stack(card, LV_FLEX_FLOW_ROW, 40);
@@ -1747,6 +1757,17 @@ void ui_show(cJSON *m)
         cJSON_Delete(m);
         return;
     }
+    const cJSON *dev = cJSON_GetObjectItemCaseSensitive(m, "device");
+    if (cJSON_IsObject(dev)) {
+        const char *en = jstr(dev, "product");
+        const char *zh = jstr(dev, "product_zh");
+        if (en && *en)
+            snprintf(product_en, sizeof product_en, "%s", en);
+        if (zh && *zh)
+            snprintf(product_zh, sizeof product_zh, "%s", zh);
+        else if (en && *en)
+            snprintf(product_zh, sizeof product_zh, "%s", en);
+    }
     int entering = strcmp(s, cur_screen) != 0;
     if (!strcmp(s, "layouts")) {
         select_layout(m, jstr(m, "selected") ? jstr(m, "selected") : "");
@@ -1815,10 +1836,17 @@ static unsigned char *read_file(const char *path, size_t *size)
     return d;
 }
 
-int ui_init(lv_display_t *disp, const char *font_path, int english)
+int ui_init(lv_display_t *disp, const char *font_path, int english,
+            const char *prod_zh, const char *prod_en, const char *repo)
 {
     char path[4096];
     lang = english ? 1 : 0;
+    if (prod_zh && *prod_zh)
+        snprintf(product_zh, sizeof product_zh, "%s", prod_zh);
+    if (prod_en && *prod_en)
+        snprintf(product_en, sizeof product_en, "%s", prod_en);
+    if (repo && *repo)
+        snprintf(repo_url, sizeof repo_url, "%s", repo);
     if (!font_path)
         font_path = getenv("ERHAI_UI_FONT");
     if (!font_path) {

@@ -107,6 +107,16 @@ def product(tablet, projects):
     return next((named[p] for p in projects or () if p in named), tablet['product'])
 
 
+def product_zh(name):
+    """The Chinese name of product NAME, from [[variants]] or [project], falling back to NAME."""
+    for variant in VARIANTS.values():
+        if variant['product'] == name and 'product_zh' in variant:
+            return variant['product_zh']
+    if name == BOARD['adt']['product']['string']['product-name']:
+        return BOARD['project']['product_zh']
+    return name
+
+
 @dataclass(frozen=True)
 class Partition:
     number: int

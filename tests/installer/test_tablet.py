@@ -1774,6 +1774,35 @@ class TabletFlows(unittest.TestCase):
         (t.root / 'sys/class/power_supply/usb/online').write_text('1\n')
         self.assertEqual(app.power(), (None, True))
 
+    def test_ui_command_and_welcome_use_board_and_variant_names(self):
+        self.assertEqual(setup.ui_command(), [
+            setup.UI, '--product-zh', '一加平板 2 Pro', '--product-en', 'OnePlus Pad 2 Pro',
+            '--repo', 'github.com/yzddmr6/onepluspad-2pro-macos',
+        ])
+        for model, project_id, want_en, want_zh in (
+            ('opd2413', '24926', 'OnePlus Pad 2 Pro', '一加平板 2 Pro'),
+            ('opd2409', '24924', 'OPPO Pad 4 Pro', 'OPPO Pad 4 Pro'),
+            ('opd2409', '24926', 'OnePlus Pad 2 Pro', '一加平板 2 Pro'),
+            ('opd2415', '24976', 'OnePlus Pad 3', 'OnePlus Pad 3'),
+        ):
+            with self.subTest(model=model, project_id=project_id):
+                t = self.tablet(table=host.model_stock_table(host.MODEL_SUPER_LAST[model]), name=f'{model}-{project_id}')
+                cmdline = f'{OWN} androidboot.serialno=FIXTURE oplusboot.prjname={project_id} androidboot.slot_suffix=_a\n'
+                (t.root / 'proc/cmdline').write_text(cmdline)
+                (t.root / 'run/erhai/abl-cmdline').write_text(cmdline)
+                sent = []
+                shell = FakeShell(t)
+                server = setup.Server(
+                    sent.append,
+                    installer_options=dict(shell=shell, fastboot=RecordingFastboot(shell, CFG['disk']),
+                                           work=self.dir / f'w-{model}-{project_id}', assembly=t.assembly),
+                    mark=lambda: None)
+                server.start()
+                welcome = json.loads(sent[-1])
+                self.assertEqual(welcome['screen'], 'welcome')
+                self.assertEqual((welcome['device']['model'], welcome['device']['product'], welcome['device']['product_zh']),
+                                 (model.upper(), want_en, want_zh))
+
 
 def collapse(items):
     out = []
@@ -1829,8 +1858,8 @@ class Protocol(unittest.TestCase):
         'host_busy': {},
         'charging': {'battery': int, 'charging': bool, 'filling': bool},   # from the interface itself (main.c)
     }
-    DEVICE = {'model': str, 'ram_gb': int, 'disk_gb': int, 'battery': (int, type(None)), 'charging': bool,
-              'systems': list}
+    DEVICE = {'model': str, 'product': str, 'product_zh': str, 'ram_gb': int, 'disk_gb': int,
+              'battery': (int, type(None)), 'charging': bool, 'systems': list}
     IDS = dict(erase={'android_data', 'android_system', 'macos_data', 'linux_data', 'all'},
                step={'check', 'partition', 'download', 'assemble', 'boot'}, reserved={'linux'},
                state={'pending', 'active', 'done'}, error={'auth', 'dhcp', 'dns', 'proxy', 'timeout', None},

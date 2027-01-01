@@ -21,7 +21,7 @@ import urllib.parse
 import urllib.request
 
 import tablet
-from layout import GIB, LAYOUT_SYSTEMS, LAYOUTS, LEAST_GIB, give_to_macos, need, plan, shares
+from layout import BOARD, GIB, LAYOUT_SYSTEMS, LAYOUTS, LEAST_GIB, give_to_macos, need, plan, product_zh, shares
 import seed_settings  # in image/, which main puts on the path
 
 RELEASE = Path('/opt/erhai/release.json')
@@ -295,7 +295,9 @@ class Server(tablet.Events):
         meminfo = probe.path('/proc/meminfo')
         ram = int(meminfo.read_text().split()[1]) * 1024 if meminfo.is_file() else 0
         disk = probe.table.sectors * 4096
-        device = dict(model=probe.model['name'].upper(), ram_gb=round(ram / 1e9 / 4) * 4,
+        prod = probe.product or (self.esp.get('version') or {}).get('product') or probe.model['product']
+        device = dict(model=probe.model['name'].upper(), product=prod, product_zh=product_zh(prod),
+                      ram_gb=round(ram / 1e9 / 4) * 4,
                       disk_gb=min((128, 256, 512, 1024), key=lambda size: abs(size * 1e9 - disk)), battery=battery,
                       charging=charging, systems=systems)
         installed = dict(version=version, layout=layout, finished=not self.stopped) if layout else None
@@ -760,9 +762,16 @@ class Server(tablet.Events):
         return self.mode != 'update' or bool(self.change) or not self.probe.update_held()
 
 
+def ui_command():
+    """The interface command with the board's default product name and project URL, needed before a device is identified."""
+    return [UI, '--product-zh', BOARD['project']['product_zh'],
+            '--product-en', BOARD['adt']['product']['string']['product-name'],
+            '--repo', 'github.com/yzddmr6/' + BOARD['project']['name']]
+
+
 def main():
     release = json.loads(RELEASE.read_text()) if RELEASE.is_file() else {}
-    ui = subprocess.Popen([UI], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+    ui = subprocess.Popen(ui_command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
 
     def send(line):
         ui.stdin.write(line + '\n')

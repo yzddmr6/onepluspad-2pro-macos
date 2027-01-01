@@ -5,7 +5,8 @@
 #include "lvgl.h"
 #include "cJSON.h"
 
-int ui_init(lv_display_t *disp, const char *font_path, int english);
+int ui_init(lv_display_t *disp, const char *font_path, int english,
+            const char *prod_zh, const char *prod_en, const char *repo);
 /* Draws the screen named by msg's "screen"; takes ownership of msg. */
 void ui_show(cJSON *msg);
 /* Writes one action line to stdout; takes ownership of msg. */

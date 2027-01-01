@@ -327,13 +327,14 @@ static void headless_init(void)
 
 static void usage(void)
 {
-    fprintf(stderr, "usage: erhai-installer-ui [--headless | --charging] [--lang zh|en] [--font FILE]\n");
+    fprintf(stderr, "usage: erhai-installer-ui [--headless | --charging] [--lang zh|en] [--font FILE] "
+                    "[--product-zh NAME] [--product-en NAME] [--repo URL]\n");
     exit(2);
 }
 
 int main(int argc, char **argv)
 {
-    const char *lang = "zh", *font = NULL;
+    const char *lang = "zh", *font = NULL, *prod_zh = NULL, *prod_en = NULL, *repo = NULL;
     int charging = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--headless"))
@@ -344,6 +345,12 @@ int main(int argc, char **argv)
             lang = argv[++i];
         else if (!strcmp(argv[i], "--font") && i + 1 < argc)
             font = argv[++i];
+        else if (!strcmp(argv[i], "--product-zh") && i + 1 < argc)
+            prod_zh = argv[++i];
+        else if (!strcmp(argv[i], "--product-en") && i + 1 < argc)
+            prod_en = argv[++i];
+        else if (!strcmp(argv[i], "--repo") && i + 1 < argc)
+            repo = argv[++i];
         else
             usage();
     }
@@ -361,7 +368,7 @@ int main(int argc, char **argv)
         return 2;
 #endif
     }
-    if (ui_init(disp, font, !strcmp(lang, "en")) != 0)
+    if (ui_init(disp, font, !strcmp(lang, "en"), prod_zh, prod_en, repo) != 0)
         return 1;
 #ifdef ERHAI_UI_DEVICE
     if (charging)
