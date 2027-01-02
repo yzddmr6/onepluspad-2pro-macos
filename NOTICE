@@ -35,7 +35,7 @@ Source only; build outputs must not be distributed
   they are linked with the APSL-2.0 XNU kernel and Apple's own kernel
   extensions: drivers/board/erhai/keyboard (ErhaiKeyboard.cpp,
   PogoProtocol.h, PogoContacts.h, TrackpadFeatures.h, TrackpadMT.h,
-  BleContacts.h, BleReports.h),
+  BleContacts.h, BleReports.h, PrecisionDescriptor.h),
   drivers/soc/audio/SpeakerAmps.cpp, Aw88261.cpp, Aw88461.cpp and AwRegisters.h,
   drivers/soc/audio-input/Wcd9390.cpp, drivers/soc/dp/qmp-sm8750-dp.tbl,
   DpSource.h, DpStreamMath.h and DpDsc.h, drivers/soc/camera/SmartSens.h, SmartSensTables.h
