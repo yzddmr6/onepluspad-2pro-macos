@@ -3075,6 +3075,7 @@ bool baEvent(uint32_t id, const uint8_t *payload, uint32_t length)
       gBa.tid[d.tid].delba = true;
       gBa.tid[d.tid].delbaReason = d.reason;
       gBa.tid[d.tid].descTaken = false;
+      gBa.tid[d.tid].queueSent = false;
     }
   }
   return true;
@@ -5844,8 +5845,9 @@ __attribute__((noinline)) void phyTurn()
 // Boot 10s: one block-ack step per turn while associated and the join's own outbox is empty (WifiBa.h). A request accepted: a
 // fresh queue descriptor of the pool with the window and the request's starting sequence, the firmware's reorder-queue command
 // with the window, then our ADDBA response (in the fourth frame buffer, one 128-byte slot per TID). Declined: the response alone.
-// A DELBA of the access point's: a fresh descriptor with the window of one and the command. A command the transport cannot take
-// now is tried at the next turn.
+// A DELBA of the access point's: a fresh descriptor with the window of one and the command. A queue that frames went past while AWDL
+// received (Dp::bypassed), once AWDL's filter is off: the same with its window size, because the old queue takes a frame 2048 or more
+// numbers ahead for an old one (IEEE 802.11, receive reordering). A command the transport cannot take now is tried at the next turn.
 __attribute__((noinline)) void baTurn(uint64_t now, bool stopping)
 {
   if (gBa.join != gSta.began) {
@@ -5856,43 +5858,48 @@ __attribute__((noinline)) void baTurn(uint64_t now, bool stopping)
     gBa.totalAccepted = acc;
     gBa.totalDeclined = dec;
     gBa.totalEnded = end;
+    gDp.bypassed = 0;
     return;
   }
   if (stopping || gSta.step != kStaAssociated || !gSta.vdevUp || gSta.disconnect || gSta.outLength) return;
   const StaDma &slots = gStaFrames[kAssocFrameBuffers - 1];
+  const bool queuesInUse = !gAwdlBridge || !gAwdlBridge->rxFilterDirty();
   for (uint32_t k = 0; k < kBaTids; ++k) {
     const uint32_t tid = (gBa.next + k) % kBaTids;
     BaTidState &t = gBa.tid[tid];
-    if (!t.pending && !t.delba) continue;
+    const bool behind = !t.pending && !t.delba && queuesInUse && (gDp.bypassed >> tid & 1u);
+    if (!t.pending && !t.delba && !behind) continue;
     gBa.next = (tid + 1) % kBaTids;
     const bool accept = t.pending && t.ans.accept;
-    if ((accept || t.delba) && !t.queueSent) {
+    const uint32_t window = accept ? t.ans.window : behind && t.active ? t.window : 1u;
+    if ((accept || t.delba || behind) && !t.queueSent) {
       if (!t.descTaken) {
         bool wrapped = false;
         if (!reoPoolTake(gReoPool, kReoQueueQosBytes, &t.qva, &t.qbus, &wrapped)) {
           note("level 8: block ack, TID %u: no queue memory (the pool is not set up): %s", tid,
-               t.delba ? "the window stays" : "the request is not answered");
+               accept ? "the request is not answered" : "the window stays");
           ++gBa.failed;
           t.pending = t.delba = false;
+          gDp.bypassed &= ~(1u << tid);
           return;
         }
         if (wrapped) note("level 8: the reorder queues' pool started again from its beginning (wrap %u)", gReoPool.wraps);
         t.descTaken = true;
-        reoQueueInit(t.qva, tid, t.delba ? 1u : t.ans.window, t.delba ? 0u : t.req.ssn);
+        reoQueueInit(t.qva, tid, window, accept ? t.req.ssn : 0u);
       }
-      const uint32_t window = t.delba ? 1u : t.ans.window;
       WmiWriter w;
       const uint32_t n = assocBuildReorderQueueSetup(w, gL8Out, sizeof gL8Out, gSta.options.vdevId, gSta.bssid, tid, t.qbus,
                                                      window);
       const int rc = n ? linkSendWmi(gLink, gL8Out, n) : -1;
       if (rc == 0) return;
+      gDp.bypassed &= ~(1u << tid);
       if (rc < 0) {
         note("level 8: block ack, TID %u: the reorder-queue command could not be sent", tid);
         ++gBa.failed;
         t.pending = t.delba = false;
         return;
       }
-      t.queueSent = true;
+      t.queueSent = t.descTaken = accept;
       if (t.delba) {
         t.delba = false;
         t.active = false;
@@ -5901,8 +5908,6 @@ __attribute__((noinline)) void baTurn(uint64_t now, bool stopping)
         ++gBa.totalEnded;
         note("level 8: block ack, TID %u: the access point ended its agreement (reason %u): the queue is back to a window of one",
              tid, t.delbaReason);
-        t.queueSent = false;
-        t.descTaken = false;
       }
       return;   // the response at the next turn
     }

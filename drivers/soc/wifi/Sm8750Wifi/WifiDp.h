@@ -148,6 +148,7 @@ struct Dp {
   uint32_t writes = 0;
   uint32_t reoCookieCfg = 0, wbmCookieConvert = 0;   // read back at programming, for the log (WifiHw.h)
   uint32_t probeGen = 0, probeIdleMisc = 0;          // block 0's two reads
+  uint32_t bypassed = 0;           // bit t: TID t's frames went to the non-monitor destination ring, past its reorder queue
   uint8_t errDstReasm[kDpReasmBytes] = {};           // an AWDL MSDU over several buffers of the non-monitor destination ring
   DpStats st;
 };
@@ -1097,6 +1098,8 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
       dp.st.lastErrDstLen = length;
       dp.st.lastErrDstFc = (length >= 2u && kRxDescBytes + pad + 2u <= kRxBufferBytes) ? get16(va + kRxDescBytes + pad)
                                                                                         : get16(va + kRxDescMpduFctrl);
+      if (cleanEth && isFirst && !(get32(va + kRxDescInfo13) & kRxDescMcbc))
+        dp.bypassed |= 1u << ((get32(va + kRxDescMpduInfo2) >> kRxDescTidShift) & kRxDescTidMask);
       bool delivered = false;
       if (!cleanEth) delivered = deliverOther(va, isFirst, isLast, cont, true, true, errAmsdu, deliverEx);
       else if (cont) errAmsdu = {};
