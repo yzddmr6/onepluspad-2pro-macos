@@ -2053,3 +2053,15 @@ done
 name = "gunyah-abi"
 paths = ["drivers/soc/virt/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/virt drivers/soc/virt/tests/abi_host.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "gunyah-memory"
+paths = ["drivers/soc/virt/"]
+run = '''
+# GunyahRm.h has arm64 hypercalls: the test has a stand-in for it, beside copies of the rest.
+src="$OUT/src"
+mkdir "$src"
+cp drivers/soc/virt/{GunyahMachine.h,GunyahMachine.cpp,GunyahAbi.h,Sm8750GunyahClient.h} "$src"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/virt/tests/fake -I"$src" drivers/soc/virt/tests/memory_host.cpp -o "$OUT/t"
+"$OUT/t"
+'''
