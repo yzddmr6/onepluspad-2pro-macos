@@ -1833,10 +1833,48 @@ void dcvsPollFaults(void *)
     if(g830.rings.failed())gpuRingFailed(nullptr);
     else if(g830.rings.overdue(GpuNow()))g830.recovery.report(A830FaultWatchdog,g830.rings.current());
 }
+IOLock *gDarkCxLock;
+bool gDarkCxLow;
+uint32_t gSavedPanelCxHlvl;
+uint64_t gDarkSinceNs;
+extern "C" void adreno830_display_cx_wake(void)
+{
+    if(!gDarkCxLock)return;
+    IOLockLock(gDarkCxLock);
+    gDarkSinceNs=0;
+    if(gDarkCxLow && !g830.power_state.suspended() && g830.power_bound && g830.host.drv2 && g830.host.res && (g830.host.held&Sm8750RpmhHeldRails)) {
+        (void)Sm8750RpmhHostRailsSet(&g830.host,g830.host.mx_hlvl,gSavedPanelCxHlvl);
+        gDarkCxLow=false;
+    }
+    IOLockUnlock(gDarkCxLock);
+}
+void updateDarkCxFloor(uint64_t now)
+{
+    if(!gDarkCxLock || g830.power_state.suspended() || !g830.power_bound || !g830.host.drv2 || !g830.host.res || !(g830.host.held&Sm8750RpmhHeldRails))return;
+    const bool dark=(__atomic_load_n(&pagani_screen_state,__ATOMIC_ACQUIRE)&1u)!=0;
+    IOLockLock(gDarkCxLock);
+    if(!dark) {
+        gDarkSinceNs=0;
+        if(gDarkCxLow && !g830.power_state.suspended()) {
+            (void)Sm8750RpmhHostRailsSet(&g830.host,g830.host.mx_hlvl,gSavedPanelCxHlvl);
+            gDarkCxLow=false;
+        }
+    } else if(!gDarkCxLow && !g830.power_state.suspended()) {
+        if(!gDarkSinceNs)gDarkSinceNs=now;
+        else if(now-gDarkSinceNs>=5000000000ull) {
+            gSavedPanelCxHlvl=g830.host.cx_hlvl;
+            if(Sm8750RpmhHostRailsIdle(&g830.host,A830HostMxVlvl,A830HostMxVlvl)==Sm8750RpmhOk)
+                gDarkCxLow=true;
+        }
+    }
+    IOLockUnlock(gDarkCxLock);
+}
 void dcvsEverySecond(void *)
 {
+    const uint64_t now=envNowNs(nullptr);
     g830.gpu.tick();
-    reportSlumbers(envNowNs(nullptr));
+    reportSlumbers(now);
+    updateDarkCxFloor(now);
     adreno830_status_memory(uint32_t(g830.gpu.wiredBytes()>>20),uint32_t(g830.budget_bytes>>20));
 }
 IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
@@ -1856,6 +1894,7 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
     const A830DcvsTable table={d->votes.level,d->votes.levels,b->ddr_kbps,b->ddr_levels};
     config.idleWindowMs=A830IdleWindowMs;
     gSlumbers={};
+    if(!gDarkCxLock)gDarkCxLock=IOLockAlloc();
     hostVotesToNeeds();
     A830DcvsOps ops={nullptr,dcvsPerfVote,dcvsPollFaults,dcvsEverySecond};
     d->tsens_io={nullptr,tsensRead};

@@ -40,6 +40,7 @@
 #include "Sm8750DisplayFollow.h"
 #include "SleepScanout.h"
 #include "DpuCold.h"
+#include "ColdMmcxRuntime.h"
 #if SM8750_DPU_COMMAND_PANEL
 #include "DpuBacklight.h"
 #include "DpuCommandPanel.h"
@@ -538,9 +539,13 @@ namespace {
 // ------------------------------------------------------------------------------------------------------------- system sleep
 IOMemoryMap *gSleepGcc, *gSleepDispcc, *gSleepIntf;
 bool gSleepTook;   // the sleep in progress took the display's power
+bool gRuntimeDark; // runtime display-off powered down scanout/link/mdss/MMCX
+bool gRuntimeMmcxDropped;
 IOLock *gSleepProbeLock;
 uint32_t gWakePending, gDispOnPending, gDispOffPending;
 uint32_t gWakeSeq, gDispOnSeq, gDispOffSeq;
+void runtimeDarkDown();
+void runtimeDarkUp();
 
 IOMemoryMap *sleepMap(uint64_t phys, uint32_t size, bool ro)
 {
@@ -611,9 +616,26 @@ void sleepProbeLoop(void *, wait_result_t)
     if (gDispOnPending) { gDispOnPending = 0; dispOn = true; }
     if (gDispOffPending) { gDispOffPending = 0; dispOff = true; }
     IOLockUnlock(gSleepProbeLock);
-    if (wake) sleepProbeMeasure("wake", ++gWakeSeq);
-    if (dispOn) sleepProbeMeasure("display-on", ++gDispOnSeq);
-    if (dispOff) sleepProbeMeasure("display-off", ++gDispOffSeq);
+    if (wake) {
+      if (!displayOff()) runtimeDarkUp();
+      sleepProbeMeasure("wake", ++gWakeSeq);
+    }
+    if (dispOn) {
+      runtimeDarkUp();
+      sleepProbeMeasure("display-on", ++gDispOnSeq);
+    }
+    if (dispOff && !dispOn) {
+      sleepProbeMeasure("display-off", ++gDispOffSeq);
+      uint64_t deadline = 0;
+      clock_interval_to_deadline(3000, kMillisecondScale, &deadline);
+      IOLockLock(gSleepProbeLock);
+      while (!gDispOnPending && !gWakePending &&
+             IOLockSleepDeadline(gSleepProbeLock, &gSleepProbeLock, deadline, THREAD_UNINT) != THREAD_TIMED_OUT) {
+      }
+      const bool stillOff = !gDispOnPending && !gWakePending;
+      IOLockUnlock(gSleepProbeLock);
+      if (stillOff) runtimeDarkDown();
+    }
   }
 }
 
@@ -942,6 +964,91 @@ void sleepScanoutPreSleep()
   }
   const IOReturn r = sm8750power::cancelSystemSleep("Sm8750Dpu", why);
   note("sleep scanout: the display is not powered down (%s): cancel of the sleep: %#x", why, unsigned(r));
+}
+
+uint32_t gRuntimeMmcxHeld;
+
+int coldMmcxRuntime(bool dropActive, uint32_t *held)
+{
+  return dpu_cold_mmcx::updateRuntimeMmcx(&gColdVotes, gColdMmcx.addr, &gRuntimeMmcxHeld, dropActive, held,
+                                          [](uint32_t addr, uint32_t data) {
+                                            const sm8750_rpmh_cmd c = {addr, data, 1u};
+                                            return sm8750_rpmh_write_batch(kRpmhActive, &c, 1);
+                                          });
+}
+
+void runtimeDarkDown()
+{
+  if (kPanelCommand || !gColdSnap) return;
+  displayPowerTake();
+  if (!displayOff() || externalHeld() || !displayPowered() || gSleepTook || gRuntimeDark) {
+    displayPowerGive();
+    return;
+  }
+  flipPanelBegin();
+  const char *gate = "closed";
+  const bool open = sleepClockOpen(&gate);
+  const auto out = sleep_scanout::stop(sleepLoadIntf, sleepStoreIntf, sleepDelay, open, gate, gSleepState);
+  if (!out.ok) {
+    flipPanelEnd(gAsleep);
+    note("runtime-dark: scanout stop skipped (%s)", out.why);
+    displayPowerGive();
+    return;
+  }
+  displayPowerSet(false);
+  const char *why = nullptr;
+  if (coldSleep(gSleepState.seq, &why)) {
+    gRuntimeDark = true;
+    scanoutBandwidth(false);
+    uint32_t held = 0;
+    const int mrc = coldMmcxRuntime(true, &held);
+    gRuntimeMmcxDropped = (mrc == Sm8750MmOk);
+    note("runtime-dark: powered down (scanout BW=0, active MMCX %s, held=%u)",
+         gRuntimeMmcxDropped ? "0" : "kept", held);
+    publish();
+    displayPowerGive();
+    return;
+  }
+  bool rebuilt = false;
+  if (coldWake(gSleepState.seq, &rebuilt)) {
+    if (gSleepState.stoppedMask) beforeScanout();
+    (void)sleep_scanout::start(sleepLoadIntf, sleepStoreIntf, sleepDelay, gSleepState);
+    if (rebuilt) cold::interruptsOn(gColdIo, *gColdSnap);
+    displayPowerSet(true);
+    flipPanelEnd(gAsleep);
+  }
+  note("runtime-dark: coldSleep failed (%s), restored", why ? why : "unknown");
+  displayPowerGive();
+}
+
+void runtimeDarkUp()
+{
+  displayPowerTake();
+  if (!gRuntimeDark) {
+    displayPowerGive();
+    return;
+  }
+  gRuntimeDark = false;
+  if (gRuntimeMmcxDropped) {
+    uint32_t held = 0;
+    (void)coldMmcxRuntime(false, &held);
+    gRuntimeMmcxDropped = false;
+  }
+  scanoutBandwidth(true);
+  bool rebuilt = false;
+  const bool powered = coldWake(gSleepState.seq, &rebuilt);
+  if (powered) {
+    if (gSleepState.stoppedMask) beforeScanout();
+    const auto out = sleep_scanout::start(sleepLoadIntf, sleepStoreIntf, sleepDelay, gSleepState);
+    if (rebuilt) cold::interruptsOn(gColdIo, *gColdSnap);
+    displayPowerSet(true);
+    flipPanelEnd(gAsleep);
+    note("runtime-dark: woken (%s)", out.why);
+  } else {
+    note("runtime-dark: wake FAILED");
+  }
+  publish();
+  displayPowerGive();
 }
 
 void sleepScanoutPostResume()

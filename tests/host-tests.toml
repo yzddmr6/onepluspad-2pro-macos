@@ -1322,6 +1322,11 @@ TURNIPMETAL_SOURCE="$t" bash drivers/soc/display/tests/run-host.sh
 '''
 
 [[test]]
+name = "display-cold-mmcx-runtime"
+paths = ["drivers/soc/display/Sm8750Dpu/ColdMmcxRuntime.h", "drivers/soc/display/Sm8750Dpu/DpuSlices.cpp", "drivers/soc/display/Sm8750Dpu/tests/cold_mmcx_runtime.cpp"]
+run = "c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/display/Sm8750Dpu -Idrivers/common/include drivers/soc/display/Sm8750Dpu/tests/cold_mmcx_runtime.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "display-swap-timeline"
 paths = ["drivers/soc/display/SwapChainTimeline.h", "drivers/soc/display/tests/swap-timeline.cpp"]
 run = "c++ -std=c++20 -O1 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/display drivers/soc/display/tests/swap-timeline.cpp -o $OUT/t && $OUT/t"
