@@ -22,3 +22,7 @@ com.apple.Sharing PINPairingAirDrop bool false once
 
 # Music streams songs as HLS, whose keys need the Secure Enclave. Without HLS it plays Apple's 256 kbps AAC files.
 com.apple.Music noHLS bool true once
+
+# On macOS 27.3.1 (26C91) with Reduce Transparency off, the glass menu style puts _NSGlassEffectWindow above
+# NSPopupMenuWindow; transparent gaps fall through to it and close the menu on touch (#1311). Revisit on newer macOS builds.
+.GlobalPreferences NSMenuUseGlassWindowStyle bool false once
