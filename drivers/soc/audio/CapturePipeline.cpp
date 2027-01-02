@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Full-duplex capture uses a distinct APM graph and the upper half of the PCM window.
+#include <string.h>
+#ifdef KERNEL
 #include <IOKit/IOService.h>
 #include "HardwareJobs.h"
+#include "Sm8750PowerContract.h"
+#include "Hardware.h"
+#endif
 #include "CapturePipeline.h"
 #include "Sm8750Audio/AudioCapture.h"
 #include "Sm8750Gpr.h"
-#include "Sm8750PowerContract.h"
-#include "Hardware.h"
 #include "AudioRecovery.h"
 #include "../audio-input/CaptureHardware.h"
 #include "ErhaiMicBoard.h"
@@ -35,6 +38,33 @@ GraphLeftovers graphLeft, clocksLeft;
 int16_t fifo[fifoFrames][channels];
 unsigned wr, rd, frames, level=100, starts, stops, dropped, prmReleased;
 bool mute;
+uint32_t attemptId, openedAttempt, readyEpoch, failedEpoch;
+bool calling;
+Sm8750InputSink sink;
+
+template<class F> void tell(F call) {
+    IOLockLock(lock);
+    const Sm8750InputSink s=sink;
+    calling=true;
+    IOLockUnlock(lock);
+    call(s);
+    IOLockLock(lock);
+    calling=false;
+    IOLockWakeup(lock,&calling,false);
+    IOLockUnlock(lock);
+}
+void notifyReady(uint32_t id) { tell([id](const Sm8750InputSink &s) { if(s.ready) s.ready(s.context,id); }); }
+void notifyStopped(uint32_t id) { tell([id](const Sm8750InputSink &s) { if(s.stopped) s.stopped(s.context,id); }); }
+void failOpenedAttempt() {
+    uint32_t failedId=0;
+    IOLockLock(lock);
+    if(want && epoch==openedEpoch && readyEpoch!=openedEpoch && failedEpoch!=openedEpoch) {
+        failedEpoch=openedEpoch;
+        failedId=openedAttempt;
+    }
+    IOLockUnlock(lock);
+    if(failedId) notifyStopped(failedId);
+}
 
 void state(Phase p, const char *label) {
     phase=p;
@@ -66,10 +96,9 @@ void idle() {
     state(Idle,!hardwareAvailable?"capture unavailable":dspLost?"waiting for the DSP to come back":"idle");
 }
 void closeClocks() {
-    if(dspLost) {
+    if(!clocksHeld || dspLost) {
         clocksHeld=false;
-        ar_seq_abort(&clocks,ArSeqErrDspDown,1);
-        state(ClockDown,"releasing capture PRM votes");
+        idle();
         return;
     }
     if(!sm8750power::llccIslandReady()) {
@@ -81,11 +110,12 @@ void closeClocks() {
     ar_seq_stop(&clocks);
     state(ClockDown,"releasing capture PRM votes");
 }
-bool stillWanted() {
+bool stillWanted(bool dspReady) {
+    if(!dspReady || dspLost) return false;
     IOLockLock(lock);
     bool keep=want && epoch==openedEpoch;
     IOLockUnlock(lock);
-    return keep && !dspLost;
+    return keep;
 }
 void openClocks() {
     if(clocksHeld) {
@@ -116,11 +146,12 @@ void cleanup(bool graphFirst) {
 void begin() {
     IOLockLock(lock);
     bool beginNow=needsStartLocked();
-    if(beginNow) { openedEpoch=epoch; attempted=true; frames=wr=rd=0; }
+    if(beginNow) { openedEpoch=epoch; openedAttempt=attemptId; attempted=true; frames=wr=rd=0; }
     IOLockUnlock(lock);
     if(!beginNow) return;
     if(!preparePcmWindow()) {
         service->setProperty("CaptureStartupPhase","PCM mapping unavailable");
+        failOpenedAttempt();
         return;
     }
     ar_mic_defaults(&plan);
@@ -144,6 +175,7 @@ void copyPeriod(const ArAnswer &answer) {
     const unsigned offset=pcmDirectionBytes+pump.last_slot*periodBytes+answer.offset;
     void *src=pcmAt(offset);
     dmaInvalidate(src,answer.data_bytes);
+    uint32_t readyId=0;
     IOLockLock(lock);
     if(want && epoch==openedEpoch) {
         unsigned discard=n>(fifoFrames-frames)?n-(fifoFrames-frames):0;
@@ -152,16 +184,21 @@ void copyPeriod(const ArAnswer &answer) {
         memcpy(fifo[wr],src,first*sizeof(fifo[0]));
         if(n>first) memcpy(fifo,static_cast<const int16_t *>(src)+first*channels,(n-first)*sizeof(fifo[0]));
         wr=(wr+n)%fifoFrames; frames+=n;
+        if(frames>=periodFrames && readyEpoch!=openedEpoch) {
+            readyEpoch=openedEpoch;
+            readyId=openedAttempt;
+        }
     }
     IOLockUnlock(lock);
+    if(readyId) notifyReady(readyId);
 }
 void stats() {
     service->setProperty("CaptureReturnedPeriods",pump.returned,32);
     service->setProperty("CaptureReturnedBytes",pump.returned_bytes,64);
     service->setProperty("CaptureDroppedFIFOFrames",dropped,32);
 }
-void runGraph(uint64_t now,bool allowCommand) {
-    bool wanted=stillWanted();
+void runGraph(uint64_t now,bool dspReady,bool allowCommand) {
+    bool wanted=stillWanted(dspReady);
     if(!wanted && graph.state==ArSeqIdle) ar_seq_abort(&graph,ArSeqErrAbort,0);
     if(graph.state==ArSeqUp && !wanted && (!streaming||!pump.in_flight)) {
         ar_seq_stop(&graph); streaming=false;
@@ -200,19 +237,38 @@ void runGraph(uint64_t now,bool allowCommand) {
         if(graph.error && graph.error!=ArSeqErrAbort) publishFailure(graph);
         graphLeft.closed(graph);
         if(graph.state==ArSeqDown) service->setProperty("CaptureGraphStops",++stops,32);
+        failOpenedAttempt();
         stats(); streaming=false; startJob(false);
     }
 }
 }
 bool initialize(IOService *owner,IOLock *sharedLock,Sm8750AdspChannel *ch,void (*notify)()) {
+    phase=Idle;
+    memset(&plan,0,sizeof plan); memset(&clocks,0,sizeof clocks);
+    memset(&graph,0,sizeof graph); memset(&pump,0,sizeof pump);
+    memset(fifo,0,sizeof fifo); memset(&sink,0,sizeof sink);
+    graphLeft.reset(); clocksLeft.reset();
+    deadline=lastStats=0;
+    epoch=openedEpoch=tokenBase=attemptId=openedAttempt=readyEpoch=failedEpoch=0;
+    want=attempted=dspLost=streaming=clocksHeld=cleaningGraph=mute=calling=false;
+    wr=rd=frames=starts=stops=dropped=prmReleased=0;
+    level=100;
     service=owner; lock=sharedLock; channel=ch;
     hardwareAvailable=initializeHardwareJobs(lock,notify);
     if(!hardwareAvailable) service->setProperty("CaptureStartupPhase","hardware work allocation failed");
     return hardwareAvailable;
 }
-void requestLocked(bool input) {
-    if(want==input) return;
-    want=input; ++epoch; frames=wr=rd=0;
+void bind(const Sm8750InputSink *to) {
+    IOLockLock(lock);
+    sink=to?*to:Sm8750InputSink{};
+    while(calling) IOLockSleep(lock,&calling,THREAD_UNINT);
+    IOLockUnlock(lock);
+}
+void requestLocked(int input) {
+    const bool on=input>0;
+    const uint32_t id=on?uint32_t(input):0;
+    if(want==on && (!on || attemptId==id)) return;
+    want=on; attemptId=id; ++epoch; frames=wr=rd=0;
 }
 unsigned popLocked(int16_t *plain,int16_t *recorded,unsigned count) {
     if(!want) return 0;
@@ -222,7 +278,7 @@ unsigned popLocked(int16_t *plain,int16_t *recorded,unsigned count) {
     if(first) memcpy(plain,fifo[rd],first*sizeof(fifo[0]));
     if(n>first) memcpy(plain+first*channels,fifo,(n-first)*sizeof(fifo[0]));
     rd=(rd+n)%fifoFrames; frames-=n;
-    if(mute) bzero(plain,n*sizeof(fifo[0]));
+    if(mute) memset(plain,0,n*sizeof(fifo[0]));
     const int32_t gain=sm8750_audio_input_q15(level);
     for(unsigned i=0;i<n*channels;++i) recorded[i]=sm8750_audio_recorded_sample(plain[i],gain,micboard::recording_makeup_q12);
     return n;
@@ -231,7 +287,7 @@ void controlLocked(int gain,int muted) {
     if(gain>=0) level=gain>100?100:gain;
     if(muted>=0) mute=muted!=0;
 }
-bool needsStartLocked() { return want && (!attempted || openedEpoch!=epoch); }
+bool needsStartLocked() { return want && failedEpoch!=epoch && (!attempted || openedEpoch!=epoch); }
 bool active() { return phase!=Idle; }
 bool commandPending() {
     return ((phase==ClockUp || phase==ClockDown) && clocks.state==ArSeqWaiting) ||
@@ -282,10 +338,21 @@ void packet(const uint8_t *bytes,unsigned size,const ArAnswer &a,int kind) {
         }
     }
 }
-void advance(uint64_t now,bool allowCommand) {
+void advance(uint64_t now,bool dspReady,bool allowCommand) {
+    if(!dspReady || !usable()) {
+        uint32_t failedId=0;
+        IOLockLock(lock);
+        if(want && readyEpoch!=epoch && failedEpoch!=epoch) {
+            failedEpoch=epoch;
+            failedId=attemptId;
+        }
+        IOLockUnlock(lock);
+        if(failedId) notifyStopped(failedId);
+    }
+    if(!dspReady && !active()) return;
     switch(phase) {
     case Idle:
-        if(usable()) begin();
+        if(dspReady && usable()) begin();
         return;
     case Cleanup: {
         ArSeq &s=cleaningGraph?graph:clocks;
@@ -296,35 +363,39 @@ void advance(uint64_t now,bool allowCommand) {
         if(!cleaningGraph) clocksHeld=false;
         IOLog("ErhaiAudio: capture %s cleanup %s, undo answers refused %u, unanswered %u\n",cleaningGraph?"graph":"clock",
               left.uncertain?"unconfirmed":"done",s.undo_errors,s.timeouts);
-        if(left.uncertain || !stillWanted()) { idle(); return; }
+        if(left.uncertain) failOpenedAttempt();
+        if(left.uncertain || !stillWanted(dspReady)) { idle(); return; }
         if(cleaningGraph && clocksLeft.uncertain) cleanup(false);
         else openClocks();
         return;
     }
     case ClockUp:
-        if(!stillWanted() && clocks.state==ArSeqIdle) ar_seq_abort(&clocks,ArSeqErrAbort,0);
+        if(!stillWanted(dspReady) && clocks.state==ArSeqIdle) ar_seq_abort(&clocks,ArSeqErrAbort,0);
         sendStep(clocks,now,allowCommand);
         if(clocks.state==ArSeqUp) {
             clocksHeld=true;
-            if(stillWanted()) startJob(true); else closeClocks();
+            if(stillWanted(dspReady)) startJob(true); else closeClocks();
         } else if(clocks.state==ArSeqFailed) {
             if(clocks.error!=ArSeqErrAbort) publishFailure(clocks);
             clocksLeft.closed(clocks);
+            failOpenedAttempt();
             idle();
         }
         return;
     case HardwareOn: {
-        if(!stillWanted() && !hasHardwareAction(captureHardwareOn)) { closeClocks(); return; }
+        const bool wanted=stillWanted(dspReady) && clocksHeld;
+        if(!wanted && !hasHardwareAction(captureHardwareOn)) { closeClocks(); return; }
         int result=runHardwareAction(captureHardwareOn,service);
         if(result!=ArLocalPending) {
             service->setProperty("CaptureHardwareOnResult",uint32_t(result),32);
-            if(!result && stillWanted()) startGraph();
+            if(result) failOpenedAttempt();
+            if(!result && wanted) startGraph();
             else startJob(false);
         }
         return;
     }
     case Graph:
-        runGraph(now,allowCommand);
+        runGraph(now,dspReady,allowCommand);
         return;
     case HardwareOff: {
         int result=runHardwareAction(captureHardwareOff,service);

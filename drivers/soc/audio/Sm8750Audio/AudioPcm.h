@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* The PCM transports under the macOS devices (Sm8750AudioDevice.cpp): one period at a time, interleaved at 48 kHz, S16 for the
  * built-in devices and the top 24 bits of 32 for the external display.
- * running() is called with the engine thread stopped; play() and capture() from that thread only. */
+ * running(context, output, input) is called under the device lock to start or stop each direction (input == 0 stops capture;
+ * input > 0 starts capture tagged with positive attempt ID uint32_t(input)); capture() runs from the input engine thread only. */
 #ifndef SM8750_AUDIO_PCM_H
 #define SM8750_AUDIO_PCM_H
 #include <stdint.h>
@@ -15,6 +16,12 @@ typedef struct Sm8750OutputSink {
     void (*stopped)(void *context, int failed);
     uint32_t (*pull)(void *context, void *stereo, uint32_t frames, uint64_t host_time);
 } Sm8750OutputSink;
+
+typedef struct Sm8750InputSink {
+    void *context;
+    void (*ready)(void *context, uint32_t attempt);
+    void (*stopped)(void *context, uint32_t attempt);
+} Sm8750InputSink;
 
 typedef struct Sm8750PcmTransport {
     const char *name;
@@ -32,8 +39,10 @@ typedef struct Sm8750PcmTransport {
     /* Independent digital input level/mute, applied after FIFO read and before
      * delivery to the mapped HAL ring. Does not change VA gain or clocks. */
     void (*input_control)(void *context, int level_percent, int mute);
-    /* Optional single-clock output consumer driven by hardware/DSP period completions; null keeps the host timer loop. */
+    /* Required for output devices: single-clock consumer driven by hardware/DSP period completions. */
     void (*bind_output)(void *context, const Sm8750OutputSink *sink);
+    /* Required for input devices: signals readiness on the first captured DSP period or early stop. */
+    void (*bind_input)(void *context, const Sm8750InputSink *sink);
 } Sm8750PcmTransport;
 
 /* ErhaiAudio.cpp: the DSP transport. */

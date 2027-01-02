@@ -487,12 +487,13 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 
 [[test]]
 name = "audio-recovery"
-paths = ["drivers/soc/audio/", "boards/erhai/board.toml"]
+paths = ["drivers/soc/audio/", "drivers/soc/audio-input/board-header.py", "drivers/soc/audio-input/CaptureHardware.h", "drivers/common/include/Sm8750AdspContract.h", "boards/erhai/board.toml"]
 run = '''
 python3 drivers/soc/audio/board-header.py boards/erhai/board.toml "$OUT/ErhaiAudioBoard.h"
-F="-Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/audio -Idrivers/soc/audio/Sm8750Audio -I$OUT"
+python3 drivers/soc/audio-input/board-header.py boards/erhai/board.toml "$OUT/ErhaiMicBoard.h"
+F="-Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/audio -Idrivers/soc/audio/Sm8750Audio -Idrivers/common/include -I$OUT"
 for f in AudioSequence Sm8750AudioReach Sm8750Gpr; do cc -std=c11 $F -c "drivers/soc/audio/Sm8750Audio/$f.c" -o "$OUT/$f.o"; done
-c++ -std=c++17 $F drivers/soc/audio/tests/recovery.cpp "$OUT/AudioSequence.o" "$OUT/Sm8750AudioReach.o" "$OUT/Sm8750Gpr.o" -o "$OUT/t"
+c++ -std=c++17 $F -pthread drivers/soc/audio/tests/recovery.cpp "$OUT/AudioSequence.o" "$OUT/Sm8750AudioReach.o" "$OUT/Sm8750Gpr.o" -o "$OUT/t"
 "$OUT/t"
 '''
 

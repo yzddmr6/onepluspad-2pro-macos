@@ -67,7 +67,8 @@ struct GraphLeftovers {
         handle = uncertain ? s.handle : 0;
     }
     void cleaned(const ArSeq &s) {
-        uncertain = s.timeouts != 0 || s.dsp_down;
+        if (s.dsp_down) { reset(); return; }
+        uncertain = s.timeouts != 0;
         if (!uncertain) handle = 0;
     }
     void reset() { uncertain = false; handle = 0; }

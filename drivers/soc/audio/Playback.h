@@ -227,7 +227,7 @@ private:
             Env::lock();
             const bool wanted=requested && epoch==opened;
             Env::unlock();
-            if(!leftovers.uncertain && wanted && begin(opened)) return;
+            if(!leftovers.uncertain && !seq.dsp_down && wanted && begin(opened)) return;
             route.release();
             if(wanted) notifyStopped();
             return;

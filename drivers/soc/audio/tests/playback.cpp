@@ -21,7 +21,7 @@ static struct Dsp {
     std::deque<std::vector<uint8_t>> answers;
     std::map<uint32_t, std::deque<GprPacket>> queued;    // WRITEs by the port they came from
     std::map<uint32_t, std::deque<std::vector<uint8_t>>> payloads;
-    unsigned inFlight = 0, handle = 0x70;
+    unsigned inFlight = 0, handle = 0x70, closes = 0;
     uint32_t refuse = 0, refuseTokens = 0;               // this opcode of that playback, once
     unsigned questions = 0;
     bool silent = false;                                 // questions get no answer
@@ -51,6 +51,7 @@ static struct Dsp {
             return;
         }
         CHECK(++inFlight == 1);   // one command at a time, whoever's
+        if (q.opcode == AR_OP_GRAPH_CLOSE) ++closes;
         uint32_t w[2] = {q.opcode, 0};
         if (q.opcode == refuse && isDisplay(q.token) == isDisplay(refuseTokens)) { w[1] = 1; refuse = 0; }
         if (q.opcode == AR_OP_GET_CFG) {
@@ -395,12 +396,38 @@ static void testLost() {
     CHECK(r.speakerDevice.ready == 2 && r.displayDevice.ready == 2);
 }
 
+// DSP loss during cleanup clears leftover state without reopening while the DSP is down.
+static void testCleanupLost() {
+    Rig r;
+    r.bothPlay();
+    dsp.refuse = AR_OP_GRAPH_STOP;
+    dsp.refuseTokens = kDisplayTokens;
+    r.display.requestLocked(false);
+    r.turns(10);
+    CHECK(properties["DisplayPlaybackUnconfirmedClose"] == 1);
+    r.display.requestLocked(true);
+    r.begin();
+    const unsigned stoppedBefore = r.displayDevice.stopped;
+    r.dspReady = false;
+    r.display.lost();
+    r.display.back();
+    r.turn();
+    CHECK(!r.display.active() && r.displayDevice.stopped > stoppedBefore);
+    r.dspReady = true;
+    const unsigned closesBefore = dsp.closes;
+    r.display.requestLocked(false);
+    r.display.requestLocked(true);
+    r.turns(20);
+    CHECK(dsp.closes == closesBefore && r.displayDevice.ready == 2 && r.display.active());
+}
+
 int main() {
     testTwo();
     testRefused();
     testPeriodError();
     testSilent();
     testCleanupSilent();
+    testCleanupLost();
     testHangs();
     testAsk();
     testNotContent();
