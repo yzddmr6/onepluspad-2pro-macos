@@ -52,6 +52,21 @@ struct PolicyState {
     }
 };
 
+// The calibration point of panel[first..last] nearest a code or a 16.16 nits value; beyond the range, its end.
+template <class Point>
+inline unsigned nearestPoint(const Point *panel, unsigned first, unsigned last, uint32_t value, bool byCode)
+{
+    auto at = [panel, byCode](unsigned n) -> uint32_t { return byCode ? panel[n].code : panel[n].nits; };
+    if (value <= at(first)) return first;
+    if (value >= at(last)) return last;
+    while (last - first > 1) {
+        unsigned mid = (first + last) / 2;
+        if (at(mid) < value) first = mid;
+        else last = mid;
+    }
+    return value - at(first) <= at(last) - value ? first : last;
+}
+
 template <class Io>
 inline bool readLampState(Io &io, unsigned i, LampState &s)
 {
