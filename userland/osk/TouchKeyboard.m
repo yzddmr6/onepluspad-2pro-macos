@@ -245,6 +245,26 @@ static void askApplication(ErhaiOskLook *look, pid_t under, NSArray *parts) {
     look->covered = onButton(parts, text);
 }
 
+// The colour under every key: KeyView fills each dirty rectangle with it.
+static NSColor *keyFill(void) {
+    return NSColor.unemphasizedSelectedContentBackgroundColor;
+}
+
+// Move a solid background with the keys so Core Animation can cull what they cover,
+// while the rest of the panel stays clear.
+@interface KeyBackground : NSView
+@end
+
+@implementation KeyBackground
+- (BOOL)wantsUpdateLayer {
+    return YES;
+}
+
+- (void)updateLayer {
+    self.layer.backgroundColor = keyFill().CGColor;
+}
+@end
+
 @interface KeyView : NSView
 @property TouchPart part;
 - (void)touches:(NSEvent *)event;
@@ -422,7 +442,7 @@ static Keyboard *keyboard;
 
 - (void)drawRect:(NSRect)dirty {
     const float width = (float)self.bounds.size.width, height = (float)self.bounds.size.height;
-    [NSColor.unemphasizedSelectedContentBackgroundColor setFill];
+    [keyFill() setFill];
     NSRectFill(dirty);
     if (keyboard.showsPad) {
         for (unsigned part = 0; part < kPadParts; ++part) {
@@ -522,8 +542,8 @@ static ErhaiOskRect caretOf(TouchKeyboardController *controller) {
         }
     }
     [self publish];
-    panels = @[[self newPanel], [self newPanel]];
-    views = @[panels[0].contentView.subviews[0], panels[1].contentView.subviews[0]];
+    views = @[[[KeyView alloc] initWithFrame:NSZeroRect], [[KeyView alloc] initWithFrame:NSZeroRect]];
+    panels = @[[self newPanelForKeys:views[0]], [self newPanelForKeys:views[1]]];
     putAboveLockScreen(panels);
     split = [NSUserDefaults.standardUserDefaults boolForKey:@"split"];
 
@@ -565,7 +585,7 @@ static ErhaiOskRect caretOf(TouchKeyboardController *controller) {
 }
 
 
-- (NSPanel *)newPanel {
+- (NSPanel *)newPanelForKeys:(KeyView *)keys {
     NSPanel *panel = [[NSPanel alloc] initWithContentRect:NSZeroRect styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
                                                   backing:NSBackingStoreBuffered defer:NO];
     panel.level = kCGAssistiveTechHighWindowLevel;
@@ -577,7 +597,12 @@ static ErhaiOskRect caretOf(TouchKeyboardController *controller) {
     panel.opaque = NO;
     panel.backgroundColor = NSColor.clearColor;
     panel.contentView.wantsLayer = YES;
-    [panel.contentView addSubview:[[KeyView alloc] initWithFrame:panel.contentView.bounds]];
+    KeyBackground *background = [[KeyBackground alloc] initWithFrame:panel.contentView.bounds];
+    background.wantsLayer = YES;
+    background.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    keys.frame = background.bounds;
+    [background addSubview:keys];
+    [panel.contentView addSubview:background];
     return panel;
 }
 
@@ -961,7 +986,7 @@ static ErhaiOskRect caretOf(TouchKeyboardController *controller) {
     typing = shown ? [NSTimer scheduledTimerWithTimeInterval:kTyping target:self selector:@selector(heedRealKeyboard) userInfo:nil repeats:YES] : nil;
 
     for (KeyView *view in views) {
-        CALayer *layer = view.layer;
+        CALayer *layer = view.superview.layer;
         const CGFloat height = view.frame.size.height, below = layer.superlayer.contentsAreFlipped ? height : -height;
         const CGFloat away = atTop ? -below : below;
         CABasicAnimation *slide = [CABasicAnimation animationWithKeyPath:@"transform.translation.y"];
@@ -984,7 +1009,7 @@ static ErhaiOskRect caretOf(TouchKeyboardController *controller) {
     if (slide.removedOnCompletion || shown) return;
     for (KeyView *view in views) {
         [view.window orderOut:nil];
-        [view.layer removeAnimationForKey:@"slide"];
+        [view.superview.layer removeAnimationForKey:@"slide"];
     }
     _showsPad = NO;
     [self letGo];
