@@ -135,7 +135,8 @@ typedef struct {
     TouchReport now;
     uint8_t fingers[kTouchKeyCount];
     uint8_t latched;  // modifiers tapped, kept down for the next key
-    uint8_t spent;    // modifiers that do not latch when they lift: a key went down with them, or this tap ended a latch
+    uint8_t spent;    // modifiers used with a key or tapped again: they do not latch when they lift
+    uint8_t tapModifier;  // successive taps of this modifier after the first are complete presses
     uint8_t taken;    // 1 + the key the latched modifiers went down with
 } TouchState;
 
@@ -173,10 +174,11 @@ static inline TouchReports touch_down(TouchState *s, unsigned key) {
     TouchReports out = {{{0, 0, {0}}}, 0};
     const uint8_t modifier = touch_modifier(key), usage = kTouchKeys[key].usage;
     const bool again = s->fingers[key]++ > 0;
+    s->tapModifier &= modifier;
     if (s->taken) touch_unlatch(s, &out);
     if (modifier) {
         if (again) return out;
-        if (s->latched & modifier) {
+        if ((s->latched | s->tapModifier) & modifier) {
             s->spent |= modifier;
             // A second press to the system as well: it counts them (Control twice for Dictation).
             touch_set(s, &s->now.modifiers, modifier, false, &out);
@@ -205,7 +207,9 @@ static inline TouchReports touch_up(TouchState *s, unsigned key, bool tapped) {
         if (s->taken == key + 1) touch_unlatch(s, &out);
     } else if (tapped && !(s->spent & modifier)) {
         s->latched |= modifier;
+        s->tapModifier = modifier;
     } else {
+        if (!tapped) s->tapModifier &= ~modifier;
         touch_set(s, &s->now.modifiers, modifier, false, &out);
     }
     return out;

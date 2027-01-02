@@ -7,7 +7,7 @@
 #include <set>
 #include <vector>
 
-enum : unsigned { kA = 0x04, kB = 0x05, kShift = 0xe1, kRightShift = 0xe5, kOption = 0xe2, kCommand = 0xe3 };
+enum : unsigned { kA = 0x04, kB = 0x05, kControl = 0xe0, kShift = 0xe1, kRightShift = 0xe5, kOption = 0xe2, kCommand = 0xe3 };
 
 static unsigned keyOf(unsigned usage) {
     for (unsigned key = 0; key < kTouchKeyCount; ++key)
@@ -190,7 +190,10 @@ static void testTappedModifiers() {
     assert(h.idle() && h.sent.size() == 4);
     for (unsigned i = 0; i < 4; ++i) assert(h.sent[i].modifiers == (i % 2 ? 0 : 2));
     // A tapped one that is then held belongs to the finger.
-    h.tap(kShift), h.down(kShift), h.tap(kA), h.tap(kB);
+    h = Hands{};
+    h.tap(kShift);
+    assert(h.has(kShift));
+    h.down(kShift), h.tap(kA), h.tap(kB);
     assert(h.has(kShift));
     h.up(kShift);
     assert(h.idle());
@@ -200,6 +203,51 @@ static void testTappedModifiers() {
     assert(h.has(kShift));
     h.tap(kA);
     assert(h.idle());
+}
+
+static void testRepeatedTaps() {
+    // Start Dictation, stop it, and either switch input sources or start it again.
+    for (bool restart : {false, true}) {
+        Hands h;
+        h.tap(kControl), h.tap(kControl), h.tap(kControl);
+        assert(h.idle());
+        if (restart) h.tap(kControl), h.tap(kControl);
+        const unsigned reports = restart ? 10 : 6;
+        assert(h.idle() && h.sent.size() == reports);
+        for (unsigned i = 0; i < reports; ++i) assert(h.sent[i].modifiers == (i % 2 ? 0 : 1));
+        h.down(kTouchGlobe);
+        assert(h.state.now.fn && !h.has(kControl));
+        h.up(kTouchGlobe);
+        h.tap(kControl), h.down(kA);
+        assert(h.has(kControl) && h.has(kA));
+        h.up(kA);
+        assert(h.idle());
+    }
+
+    // These keys keep the latch but interrupt the taps. Cancel it, then start a fresh shortcut.
+    for (unsigned key : {unsigned(kTouchGlobe), unsigned(kCommand)}) {
+        Hands h;
+        h.tap(kShift), h.tap(key), h.tap(kShift);
+        assert(!h.has(kShift));
+        h.tap(kShift), h.down(kA);
+        assert(h.has(kShift));
+        h.up(kA);
+        assert(h.idle());
+    }
+
+    Hands h;
+    h.tap(kControl), h.tap(kControl), h.down(kControl), h.tap(kA);
+    assert(h.has(kControl));
+    h.up(kControl);
+    h.tap(kControl);
+    assert(h.has(kControl));
+    h.tap(kControl), h.down(kControl), h.up(kControl, false);
+    h.tap(kControl);
+    assert(h.has(kControl));
+    h.tap(kControl);
+    assert(touch_release(&h.state).count == 0);
+    h.tap(kControl);
+    assert(h.has(kControl));
 }
 
 static void testHeldModifiers() {
@@ -341,6 +389,7 @@ int main() {
     testDescriptor();
     testKeys();
     testTappedModifiers();
+    testRepeatedTaps();
     testHeldModifiers();
     testRelease();
     testShortcut();
