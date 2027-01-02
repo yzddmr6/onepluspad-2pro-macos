@@ -125,7 +125,9 @@ protected:
 public:
     IOReturn setSystemProperties(OSDictionary *properties) override;
     uint32_t doubleClickMs() const { return __atomic_load_n(&clickMs, __ATOMIC_RELAXED); }
-    void post(const erhaitouch::stylus::PenEvent &pen);
+    void post(const erhaitouch::stylus::PenEvent &pen,
+              const erhaitouch::stylus::PenFeelConfig &feel,
+              erhaitouch::stylus::PenTiltFilter &tiltFilter);
 };
 OSDefineMetaClassAndStructors(ErhaiPenService, IOHIDEventService)
 
@@ -139,6 +141,7 @@ bool ErhaiPenService::handleStart(IOService *provider) {
         pairs = OSArray::withObjects(&first, 1);
     // The event system sends the modifier keys to a service that asks for them, as IOHIDSystem does: an NXEventExt carries its own.
     const bool ok = pairs && setProperty(kIOHIDDeviceUsagePairsKey, pairs) && setProperty(kIOHIDServiceGlobalModifiersUsageKey, 1, 32) &&
+                    setProperty(kIOHIDReportIntervalKey, 4166, 32) &&
                     setProperty(kIOHIDTransportKey, "SPI") && setProperty(kIOHIDProductKey, "NT36536 Active Pen") &&
                     setProperty(kIOHIDBuiltInKey, true);
     OSSafeReleaseNULL(pairs);
@@ -158,7 +161,9 @@ IOReturn ErhaiPenService::setSystemProperties(OSDictionary *properties) {
     return IOHIDEventService::setSystemProperties(properties);
 }
 
-void ErhaiPenService::post(const erhaitouch::stylus::PenEvent &pen) {
+void ErhaiPenService::post(const erhaitouch::stylus::PenEvent &pen,
+                           const erhaitouch::stylus::PenFeelConfig &feel,
+                           erhaitouch::stylus::PenTiltFilter &tiltFilter) {
     using namespace erhaitouch::stylus;
     const PenAxes &axes = pen.sample.axes;
     const uint16_t device = pen.eraser ? 2 : 1;
@@ -172,6 +177,7 @@ void ErhaiPenService::post(const erhaitouch::stylus::PenEvent &pen) {
     out.payload.flags = SInt32(__atomic_load_n(&modifiers, __ATOMIC_RELAXED));
     out.payload.service_id = getRegistryEntryID();
     if (pen.kind == PenEvent::Enter || pen.kind == PenEvent::Leave) {
+        tiltFilter.reset();
         out.payload.type = NX_TABLETPROXIMITY;
         out.extension.flags = NX_EVENT_EXTENSION_LOCATION_INVALID;
         data.proximity.vendorID = kVendorId;
@@ -188,11 +194,16 @@ void ErhaiPenService::post(const erhaitouch::stylus::PenEvent &pen) {
         NXTabletPointData point{};
         point.x = pen.sample.point.x;
         point.y = pen.sample.point.y;
-        point.buttons = (axes.flags & kTip ? NX_TABLET_BUTTON_PENTIPMASK : 0) |
+        const bool tipDown = (axes.flags & kTip) != 0;
+        point.buttons = (tipDown ? NX_TABLET_BUTTON_PENTIPMASK : 0) |
                         (axes.flags & kBarrel ? NX_TABLET_BUTTON_PENLOWERSIDEMASK : 0);
-        point.pressure = UInt16(axes.pressure * 65535 / kPressureMax);
-        point.tilt.x = tabletTilt(axes.tiltX);
-        point.tilt.y = tabletTilt(-axes.tiltY);
+        point.pressure = shapePressure16(axes.pressure, feel, tipDown);
+        int32_t fx = 0, fy = 0;
+        tiltFilter.update(axes.tiltX, -axes.tiltY, feel.tiltSmooth, fx, fy);
+        if (feel.tiltInvert & 1u) fx = -fx;
+        if (feel.tiltInvert & 2u) fy = -fy;
+        point.tilt.x = tabletTiltFixed(fx, feel.tiltMaxDeg);
+        point.tilt.y = tabletTiltFixed(fy, feel.tiltMaxDeg);
         point.deviceID = device;
         out.payload.location.x = SInt32(unitFloat(uint32_t(pen.sample.point.x), kXMax));
         out.payload.location.y = SInt32(unitFloat(uint32_t(pen.sample.point.y), kYMax));
@@ -260,9 +271,26 @@ class ErhaiTouchHID : public IOService {
     ErhaiPenService *pen=nullptr;
     erhaitouch::stylus::PenTracker penTracker{};
     erhaitouch::stylus::PenRange penRange{};
+    erhaitouch::stylus::PenTipGate penTipGate{};
+    erhaitouch::stylus::PenTiltFilter penTiltFilter{};
+    uint32_t penPressureMin = 24;
+    uint32_t penPressureMax = 15200;
+    uint32_t penPressureGamma = 100;
+    uint32_t penTiltMaxDeg = 60;
+    uint32_t penTiltSmooth = 3;
+    uint32_t penTiltInvert = 0;
+    uint32_t penPalmHoldMs = 180;
     uint32_t penWanted=0;
     uint8_t penApplied=0;
     bool penKnown=false;
+    uint32_t penHapticWanted=0;
+    bool penHapticApplied=false, penHapticKnown=false;
+    uint32_t gameModeWanted=0, gameModeRequested=0;
+    bool gameModeApplied=false, gameModeKnown=true;
+    static constexpr uint32_t kTuningUnset = ~0u;
+    uint32_t sensLevelWanted = 3, sensLevelApplied = kTuningUnset;
+    uint32_t smoothLevelWanted = 0, smoothLevelApplied = kTuningUnset;
+    uint32_t penJitterWanted = 0, penJitterApplied = kTuningUnset;
     uint32_t penAngle=0;
     uint64_t spiReadCount = 0, spiReadTotalUs = 0;
     uint32_t spiReadMaxUs = 0;
@@ -298,12 +326,131 @@ class ErhaiTouchHID : public IOService {
         if(ok)__atomic_store_n(&penApplied,applied,__ATOMIC_RELAXED);
         setProperty("ErhaiPenType",uint64_t(applied),32);
         setProperty("ErhaiPenScanError",!ok);
-        if(!applied)releasePen();
+        if(!applied){
+            penHapticApplied=false;
+            penHapticKnown=false;
+            sensLevelApplied=kTuningUnset;
+            smoothLevelApplied=kTuningUnset;
+            penJitterApplied=kTuningUnset;
+            setProperty("ErhaiPenHaptic",false);
+            releasePen(true);
+        }
         return ok;
     }
-    bool releasePen(){
-        penRange.near=false;
-        return penTracker.leave([this](const erhaitouch::stylus::PenEvent &e){if(pen)pen->post(e);});
+    void applyPenHaptic(bool wanted){
+        if(__atomic_load_n(&penApplied,__ATOMIC_RELAXED)==0){
+            penHapticApplied=false;
+            penHapticKnown=false;
+            setProperty("ErhaiPenHaptic",false);
+            return;
+        }
+        erhaitouch::stylus::hapticControlCommand(wanted,
+            [&](uint16_t command){nt36536_write_word(&spi,NT36536_HOST_COMMAND,command,2);});
+        penHapticApplied=wanted;
+        penHapticKnown=true;
+        setProperty("ErhaiPenHaptic",penHapticApplied);
+    }
+    bool applyGameMode(bool wanted){
+        const uint8_t cmd=wanted?erhaitouch::stylus::kCmdGameModeOn:erhaitouch::stylus::kCmdGameModeOff;
+        const bool ok=erhaitouch::stylus::hostCommand(cmd,
+            [&](uint8_t c){nt36536_write_word(&spi,NT36536_HOST_COMMAND,c,1);},
+            [&](){uint8_t value;nt36536_read(&spi,NT36536_HOST_COMMAND,&value,1);return value;},
+            [](unsigned ms){IOSleep(ms);});
+        gameModeKnown=true;
+        if(ok)gameModeApplied=wanted;
+        setProperty("ErhaiTouchGameMode",gameModeApplied);
+        setProperty("ErhaiTouchGameModeError",!ok);
+        return ok;
+    }
+    bool applyExtendCmd2(uint8_t sub,uint8_t val,const char *prop,const char *errProp,uint32_t &appliedField){
+        const bool ok=erhaitouch::stylus::extendCmd2Command(sub,val,
+            [&](uint32_t word){nt36536_write_word(&spi,NT36536_HOST_COMMAND,word,3);},
+            [&](){uint8_t value;nt36536_read(&spi,NT36536_HOST_COMMAND,&value,1);return value;},
+            [](unsigned ms){IOSleep(ms);});
+        if(ok){
+            appliedField=val;
+            setProperty(prop,uint64_t(val),32);
+        }
+        setProperty(errProp,!ok);
+        return ok;
+    }
+    void syncPenAndTuning(){
+        uint32_t want = __atomic_load_n(&penWanted, __ATOMIC_ACQUIRE);
+        const uint8_t applied = __atomic_load_n(&penApplied, __ATOMIC_RELAXED);
+        if (!penKnown || want != applied) {
+            if (!applyPenScan(uint8_t(want))) {
+                const uint32_t current = __atomic_load_n(&penApplied, __ATOMIC_RELAXED);
+                __atomic_compare_exchange_n(&penWanted, &want, current, false,
+                                            __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+            }
+        }
+        if (__atomic_load_n(&penApplied, __ATOMIC_RELAXED) != 0) {
+            const bool wantHaptic = __atomic_load_n(&penHapticWanted, __ATOMIC_ACQUIRE) != 0;
+            if (!penHapticKnown || wantHaptic != penHapticApplied) applyPenHaptic(wantHaptic);
+            struct TuningEntry {
+                uint8_t sub;
+                volatile uint32_t *wanted;
+                uint32_t *applied;
+                const char *prop;
+                const char *errProp;
+            } entries[] = {
+                {erhaitouch::stylus::kExt2SensLevel, &sensLevelWanted, &sensLevelApplied,
+                 "ErhaiTouchSensLevel", "ErhaiTouchSensLevelError"},
+                {erhaitouch::stylus::kExt2SmoothLevel, &smoothLevelWanted, &smoothLevelApplied,
+                 "ErhaiTouchSmoothLevel", "ErhaiTouchSmoothLevelError"},
+                {erhaitouch::stylus::kExt2PenJitter, &penJitterWanted, &penJitterApplied,
+                 "ErhaiPenJitter", "ErhaiPenJitterError"},
+            };
+            for (auto &e : entries) {
+                uint32_t w = __atomic_load_n(e.wanted, __ATOMIC_ACQUIRE);
+                if (w == kTuningUnset || w == *e.applied) continue;
+                if (!applyExtendCmd2(e.sub, uint8_t(w), e.prop, e.errProp, *e.applied)) {
+                    const uint32_t cur = *e.applied;
+                    __atomic_compare_exchange_n(e.wanted, &w, cur, false,
+                                                __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+                }
+            }
+        }
+        if (__atomic_load_n(&gameModeRequested, __ATOMIC_ACQUIRE) != 0) {
+            uint32_t wantGame = __atomic_load_n(&gameModeWanted, __ATOMIC_ACQUIRE);
+            const bool wantGameBool = wantGame != 0;
+            if (!gameModeKnown || wantGameBool != gameModeApplied) {
+                if (!applyGameMode(wantGameBool)) {
+                    const uint32_t current = gameModeApplied ? 1u : 0u;
+                    __atomic_compare_exchange_n(&gameModeWanted, &wantGame, current, false,
+                                                __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+                }
+            }
+        }
+    }
+    erhaitouch::stylus::PenFeelConfig loadFeelConfig() {
+        erhaitouch::stylus::PenFeelConfig cfg{};
+        cfg.pressureMin = __atomic_load_n(&penPressureMin, __ATOMIC_RELAXED);
+        cfg.pressureMax = __atomic_load_n(&penPressureMax, __ATOMIC_RELAXED);
+        cfg.pressureGamma = __atomic_load_n(&penPressureGamma, __ATOMIC_RELAXED);
+        cfg.tiltMaxDeg = __atomic_load_n(&penTiltMaxDeg, __ATOMIC_RELAXED);
+        cfg.tiltSmooth = __atomic_load_n(&penTiltSmooth, __ATOMIC_RELAXED);
+        cfg.tiltInvert = __atomic_load_n(&penTiltInvert, __ATOMIC_RELAXED);
+        cfg.palmHoldMs = __atomic_load_n(&penPalmHoldMs, __ATOMIC_RELAXED);
+        return erhaitouch::stylus::clampFeelConfig(cfg);
+    }
+    void publishFeelProps() {
+        const auto cfg = loadFeelConfig();
+        setProperty("ErhaiPenPressureMin", uint64_t(cfg.pressureMin), 32);
+        setProperty("ErhaiPenPressureMax", uint64_t(cfg.pressureMax), 32);
+        setProperty("ErhaiPenPressureGamma", uint64_t(cfg.pressureGamma), 32);
+        setProperty("ErhaiPenTiltMaxDeg", uint64_t(cfg.tiltMaxDeg), 32);
+        setProperty("ErhaiPenTiltSmooth", uint64_t(cfg.tiltSmooth), 32);
+        setProperty("ErhaiPenTiltInvert", uint64_t(cfg.tiltInvert), 32);
+        setProperty("ErhaiPenPalmHoldMs", uint64_t(cfg.palmHoldMs), 32);
+    }
+    bool releasePen(bool clearPalmHold = false){
+        if (clearPalmHold) penRange.clearPalmHold();
+        else penRange.near=false;
+        penTipGate.reset();
+        penTiltFilter.reset();
+        const auto feel = loadFeelConfig();
+        return penTracker.leave([this, &feel](const erhaitouch::stylus::PenEvent &e){if(pen)pen->post(e, feel, penTiltFilter);});
     }
     void movePen(const erhaitouch::stylus::PenSample &sensor){
         if(!penRange.near)penAngle=__atomic_load_n(&rotation.requested,__ATOMIC_RELAXED);
@@ -311,8 +458,11 @@ class ErhaiTouchHID : public IOService {
         __atomic_add_fetch(&penFrames,1u,__ATOMIC_RELAXED);
         if(!pen)return;
         sm8750_cpu_input_boost();sm8750_gpu_input_boost();sm8750_display_input();
-        penTracker.frame(erhaitouch::stylus::mapPen(sensor,penAngle),penRange.lastMs,pen->doubleClickMs(),
-                         [this](const erhaitouch::stylus::PenEvent &e){pen->post(e);});
+        const auto feel = loadFeelConfig();
+        erhaitouch::stylus::PenSample mapped = erhaitouch::stylus::mapPen(sensor, penAngle);
+        penTipGate.apply(mapped, feel);
+        penTracker.frame(mapped,penRange.lastMs,pen->doubleClickMs(),
+                         [this, &feel](const erhaitouch::stylus::PenEvent &e){pen->post(e, feel, penTiltFilter);});
     }
     static bool eventServicePublished(void *target, void *, IOService *service, IONotifier *);
     void publishNativeProps();
@@ -485,7 +635,7 @@ void ErhaiTouchHID::nativeStatus(char *out, size_t size) {
              "phase=%u wakes=%u reloads=%u skips=%u drained=%u "
              "irqlive=%u irqarmed=%u irqlatched=%u gpiolvl=%u intrcfg=%#x edges=%llu badcsum=%u "
              "pentype=%u penframes=%llu penrel=%u penf0=%u penbad=%u pengap=%u penlost=%u "
-             "spidma=%u spierr=%u",
+             "spidma=%u spierr=%u penhaptic=%u gamemode=%u",
              published ? 1u : 0u, screen.eventDriver, screen.displayIntegrated, screen.builtIn, screen.collection,
              screen.usagePage, screen.usage, uuid[0] ? uuid : "none", screen.uuidOnService,
              screen.router.reports,
@@ -504,7 +654,8 @@ void ErhaiTouchHID::nativeStatus(char *out, size_t size) {
              __atomic_load_n(&penReleases, __ATOMIC_RELAXED),
              __atomic_load_n(&penIdFrames, __ATOMIC_RELAXED),
              __atomic_load_n(&penBadChecksums, __ATOMIC_RELAXED), penRange.longestGapMs, penRange.lost,
-             spi.running ? 1u : 0u, spi.errors);
+             spi.running ? 1u : 0u, spi.errors,
+             penHapticApplied ? 1u : 0u, gameModeApplied ? 1u : 0u);
 }
 
 void ErhaiTouchHID::injectStatusLine(char *out, size_t size) {
@@ -544,7 +695,8 @@ void ErhaiTouchHID::processContacts(const InjectPoint *pts, unsigned count) {
         nc[outCount++] = NativeContact{uint8_t(id), pts[i].palm, pts[i].px, pts[i].py};
     }
     contactsDown = outCount != 0;
-    if (penRange.near) {
+    const uint32_t palmHold = __atomic_load_n(&penPalmHoldMs, __ATOMIC_RELAXED);
+    if (penRange.palmBlocked(nowMs(), palmHold)) {
         if (screen.hold(outCount)) publishNativeProps();
         return;
     }
@@ -663,6 +815,63 @@ IOReturn ErhaiTouchHID::setProperties(OSObject *properties) {
         messageClients(kIOMessageServicePropertyChange,const_cast<char *>(PEN_IN_USE));
         return kIOReturnSuccess;
     }
+    if(dict && dict->getObject("ErhaiPenHaptic")){
+        auto *haptic=OSDynamicCast(OSBoolean,dict->getObject("ErhaiPenHaptic"));
+        if(!haptic || dict->getCount()!=1)return kIOReturnBadArgument;
+        if(callerPrivilege(current_task())==CallerPrivilege::None)return kIOReturnNotPrivileged;
+        __atomic_store_n(&penHapticWanted,haptic->isTrue()?1u:0u,__ATOMIC_RELEASE);
+        kickWorker();
+        return kIOReturnSuccess;
+    }
+    if(dict && dict->getObject("ErhaiTouchGameMode")){
+        auto *gm=OSDynamicCast(OSBoolean,dict->getObject("ErhaiTouchGameMode"));
+        if(!gm || dict->getCount()!=1)return kIOReturnBadArgument;
+        if(callerPrivilege(current_task())==CallerPrivilege::None)return kIOReturnNotPrivileged;
+        __atomic_store_n(&gameModeWanted,gm->isTrue()?1u:0u,__ATOMIC_RELEASE);
+        __atomic_store_n(&gameModeRequested,1u,__ATOMIC_RELEASE);
+        kickWorker();
+        return kIOReturnSuccess;
+    }
+    if(dict){
+        struct FeelProp { const char *key; volatile uint32_t *target; uint32_t lo; uint32_t hi; };
+        const FeelProp feelProps[] = {
+            {"ErhaiPenPressureMin", &penPressureMin, 0, erhaitouch::stylus::kPressureMinMax},
+            {"ErhaiPenPressureMax", &penPressureMax, erhaitouch::stylus::kPressureMaxMin, uint32_t(erhaitouch::stylus::kPressureMax)},
+            {"ErhaiPenPressureGamma", &penPressureGamma, erhaitouch::stylus::kPressureGammaMin, erhaitouch::stylus::kPressureGammaMax},
+            {"ErhaiPenTiltMaxDeg", &penTiltMaxDeg, erhaitouch::stylus::kTiltMaxDegMin, erhaitouch::stylus::kTiltMaxDegMax},
+            {"ErhaiPenTiltSmooth", &penTiltSmooth, 0, erhaitouch::stylus::kTiltSmoothMax},
+            {"ErhaiPenTiltInvert", &penTiltInvert, 0, erhaitouch::stylus::kTiltInvertMask},
+            {"ErhaiPenPalmHoldMs", &penPalmHoldMs, 0, erhaitouch::stylus::kPalmHoldMaxMs},
+        };
+        for(const auto &fp : feelProps){
+            if(!dict->getObject(fp.key))continue;
+            auto *num=OSDynamicCast(OSNumber,dict->getObject(fp.key));
+            if(!num || dict->getCount()!=1)return kIOReturnBadArgument;
+            const uint64_t v=num->unsigned64BitValue();
+            if(v<fp.lo || v>fp.hi)return kIOReturnBadArgument;
+            if(callerPrivilege(current_task())==CallerPrivilege::None)return kIOReturnNotPrivileged;
+            __atomic_store_n(fp.target,uint32_t(v),__ATOMIC_RELEASE);
+            publishFeelProps();
+            return kIOReturnSuccess;
+        }
+        struct NumProp { const char *key; volatile uint32_t *target; };
+        const NumProp numProps[] = {
+            {"ErhaiTouchSensLevel", &sensLevelWanted},
+            {"ErhaiTouchSmoothLevel", &smoothLevelWanted},
+            {"ErhaiPenJitter", &penJitterWanted},
+        };
+        for(const auto &np : numProps){
+            if(!dict->getObject(np.key))continue;
+            auto *num=OSDynamicCast(OSNumber,dict->getObject(np.key));
+            if(!num || dict->getCount()!=1)return kIOReturnBadArgument;
+            const uint64_t v=num->unsigned64BitValue();
+            if(v>255)return kIOReturnBadArgument;
+            if(callerPrivilege(current_task())==CallerPrivilege::None)return kIOReturnNotPrivileged;
+            __atomic_store_n(np.target,uint32_t(v),__ATOMIC_RELEASE);
+            kickWorker();
+            return kIOReturnSuccess;
+        }
+    }
     auto *value = dict ? dict->getObject(PAT_PROPERTY) : nullptr;
     if (!value) return IOService::setProperties(properties);
     auto *number = OSDynamicCast(OSNumber, value);
@@ -700,7 +909,7 @@ bool ErhaiTouchHID::download(const uint8_t *image) {
     IOSleep(35);
     nt36536_write_word(&spi,NT36536_HOST_COMMAND,0x017b,2);
     uint8_t state = 0xff;
-    for (unsigned n=0; n<10; ++n) { IOSleep(10); nt36536_read(&spi,NT36536_HOST_COMMAND,&state,1); if (!state) {penKnown=false;applyPenScan();return true;} }
+    for (unsigned n=0; n<10; ++n) { IOSleep(10); nt36536_read(&spi,NT36536_HOST_COMMAND,&state,1); if (!state) {penKnown=false;penHapticKnown=false;penHapticApplied=false;gameModeKnown=false;gameModeApplied=false;sensLevelApplied=kTuningUnset;smoothLevelApplied=kTuningUnset;penJitterApplied=kTuningUnset;syncPenAndTuning();return true;} }
     return readFailed("pen mailbox", &state, 1);
 }
 
@@ -831,21 +1040,13 @@ uint32_t ErhaiTouchHID::serviceStep() {
         ErhaiTouchHID *self;
         void onSleep() {
             if (self->irqPin.ok) self->irqPin.mask();
-            self->releasePen();
+            self->releasePen(true);
             self->cancelAllTouches();
             self->spi.stop();
             self->ackPendingSleep();
         }
         void syncPen() {
-            uint32_t want = __atomic_load_n(&self->penWanted, __ATOMIC_ACQUIRE);
-            const uint8_t applied = __atomic_load_n(&self->penApplied, __ATOMIC_RELAXED);
-            if (!self->penKnown || want != applied) {
-                if (!self->applyPenScan(uint8_t(want))) {
-                    const uint32_t current = __atomic_load_n(&self->penApplied, __ATOMIC_RELAXED);
-                    __atomic_compare_exchange_n(&self->penWanted, &want, current, false,
-                                                __ATOMIC_RELEASE, __ATOMIC_RELAXED);
-                }
-            }
+            self->syncPenAndTuning();
         }
         bool checkFirmwareAlive() { return self->checkFirmwareAlive(); }
         bool reloadFirmware() { return self->reloadCascadeFirmware(); }
@@ -1026,6 +1227,7 @@ bool ErhaiTouchHID::start(IOService *provider) {
     nativeReset(screen.router);
     setProperty(PAT_PROPERTY, 0ULL, 32);
     setProperty("Built-In",true);
+    publishFeelProps();
     if (!IOService::start(provider)) { releaseBus(); return false; }
     pen=OSTypeAlloc(ErhaiPenService);
     if(!pen || !pen->init()){OSSafeReleaseNULL(pen);releaseBus();IOService::stop(provider);return false;}

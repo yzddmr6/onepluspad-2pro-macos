@@ -46,7 +46,8 @@ static void chargerMessage(void *pen, io_service_t service, natural_t type, void
     PenSession session;
     CBCentralManager *central;
     CBPeripheral *peer;
-    CBCharacteristic *version, *commands;
+    CBCharacteristic *version, *commands, *doubleClick, *batteryNotify;
+    bool commandsReady, doubleClickReady, batteryReady, notifyExpected, infoExpected, infoReady, initSent;
     NSTimer *scanEnd;
     NSString *stage, *failure;
     unsigned acknowledged;
@@ -63,6 +64,12 @@ static void chargerMessage(void *pen, io_service_t service, natural_t type, void
     IOServiceAddInterestNotification(port, charger, kIOGeneralInterest, chargerMessage, (__bridge void *)self, &interest);
     [NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:NSWorkspaceDidWakeNotification object:nil queue:nil
                                                             usingBlock:^(NSNotification *n) { (void)n; [self send:penActivate(&self->session)]; }];
+    [NSDistributedNotificationCenter.defaultCenter addObserverForName:@"org.erhai.pen.hapticChanged" object:nil queue:nil
+                                                           usingBlock:^(NSNotification *n) { (void)n; [self applyHapticPreference]; }];
+    [NSDistributedNotificationCenter.defaultCenter addObserverForName:@"org.erhai.pen.triggerFunctionVibe" object:nil queue:nil
+                                                           usingBlock:^(NSNotification *n) { [self triggerFunctionVibeFromNotification:n]; }];
+    [NSDistributedNotificationCenter.defaultCenter addObserverForName:@"org.erhai.pen.stopFunctionVibe" object:nil queue:nil
+                                                           usingBlock:^(NSNotification *n) { (void)n; [self stopFunctionVibe]; }];
     [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskTabletProximity handler:^(NSEvent *event) {
         if (event.enteringProximity) cursorToPanel();
     }];
@@ -94,16 +101,117 @@ static void chargerMessage(void *pen, io_service_t service, natural_t type, void
     } forKey:@"State"];
 }
 
+- (bool)hapticEnabled {
+    return [NSUserDefaults.standardUserDefaults boolForKey:@"HapticEnabled"];
+}
+
+- (uint8_t)hapticType {
+    const NSInteger t = [NSUserDefaults.standardUserDefaults integerForKey:@"HapticType"];
+    return (t >= 0 && t <= 3) ? (uint8_t)t : 0;
+}
+
+- (uint8_t)hapticLevel {
+    id obj = [NSUserDefaults.standardUserDefaults objectForKey:@"HapticLevel"];
+    if (!obj) return 5;
+    const NSInteger lv = [obj integerValue];
+    return (lv >= 0 && lv <= 5) ? (uint8_t)lv : 5;
+}
+
+- (uint8_t)pulseWave {
+    id obj = [NSUserDefaults.standardUserDefaults objectForKey:@"PulseWave"];
+    if (!obj) return 2;
+    const NSInteger v = [obj integerValue];
+    return (v >= 1 && v <= 4) ? (uint8_t)v : 2;
+}
+
+- (uint8_t)pulseStrength {
+    id obj = [NSUserDefaults.standardUserDefaults objectForKey:@"PulseStrength"];
+    if (!obj) return 255;
+    const NSInteger v = [obj integerValue];
+    return (v >= 0 && v <= 255) ? (uint8_t)v : 255;
+}
+
+- (uint8_t)pulseDuration {
+    id obj = [NSUserDefaults.standardUserDefaults objectForKey:@"PulseDuration"];
+    if (!obj) return 2;
+    const NSInteger v = [obj integerValue];
+    return (v >= 1 && v <= 255) ? (uint8_t)v : 2;
+}
+
+- (PenFrame)configuredDoubleTapVibeFrame {
+    return penFunctionVibeFrame([self pulseWave], [self pulseStrength], [self pulseDuration]);
+}
+
+- (bool)writeCommandFrame:(PenFrame)frame {
+    if (!commands || !peer) return false;
+    NSData *data = [NSData dataWithBytes:frame.bytes length:frame.size];
+    const bool noResp = (commands.properties & CBCharacteristicPropertyWriteWithoutResponse) != 0;
+    [peer writeValue:data forCharacteristic:commands
+                type:noResp ? CBCharacteristicWriteWithoutResponse : CBCharacteristicWriteWithResponse];
+    if (noResp) ++acknowledged;
+    return noResp;
+}
+
+- (void)triggerFunctionVibeFromNotification:(NSNotification *)note {
+    if (!(session.linked && !session.docked && commands && peer)) return;
+    PenFrame frame = [self configuredDoubleTapVibeFrame];
+    if ([note.object isKindOfClass:[NSString class]]) {
+        unsigned w = 0, s = 0, d = 0;
+        if (sscanf(((NSString *)note.object).UTF8String, "%u,%u,%u", &w, &s, &d) == 3 &&
+            w >= 1 && w <= 4 && s <= 255 && d <= 255) {
+            frame = penFunctionVibeFrame((uint8_t)w, (uint8_t)s, (uint8_t)d);
+        }
+    }
+    if ([self writeCommandFrame:frame]) [self record:nil error:nil];
+}
+
+- (void)stopFunctionVibe {
+    if (session.linked && commands && peer) {
+        if ([self writeCommandFrame:kPenFunctionVibeStop]) [self record:nil error:nil];
+    }
+}
+
+- (void)applyHapticPreference {
+    const bool enabled = [self hapticEnabled];
+    NSNumber *choice = [NSUserDefaults.standardUserDefaults objectForKey:@"ScanType"];
+    const int scanType = penScanType(session.docked, choice ? choice.intValue : -1, session.type);
+    io_service_t touch = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ErhaiTouchHID"));
+    if (touch) {
+        IORegistryEntrySetCFProperty(touch, CFSTR("ErhaiPenHaptic"),
+                                     (enabled && penInUse(&session, scanType)) ? kCFBooleanTrue : kCFBooleanFalse);
+        IOObjectRelease(touch);
+    }
+    if (session.linked && !session.docked && commands && peer) {
+        const PenFrame frame = penWriteVibeFrame([self hapticType], enabled ? [self hapticLevel] : 0);
+        if ([self writeCommandFrame:frame]) [self record:nil error:nil];
+    }
+}
+
 - (void)send:(PenFrames)out {
     NSNumber *choice = [NSUserDefaults.standardUserDefaults objectForKey:@"ScanType"];
     const int type = penScanType(session.docked, choice ? choice.intValue : -1, session.type);
+    const bool inUse = penInUse(&session, type);
+    const bool haptic = [self hapticEnabled];
+    bool hasLifted = false;
+    for (unsigned i = 0; i < out.count; ++i) {
+        if (out.frame[i].size == kPenLifted.size && !memcmp(out.frame[i].bytes, kPenLifted.bytes, kPenLifted.size))
+            hasLifted = true;
+    }
+    if (hasLifted && haptic && out.count < 4)
+        penAdd(&out, penWriteVibeFrame([self hapticType], [self hapticLevel]));
     io_service_t touch = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ErhaiTouchHID"));
-    IORegistryEntrySetCFProperty(touch, CFSTR("ErhaiPenType"), (__bridge CFNumberRef)@(type));
-    IORegistryEntrySetCFProperty(touch, CFSTR("ErhaiPenInUse"), penInUse(&session, type) ? kCFBooleanTrue : kCFBooleanFalse);
-    IOObjectRelease(touch);
-    for (unsigned i = 0; i < out.count; ++i)
-        [peer writeValue:[NSData dataWithBytes:out.frame[i].bytes length:out.frame[i].size]
-            forCharacteristic:commands type:CBCharacteristicWriteWithResponse];
+    if (touch) {
+        IORegistryEntrySetCFProperty(touch, CFSTR("ErhaiPenType"), (__bridge CFNumberRef)@(type));
+        IORegistryEntrySetCFProperty(touch, CFSTR("ErhaiPenInUse"), inUse ? kCFBooleanTrue : kCFBooleanFalse);
+        IORegistryEntrySetCFProperty(touch, CFSTR("ErhaiPenHaptic"), (inUse && haptic) ? kCFBooleanTrue : kCFBooleanFalse);
+        IOObjectRelease(touch);
+    }
+    if (!commands || !peer) return;
+    bool recorded = false;
+    for (unsigned i = 0; i < out.count; ++i) {
+        if ([self writeCommandFrame:out.frame[i]]) recorded = true;
+    }
+    if (recorded) [self record:nil error:nil];
 }
 
 - (void)dockChanged {
@@ -148,6 +256,8 @@ static void chargerMessage(void *pen, io_service_t service, natural_t type, void
     // Every peripheral of before is invalid once the radio went off.
     if (manager.state != CBManagerStatePoweredOn) {
         peer = nil;
+        version = commands = doubleClick = batteryNotify = nil;
+        commandsReady = doubleClickReady = batteryReady = notifyExpected = infoExpected = infoReady = initSent = false;
         if (penUnlink(&session)) [self send:(PenFrames){0}];
     }
     [self record:manager.state == CBManagerStatePoweredOn ? @"no pen yet" : @"Bluetooth is not available" error:nil];
@@ -164,7 +274,8 @@ static void chargerMessage(void *pen, io_service_t service, natural_t type, void
 - (void)centralManager:(CBCentralManager *)manager didConnectPeripheral:(CBPeripheral *)p {
     if (p != peer) return;
     [manager stopScan];
-    version = commands = nil;
+    version = commands = doubleClick = batteryNotify = nil;
+    commandsReady = doubleClickReady = batteryReady = notifyExpected = infoExpected = infoReady = initSent = false;
     p.delegate = self;
     [p discoverServices:nil];
     [self record:@"connected, reading its services" error:nil];
@@ -183,9 +294,15 @@ static void chargerMessage(void *pen, io_service_t service, natural_t type, void
 }
 
 - (void)peripheral:(CBPeripheral *)p didDiscoverServices:(NSError *)error {
-    CBService *pen = find(p.services, kPenService), *information = find(p.services, kPenDeviceInformation);
+    CBService *pen = find(p.services, kPenService);
+    CBService *information = find(p.services, kPenDeviceInformation);
+    CBService *notifyService = find(p.services, kPenServiceNotify);
     if (pen) {
+        notifyExpected = (notifyService != nil);
+        infoExpected = (information != nil);
         [p discoverCharacteristics:nil forService:information ?: pen];
+        if (information) [p discoverCharacteristics:nil forService:pen];
+        if (notifyService) [p discoverCharacteristics:nil forService:notifyService];
         return;
     }
     // A pen keeps one pairing per tablet: after it was paired in the other system it connects and offers nothing.
@@ -194,20 +311,9 @@ static void chargerMessage(void *pen, io_service_t service, natural_t type, void
     [central cancelPeripheralConnection:p];
 }
 
-- (void)peripheral:(CBPeripheral *)p didDiscoverCharacteristicsForService:(CBService *)service error:(NSError *)error {
-    CBService *pen = find(p.services, kPenService);
-    if (service != pen) {
-        version = find(service.characteristics, kPenFirmwareRevision);
-        [p discoverCharacteristics:nil forService:pen];
-        return;
-    }
-    commands = find(service.characteristics, kPenCommands);
-    [self record:commands ? @"asking for the pen's reports" : @"the pen has no command characteristic" error:error];
-    if (commands) [p setNotifyValue:YES forCharacteristic:commands];
-}
-
-- (void)peripheral:(CBPeripheral *)p didUpdateNotificationStateForCharacteristic:(CBCharacteristic *)c error:(NSError *)error {
-    (void)c;
+- (void)maybeFinishLink:(CBPeripheral *)p error:(NSError *)error {
+    if (initSent || !commandsReady || (notifyExpected && (!doubleClickReady || !batteryReady)) || (infoExpected && !infoReady)) return;
+    initSent = true;
     NSUserDefaults *store = NSUserDefaults.standardUserDefaults;
     penLinked(&session, [p.identifier isEqual:self.remembered] ? (int)[store integerForKey:@"PenType"] : 0);
     [store setObject:p.identifier.UUIDString forKey:@"Pen"];
@@ -217,8 +323,49 @@ static void chargerMessage(void *pen, io_service_t service, natural_t type, void
     else [self send:penFirmwareRead(&session, NULL)];
 }
 
+- (void)peripheral:(CBPeripheral *)p didDiscoverCharacteristicsForService:(CBService *)service error:(NSError *)error {
+    CBService *pen = find(p.services, kPenService);
+    CBService *notifyService = find(p.services, kPenServiceNotify);
+    if (service == pen) {
+        commands = find(service.characteristics, kPenCommands);
+        [self record:commands ? @"asking for the pen's reports" : @"the pen has no command characteristic" error:error];
+        if (commands) [p setNotifyValue:YES forCharacteristic:commands];
+    } else if (service == notifyService) {
+        doubleClick = find(service.characteristics, kPenDoubleClick);
+        batteryNotify = find(service.characteristics, kPenBatteryNotify);
+        if (doubleClick) [p setNotifyValue:YES forCharacteristic:doubleClick];
+        else doubleClickReady = true;
+        if (batteryNotify) [p setNotifyValue:YES forCharacteristic:batteryNotify];
+        else batteryReady = true;
+        if (doubleClickReady && batteryReady) [self maybeFinishLink:p error:error];
+    } else {
+        version = find(service.characteristics, kPenFirmwareRevision);
+        infoReady = true;
+        [self maybeFinishLink:p error:error];
+    }
+}
+
+- (void)peripheral:(CBPeripheral *)p didUpdateNotificationStateForCharacteristic:(CBCharacteristic *)c error:(NSError *)error {
+    if (c == commands) commandsReady = true;
+    if (c == doubleClick) doubleClickReady = true;
+    if (c == batteryNotify) batteryReady = true;
+    [self maybeFinishLink:p error:error];
+}
+
 - (void)peripheral:(CBPeripheral *)p didUpdateValueForCharacteristic:(CBCharacteristic *)c error:(NSError *)error {
-    (void)p;
+    if (c == doubleClick) {
+        if (penIsDoubleClick(c.value.bytes, c.value.length) && commands) {
+            if ([self writeCommandFrame:[self configuredDoubleTapVibeFrame]]) [self record:nil error:error];
+            else if (error) [self record:nil error:error];
+        } else if (error) {
+            [self record:nil error:error];
+        }
+        return;
+    }
+    if (c == batteryNotify) {
+        if (error) [self record:nil error:error];
+        return;
+    }
     if (c == version) {
         NSString *text = c.value ? [[NSString alloc] initWithData:c.value encoding:NSUTF8StringEncoding] : nil;
         [self send:penFirmwareRead(&session, text.UTF8String)];

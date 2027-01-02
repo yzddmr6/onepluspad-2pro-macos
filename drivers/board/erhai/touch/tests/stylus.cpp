@@ -73,12 +73,71 @@ int main(){
         // One lost frame changes nothing; frames that stop end the pen once, and the wait before that is bounded.
         PenRange range;
         assert(!range.expire(5000) && range.waitMs(5000,60000)==60000);
+        assert(!range.palmBlocked(50, 180)); // never seen yet -> must not block
         range.frame(1000);range.frame(1008);range.frame(1024);
+        assert(range.palmBlocked(1024, 0));
         assert(range.longestGapMs==16 && !range.expire(1123) && range.waitMs(1100,60000)==24 && range.waitMs(1100,2)==2);
         assert(range.expire(1124) && !range.near && !range.expire(9000) && range.lost==1);
+        // Post-lift palm cooldown holds for holdMs after lastMs (1024), then clears.
+        assert(range.palmBlocked(1203, 180) && !range.palmBlocked(1204, 180));
+        assert(!range.palmBlocked(1100, 0));
+        range.clearPalmHold();
+        assert(!range.palmBlocked(1100, 180));
         range.frame(9000);
         assert(range.near && range.longestGapMs==16);
     }
     unsigned polls=0;assert(!scanModeCommand(1,[](uint16_t){},[&](){++polls;return 0x7f;},[](unsigned){}));assert(polls==5);
-    puts("stylus frame, rotation and scan command PASS");
+
+    // Direct haptic feedback gate commands (50 7F 16 / 50 7F 17, no ACK poll).
+    {
+        unsigned writes = 0;
+        uint16_t got = 0;
+        hapticControlCommand(true, [&](uint16_t c){ got = c; ++writes; });
+        assert(writes == 1 && got == 0x167f);
+        hapticControlCommand(false, [&](uint16_t c){ got = c; ++writes; });
+        assert(writes == 2 && got == 0x177f);
+    }
+
+    // nvt_cmd_store mirror (game mode 0x7E / 0x7D).
+    {
+        unsigned writes = 0, reads = 0;
+        const uint8_t seq[] = {0x01, 0x7e, 0x00};
+        assert(hostCommand(kCmdGameModeOn,
+                           [&](uint8_t c){ assert(c == 0x7e); ++writes; },
+                           [&](){ return seq[reads++]; },
+                           [](unsigned ms){ assert(ms == 20); }));
+        assert(writes == 2 && reads == 3);
+        writes = 0; reads = 0;
+        assert(hostCommand(kCmdGameModeOff,
+                           [&](uint8_t c){ assert(c == 0x7d); ++writes; },
+                           [&](){ return ++reads == 1 ? uint8_t(0) : uint8_t(0x7d); },
+                           [](unsigned ms){ assert(ms == 20); }));
+        assert(writes == 1 && reads == 1);
+        assert(!hostCommand(0, [](uint8_t){ assert(false); }, [](){ return uint8_t(0); }, [](unsigned){}));
+        polls = 0;
+        assert(!hostCommand(kCmdGameModeOn, [](uint8_t){}, [&](){ ++polls; return uint8_t(0x7e); }, [](unsigned){}));
+        assert(polls == 5);
+    }
+
+    // nvt_extend_cmd2_store mirror (sensitivity 0x0C, smooth 0x0D, pen jitter 0x25).
+    {
+        const struct { uint8_t sub, val; uint32_t word; } cases[] = {
+            {kExt2SensLevel, 3, 0x00030c7fu},
+            {kExt2SmoothLevel, 5, 0x00050d7fu},
+            {kExt2PenJitter, 2, 0x0002257fu},
+        };
+        for (const auto &tc : cases) {
+            unsigned writes = 0, reads = 0;
+            const uint8_t seq[] = {0x02, 0x7f, 0x00};
+            assert(extendCmd2Command(tc.sub, tc.val,
+                                     [&](uint32_t w){ assert(w == tc.word); ++writes; },
+                                     [&](){ return seq[reads++]; },
+                                     [](unsigned ms){ assert(ms == 20); }));
+            assert(writes == 2 && reads == 3);
+        }
+        polls = 0;
+        assert(!extendCmd2Command(kExt2SensLevel, 3, [](uint32_t){}, [&](){ ++polls; return uint8_t(0x7f); }, [](unsigned){}));
+        assert(polls == 5);
+    }
+    puts("stylus frame, rotation, scan, haptic and tuning command PASS");
 }

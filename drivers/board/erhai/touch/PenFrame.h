@@ -74,12 +74,14 @@ constexpr uint32_t kPenGoneMs = 100;
 
 struct PenRange {
     bool near = false;
+    bool hasSeen = false;
     uint64_t lastMs = 0;
     uint32_t longestGapMs = 0, lost = 0;
 
     void frame(uint64_t nowMs) {
         if (near && nowMs - lastMs > longestGapMs) longestGapMs = uint32_t(nowMs - lastMs);
         near = true;
+        hasSeen = true;
         lastMs = nowMs;
     }
     // True once, when the frames stopped.
@@ -88,6 +90,16 @@ struct PenRange {
         near = false;
         ++lost;
         return true;
+    }
+    // True while the pen is in range or within post-lift palm cooldown.
+    bool palmBlocked(uint64_t nowMs, uint32_t holdMs) const {
+        if (near) return true;
+        if (!hasSeen || !holdMs || nowMs < lastMs) return false;
+        return (nowMs - lastMs) < holdMs;
+    }
+    void clearPalmHold() {
+        near = false;
+        hasSeen = false;
     }
     // The wait for the next frame, at most `idleMs`.
     uint32_t waitMs(uint64_t nowMs, uint32_t idleMs) const {
@@ -126,6 +138,57 @@ bool scanModeCommand(uint8_t penType,Write write,Read read,Sleep sleep){
     for(unsigned i=0;i<5;++i){
         if(state!=0x7f)write(uint16_t(0x7f)|(uint16_t(sub)<<8));
         sleep(20);state=read();if(!state)return true;
+    }
+    return false;
+}
+
+// Stock ColorOS OPD2413 oplus_bsp_tp_nt36536_noflash.ko nvt_mode_switch (mode=13):
+// direct 3-byte SPI write [0x50, 0x7F, sub] with NO ACK poll.
+// Node 38 = "3" (startFeedBackVibration) -> 0x16, "2" (stopFeedBackVibration) -> 0x17.
+constexpr uint8_t kPenHapticOn = 0x16;
+constexpr uint8_t kPenHapticOff = 0x17;
+
+template<class Write>
+void hapticControlCommand(bool enable, Write write) {
+    const uint8_t sub = enable ? kPenHapticOn : kPenHapticOff;
+    write(uint16_t(0x7f) | (uint16_t(sub) << 8));
+}
+
+// Stock host command constants from oplus_bsp_tp_nt36536_noflash.ko:
+// - nvt_enable_game_mode (nvt_mode_switch mode=7): 0x7E on / 0x7D off (nvt_cmd_store).
+// - nvt_sensitive_lv_set:  0x7F 0x0C <lv> (drawing = 3, default = 254).
+// - nvt_smooth_lv_set:     0x7F 0x0D <lv>.
+// - nvt_set_pen_jitter_para: 0x7F 0x25 <lv>.
+constexpr uint8_t kCmdGameModeOff = 0x7d;
+constexpr uint8_t kCmdGameModeOn = 0x7e;
+constexpr uint8_t kExt2SensLevel = 0x0c;
+constexpr uint8_t kExt2SmoothLevel = 0x0d;
+constexpr uint8_t kExt2PenJitter = 0x25;
+
+// Mirrors nvt_cmd_store (.text+0x2b90): 5 x 20 ms polls, rewriting cmd if state != cmd.
+template<class Write, class Read, class Sleep>
+bool hostCommand(uint8_t cmd, Write write, Read read, Sleep sleep) {
+    if (!cmd) return false;
+    uint8_t state = 0;
+    for (unsigned i = 0; i < 5; ++i) {
+        if (state != cmd) write(cmd);
+        sleep(20);
+        state = read();
+        if (!state) return true;
+    }
+    return false;
+}
+
+// Mirrors nvt_extend_cmd2_store (.text+0x73e8): writes [0x50, 0x7F, sub, value], 5 x 20 ms polls.
+template<class Write, class Read, class Sleep>
+bool extendCmd2Command(uint8_t sub, uint8_t value, Write write, Read read, Sleep sleep) {
+    const uint32_t word = uint32_t(0x7f) | (uint32_t(sub) << 8) | (uint32_t(value) << 16);
+    uint8_t state = 0;
+    for (unsigned i = 0; i < 5; ++i) {
+        if (state != 0x7f) write(word);
+        sleep(20);
+        state = read();
+        if (!state) return true;
     }
     return false;
 }
