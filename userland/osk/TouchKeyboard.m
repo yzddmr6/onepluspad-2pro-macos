@@ -774,14 +774,16 @@ static ErhaiOskRect caretOf(TouchKeyboardController *controller) {
 
 // The system tells how long ago the last key was, but not whose. One of ours that is held repeats.
 - (void)heedRealKeyboard {
-    if (rise.real || touch_holds(&state)) return;
-    if (uptime() - CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, kCGEventKeyDown) <= lastKey + kKeyComes) return;
+    if (touch_holds(&state)) return;
+    const NSTimeInterval key = uptime() - CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, kCGEventKeyDown);
+    if (!erhai_osk_real_key(&rise, key, lastKey + kKeyComes, pressed)) return;
     erhai_osk_typed(&rise);
     [self settle];
+    if (erhai_osk_locked_mode(rise.mode)) [self answer];
 }
 
 - (void)touchedElsewhere:(Contact (^)(void))reader {
-    [self heedRealKeyboard];
+    if (!erhai_osk_locked_mode(rise.mode)) [self heedRealKeyboard];  // on a locked screen this finger wins
     contact = reader;
     press = contact();
     pressed = uptime();
@@ -900,7 +902,10 @@ static ErhaiOskRect caretOf(TouchKeyboardController *controller) {
 - (void)readMode {
     uint64_t asked = 0;
     notify_get_state(modeToken, &asked);
-    erhai_osk_set_mode(&rise, (enum ErhaiOskMode)(asked & ERHAI_OSK_MODE_BITS));
+    if (!erhai_osk_set_mode(&rise, asked)) {
+        [self answer];
+        return;
+    }
     if (erhai_osk_locked_mode(rise.mode)) _showsPad = NO;  // there is a password to type
     [self screenChanged];
 }
