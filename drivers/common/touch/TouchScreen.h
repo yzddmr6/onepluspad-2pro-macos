@@ -53,7 +53,7 @@ struct TouchScreen {
     // True where the owner's published properties are out of date.
     bool adopt(IOService *service);
     bool sync(IOService *owner);
-    bool update(const NativeContact *contacts, unsigned count, int32_t width, int32_t height);
+    bool update(const NativeContact *contacts, unsigned count, int32_t width, int32_t height, uint64_t timestampAbs = 0);
     bool cancel();
     bool hold(unsigned count);
     // A display's UUID, true: the driver's thread must call sync().
@@ -61,7 +61,7 @@ struct TouchScreen {
 
 private:
     bool publish(IOService *owner, const char *text);
-    bool deliver(const NativeOut &out);
+    bool deliver(const NativeOut &out, uint64_t timestampAbs = 0);
 };
 
 }  // namespace sm8750touch

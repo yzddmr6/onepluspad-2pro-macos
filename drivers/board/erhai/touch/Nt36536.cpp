@@ -316,7 +316,7 @@ class ErhaiTouchHID : public IOService {
     }
     static bool eventServicePublished(void *target, void *, IOService *service, IONotifier *);
     void publishNativeProps();
-    void processContacts(const InjectPoint *pts, unsigned count);
+    void processContacts(const InjectPoint *pts, unsigned count, int32_t panelW, int32_t panelH, uint64_t timestampAbs = 0);
     void cancelAllTouches();
     void playInject();
     void kickWorker() {
@@ -533,7 +533,7 @@ void ErhaiTouchHID::cancelAllTouches() {
     if (screen.cancel()) publishNativeProps();
 }
 
-void ErhaiTouchHID::processContacts(const InjectPoint *pts, unsigned count) {
+void ErhaiTouchHID::processContacts(const InjectPoint *pts, unsigned count, int32_t panelW, int32_t panelH, uint64_t timestampAbs) {
     unsigned mask = 0;
     NativeContact nc[10];
     unsigned outCount = 0;
@@ -549,7 +549,7 @@ void ErhaiTouchHID::processContacts(const InjectPoint *pts, unsigned count) {
         return;
     }
     if (outCount) { sm8750_cpu_input_boost(); sm8750_gpu_input_boost(); sm8750_display_input(); }
-    if (screen.update(nc, outCount, height, width)) publishNativeProps();
+    if (screen.update(nc, outCount, panelW, panelH, timestampAbs)) publishNativeProps();
 }
 
 void ErhaiTouchHID::playInject() {
@@ -601,7 +601,7 @@ void ErhaiTouchHID::playInject() {
                      {uint8_t(pts[j].pressure ? kTip : 0), pts[j].pressure, 0, 0}});
         }
         if (penRange.expire(nowMs())) releasePen();
-        processContacts(pts, fingers);
+        processContacts(pts, fingers, height, width);
         ++frames;
         if (t >= sc.totalMs) break;
         // Pace synthetic keyframes to script timestamps (lenzhang/UniXNU-xiaomipad8pro@ba3f4c8).
@@ -612,7 +612,7 @@ void ErhaiTouchHID::playInject() {
     for (unsigned k = 0; k < 4 && (contactsDown || !nativeIdle(screen.router)); ++k) {
         if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE)) break;
         IOSleep(injectPeriodMs);
-        processContacts(nullptr, 0);
+        processContacts(nullptr, 0, height, width);
         ++frames;
     }
     ++injectPlayed;
@@ -709,7 +709,9 @@ bool ErhaiTouchHID::report() {
     // Touch contacts + checksum occupy bytes 0..64; read the 120-byte tail only while pen scan is active.
     const bool penActive = __atomic_load_n(&penApplied, __ATOMIC_RELAXED) != 0;
     const unsigned frameBytes = penActive ? sizeof(frame) : NT36536_TOUCH_BYTES;
-    const uint64_t t0 = mach_absolute_time();
+    // Capture sample time before bit-bang SPI so HID timestamps exclude bus transfer jitter.
+    const uint64_t sampleTime = mach_absolute_time();
+    const uint64_t t0 = sampleTime;
     if (spi.frames != reportFrame || !touch_spi_engine(&spi, NT36536_REPORT & 0x7f, nullptr, frame, frameBytes))
         nt36536_read(&spi, NT36536_REPORT, frame, frameBytes);
     uint64_t ns = 0;
@@ -753,9 +755,10 @@ bool ErhaiTouchHID::report() {
     }
     nt36536_contact contacts[NT36536_MAX_CONTACTS];
     InjectPoint pts[NT36536_MAX_CONTACTS];
-    const unsigned count = nt36536_contacts(frame, wide, width, height, contacts);
+    int32_t scale = 1;
+    const unsigned count = nt36536_contacts_scaled(frame, wide, width, height, contacts, &scale);
     for (unsigned i = 0; i < count; ++i) pts[i] = InjectPoint{contacts[i].id, false, contacts[i].x, contacts[i].y};
-    processContacts(pts, count);
+    processContacts(pts, count, height * scale, width * scale, sampleTime);
     return true;
 }
 

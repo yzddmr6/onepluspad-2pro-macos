@@ -86,11 +86,20 @@ int main() {
         CHECK(s.update(&tap, 1, 100, 100) && s.sent == 1 && s.router.downs == 1);
         const auto &r = host_hid::reports.back();
         CHECK(r.size() == kScreenReportBytes && r[0] == 1 && r[1] == 7 && r[2] == 1 && !r[3] && !r[4] && r[5] == 0xff && r[6] == 0x7f);
-        CHECK(!s.update(&tap, 1, 100, 100) && s.sent == 2);
+        CHECK(host_hid::reportTimes.back() == 0);
+        // Non-zero IRQ timestamp forwards via handleReportWithTime() and preserves sub-pixel scaling.
+        const NativeContact sub{3, false, 5, 995};
+        CHECK(!s.update(&sub, 1, 1000, 1000, 0x123456789ULL) && s.sent == 2);
+        CHECK(host_hid::reportTimes.back() == 0x123456789ULL);
+        const auto &rs = host_hid::reports.back();
+        const uint16_t sx = uint16_t(rs[3] | (rs[4] << 8));
+        const uint16_t sy = uint16_t(rs[5] | (rs[6] << 8));
+        CHECK(sx == screenScale(5, 1000) && sy == screenScale(995, 1000));
+        CHECK(!s.update(&tap, 1, 100, 100) && s.sent == 3);
         host_hid::result = kIOReturnOffline;
-        CHECK(!s.update(&tap, 1, 100, 100) && s.sent == 2 && s.dropped == 1 && !s.errors);
+        CHECK(!s.update(&tap, 1, 100, 100) && s.sent == 3 && s.dropped == 1 && !s.errors);
         host_hid::result = kIOReturnNoMemory;
-        CHECK(!s.update(&tap, 1, 100, 100) && s.sent == 3 && s.errors == 1);
+        CHECK(!s.update(&tap, 1, 100, 100) && s.sent == 4 && s.errors == 1);
         host_hid::result = kIOReturnSuccess;
 
         // The HID family may start its event service again.

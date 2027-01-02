@@ -253,23 +253,45 @@ static inline int nt36536_touch_checksum_ok(const uint8_t *report)
 }
 
 /* The contacts of a report whose checksum is right, from the sensor's width x height portrait axes to the landscape panel's.
- * Returns how many. */
-static inline unsigned nt36536_contacts(const uint8_t *report, int wide, int32_t width, int32_t height,
-                                        struct nt36536_contact out[NT36536_MAX_CONTACTS])
+ * In wide mode (1/10-pixel 16-bit sensor coordinates), preserves full 10x sub-pixel coordinates and writes *scale_out = 10
+ * (1 otherwise) so HID scaling avoids whole-pixel quantization. Returns how many. */
+static inline unsigned nt36536_contacts_scaled(const uint8_t *report, int wide, int32_t width, int32_t height,
+                                               struct nt36536_contact out[NT36536_MAX_CONTACTS], int32_t *scale_out)
 {
+    const int32_t scale = wide ? 10 : 1;
+    if (scale_out) *scale_out = scale;
+    if (width <= 0 || height <= 0 || width > INT32_MAX / scale || height > INT32_MAX / scale) return 0;
+    const int32_t max_x = width * scale;
+    const int32_t max_y = height * scale;
     unsigned count = 0, seen = 0;
     for (unsigned slot = 0; slot < NT36536_MAX_CONTACTS; ++slot) {
         const uint8_t *p = report + 6 * slot;
         const unsigned id = p[0] >> 3, status = p[0] & 7u;
         if (!id || id > NT36536_MAX_CONTACTS || (status != 1 && status != 2) || (seen & (1u << (id - 1)))) continue;
-        const int32_t x = wide ? ((p[1] << 8) | p[2]) / 10 : (p[1] << 4) | (p[3] >> 4);
-        const int32_t y = wide ? ((p[3] << 8) | p[4]) / 10 : (p[2] << 4) | (p[3] & 15);
-        if (x >= width || y >= height) continue;
+        const int32_t x = wide ? ((p[1] << 8) | p[2]) : ((p[1] << 4) | (p[3] >> 4));
+        const int32_t y = wide ? ((p[3] << 8) | p[4]) : ((p[2] << 4) | (p[3] & 15));
+        if (x >= max_x || y >= max_y) continue;
         seen |= 1u << (id - 1);
         out[count].id = (uint8_t)id;
         out[count].x = y;
-        out[count].y = width - 1 - x;
+        out[count].y = max_x - 1 - x;
         ++count;
+    }
+    return count;
+}
+
+/* Whole-pixel contacts for callers that work on integer panel coordinates (e.g. UEFI boot manager).
+ * Delegates to nt36536_contacts_scaled(): for raw_x in [0, 10*width), (10*width - 1 - raw_x) / 10 == width - 1 - (raw_x / 10). */
+static inline unsigned nt36536_contacts(const uint8_t *report, int wide, int32_t width, int32_t height,
+                                        struct nt36536_contact out[NT36536_MAX_CONTACTS])
+{
+    int32_t scale = 1;
+    const unsigned count = nt36536_contacts_scaled(report, wide, width, height, out, &scale);
+    if (scale > 1) {
+        for (unsigned i = 0; i < count; ++i) {
+            out[i].x /= scale;
+            out[i].y /= scale;
+        }
     }
     return count;
 }

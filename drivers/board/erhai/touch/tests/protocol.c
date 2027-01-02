@@ -130,6 +130,43 @@ static void test_report(void)
     }
 }
 
+static void put_wide_raw(uint8_t *report, unsigned slot, unsigned id, unsigned status, unsigned x10, unsigned y10)
+{
+    uint8_t *p = report + 6 * slot;
+    p[0] = (uint8_t)(id << 3 | status);
+    p[1] = (uint8_t)(x10 >> 8);
+    p[2] = (uint8_t)(x10 & 0xffu);
+    p[3] = (uint8_t)(y10 >> 8);
+    p[4] = (uint8_t)(y10 & 0xffu);
+}
+
+static void test_report_subpixel(void)
+{
+    uint8_t report[NT36536_TOUCH_BYTES] = {0};
+    struct nt36536_contact c[NT36536_MAX_CONTACTS];
+    int32_t scale = 0;
+
+    /* Wide mode preserves distinct 1/10-pixel positions within the same integer pixel and rejects >= 10x bounds. */
+    put_wide_raw(report, 0, 1, 1, 1004, 2007);   /* (100.4, 200.7) -> landscape (2007, 23999 - 1004 = 22995) */
+    put_wide_raw(report, 1, 2, 2, 1009, 2001);   /* (100.9, 200.1) -> landscape (2001, 23999 - 1009 = 22990) */
+    put_wide_raw(report, 2, 3, 2, 24000, 100);   /* out of bounds: must not claim id 3 */
+    put_wide_raw(report, 3, 3, 2, 23999, 33919); /* max valid corner -> landscape (33919, 0) */
+    put_wide_raw(report, 4, 4, 1, 0, 33920);     /* out of bounds y */
+    put_wide_raw(report, 5, 5, 1, 0, 0);         /* origin -> landscape (0, 23999) */
+    assert(nt36536_contacts_scaled(report, 1, 2400, 3392, c, &scale) == 4);
+    assert(scale == 10);
+    assert(c[0].id == 1 && c[0].x == 2007 && c[0].y == 22995);
+    assert(c[1].id == 2 && c[1].x == 2001 && c[1].y == 22990);
+    assert(c[2].id == 3 && c[2].x == 33919 && c[2].y == 0);
+    assert(c[3].id == 5 && c[3].x == 0 && c[3].y == 23999);
+
+    /* Non-wide mode keeps 1x coordinates identical to nt36536_contacts(). */
+    memset(report, 0, sizeof(report));
+    put(report, 0, 7, 1, 100, 200, 0);
+    assert(nt36536_contacts_scaled(report, 0, 2400, 3392, c, &scale) == 1);
+    assert(scale == 1 && c[0].id == 7 && c[0].x == 200 && c[0].y == 2299);
+}
+
 int main(void)
 {
     test_download(0);
@@ -138,6 +175,7 @@ int main(void)
     test_failures();
     test_running();
     test_report();
+    test_report_subpixel();
     puts("touch protocol: passed");
     return 0;
 }

@@ -38,6 +38,7 @@ namespace host_hid {
 inline bool failStart = false;
 inline IOReturn result = kIOReturnSuccess;
 inline std::vector<std::vector<uint8_t>> reports;
+inline std::vector<uint64_t> reportTimes;
 inline int attached = 0, registered = 0, terminated = 0;
 inline size_t reportsAtTerminate = 0;
 }
@@ -71,6 +72,13 @@ public:
 	IOReturn handleReport(IOMemoryDescriptor *report)
 	{
 		host_hid::reports.push_back(static_cast<IOBufferMemoryDescriptor *>(report)->bytes);
+		host_hid::reportTimes.push_back(0);
+		return host_hid::result;
+	}
+	IOReturn handleReportWithTime(uint64_t timeStamp, IOMemoryDescriptor *report)
+	{
+		host_hid::reports.push_back(static_cast<IOBufferMemoryDescriptor *>(report)->bytes);
+		host_hid::reportTimes.push_back(timeStamp);
 		return host_hid::result;
 	}
 	virtual IOReturn newReportDescriptor(IOMemoryDescriptor **) const = 0;

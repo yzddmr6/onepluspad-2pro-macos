@@ -128,10 +128,11 @@ bool TouchScreen::sync(IOService *owner) {
     return true;
 }
 
-bool TouchScreen::deliver(const NativeOut &out) {
+bool TouchScreen::deliver(const NativeOut &out, uint64_t timestampAbs) {
     for (unsigned i = 0; i < out.count; ++i) {
         memcpy(report->getBytesNoCopy(), out.report[i], kScreenReportBytes);
-        const IOReturn rc = device->handleReport(report);
+        const IOReturn rc = timestampAbs ? device->handleReportWithTime(timestampAbs, report)
+                                         : device->handleReport(report);
         if (rc == kIOReturnOffline) {
             __atomic_add_fetch(&dropped, 1u, __ATOMIC_RELAXED);
             continue;
@@ -143,11 +144,11 @@ bool TouchScreen::deliver(const NativeOut &out) {
     return out.noteCount != 0;
 }
 
-bool TouchScreen::update(const NativeContact *contacts, unsigned count, int32_t width, int32_t height) {
+bool TouchScreen::update(const NativeContact *contacts, unsigned count, int32_t width, int32_t height, uint64_t timestampAbs) {
     if (!device) return false;
     NativeOut out;
     nativeUpdate(router, contacts, count, width, height, out);
-    return deliver(out);
+    return deliver(out, timestampAbs);
 }
 
 bool TouchScreen::cancel() {
