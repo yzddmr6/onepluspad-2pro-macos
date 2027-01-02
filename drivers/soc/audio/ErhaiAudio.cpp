@@ -299,8 +299,9 @@ unsigned play(void *,const int16_t *,unsigned count) {
     return 0;
 }
 void bindOutput(void *,const Sm8750OutputSink *sink) { speakerPlayback.bind(sink); }
+void bindInput(void *,const Sm8750InputSink *sink) { erhaicapture::bind(sink); }
 const Sm8750PcmTransport transport={"Erhai AudioReach",nullptr,periodFrames*depth,240u*4u,
-                                    running,play,capture,control,inputControl,bindOutput};
+                                    running,play,capture,control,inputControl,bindOutput,bindInput};
 void displayRunning(void *,int out,int) {
     IOLockLock(lock);
     displayPlayback.requestLocked(out);
@@ -308,7 +309,7 @@ void displayRunning(void *,int out,int) {
 }
 void bindDisplayOutput(void *,const Sm8750OutputSink *sink) { displayPlayback.bind(sink); }
 const Sm8750PcmTransport displayTransport={"Erhai AudioReach DisplayPort",nullptr,periodFrames*depth,0,
-                                           displayRunning,nullptr,nullptr,nullptr,nullptr,bindDisplayOutput};
+                                           displayRunning,nullptr,nullptr,nullptr,nullptr,bindDisplayOutput,nullptr};
 
 // Sm8750Dp's thread. The link and its clock stay up until this returned: the DSP's graph closes first.
 void soundChanged(void *,Sm8750DpSound to,const Sm8750DpDisplay *shown) {
@@ -452,8 +453,7 @@ void worker(void *,wait_result_t) {
         const bool ready=!dsp.down && spfAnnounced;
         speakerPlayback.run(now,ready,!erhaicapture::commandPending() && !displayPlayback.commandPending(),periodTicks);
         displayPlayback.run(now,ready,!erhaicapture::commandPending() && !speakerPlayback.commandPending(),periodTicks);
-        if(probe.state==SpfReady || erhaicapture::active())
-            erhaicapture::advance(now,!speakerPlayback.commandPending() && !displayPlayback.commandPending());
+        erhaicapture::advance(now,ready,!speakerPlayback.commandPending() && !displayPlayback.commandPending());
         publishReady(ready,ready && erhaicapture::usable());
         IOLockLock(lock);
         // Run a pending new open after its previous graph has finished unwinding.
