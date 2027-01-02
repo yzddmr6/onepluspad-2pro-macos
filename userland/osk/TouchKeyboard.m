@@ -488,7 +488,7 @@ static ErhaiOskRect caretOf(TouchKeyboardController *controller) {
     BOOL shown, atTop;
 
     ErhaiOskRise rise;
-    NSTimeInterval lastKey;  // when one was last typed here, or its icon pressed, in the system's uptime
+    NSTimeInterval lastKey;  // since when a real keyboard's key counts, in the system's uptime
     NSTimer *typing;
     // Of the clients that have the focus, the last one to get it last. There can be two: the panel that offers a password comes beside
     // the password's field, and the next client before the last one leaves. Weak: one that dies with its application does not leave,
@@ -788,7 +788,7 @@ static ErhaiOskRect caretOf(TouchKeyboardController *controller) {
     erhai_osk_touched(&rise, press.count == 1 && !_showsPad && ![NSUserDefaults.standardUserDefaults boolForKey:@"IconOnly"]);  // the switch in boards/erhai/status-profile.json5
     if (rise.up != shown) [self settle];
     [self answer];
-    if (rise.mode != ERHAI_OSK_AUTO) return;
+    if (!erhai_osk_by_tap(&rise)) return;
     under = ownerAt(press);
     const Contact down = press;
     if (rise.watched) dispatch_async(applications, ^{ self->partsBelow = partsAt(down); });
@@ -900,7 +900,9 @@ static ErhaiOskRect caretOf(TouchKeyboardController *controller) {
 - (void)readMode {
     uint64_t asked = 0;
     notify_get_state(modeToken, &asked);
+    const enum ErhaiOskMode before = rise.mode;
     erhai_osk_set_mode(&rise, (enum ErhaiOskMode)(asked & ERHAI_OSK_MODE_BITS));
+    if (rise.mode != before && erhai_osk_by_tap(&rise)) lastKey = uptime();
     if (erhai_osk_locked_mode(rise.mode)) _showsPad = NO;  // there is a password to type
     [self screenChanged];
 }
