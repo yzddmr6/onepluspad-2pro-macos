@@ -38,7 +38,8 @@ static_assert(surface.maxY > 0 && surface.maxY / 2 <= 4095 && surface.maxY - sur
 static_assert(surface.left() >= -32768 && surface.bottom() >= -32768 &&
               surface.right() <= 32767 && surface.top() <= 32767, "D9 bounds exceed int16_t");
 
-constexpr int thumbApart = 25 * erhaiboard::touchpad_counts_per_mm;
+constexpr int thumbApartMM = 25;
+constexpr int thumbApart = thumbApartMM * erhaiboard::touchpad_counts_per_mm;
 
 // VoodooInputTransducer.h defines thumb=1 through little=5. The cover only has slots: index first, and the thumb, once it is
 // told apart, trades places with the last.

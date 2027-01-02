@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Synthetic HID 1.11 short items. Change one field or one collection at a time.
+#pragma once
+#include "PrecisionDescriptor.h"
+#include <cassert>
+#include <vector>
+
+namespace fixture {
+using Bytes = std::vector<uint8_t>;
+const Bytes keys = {
+    5,1,9,6,0xa1,1,0x85,1,5,7,0x19,0xe0,0x29,0xe7,0x15,0,0x25,1,0x75,1,0x95,8,0x81,2,
+    5,8,9,1,0x95,1,0x91,2,0x95,7,0x91,1,0xc0,
+    5,12,9,1,0xa1,1,0x85,2,9,0xcd,0x95,1,0x81,2,0x95,7,0x81,1,0xc0,
+    5,1,9,2,0xa1,1,0x85,3,9,0x30,9,0x31,0x15,0x81,0x25,127,0x75,8,0x95,2,0x81,6,0xc0
+};
+const Bytes config = {5,13,9,14,0xa1,1,0x85,10,9,0x52,0x15,0,0x25,3,0x75,8,0x95,1,0xb1,2,0xc0};
+inline Bytes pad(unsigned fingers = 1, uint8_t id = 6, uint8_t unit = 0x11) {
+    Bytes m{5,13,9,5,0xa1,1,0x85,id};
+    for (unsigned i = 0; i < fingers; ++i)
+        m.insert(m.end(), {5,13,9,0x22,0xa1,2,0x15,0,0x25,1,0x75,1,0x95,2,9,0x47,9,0x42,0x81,2,
+            0x75,6,0x95,1,0x25,63,9,0x51,0x81,2,5,1,0x75,16,0x26,0xff,15,0x55,14,0x65,unit,
+            0x35,0,0x46,0xe8,3,9,0x30,0x81,2,0x46,0xf4,1,9,0x31,0x81,2,0xc0});
+    m.insert(m.end(), {5,13,0x55,12,0x66,1,16,0x26,255,255,9,0x56,0x81,2,0x75,8,0x25,5,9,0x54,
+                       0x81,2,5,9,0x25,1,9,1,0x81,2,0xc0});
+    return m;
+}
+inline Bytes operator+(Bytes a, const Bytes &b) {
+    a.insert(a.end(), b.begin(), b.end());
+    return a;
+}
+struct Parsed {
+    erhaiptp::Layout layout{};
+    Bytes rest;
+    bool ok;
+    explicit Parsed(const Bytes &m) : rest(m.size()) {
+        static erhaiptp::Parser parser; // intentionally reused
+        unsigned size = 0;
+        ok = parser.parse(m.data(), unsigned(m.size()), layout, rest.data(), size);
+        assert(size <= m.size());
+        rest.resize(size);
+    }
+};
+}

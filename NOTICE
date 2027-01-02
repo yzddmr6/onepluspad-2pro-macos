@@ -35,7 +35,8 @@ Source only; build outputs must not be distributed
   they are linked with the APSL-2.0 XNU kernel and Apple's own kernel
   extensions: drivers/board/erhai/keyboard (ErhaiKeyboard.cpp,
   PogoProtocol.h, PogoContacts.h, TrackpadFeatures.h, TrackpadMT.h,
-  BleContacts.h, BleReports.h),
+  BleContacts.h, BleReports.h, PrecisionDescriptor.h, PrecisionContacts.h,
+  PrecisionInput.h, PrecisionTouchpad.cpp),
   drivers/soc/audio/SpeakerAmps.cpp, Aw88261.cpp, Aw88461.cpp and AwRegisters.h,
   drivers/soc/audio-input/Wcd9390.cpp, drivers/soc/dp/qmp-sm8750-dp.tbl,
   DpSource.h, DpStreamMath.h and DpDsc.h, drivers/soc/camera/SmartSens.h, SmartSensTables.h
@@ -530,6 +531,11 @@ Erhai keyboard cover
 
   BleContacts.h and BleReports.h describe the HID reports of the OnePlus
   Pad 2 Pro Keyboard (22d9:3869, device version 768) read from the device.
+
+  PrecisionDescriptor.h and PrecisionContacts.h follow Microsoft's Windows
+  Precision Touchpad and Configuration collections and linux-sm8750
+  e87020348141086978e542fcd9661fbf4359e82a drivers/hid/hid-multitouch.c.
+  The precision touchpad host fixtures are synthetic.
 
   The MT2 feature payload tables, contact placeholders and HID collection
   layout follow VoodooInput/VoodooInputSimulator/VoodooInputSimulatorDevice.cpp,
