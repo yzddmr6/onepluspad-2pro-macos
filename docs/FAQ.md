@@ -343,6 +343,7 @@ grep -E 'SMShoveStep|systemmigrationd' /var/log/install.log | tail -n 200
 | 锁屏延时 | 多了一项系统配置 | 没有安全芯片时系统会一熄屏就锁屏；有了这一项，锁屏按原生的延时 |
 | 隔空投送的配对码 | 关闭 | 用配对码时，同一个 Apple 账户的设备互相看不到，见[上文](#登录了-apple-账户隔空投送和接力能用吗) |
 | Apple Music 的 HLS 串流（`noHLS`） | 关闭 | “音乐”默认用的 HLS 串流需要 Apple 的安全芯片，在平板上播放不了；关闭后，歌曲改用 Apple 的 256 kbps AAC 文件，仍由系统校验订阅。只通过 HLS 提供的无损和杜比全景声不能用 |
+| 菜单玻璃子窗口（`NSMenuUseGlassWindowStyle`） | 关闭 | macOS 27.3.1（26C91）在未开启“降低透明度”时，会把菜单拆出上层的 `_NSGlassEffectWindow`，菜单项周围的透明区域会让触摸落到该层并关闭菜单；关闭后不再拆分该子窗口并恢复触摸点选（注销重登或重启一次生效）。如需恢复原生行为，执行 `sudo defaults write /Library/Preferences/.GlobalPreferences NSMenuUseGlassWindowStyle -bool true` |
 | 蓝牙 GATT MTU | 512（原生 527） | 官方键盘取下后走蓝牙时，它的 HID 报告描述符有 567 字节，超过 ATT 属性 512 字节的上限；MTU 为 517 时系统只读到前 516 字节，键盘和触控板都用不了。每次开机检查一遍 |
 | 后台服务：watchdogd、mobileactivationd、prngseedd，下载 Apple 智能模型的 modelcatalogd 和 ModelCatalogAgent，以及提示 macOS 更新的 SoftwareUpdateNotificationManager | 关闭 | 前三个在这台平板上跑起来有害：反复重启、让调用它们的程序一直等待，或者退出时让内核出错。macOS 把所有不是虚拟机的 Mac 都算作支持 Apple 智能，会给这里没有的神经网络引擎下载几 GB 的模型，所以不下载模型，Apple 智能的功能显示为模型不可用；Spotlight 和 Siri 照常可用。macOS 的更新在这里装不了，所以不提示。触控 ID、NFC、蜂窝等服务照常运行，自己发现没有硬件，和没有这些硬件的 Mac 一样。清单和每项的原因见 `image/disabled-jobs`。升级时也会在开机时关闭；新版本不再关闭的服务，升级后开机时重新打开 |
 
