@@ -22,3 +22,9 @@ com.apple.Sharing PINPairingAirDrop bool false once
 
 # Music streams songs as HLS, whose keys need the Secure Enclave. Without HLS it plays Apple's 256 kbps AAC files.
 com.apple.Music noHLS bool true once
+
+# Simulator runtimes mounted as Cryptex1 fail ginf anti-replay authentication without Apple's security chip, so CoreSimulator
+# falls back to a DMG mount while CoreSimulatorService's refresh timer keeps re-adding and unmounting it. Default new runtimes
+# to plain DMGs (as Intel Macs force), and disable the periodic Cryptex remount timer for already-registered runtimes.
+com.apple.CoreSimulator Cryptex1BundleDiskImageMode string mountAsDMG always
+com.apple.CoreSimulator RunScanAndPersonalizeToRemountCryptexRuntimes bool false always
