@@ -158,8 +158,14 @@ run = "cc -std=c17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 
 [[test]]
 name = "erhai-backlight"
-paths = ["drivers/board/erhai/backlight/"]
-run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/board/erhai/backlight drivers/board/erhai/backlight/tests/backlight.cpp -o $OUT/t && $OUT/t"
+paths = ["drivers/board/erhai/backlight/", "boards/erhai/board.toml"]
+run = '''
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/board/erhai/backlight drivers/board/erhai/backlight/tests/backlight.cpp -o "$OUT/t"
+"$OUT/t"
+python3 drivers/board/erhai/backlight/generate.py boards/erhai/board.toml "$OUT/ErhaiBacklightBoard.h"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/board/erhai/backlight -I"$OUT" drivers/board/erhai/backlight/tests/calibration.cpp -o "$OUT/c"
+"$OUT/c"
+'''
 
 [[test]]
 name = "erhai-pen-charger"

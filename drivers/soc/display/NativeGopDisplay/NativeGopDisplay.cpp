@@ -1420,9 +1420,12 @@ IOReturn NativeGopDisplay::swap_wait(IOMobileFramebufferUserClient *client, unsi
     IOLock *const waitLock = __atomic_load_n(&fSwapWaitLock, __ATOMIC_ACQUIRE);
     const bool offline = (__atomic_load_n(&at<uint8_t>(this, kHardwareStarted), __ATOMIC_ACQUIRE) & 1u) != 0 &&
                          __atomic_load_n(&at<uint32_t>(this, kHardwarePowered), __ATOMIC_ACQUIRE) == 0;
+    bool waits = true;
     if (waitLock) {
         IOLockLock(waitLock);
         fSwapTimeline.noteWaitForAll(swapID, options);
+        waits = gopswap::waitWakesPanel(options, fSwapTimeline.evaluate(swapID, options, timeout, fSwapTimeline.vblankCount,
+                                                                        anySwapQueueActive() || fSubmittingSwaps != 0).verdict);
         IOLockUnlock(waitLock);
     }
     if (!waitLock || offline || gopswap::isPowerWaitOption(options)) {
@@ -1432,7 +1435,7 @@ IOReturn NativeGopDisplay::swap_wait(IOMobileFramebufferUserClient *client, unsi
         return familyResult;
     }
 
-    if ((options & gopswap::kSwapWaitNonBlocking) == 0)
+    if (waits)
         dpuVsyncActivity();
 
     IOReturn result = kIOReturnSuccess;
@@ -1547,7 +1550,8 @@ IOReturn NativeGopDisplay::swap_submit(IOMFBSwapRec *rec, IOUserClient *client, 
         if (evicted != before)
             setProperty("swap-finishes-evicted", evicted, 64);
     }
-    dpuVsyncActivity();
+    if (!rec || gopswap::swapWakesPanel(reinterpret_cast<const uint8_t *>(rec)[kRecSwapLayers] & ((1u << kSwapLayerCount) - 1)))
+        dpuVsyncActivity();
     if (rec && fBacklightCallout)
         swapBrightness(reinterpret_cast<const uint8_t *>(rec));
     const IOReturn ret = IOMobileFramebufferLegacy::swap_submit(rec, client, out);

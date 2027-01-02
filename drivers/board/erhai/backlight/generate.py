@@ -29,13 +29,18 @@ def generate(board_path, destination):
         rows.append(f'{{{high}u, {codes[i]}}}')
     if len(rows) != 2048 or len(codes) != len(rows) or codes != sorted(codes) or codes[-1] != 2047:
         raise ValueError('Unexpected KTZ8868 calibration dimensions')
+    # The table's max is the panel's full SDR brightness, the top of the stock slider; the levels above it are the
+    # sunlight boost. A Mac's slider ends at its product maximum (lMaxProduct), so CoreBrightness gets the range up to max.
+    least, most = int(table.attrib['min']), int(table.attrib['max'])
+    if not 0 < least < most < len(rows):
+        raise ValueError('Unexpected panel calibration range')
     pins = ', '.join('{%d, %d}' % tuple(pair) for pair in board['i2c_pins'])
     sinks = sum(1 << bit for bit in board['led_sources'])
     lines = ['// Generated from the Erhai board and stock display calibration.',
              '#include <stdint.h>', f'constexpr uint64_t kTlmm = {board["tlmm"]:#x}ULL;',
              f'constexpr unsigned kPins[2][2] = {{{pins}}};',
              f'constexpr uint8_t kAddress = {board["address"]:#x}, kSinks = {sinks:#x};',
-             f'constexpr unsigned kMinLevel = {int(table.attrib["min"])}, kLastLevel = {len(rows)-1};',
+             f'constexpr unsigned kMinLevel = {least}, kLastLevel = {most};',
              f'constexpr unsigned kBootLevel = {board["default_level"]};',
              'struct CalPoint { uint32_t nits; uint16_t code; };',
              'constexpr CalPoint kPanel[] = {']

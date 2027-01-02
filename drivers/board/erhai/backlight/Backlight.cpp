@@ -135,16 +135,7 @@ struct LampArrayIo {
 };
 
 unsigned nearest(uint32_t value, bool byCode) {
-    unsigned first = kMinLevel, last = kLastLevel;
-    auto at = [byCode](unsigned n) -> uint32_t { return byCode ? kPanel[n].code : kPanel[n].nits; };
-    if (value <= at(first)) return first;
-    if (value >= at(last)) return last;
-    while (last - first > 1) {
-        unsigned mid = (first + last) / 2;
-        if (at(mid) < value) first = mid;
-        else last = mid;
-    }
-    return value - at(first) <= at(last) - value ? first : last;
+    return erhaibacklight::nearestPoint(kPanel, kMinLevel, kLastLevel, value, byCode);
 }
 
 }  // namespace
