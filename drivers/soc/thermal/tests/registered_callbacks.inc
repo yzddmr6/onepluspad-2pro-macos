@@ -275,7 +275,7 @@ void testInputBoost()
     boostInputNow();
     CHECK(hw.mmio == perf.levels[wantPerf].key && hw.mmio1 == prime.levels[wantPrime].key);
     CHECK(schedState.levelChanges[0] == 1 && schedState.levelChanges[1] == 1 && schedState.inputBoosts == 1);
-    CHECK(memoryPeak[0] == 3187 * 4000 && memoryPeak[1] == 3686 * 4000);
+    CHECK(memoryPeak[0] == 3187 * 4000 && memoryPeak[1] == 3187 * 4000);
     CHECK(tracker.boostFloorKhz(0, clockNow) == governor::kInputBoostFloorPerfKhz);
     CHECK(tracker.boostFloorKhz(1, clockNow) == governor::kInputBoostFloorPrimeKhz);
     CHECK(tracker.domainDemandKhz(1, clockNow, kPerfOpps[0], kPerfOpps[15], 0, 0) == governor::kInputBoostFloorPerfKhz);

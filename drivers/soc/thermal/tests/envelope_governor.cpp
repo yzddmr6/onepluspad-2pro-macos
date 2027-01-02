@@ -527,7 +527,7 @@ void testLowPowerCap()
     ds.maxLevel = primeCap;
     CHECK(ds.clampLevel(scmi::slowestAtLeast(prime, governor::boostTargetKhz(1))) == primeCap);
     ds.maxLevel = 15;
-    CHECK(prime.levels[ds.clampLevel(scmi::slowestAtLeast(prime, governor::boostTargetKhz(1)))].khz == 2438400u);
+    CHECK(prime.levels[ds.clampLevel(scmi::slowestAtLeast(prime, governor::boostTargetKhz(1)))].khz == 2246400u);
 }
 
 void testUninterruptedQuantumRise()

@@ -36,10 +36,10 @@ constexpr uint32_t kHandoffBoost = 384;
 constexpr uint32_t kRapidWakeBoost = 256;
 // Per-domain touch/keyboard/trackpad input boost for 200 ms (Linux cpu-boost's window), strictly subordinate to
 // thermalCapKhz via effectiveTargetKhz. Every touch frame renews it, so it holds both clusters through a whole gesture:
-// the lowest OPPs at or above 2.4 GHz, where the firmware's energy model prices a unit of work 25 % (Perf) and 41 %
-// (Prime) below 3.072 / 3.8016 GHz; demand above it still raises the clock.
+// the highest OPPs at or below kLowPowerCapKhz (Perf 2.4, Prime 2.2464 GHz), matching the efficiency knee below and
+// staying on kMemorySteps' 3187 MHz DDR step instead of crossing to 3686 MHz; demand above it still raises the clock.
 constexpr uint32_t kInputBoostFloorPerfKhz = 2400000;
-constexpr uint32_t kInputBoostFloorPrimeKhz = 2438400;
+constexpr uint32_t kInputBoostFloorPrimeKhz = 2246400;
 constexpr uint32_t kInputBoostDurationMs = 200;
 
 // Storage commands in flight ask for the same floor, on Prime only once it submits one: a thread that waits for the disk loads its
