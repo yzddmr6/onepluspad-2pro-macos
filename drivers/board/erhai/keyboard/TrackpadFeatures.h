@@ -180,7 +180,7 @@ struct Trackpad {
     }
 
     template<class Send>
-    void publish(const erhaiwire::Contacts &next, Send send) {
+    void publish(const erhaiwire::Contacts &next, Send send, int apart = thumbApart) {
         if (resync && delivered.occupied() && !deliver(delivered.released(), send)) return;
         // A palm that was never a finger is left out. A finger that turns palm keeps its slot, and
         // encode() marks it, so macOS drops that one and takes it back when the cover does.
@@ -188,7 +188,7 @@ struct Trackpad {
         for (unsigned i = 0; i < erhaiwire::Contacts::slotCount; ++i)
             if (filtered.slots[i].palm() && !delivered.slots[i].down()) filtered.slots[i].flags = 0;
         if (!filtered.occupied() && !delivered.occupied()) return;
-        filtered.findThumb(delivered, thumbApart);
+        filtered.findThumb(delivered, apart);
         deliver(filtered, send);
     }
 };
