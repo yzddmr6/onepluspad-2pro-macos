@@ -15,23 +15,45 @@ extern "C" {
 // The pen's own GATT service; the frames below are the stock system's on its one characteristic (#245, #564).
 #define kPenService "18092DBC-2A69-11EC-8D3D-0242AC130003"
 #define kPenCommands "18093046-2A69-11EC-8D3D-0242AC130003"
+#define kPenServiceNotify "18093398-2A69-11EC-8D3D-0242AC130003"
+#define kPenDoubleClick "180938AC-2A69-11EC-8D3D-0242AC130003"
+#define kPenBatteryNotify "180937BC-2A69-11EC-8D3D-0242AC130003"
 // Device Information Service, Firmware Revision String (Bluetooth SIG assigned numbers).
 #define kPenDeviceInformation "180A"
 #define kPenFirmwareRevision "2A26"
 
 typedef struct {
-    uint8_t size, bytes[5];
+    uint8_t size, bytes[6];
 } PenFrame;
 
 typedef struct {
     unsigned count;
-    PenFrame frame[3];
+    PenFrame frame[4];
 } PenFrames;
 
 static const PenFrame kPenStart = {5, {0x2c, 0x90, 0x01, 0x01, 0x01}};     // send to the screen, at 120 Hz
 static const PenFrame kPenLifted = {4, {0x2c, 0x39, 0x01, 0x01}};
 static const PenFrame kPenDocked = {4, {0x2c, 0x38, 0x01, 0x01}};
 static const PenFrame kPenAskFirmware = {4, {0x2c, 0x06, 0x01, 0x05}};     // the reply adds five bytes
+static const PenFrame kPenFunctionVibe = {6, {0x2c, 0x92, 0x01, 0x02, 0xff, 0x02}};  // immediate short vibration
+static const PenFrame kPenFunctionVibeStop = {6, {0x2c, 0x92, 0x01, 0x02, 0x00, 0x01}};  // stop continuous vibration
+
+// Direct motor pulse/continuous waveform:
+//   wave: 1..4 (waveform/driver slot), strength: 0..255 (linear amplitude),
+//   duration: 1..255 (discrete pulse code) or 0 (continuous vibrate mode until stopped).
+static inline PenFrame penFunctionVibeFrame(uint8_t wave, uint8_t strength, uint8_t duration) {
+    const uint8_t w = (wave >= 1 && wave <= 4) ? wave : 2;
+    return (PenFrame){6, {0x2c, 0x92, 0x01, w, strength, duration}};
+}
+
+// Writing feedback haptics: type 0=PENCIL, 1=ERASER, 2=BALLPEN, 3=PEN; level 0=off, 1..5=intensity.
+static inline PenFrame penWriteVibeFrame(uint8_t type, uint8_t level) {
+    return (PenFrame){5, {0x2c, 0x94, 0x02, (uint8_t)(type <= 3 ? type : 0), (uint8_t)(level <= 5 ? level : 5)}};
+}
+
+static inline bool penIsDoubleClick(const uint8_t *bytes, size_t size) {
+    return bytes && size >= 1 && bytes[0] == 0x01;
+}
 
 typedef struct {
     bool docked, linked;

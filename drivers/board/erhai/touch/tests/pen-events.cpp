@@ -141,5 +141,87 @@ int main() {
         const double error = asFloat(unitFloat(v, kXMax)) - double(v) / kXMax;
         assert(error <= 0 && error > -1.0 / (1 << 23));
     }
+
+    // Kernel-native pressure curve: exact identity at defaults, monotonic for soft/firm curves, safe clamping.
+    {
+        PenFeelConfig linear{};
+        linear.pressureMin = 0;
+        linear.pressureMax = kPressureMax;
+        linear.pressureGamma = 100;
+        assert(shapePressure16(0, linear, false) == 0);
+        assert(shapePressure16(1000, linear, false) == 0);
+        for (int32_t p = 1; p <= kPressureMax; p += 137) {
+            assert(shapePressure16(p, linear, true) == uint16_t(p * 65535 / kPressureMax));
+        }
+        assert(shapePressure16(kPressureMax, linear, true) == 65535);
+
+        PenFeelConfig soft = linear; soft.pressureGamma = 55;
+        PenFeelConfig firm = linear; firm.pressureGamma = 180;
+        const int32_t mid = kPressureMax / 2;
+        assert(shapePressure16(mid, soft, true) > shapePressure16(mid, linear, true));
+        assert(shapePressure16(mid, firm, true) < shapePressure16(mid, linear, true));
+        assert(shapePressure16(kPressureMax, soft, true) == 65535);
+        assert(shapePressure16(kPressureMax, firm, true) == 65535);
+
+        // Strict non-decreasing monotonicity across full range with custom min/max.
+        PenFeelConfig tuned{};
+        tuned.pressureMin = 60;
+        tuned.pressureMax = 14000;
+        tuned.pressureGamma = 75;
+        uint16_t prev = 0;
+        for (int32_t p = 30; p <= kPressureMax; p += 17) {
+            const uint16_t cur = shapePressure16(p, tuned, true);
+            assert(cur >= prev);
+            prev = cur;
+        }
+        assert(shapePressure16(14000, tuned, true) == 65535);
+        assert(shapePressure16(16384, tuned, true) == 65535);
+    }
+
+    // Tip-down / tip-up hysteresis gate blocks micro-touch noise while preserving smooth lift-off.
+    {
+        PenFeelConfig cfg{};
+        cfg.pressureMin = 40; // down > 40, up <= 20
+        PenTipGate gate;
+        PenSample s{{100, 200}, {kTip, 35, 0, 0}};
+        gate.apply(s, cfg);
+        assert(!gate.active && !(s.axes.flags & kTip) && s.axes.pressure == 0);
+        s = {{100, 200}, {kTip, 41, 0, 0}};
+        gate.apply(s, cfg);
+        assert(gate.active && (s.axes.flags & kTip) && s.axes.pressure == 41);
+        // Dipping between upThresh (20) and downThresh (40) stays down (hysteresis).
+        s = {{100, 200}, {kTip, 25, 0, 0}};
+        gate.apply(s, cfg);
+        assert(gate.active && (s.axes.flags & kTip) && s.axes.pressure == 25);
+        // Dropping to <= 20 releases cleanly.
+        s = {{100, 200}, {kTip, 20, 0, 0}};
+        gate.apply(s, cfg);
+        assert(!gate.active && !(s.axes.flags & kTip) && s.axes.pressure == 0);
+    }
+
+    // Tilt full-range scaling & sub-degree IIR convergence.
+    {
+        assert(tabletTiltScaled(60, 60) == INT16_MAX);
+        assert(tabletTiltScaled(-60, 60) == -INT16_MAX);
+        assert(tabletTiltScaled(60, 45) == INT16_MAX);
+        assert(tabletTiltScaled(-60, 45) == -INT16_MAX);
+        assert(tabletTiltScaled(45, 90) == 16383);
+
+        PenTiltFilter f;
+        int32_t fx = 0, fy = 0;
+        f.update(10, -20, 3, fx, fy);
+        assert(fx == (10 << 8) && fy == -(20 << 8)); // First sample snaps with zero lag
+        f.update(14, -24, 3, fx, fy);
+        assert(fx > (10 << 8) && fx < (14 << 8));
+        assert(fy < -(20 << 8) && fy > -(24 << 8));
+        for (int i = 0; i < 64; ++i) f.update(14, -24, 3, fx, fy);
+        assert(fx == (14 << 8) && fy == -(24 << 8)); // Exact zero steady-state error
+        f.update(30, -10, 0, fx, fy);
+        assert(fx == (30 << 8) && fy == -(10 << 8)); // smooth=0 bypasses filter
+        f.reset();
+        f.update(-5, 5, 4, fx, fy);
+        assert(fx == -(5 << 8) && fy == (5 << 8));
+    }
+
     puts("pen events PASS");
 }

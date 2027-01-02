@@ -84,6 +84,131 @@ constexpr int16_t tabletTilt(int32_t degrees) {
     return int16_t((fixed * INT16_MAX / 90) >> 16);
 }
 
+// Kernel-native stylus feel tuning bounds (pure integer / fixed-point, zero floating point).
+constexpr uint32_t kPressureMinMax = 4096;
+constexpr uint32_t kPressureMaxMin = 4096;
+constexpr uint32_t kPressureGammaMin = 35;
+constexpr uint32_t kPressureGammaMax = 300;
+constexpr uint32_t kTiltMaxDegMin = 30;
+constexpr uint32_t kTiltMaxDegMax = 90;
+constexpr uint32_t kTiltSmoothMax = 8;
+constexpr uint32_t kTiltInvertMask = 3;
+constexpr uint32_t kPalmHoldMaxMs = 600;
+
+struct PenFeelConfig {
+    uint32_t pressureMin = 0;            // 0..4096: tip-down threshold (tip-up hysteresis = pressureMin / 2)
+    uint32_t pressureMax = kPressureMax; // 4096..16384: raw pressure mapped to full 100% output
+    uint32_t pressureGamma = 100;        // 35..300: rational curve (100=linear, <100=soft, >100=firm)
+    uint32_t tiltMaxDeg = kTiltMax;      // 30..90: degrees mapped to +/-1.0 NX tilt (60 = full NT36536 range)
+    uint32_t tiltSmooth = 3;             // 0..8: sub-degree IIR smoothing on tilt ONLY (never XY/pressure)
+    uint32_t tiltInvert = 0;             // bit 0: invert X, bit 1: invert Y
+    uint32_t palmHoldMs = 180;           // 0..600: post-lift palm rejection cooldown in ms
+};
+
+inline PenFeelConfig clampFeelConfig(PenFeelConfig cfg) {
+    cfg.pressureMin = clamp(cfg.pressureMin, uint32_t{0}, kPressureMinMax);
+    cfg.pressureMax = clamp(cfg.pressureMax, kPressureMaxMin, uint32_t(kPressureMax));
+    if (cfg.pressureMax <= cfg.pressureMin) cfg.pressureMax = cfg.pressureMin + 1;
+    cfg.pressureGamma = clamp(cfg.pressureGamma, kPressureGammaMin, kPressureGammaMax);
+    cfg.tiltMaxDeg = clamp(cfg.tiltMaxDeg, kTiltMaxDegMin, kTiltMaxDegMax);
+    cfg.tiltSmooth = clamp(cfg.tiltSmooth, uint32_t{0}, kTiltSmoothMax);
+    cfg.tiltInvert &= kTiltInvertMask;
+    cfg.palmHoldMs = clamp(cfg.palmHoldMs, uint32_t{0}, kPalmHoldMaxMs);
+    return cfg;
+}
+
+// Converts 8.8 fixed-point degrees to NX signed 16-bit tilt over +/-maxDeg, clamped to [-INT16_MAX, INT16_MAX].
+constexpr int16_t tabletTiltFixed(int32_t degFixed8, uint32_t maxDeg) {
+    const uint32_t scale = clamp(maxDeg, kTiltMaxDegMin, kTiltMaxDegMax);
+    const int64_t scaled = (int64_t(degFixed8) * INT16_MAX) / (int64_t(scale) << 8);
+    return int16_t(clamp(scaled, int64_t(-INT16_MAX), int64_t(INT16_MAX)));
+}
+
+constexpr int16_t tabletTiltScaled(int32_t degrees, uint32_t maxDeg) {
+    return tabletTiltFixed(degrees << 8, maxDeg);
+}
+
+// Pure-integer monotonic rational pressure curve:
+//   t in [0, span], y = (65535 * 100 * t) / (100 * t + gamma * (span - t))
+// Exact identity (raw * 65535 / 16384) when pressureMin==0, pressureMax==16384, pressureGamma==100.
+inline uint16_t shapePressure16(int32_t rawPressure, const PenFeelConfig &rawCfg, bool tipActive) {
+    if (!tipActive || rawPressure <= 0) return 0;
+    const PenFeelConfig cfg = clampFeelConfig(rawCfg);
+    const uint32_t floorRaw = cfg.pressureMin / 2u;
+    const uint32_t clamped = uint32_t(clamp(rawPressure, int32_t(floorRaw), int32_t(cfg.pressureMax)));
+    const uint64_t t = uint64_t(clamped - floorRaw);
+    const uint64_t span = uint64_t(cfg.pressureMax - floorRaw);
+    if (!span) return 65535u;
+    const uint64_t num = 65535ULL * 100ULL * t;
+    const uint64_t den = 100ULL * t + uint64_t(cfg.pressureGamma) * (span - t);
+    const uint32_t out = den ? uint32_t(num / den) : 0u;
+    if (!out) return 1u;
+    return uint16_t(out > 65535u ? 65535u : out);
+}
+
+// Sub-degree 8.8 fixed-point IIR filter for tilt ONLY (eliminates 1-degree int8 steps without adding XY latency).
+struct PenTiltFilter {
+    bool active = false;
+    int32_t xFixed = 0;
+    int32_t yFixed = 0;
+
+    void reset() {
+        active = false;
+        xFixed = 0;
+        yFixed = 0;
+    }
+
+    void update(int32_t degX, int32_t degY, uint32_t smooth, int32_t &outXFixed, int32_t &outYFixed) {
+        const uint32_t s = clamp(smooth, uint32_t{0}, kTiltSmoothMax);
+        const int32_t tx = degX * 256;
+        const int32_t ty = degY * 256;
+        if (!active || s == 0) {
+            xFixed = tx;
+            yFixed = ty;
+            active = true;
+        } else {
+            const int32_t div = int32_t(s + 1);
+            auto step = [div](int32_t cur, int32_t target) -> int32_t {
+                const int32_t diff = target - cur;
+                if (!diff) return cur;
+                int32_t delta = diff / div;
+                if (!delta) delta = diff > 0 ? 1 : -1;
+                return cur + delta;
+            };
+            xFixed = step(xFixed, tx);
+            yFixed = step(yFixed, ty);
+        }
+        outXFixed = xFixed;
+        outYFixed = yFixed;
+    }
+};
+
+// Tip-down/tip-up hysteresis gate applied before PenTracker so micro-touch noise never emits phantom clicks.
+struct PenTipGate {
+    bool active = false;
+
+    void reset() { active = false; }
+
+    void apply(PenSample &sample, const PenFeelConfig &rawCfg) {
+        const PenFeelConfig cfg = clampFeelConfig(rawCfg);
+        const int32_t downThresh = int32_t(cfg.pressureMin);
+        const int32_t upThresh = int32_t(cfg.pressureMin / 2u);
+        const int32_t p = clamp(sample.axes.pressure, int32_t{0}, kPressureMax);
+        if (!active) {
+            active = (p > downThresh);
+        } else {
+            active = (p > upThresh);
+        }
+        if (active) {
+            sample.axes.flags |= kTip;
+            sample.axes.pressure = p;
+        } else {
+            sample.axes.flags &= uint8_t(~kTip);
+            sample.axes.pressure = 0;
+        }
+    }
+};
+
 // The bits of the float value/max, 0..1: the kernel is built without floating point.
 constexpr uint32_t unitFloat(uint32_t value, uint32_t max) {
     if (!value) return 0;

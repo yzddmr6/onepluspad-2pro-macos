@@ -76,4 +76,32 @@ int main() {
     receive(s, {0x2c, 0x06, 1, 5, 0x4d, 0x45, 0x04, 0x00, 0x12});
     assert(s.type == 5);
     assert(std::string(s.firmware) == "4D45.04.00.12");
+
+    // Haptic feedback frame sizing and encoding.
+    assert(sizeof(((PenFrame *)0)->bytes) == 6);
+    {
+        PenFrames vibe = {};
+        penAdd(&vibe, kPenFunctionVibe);
+        penAdd(&vibe, penFunctionVibeFrame(1, 0x80, 0x00)); // continuous vibrate mode
+        penAdd(&vibe, penFunctionVibeFrame(9, 0x40, 0x05)); // out-of-range wave clamps to 2
+        penAdd(&vibe, kPenFunctionVibeStop);
+        assert(hex(vibe) == "2c920102ff02 2c9201018000 2c9201024005 2c9201020001");
+    }
+    {
+        PenFrames wv = {};
+        penAdd(&wv, penWriteVibeFrame(0, 5));
+        penAdd(&wv, penWriteVibeFrame(3, 0));
+        penAdd(&wv, penWriteVibeFrame(9, 9));
+        assert(hex(wv) == "2c94020005 2c94020300 2c94020005");
+    }
+    // Double-click notification detection.
+    {
+        const uint8_t dc1[] = {0x01};
+        const uint8_t dc0[] = {0x00};
+        assert(penIsDoubleClick(dc1, sizeof(dc1)));
+        assert(!penIsDoubleClick(dc0, sizeof(dc0)));
+        assert(!penIsDoubleClick(dc1, 0));
+        assert(!penIsDoubleClick(nullptr, 1));
+    }
+    puts("pen session, haptic frames and double-click PASS");
 }
