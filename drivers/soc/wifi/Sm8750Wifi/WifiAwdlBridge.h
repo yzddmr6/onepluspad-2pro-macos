@@ -1584,4 +1584,45 @@ struct WifiAwdlBridge {
   }
 };
 
+// Bounded producer-to-ladder mailbox sized to kAwdlDataQueueCap (matching Sm8750SkywalkQueues::kDepth).
+// Draining stops before bridge.enqueueData() when bridge.dataQ is full so queued frames are never
+// counted as dropped on subsequent ladder turns.
+struct AwdlDataInbox {
+  static constexpr uint32_t kCap = kAwdlDataQueueCap;
+  AwdlDataItem items[kCap] = {};
+  uint32_t head = 0;
+  uint32_t count = 0;
+  uint32_t dropped = 0;
+
+  bool enqueueFrame(const uint8_t dstMac[6], uint16_t etherType, const uint8_t *payload, uint32_t len)
+  {
+    if (!dstMac || len > SM8750_WIFI_AWDL_MAX_PAYLOAD || (len && !payload)) return false;
+    if (count >= kCap) {
+      ++dropped;
+      return false;
+    }
+    AwdlDataItem &it = items[(head + count) % kCap];
+    macCopy(it.dstMac, dstMac);
+    it.etherType = etherType;
+    it.length = uint16_t(len);
+    if (len) __builtin_memcpy(it.payload, payload, len);
+    ++count;
+    return true;
+  }
+
+  void drainInto(WifiAwdlBridge &bridge)
+  {
+    while (count > 0 && bridge.dataCount < kAwdlDataQueueCap) {
+      const AwdlDataItem &d = items[head];
+      if (!bridge.enqueueData(d.dstMac, d.etherType, d.payload, d.length)) break;
+      head = (head + 1u) % kCap;
+      --count;
+    }
+    if (dropped) {
+      bridge.stats.tx_data_drop += dropped;
+      dropped = 0;
+    }
+  }
+};
+
 }  // namespace sm8750wifi

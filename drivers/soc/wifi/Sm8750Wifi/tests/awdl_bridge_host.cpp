@@ -1469,6 +1469,59 @@ static void testIdleRunningSleepAndImmediateWake()
   std::free(mem);
 }
 
+// Verify producer inbox matches kAwdlDataQueueCap (128) and never inflates stats.tx_data_drop on a full bridge queue.
+static void testDataInboxBurstAndNoDoubleDrop()
+{
+  auto bridge = std::make_unique<WifiAwdlBridge>();
+  auto inbox = std::make_unique<AwdlDataInbox>();
+  const uint8_t peerMac[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01};
+  uint8_t payload[1500] = {};
+  payload[0] = 0x60u;
+
+  // Invalid inputs fail without incrementing dropped.
+  assert(!inbox->enqueueFrame(nullptr, 0x86ddu, payload, 16u));
+  assert(!inbox->enqueueFrame(peerMac, 0x86ddu, payload, SM8750_WIFI_AWDL_MAX_PAYLOAD + 1u));
+  assert(!inbox->enqueueFrame(peerMac, 0x86ddu, nullptr, 16u));
+  assert(inbox->count == 0u && inbox->dropped == 0u);
+
+  // Full 128-frame burst fits with zero drops; frame 129 overflows once.
+  for (uint32_t i = 0; i < kAwdlDataQueueCap; ++i) {
+    payload[1] = uint8_t(i);
+    assert(inbox->enqueueFrame(peerMac, 0x86ddu, payload, sizeof payload));
+  }
+  assert(inbox->count == kAwdlDataQueueCap && inbox->dropped == 0u);
+  payload[1] = 0xffu;
+  assert(!inbox->enqueueFrame(peerMac, 0x86ddu, payload, sizeof payload));
+  assert(inbox->count == kAwdlDataQueueCap && inbox->dropped == 1u);
+
+  // Draining fills bridge->dataQ in FIFO order and flushes dropped == 1 exactly once.
+  inbox->drainInto(*bridge);
+  assert(inbox->count == 0u && inbox->dropped == 0u);
+  assert(bridge->dataCount == kAwdlDataQueueCap && bridge->stats.tx_data_drop == 1u);
+  for (uint32_t i = 0; i < kAwdlDataQueueCap; ++i) {
+    assert(bridge->dataQ[(bridge->dataHead + i) % kAwdlDataQueueCap].payload[1] == uint8_t(i));
+  }
+
+  // Enqueue 4 more while bridge->dataQ is full; repeated drainInto() calls must not double-count drops.
+  for (uint32_t i = 0; i < 4u; ++i) {
+    payload[1] = uint8_t(0x80u + i);
+    assert(inbox->enqueueFrame(peerMac, 0x86ddu, payload, 64u));
+  }
+  for (uint32_t turn = 0; turn < 10u; ++turn) inbox->drainInto(*bridge);
+  assert(inbox->count == 4u && inbox->dropped == 0u);
+  assert(bridge->dataCount == kAwdlDataQueueCap && bridge->stats.tx_data_drop == 1u);
+
+  // Freeing 2 slots resumes FIFO transfer without touching drops.
+  bridge->dataHead = (bridge->dataHead + 2u) % kAwdlDataQueueCap;
+  bridge->dataCount -= 2u;
+  inbox->drainInto(*bridge);
+  assert(inbox->count == 2u && bridge->dataCount == kAwdlDataQueueCap);
+  assert(bridge->stats.tx_data_drop == 1u);
+  assert(bridge->dataQ[(bridge->dataHead + kAwdlDataQueueCap - 2u) % kAwdlDataQueueCap].payload[1] == 0x80u);
+  assert(bridge->dataQ[(bridge->dataHead + kAwdlDataQueueCap - 1u) % kAwdlDataQueueCap].payload[1] == 0x81u);
+  assert(inbox->items[inbox->head].payload[1] == 0x82u);
+}
+
 int main()
 {
   testFullLifecycleAndData();
@@ -1481,6 +1534,7 @@ int main()
   testUnicastNoAckRetryAndAmsduRx();
   testQueuedFramesWithoutAVdev();
   testIdleRunningSleepAndImmediateWake();
+  testDataInboxBurstAndNoDoubleDrop();
   std::puts("awdl_bridge_host: bringup, TSF/2048B MIF stamping, peer WMI data TX/retry, A-MSDU RX, RX filter retry, timeouts, audit guards, and teardown PASS");
   return 0;
 }

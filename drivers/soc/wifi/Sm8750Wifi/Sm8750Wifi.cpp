@@ -3900,8 +3900,6 @@ void netRegister()
 // All WMI/HTT/TCL hardware operations stay on Sm8750Wifi's ladder thread. External callers (Sm8750Wifi80211
 // and Sm8750AirLink) enqueue bounded mailbox items under leaf lock gAwdlTxLock and kick the thread.
 // Lock order: gAwdlCallLock (callback serialization) -> {gAwdlTxLock, gTxLock} (disjoint leaf locks).
-constexpr uint32_t kAwdlInboxDataCap = 16;
-
 struct AwdlInbox {
   bool configPending = false;
   sm8750_wifi_awdl_config config{};
@@ -3917,9 +3915,7 @@ struct AwdlInbox {
   uint32_t peerHead = 0, peerCount = 0;
   AwdlActionItem actionQ[kAwdlActionQueueCap];
   uint32_t actionHead = 0, actionCount = 0;
-  AwdlDataItem dataQ[kAwdlInboxDataCap];
-  uint32_t dataHead = 0, dataCount = 0;
-  uint32_t inboxDataDrop = 0;
+  AwdlDataInbox data;
   bool radioReadySnap = false;
   uint8_t staMacSnap[6] = {};
 };
@@ -4051,16 +4047,7 @@ __attribute__((noinline)) void awdlDrainInbox()
     gAwdlInbox->actionHead = (gAwdlInbox->actionHead + 1) % kAwdlActionQueueCap;
     --gAwdlInbox->actionCount;
   }
-  while (gAwdlInbox->dataCount > 0) {
-    const AwdlDataItem &d = gAwdlInbox->dataQ[gAwdlInbox->dataHead];
-    if (!gAwdlBridge->enqueueData(d.dstMac, d.etherType, d.payload, d.length)) break;
-    gAwdlInbox->dataHead = (gAwdlInbox->dataHead + 1) % kAwdlInboxDataCap;
-    --gAwdlInbox->dataCount;
-  }
-  if (gAwdlInbox->inboxDataDrop) {
-    gAwdlBridge->stats.tx_data_drop += gAwdlInbox->inboxDataDrop;
-    gAwdlInbox->inboxDataDrop = 0;
-  }
+  gAwdlInbox->data.drainInto(*gAwdlBridge);
   IOLockUnlock(gAwdlTxLock);
 }
 
@@ -4173,7 +4160,7 @@ bool awdlNeedsFastWake()
     const bool pending = gAwdlInbox->configPending || gAwdlInbox->tmplPending || gAwdlInbox->mifPending ||
                          (gAwdlInbox->peerCount > 0 && gAwdlBridge->peerCmdCount < kAwdlPeerCmdQueueCap) ||
                          (gAwdlInbox->actionCount > 0 && gAwdlBridge->actionCount < kAwdlActionQueueCap) ||
-                         (gAwdlInbox->dataCount > 0 && gAwdlBridge->dataCount < kAwdlDataQueueCap);
+                         (gAwdlInbox->data.count > 0 && gAwdlBridge->dataCount < kAwdlDataQueueCap);
     IOLockUnlock(gAwdlTxLock);
     if (pending) return true;
   }
@@ -4351,18 +4338,9 @@ extern "C" int sm8750_wifi_awdl_send_data(const uint8_t dst_mac[6], uint16_t eth
 {
   if (!gAwdlTxLock || !gAwdlInbox || !dst_mac || length > SM8750_WIFI_AWDL_MAX_PAYLOAD || (length && !payload)) return EINVAL;
   IOLockLock(gAwdlTxLock);
-  if (gAwdlInbox->dataCount >= kAwdlInboxDataCap) {
-    ++gAwdlInbox->inboxDataDrop;
-    IOLockUnlock(gAwdlTxLock);
-    return ENOBUFS;
-  }
-  AwdlDataItem &d = gAwdlInbox->dataQ[(gAwdlInbox->dataHead + gAwdlInbox->dataCount) % kAwdlInboxDataCap];
-  for (unsigned i = 0; i < 6; ++i) d.dstMac[i] = dst_mac[i];
-  d.etherType = ether_type;
-  d.length = uint16_t(length);
-  if (length) __builtin_memcpy(d.payload, payload, length);
-  ++gAwdlInbox->dataCount;
+  const bool ok = gAwdlInbox->data.enqueueFrame(dst_mac, ether_type, payload, length);
   IOLockUnlock(gAwdlTxLock);
+  if (!ok) return ENOBUFS;
   workKick();
   return 0;
 }
