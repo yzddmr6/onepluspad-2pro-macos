@@ -639,6 +639,25 @@ inline void dpFlushTx(Dp &dp, const ChipIo &io)
   write(dp, io, r.r2, r.ours * r.words);
 }
 
+// Re-publish unconsumed UMAC producer ring heads (SW2TCL1, SW2WBM0) after an MHI M1 -> M2 -> M0 wake
+// (ath12k/pci.c:1233, ath12k/wifi7/pci.c:60-77) so a doorbell written while the target bus was asleep is recovered.
+inline unsigned dpFlushPending(Dp &dp, const ChipIo &io)
+{
+  using namespace dpdetail;
+  if (!dp.programmed) return 0;
+  unsigned rung = 0;
+  if (dp.txReady && dp.tcl.entries && dp.tcl.ours != slotOf(dp.tcl, load(dp.tcl.theirs))) {
+    dpFlushTx(dp, io);
+    ++rung;
+  }
+  if (dp.linkReturn.entries && dp.linkReturn.ours != slotOf(dp.linkReturn, load(dp.linkReturn.theirs))) {
+    dmaWmb();
+    write(dp, io, dp.linkReturn.r2, dp.linkReturn.ours * dp.linkReturn.words);
+    ++rung;
+  }
+  return rung;
+}
+
 // What a received frame is to the owner: 0 an 802.3 frame for en0, 1 an EAPOL frame (for the 802.1X path), 2 a frame only AWDL
 // may take (dpPollEx).
 enum DpRxKind : uint32_t { kDpRxEthernet = 0, kDpRxEapol = 1, kDpRxOther = 2 };

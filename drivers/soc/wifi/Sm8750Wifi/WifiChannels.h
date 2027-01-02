@@ -495,4 +495,63 @@ inline uint32_t ipcrChanState(const ChanRing &r)
   return r.ctx ? (ipcrdetail::get32(r.ctx + kChanCfg) & 0xffu) : kChanStateDisabled;
 }
 
+// Mission-mode MHI power-state tracking across levels 5 to 8 (Linux drivers/bus/mhi/host/pm.c:295-366,
+// ath12k/wifi7/pci.c:60-77). WCN7860 enters M1 during idle / STA power save even with channel 127 asserted;
+// answering M2 and pulsing channel 127 brings it back to M0, where pending host ring doorbells are re-rung.
+struct MhiMission {
+  uint32_t m0Events = 0, m1Answers = 0;
+  bool m2Pending = false, fatal = false;
+};
+
+template <class OnM0, class OnPacket>
+inline unsigned mhiMissionStep(Ipcr &p, MhiContexts &contexts, const MhiIo &io, uint32_t bhiOff, MhiMission &st,
+                               OnM0 onM0, OnPacket onPacket)
+{
+  auto wakeFromM1 = [&] {
+    ++st.m1Answers;
+    st.m2Pending = true;
+    mhiSetState(io, kStateM2);
+    mhiDevWake(io, p.reglen, false);
+    mhiDevWake(io, p.reglen, true);
+  };
+  const unsigned seen = ipcrPoll(p, contexts, io, [&](uint32_t kind, uint32_t, uint32_t code, uint32_t length,
+                                                      uint8_t *va) {
+    switch (kind) {
+    case kIpcrPacket:
+      onPacket(va, length);
+      break;
+    case kIpcrState:
+      if (code == kStateM0) {
+        ++st.m0Events;
+        st.m2Pending = false;
+        ipcrRingAll(p, contexts, io);
+        onM0();
+      } else if (code == kStateM1) {
+        wakeFromM1();
+      } else if (code == kStateSysErr) {
+        st.fatal = true;
+      }
+      break;
+    case kIpcrEe:
+      if (code == kEeRddm) st.fatal = true;
+      break;
+    default:
+      break;
+    }
+  });
+  if (seen) ipcrPostRx(p, io);
+  const MhiHealth h = mhiHealth(io, bhiOff);
+  if (h.dead()) st.fatal = true;
+  else if (!h.gone && h.state == kStateM0) st.m2Pending = false;
+  else if (!h.gone && h.state == kStateM1 && !st.m2Pending) wakeFromM1();
+  return seen;
+}
+
+template <class OnM0>
+inline unsigned mhiMissionStep(Ipcr &p, MhiContexts &contexts, const MhiIo &io, uint32_t bhiOff, MhiMission &st,
+                               OnM0 onM0)
+{
+  return mhiMissionStep(p, contexts, io, bhiOff, st, onM0, [](uint8_t *, uint32_t) {});
+}
+
 }  // namespace sm8750wifi

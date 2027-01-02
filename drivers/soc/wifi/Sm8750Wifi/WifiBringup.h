@@ -111,13 +111,13 @@ struct LinkState {
   uint32_t pcsStatus = 0;
   uint8_t sidHash = 0;
   uint32_t sidEntry = 0, sidCfg = 0;
-  uint32_t rootId = 0, busNumbers = 0, rootCommand = 0, expCap = 0, linkCtl2 = 0;
+  uint32_t rootId = 0, busNumbers = 0, rootCommand = 0, expCap = 0, rootLinkCtl = 0, linkCtl2 = 0;
   // the root port's I/O and prefetchable windows as the controller had them (I/O base/limit, its upper half, prefetchable
   // base/limit, its two upper words), and after level 3 closed them
   uint32_t ioBefore = 0, ioUpperBefore = 0, prefBefore = 0, prefBaseHiBefore = 0, prefLimitHiBefore = 0, io = 0, pref = 0;
   uint32_t perstLowMs = 0, linkMs = 0, debug0 = 0, debug1 = 0, linkStatus = 0;
   uint32_t atuCtrl2[2] = {0, 0};
-  uint32_t endpointId = 0, endpointClass = 0, endpointSubsys = 0, endpointCap = 0, endpointMsiCap = 0;
+  uint32_t endpointId = 0, endpointClass = 0, endpointSubsys = 0, endpointCap = 0, endpointLinkCtl = 0, endpointMsiCap = 0;
   unsigned endpointPolls = 0;
   uint32_t barMask = 0, barValue = 0, command = 0, memBaseLimit = 0;
   uint64_t barAddress = 0;
@@ -675,6 +675,12 @@ inline int linkUp(LinkState &l, const PowerState &p, const Hw &hw)
     cap = (w >> 8) & 0xfcu;
   }
   if (l.expCap) {
+    // Single-MSI mode keeps PCIe ASPM L0s/L1 disabled to avoid MHI M2 bus hangs (ath12k/pci.c:913-928, 1158-1161);
+    // write 0 to the upper 16-bit Link Status half so RW1C status bits are untouched.
+    wr(hw, kWinDbi, l.expCap + kExpLinkCtlSta,
+       (rd(hw, kWinDbi, l.expCap + kExpLinkCtlSta) & kExpLinkCtlMask) & ~kExpLinkCtlAspmMask,
+       "DBI link control: ASPM L0s/L1 off");
+    l.rootLinkCtl = rd(hw, kWinDbi, l.expCap + kExpLinkCtlSta) & kExpLinkCtlMask;
     wr(hw, kWinDbi, l.expCap + kExpLinkCtl2, (rd(hw, kWinDbi, l.expCap + kExpLinkCtl2) & ~0xfu) | kLinkGen,
        "DBI link control 2: target link speed");
     l.linkCtl2 = rd(hw, kWinDbi, l.expCap + kExpLinkCtl2);
@@ -739,6 +745,12 @@ inline int linkUp(LinkState &l, const PowerState &p, const Hw &hw)
     if ((w & 0xffu) == 0x10) l.endpointCap = ecap;
     if ((w & 0xffu) == 0x05) l.endpointMsiCap = ecap;
     ecap = (w >> 8) & 0xfcu;
+  }
+  if (l.endpointCap) {
+    wr(hw, kWinCfg, l.endpointCap + kExpLinkCtlSta,
+       (rd(hw, kWinCfg, l.endpointCap + kExpLinkCtlSta) & kExpLinkCtlMask) & ~kExpLinkCtlAspmMask,
+       "endpoint link control: ASPM L0s/L1 off");
+    l.endpointLinkCtl = rd(hw, kWinCfg, l.endpointCap + kExpLinkCtlSta) & kExpLinkCtlMask;
   }
   l.step = kStepEndpoint;
 

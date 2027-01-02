@@ -935,6 +935,24 @@ static void testRings()
   CHECK(h.ce.received == 1 && h.ce.sent == 1 && h.ce.dropped == 0);
   // The buffer is free again once it has been given back.
   CHECK(cePostRx(h.ce, h.device.io(), kCePipeMsgIn) == 1);
+  // A doorbell dropped while the device was entering M1 is re-published on M0 recovery only for rings with unconsumed work.
+  {
+    const uint32_t writesIdle = h.ce.writes;
+    CHECK(ceFlushPending(h.ce, h.device.io()) == 2);   // pipes 1 and 2 hold posted RX buffers awaiting the chip
+    CHECK(h.ce.writes == writesIdle + 2);
+    const int b2 = ceClaim(h.ce);
+    CHECK(b2 >= 0);
+    std::memset(h.ce.tx[b2].va, 0x33, 32);
+    CHECK(ceSend(h.ce, h.device.io(), kCePipeMsgOut, unsigned(b2), 32, 0x77));
+    const uint32_t msgOutHp = kUnitCe0Src + kCeHostPipes[kCePipeMsgOut].pipe * kCeUnitStride + kCeR2Hp;
+    h.device.regs[msgOutHp] = 0;   // simulate a doorbell write missed while MHI was in M1
+    CHECK(ceFlushPending(h.ce, h.device.io()) == 3);
+    CHECK(h.device.regs[msgOutHp] == h.ce.pipes[kCePipeMsgOut].src.ours * kCeSrcDescWords);
+    h.device.run();
+    h.device.fromHost.clear();
+    cePoll(h.ce, h.device.io(), [](uint32_t, uint32_t, uint8_t *, uint32_t, uint32_t) {});
+    CHECK(!h.ce.tx[b2].busy);
+  }
 
   // A ring never has every element filled: the last claim is refused.
   Host full;

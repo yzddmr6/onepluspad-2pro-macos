@@ -965,6 +965,14 @@ int main()
     CHECK(dp.st.txRingFull == 2 && dp.freeTx == headBefore && !dp.tx[headBefore].busy);
     *dp.tcl.theirs = ((dp.tcl.ours + 2) % dp.tcl.entries) * dp.tcl.words;
     CHECK(sendOne(out.data(), uint32_t(out.size())) && dp.tx[headBefore].busy);
+    // A SW2TCL1 doorbell write missed during MHI M1 transition is re-published by dpFlushPending() on M0 recovery,
+    // and emits zero MMIO once hardware catches up.
+    chip.regs[kDpTcl1R2] = 0;
+    const size_t beforeRecover = chip.writes.size();
+    CHECK(dpFlushPending(dp, io) == 1);
+    CHECK(chip.writes.size() == beforeRecover + 1 && chip.regs[kDpTcl1R2] == dp.tcl.ours * dp.tcl.words);
+    *dp.tcl.theirs = dp.tcl.ours * dp.tcl.words;
+    CHECK(dpFlushPending(dp, io) == 0 && chip.writes.size() == beforeRecover + 1);
   }
   dpTxStop(dp);
   CHECK(!sendOne(out.data(), uint32_t(out.size())));
