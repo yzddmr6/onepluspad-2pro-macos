@@ -887,7 +887,7 @@ static ErhaiOskRect caretOf(TouchKeyboardController *controller) {
 
 // Around where the text is now.
 - (void)follow {
-    typed = caretOf(self.textClient);
+    typed = erhai_osk_follow(shown, typed, caretOf(self.textClient));
     [self settle];
 }
 

@@ -252,6 +252,11 @@ typedef struct {
     double x, y, width, height;
 } ErhaiOskRect;
 
+// An activation between fields can have no caret. Keep the visible keyboard on its edge until another field takes it.
+static inline ErhaiOskRect erhai_osk_follow(bool shown, ErhaiOskRect previous, ErhaiOskRect caret) {
+    return !shown || caret.height > 0 ? caret : previous;
+}
+
 // Points a finger may move and still have tapped, AppKit's own (NSPressGestureRecognizer, _defaultTouchAllowableMovement).
 #define ERHAI_OSK_TAP 10.0
 // The least a finger is given to aim at, in points: Apple's Human Interface Guidelines.
