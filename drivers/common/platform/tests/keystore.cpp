@@ -2346,8 +2346,8 @@ int main()
         {
             IOExternalMethodArguments lk{&h501, 1};
             assert(aksd2->externalMethod(13, &lk) == kIOReturnSuccess);
-            assert(callSel43(ctkd501, -501, signReq, out) == kAksError);
-            assert(callSel43(ctkd501, 0, signReq, out) == kAksError);
+            assert(callSel43(ctkd501, -501, signReq, out) == kIOReturnNotPermitted);
+            assert(callSel43(ctkd501, 0, signReq, out) == kIOReturnNotPermitted);
             uint64_t unlkIn[3] = {h501, 0, 0};
             IOExternalMethodArguments ulk{unlkIn, 3};
             assert(aksd2->externalMethod(12, &ulk) == kIOReturnSuccess);
@@ -2362,9 +2362,9 @@ int main()
             IOExternalMethodArguments lk{&h501, 1};
             assert(aksd2->externalMethod(13, &lk) == kIOReturnSuccess);
             assert(unlockDevice(login, -3, "wrong") == kIOReturnNotPermitted);
-            assert(callSel43(ctkd501, -3, signReq, out) == kAksError);
+            assert(callSel43(ctkd501, -3, signReq, out) == kIOReturnNotPermitted);
             assert(unlockDevice(login, -3, "") == kIOReturnSuccess);  // The device is open; the bag stays locked.
-            assert(callSel43(ctkd501, -3, signReq, out) == kAksError);
+            assert(callSel43(ctkd501, -3, signReq, out) == kIOReturnNotPermitted);
             assert(unlockDevice(login, -3, "secret") == kIOReturnSuccess);
             assert(callSel43(ctkd501, -3, signReq, out) == kIOReturnSuccess);
             assert(callSel43(ctkd501, -501, signReq, out) == kIOReturnSuccess);
@@ -2608,8 +2608,10 @@ int main()
             const std::string secret = "/private/var/db/sm8750-keystore-secret";
             const MockFile kept = gFiles.at(secret);
             assert(kept.bytes.size() == 32 && kept.uid == 0 && kept.mode == 0600);
-            // SIGNS with blob256, and MAKES another key, after a start of a service that finds FILE there.
-            auto afterStart = [&](const MockFile *file, bool signs, bool makes) {
+            const std::vector<uint8_t> createKem9 =
+                refDict({{"o", derUtf8("oc")}, {"kt", derInt(9)}, {"bc", derInt(8)}});
+            // SIGNS with blob256, and MAKES EC and KEM keys, after a start of a service that finds FILE there.
+            auto afterStart = [&](const MockFile *file, IOReturn wantSign, IOReturn wantCreate) {
                 if (file)
                     gFiles[secret] = *file;
                 else
@@ -2617,22 +2619,23 @@ int main()
                 auto *started = new AppleKeyStore;
                 assert(started->init());
                 IOUserClient *client = openAs(started, ctkdTask, 501);
-                assert((callSel43(client, -501, signReq, out) == kIOReturnSuccess) == signs);
-                assert((callSel43(client, -501, create256, out) == kIOReturnSuccess) == makes);
+                assert(callSel43(client, -501, signReq, out) == wantSign);
+                assert(callSel43(client, -501, create256, out) == wantCreate);
+                assert(callSel43(client, -501, createKem9, out, true) == wantCreate);
                 client->release();
                 destroyService(started);
             };
-            afterStart(&kept, true, true);
-            afterStart(nullptr, false, true);
+            afterStart(&kept, kIOReturnSuccess, kIOReturnSuccess);
+            afterStart(nullptr, kAksError, kIOReturnSuccess);
             assert(gFiles.at(secret).bytes.size() == 32 && gFiles.at(secret).bytes != kept.bytes);
             const MockFile empty{{}, 0, 0600}, cut{{1, 2, 3}, 0, 0600}, readable{kept.bytes, 0, 0644}, users{kept.bytes, 501, 0600};
-            afterStart(&empty, false, true);
+            afterStart(&empty, kAksError, kIOReturnSuccess);
             for (const MockFile *unusable : {&cut, &readable, &users}) {
-                afterStart(unusable, false, false);
+                afterStart(unusable, kIOReturnNotReady, kIOReturnNotReady);
                 assert(gFiles.at(secret).bytes == unusable->bytes);
             }
             gDataMounted = false;
-            afterStart(nullptr, false, false);
+            afterStart(nullptr, kIOReturnNotReady, kIOReturnNotReady);
             gDataMounted = true;
         }
 

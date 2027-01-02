@@ -2654,7 +2654,7 @@ IOReturn refKeyParseAndUnwrap(const RefKeyScope &scope, const DerSlice &rkOuterT
     uint8_t baseKey[SHA256_DIGEST_LENGTH], encKey[SHA256_DIGEST_LENGTH], macKey[SHA256_DIGEST_LENGTH];
     uint8_t expectedTag[kRefKeyMacBytes];
     if (!refKeyBaseKey(scope, m.bagClass, baseKey))
-        return kAksError;
+        return kIOReturnNotReady;
     refKeyDeriveKeys(baseKey, scope.uid, m.bagClass, pd.data, encKey, macKey);
     refKeyMac(macKey, scope.uid, m, pd.data + kRefKeyNonceBytes, fullLen, expectedTag);
     const bool macOk = ctEqual(expectedTag, pd.data + kRefKeyNonceBytes + fullLen, kRefKeyMacBytes);
@@ -3387,7 +3387,7 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         bool unlocked = false;
         const bool queried = fStore && fStore->queryUser(targetUid, false, unlocked);
         if (!queried || !unlocked)
-            return kAksError;
+            return kIOReturnNotPermitted;
         scopeUidOut = targetUid;
         return kIOReturnSuccess;
     }
@@ -3441,6 +3441,8 @@ class AppleKeyStoreUserClient final : public IOUserClient {
                 rc = refKeyEncodeBlob(meta, pdBuf.data, pdLen, outBuf, outLen);
                 if (rc == kIOReturnSuccess)
                     rc = writeOutput(args, outBuf.data, outLen);
+            } else {
+                rc = kIOReturnNotReady;
             }
         }
         return rc;
@@ -3504,7 +3506,7 @@ class AppleKeyStoreUserClient final : public IOUserClient {
             if (rawFull[0] == 0x04) {
                 memcpy(meta.pub, rawFull, pubLen);
                 const bool wrapped = refKeyWrap(scope, meta, rawFull, fullLen, pd, pdLen);
-                rc = wrapped ? refKeyEncodeBlob(meta, pd, pdLen, outBuf, outLen) : kAksError;
+                rc = wrapped ? refKeyEncodeBlob(meta, pd, pdLen, outBuf, outLen) : kIOReturnNotReady;
                 if (rc == kIOReturnSuccess)
                     rc = writeOutput(args, outBuf.data, outLen);
             }
@@ -3533,7 +3535,7 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         size_t pdLen = 0, outLen = 0;
         IOReturn rc = refKeyWrap(scope, meta, rawFull, fullLen, pdBuf.data, pdLen)
                           ? refKeyEncodeBlob(meta, pdBuf.data, pdLen, outBuf, outLen)
-                          : kAksError;
+                          : kIOReturnNotReady;
         if (rc == kIOReturnSuccess)
             rc = writeOutput(args, outBuf.data, outLen);
         return rc;
