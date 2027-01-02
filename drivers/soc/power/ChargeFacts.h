@@ -107,12 +107,16 @@ inline Source classify(const Facts &f, uint32_t fixedMv) {
         if (fixedPdo(f.port.pdo[i], fixedMv)) { s.fixedUA = (f.port.pdo[i] & 1023u) * 10000u; break; }
     // PPS APDO: bits 31:28 = 1100b; maximum and minimum voltage in 100 mV
     // (bits 24:17, 15:8), maximum current in 50 mA (bits 6:0).
+    // A dock or hub shares the port with USB devices and stays on a fixed PDO
+    // (at most fixedMv): hubs such as XMDS05YM disconnect on PPS (#1340).
     uint32_t apdoMa = 0;
-    for (unsigned i = 0; i < f.port.pdos; ++i) {
-        const uint32_t pdo = f.port.pdo[i], ma = (pdo & 0x7fu) * 50u;
-        if (pdo >> 28 != 0xcu || ((pdo >> 8) & 0xffu) * 100u > ppsLowMv || ((pdo >> 17) & 0xffu) * 100u < ppsHighMv ||
-            ma <= apdoMa) continue;
-        s.apdo = pdo; apdoMa = ma;
+    if (charger) {
+        for (unsigned i = 0; i < f.port.pdos; ++i) {
+            const uint32_t pdo = f.port.pdo[i], ma = (pdo & 0x7fu) * 50u;
+            if (pdo >> 28 != 0xcu || ((pdo >> 8) & 0xffu) * 100u > ppsLowMv || ((pdo >> 17) & 0xffu) * 100u < ppsHighMv ||
+                ma <= apdoMa) continue;
+            s.apdo = pdo; apdoMa = ma;
+        }
     }
     if (s.apdo) {
         s.ppsMinMv = uint16_t(((s.apdo >> 8) & 0xffu) * 100u);

@@ -773,18 +773,41 @@ int main() {
         // BrickID in REAL_TYPE alone is no serial response. A DCP can still be tested for QC.
         Sim n; n.dcp(); n.f.usb.realKnown = true; n.f.usb.realType = 9; n.run(60000);
         assert(n.count(QcDetect) && n.count(Qc) == 0 && !n.m.supply.pump.evidence && n.find(Icl, 2000000) < 0);
-        // A dock that charges the tablet: nothing takes its D+/D-, whatever the adapter type; a PPS source keeps its pumps.
+        // A dock that charges the tablet: nothing takes its D+/D-, whatever the adapter type, and PPS stays off.
         for (const unsigned type : {0u, 2u, 5u, 9u, 0x81u}) {
             Sim d; d.brick(); d.f.usb.adapterType = type; d.f.port.peripheral = true; d.run(60000);
             assert(!d.m.pumpWant.session && d.count(QcDetect) == 0 && d.count(Qc) == 0);
         }
         {
             Facts f; f.usb.known = f.usb.online = true; f.usb.adapterType = 17;
-            f.port.known = f.port.connected = f.port.sink = f.port.pd = true; f.port.pdos = 2;
-            f.port.pdo[0] = 100u << 10 | 300; f.port.pdo[1] = 0xcu << 28 | 110u << 17 | 33u << 8 | 100;
-            assert(classify(f, 9000).dedicated && classify(f, 9000).apdo);
+            f.port.known = f.port.connected = f.port.sink = f.port.pd = true; f.port.pdos = 3;
+            f.port.pdo[0] = fixed(5000, 3000); f.port.pdo[1] = fixed(9000, 3000); f.port.pdo[2] = apdo(3300, 11000, 5000);
+            assert(classify(f, 9000).dedicated && classify(f, 9000).apdo && classify(f, 9000).fixedUA == 3000000);
             f.port.peripheral = true;
-            assert(!classify(f, 9000).dedicated && classify(f, 9000).listed && classify(f, 9000).apdo);
+            const Source ds = classify(f, 9000);
+            assert(!ds.dedicated && ds.listed && !ds.apdo && !ds.ppsMa && ds.fixedUA == 3000000);
+        }
+        {
+            // Hub/dock with 5 V, 9 V and PPS APDO stays on fixed 9 V and never opens PPS.
+            Sim h; h.pps(5000); h.f.port.peripheral = true;
+            h.raise(); h.run(60000, 1000);
+            assert(!h.m.pumpWant.session && h.m.supply.path == Supply::Fixed9 &&
+                   h.count(PpsEn) == 0 && h.count(PpsMv) == 0 && h.count(PpsMa) == 0 && h.find(Pdo, 9000) >= 0);
+            // Hub/dock offering only 5 V and PPS stays at 5 V.
+            Sim h5; h5.pps(5000); h5.f.port.pdos = 2; h5.f.port.pdo[1] = apdo(3300, 11000, 5000);
+            h5.f.port.peripheral = true;
+            h5.run(60000, 1000);
+            assert(!h5.m.pumpWant.session && h5.m.supply.path == Supply::Base &&
+                   h5.count(PpsEn) == 0 && h5.count(Pdo) == 0);
+            // A partner that becomes a peripheral after PPS opened withdraws PPS and settles on fixed 9 V.
+            Sim sw; sw.pps(3000); sw.tick(1000); sw.tick(1000);
+            assert(sw.m.pumpWant.session && sw.m.supply.path == Supply::Pps);
+            sw.f.port.peripheral = true; sw.tick(1000);
+            assert(!sw.m.pumpWant.session);
+            sw.f.usb.vbusUV = 5000000; sw.run(10000, 1000);
+            assert(sw.m.supply.path == Supply::Fixed9 && !sw.m.supply.ppsDirty && !sw.m.pumpWant.session);
+            sw.f.usb.vbusUV = 9000000; sw.run(60000, 1000);
+            assert(sw.m.supply.path == Supply::Fixed9 && !sw.m.pumpWant.session);
         }
         // An unconfirmed BrickID probe stays stopped on 9, while reclassification to DCP retains dedicated/QC routing.
         Sim r; r.brick(); r.f.usb.adapterType = 9; r.tick(1000);

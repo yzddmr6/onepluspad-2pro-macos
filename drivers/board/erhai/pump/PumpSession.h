@@ -1984,7 +1984,7 @@ private:
             if (ramped && cibus >= kPpsMinIbusMa) {
                 pps_.lowCount = 0;
             } else if (ramped && ++pps_.lowCount >= kPpsLowPolls) {
-                if (pps_.curve->steps[pps_.idx].last) return kENODATA;
+                if (ppsTaperReady()) return kENODATA;
                 ppsNote("pump-low-ibus", cvbus, cvbat, cibus);
                 return kENOLINK;
             }
@@ -2220,6 +2220,16 @@ private:
         if (raw->steps != curve->steps) limit = umin(limit, raw->steps[start(raw, p.vbat)].ma);
         p.curveMa = newTable ? limit : umin(p.curveMa, limit);
         return p.curveMa;
+    }
+    // Low IBUS on a curve's last row is cell taper only at that region's full voltage (ppsCellFull):
+    // single-row curves such as warm_soc75 start on their last row well below CV (#1388).
+    bool ppsTaperReady() const {
+        const Pps &p = pps_;
+        if (!p.curve->steps[p.idx].last) return false;
+        if (p.temp < kPpsFullCoolTemp) return p.vbat > kPpsFullCoolMv;
+        if (erhaipower::envelope::tempRegion(p.curveTemp) == erhaipower::envelope::kTempWarm)
+            return p.vbat > kPpsFullWarmMv;
+        return p.temp < kPpsFullOverHighTemp && p.vbat > kPpsFullSwMv;
     }
     // pps_cell_full, on the gauge every poll.
     bool ppsCellFull() {
