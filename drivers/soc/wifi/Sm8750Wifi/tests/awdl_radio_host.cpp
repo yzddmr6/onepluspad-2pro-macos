@@ -727,6 +727,24 @@ static void testAwdlRx()
         data[7] = 0xddu;
         data[kAwdlDataHdrBytes] = tag;
       };
+      // The TIDs whose frames passed their reorder queue by: the station's only, not those of its group frames or of AWDL's.
+      {
+        dp.bypassed = 0;
+        const auto drop = [](DpRxKind, const DpRxMeta &, const uint8_t *, uint32_t) {};
+        const auto station = [&](uint32_t c, bool first, bool last, uint8_t tid, uint32_t info13) {
+          prepAmsduSub(c, first, last, first ? kRxMpduCoreAddrValid | kRxMpduFromDs : 0u, staSelf, srcMac, srcMac, 0x0288u, 1u, tid,
+                       1u, 0u, info13, 0u, 0x0800u);
+        };
+        station(64u, true, false, 5u, 0u);
+        station(65u, false, true, 1u, 0u);   // only an MPDU's first MSDU has the TID
+        enqueueErrLink(64u, {{64u, kDpMsduFirst}, {65u, kDpMsduLast}});
+        station(66u, true, true, 3u, kRxDescMcbc);
+        enqueueErrLink(65u, {{66u, kDpMsduFirst | kDpMsduLast}});
+        prepAwdlSub(67u, true, true, 1u);
+        enqueueErrLink(66u, {{67u, kDpMsduFirst | kDpMsduLast}});
+        assert(dpPollEx(dp, io, drop, true) == 3u);
+        assert(dp.bypassed == 1u << 5);
+      }
       for (bool errDst : {false, true}) {
         uint32_t delivered = 0;
         auto receive = [&](DpRxKind kind, const DpRxMeta &meta, const uint8_t *frame, uint32_t len) {

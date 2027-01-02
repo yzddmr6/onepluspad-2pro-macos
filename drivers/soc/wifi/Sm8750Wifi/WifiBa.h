@@ -204,7 +204,7 @@ struct ReoPool {
 };
 
 constexpr uint32_t kReoPoolStep = kReoQueueQosBytes;   // 512
-constexpr uint32_t kReoPoolBytes = 2u << 20;           // 2 MiB: about 240 joins' 17 queues, or 4096 agreements
+constexpr uint32_t kReoPoolBytes = 2u << 20;           // 2 MiB: about 240 joins' 17 queues, or 4096 agreements and renewals
 
 inline uint32_t reoPoolRound(uint32_t n) { return (n + kReoPoolStep - 1) / kReoPoolStep * kReoPoolStep; }
 
