@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anirudh Gupta <26357501+firefinchdev@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 18:15:47 +0530
+Subject: [PATCH] sysctl: a CPU brand string that starts with Apple
+
+Gradle's native-platform takes a Mac for Apple silicon when
+machdep.cpu.brand_string starts with "Apple", and any other value for
+the name of an unknown architecture: a build that has to download a JVM
+stops with "Cannot determine architecture from kernel
+architecture name 'Snapdragon 8 Elite'".
+
+The value is the device tree's product-soc-name, which MobileGestalt
+also reads for the chip that System Information shows, so that property
+keeps the tablet's own chip. The sysctl alone now answers "Apple
+processor (Snapdragon 8 Elite)". This is for compatibility: a Mac
+answers with the property as it is.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+index 2bef692..00db6ff 100644
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -451,7 +451,6 @@ SYSCTL_PROC(_machdep_cpu, OID_AUTO, thread_count,
+     arm_host_info, "I", "Number of enabled threads per package");
+ 
+ static SECURITY_READ_ONLY_LATE(char*) brand_string = NULL;
+-static SECURITY_READ_ONLY_LATE(size_t) brand_string_len = 0;
+ 
+ /*
+  * SecureDTLookupEntry() is only guaranteed to work before PE_init_iokit(),
+@@ -483,7 +482,6 @@ sysctl_load_brand_string(void)
+ 	}
+ 
+ 	memcpy(brand_string, value, size);
+-	brand_string_len = size;
+ }
+ STARTUP(SYSCTL, STARTUP_RANK_MIDDLE, sysctl_load_brand_string);
+ 
+@@ -491,7 +489,8 @@ STARTUP(SYSCTL, STARTUP_RANK_MIDDLE, sysctl_load_brand_string);
+  * machdep.cpu.brand_string
+  *
+  * x86: derived from CPUID data.
+- * ARM: Grab the product string from the device tree, if it exists.
++ * ARM: Grab the product string from the device tree, if it exists, after
++ *      the "Apple" by which Gradle tells Apple silicon.
+  *      Otherwise, cons something up from the CPUID register.
+  *      the value is already exported via the commpage. So keep it simple.
+  */
+@@ -503,7 +502,9 @@ make_brand_string SYSCTL_HANDLER_ARGS
+ 	__unused int unused_arg2 = arg2;
+ 
+ 	if (brand_string != NULL) {
+-		return SYSCTL_OUT(req, brand_string, brand_string_len);
++		char name[80];
++		snprintf(name, sizeof(name), "Apple processor (%s)", brand_string);
++		return SYSCTL_OUT(req, name, strlen(name) + 1);
+ 	}
+ 
+ 	const char *impl;
