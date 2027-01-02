@@ -22,10 +22,10 @@
 // com.apple.keystore.filevault; verified aks_fv_verify_user_opts calls carrying a 16-byte ACM handle
 // add context-scoped passphrase (type 1) and FileVault/SecureToken (type 10, BootPolicy) credentials to
 // AppleCredentialManager (performCommandV3, callerPid -2); device ownership queries return kIOReturnUnsupportedMode.
-// Software reference keys (selector 43: oc/osgn/ock/okd/oke/odel/ovk/oskc, P-256/P-384 and Kyber/ML-KEM via
-// com.apple.kec.corecrypto) are gated on kCapRefKey (access-keychain-keys or sik.access) and wrap private keys in
-// stateless HMAC-SHA256 blobs bound to InstallationSecret and to deviceKey or the caller's unlocked userClassKey; hardware
-// attestation ops remain rejected.
+// Software reference keys (selector 43: oc/oe/od/osgn/ock/okd/oke/odel/ovk/oskc, symmetric kt=0, P-256/P-384 and
+// Kyber/ML-KEM via com.apple.kec.corecrypto) are gated on kCapRefKey (access-keychain-keys or sik.access) and wrap
+// key material in stateless HMAC-SHA256 blobs bound to InstallationSecret and to deviceKey or the caller's unlocked
+// userClassKey; hardware attestation ops remain rejected.
 // Key wrapping, the keybag lifecycle and the system bag's handle, UUID and generation stay behind the
 // capability whitelist (kClientPolicy). Unauthorized -uid device-state queries return kIOReturnNotFound
 // (matching upstream AppleKeyStoreState).
@@ -150,7 +150,7 @@ constexpr uint32_t kCapDomainSelect = 1u << 6;  // console-domain selection in a
 constexpr uint32_t kCapInfo = 1u << 8;          // keystore.info internal-state query (selector 142)
 constexpr uint32_t kCapBagUuid = 1u << 9;       // device keybag UUID query (selector 23)
 constexpr uint32_t kCapVerify = 1u << 10;       // check an account's password (selector 42)
-constexpr uint32_t kCapRefKey = 1u << 7;        // software EC/KEM reference keys (selector 43: oc/osgn/ock/okd/oke/odel/ovk/oskc)
+constexpr uint32_t kCapRefKey = 1u << 7;        // software symmetric/EC/KEM reference keys (selector 43: oc/oe/od/osgn/ock/okd/oke/odel/ovk/oskc)
 
 struct ClientRule {
     const char *entitlement;
@@ -2211,10 +2211,15 @@ struct FvDerBuf {
 };
 
 // Software reference keys (selector 43, aks_ref_key_*): stateless authenticated blobs keyed from InstallationSecret and
-// deviceKey or userClassKey, using corecrypto EC (P-256/P-384) and KEM (Kyber/ML-KEM). Attestation remains rejected.
+// deviceKey or userClassKey, supporting symmetric (kt=0), corecrypto EC (P-256/P-384), and KEM (Kyber/ML-KEM).
+// Attestation remains rejected.
 constexpr size_t kMaxRefKeyDerBytes = 16384;  // fits Kyber-1024 / ML-KEM-1024 private/public material and DER framing
 constexpr size_t kMaxRefKeyEdBytes = 4096;    // TKLocalSEPRefKey ACL TLV bound
 constexpr size_t kMaxRefKeyDigestBytes = 128; // SHA-256/384/512 digest cap
+// All 26C91 secd and securityd_system callers of aks_ref_key_encrypt wrap a 32-byte AES-256 item key:
+// ks_encrypt_acl (secd 0x1001e245c, securityd_system 0x1000125ec/0x100024c08, SecDbKeychainItem.m:149 bulkKeySize = 32)
+// and -[SecDbKeychainItemV7 wrapToAKS:...] (+keySpecifier SFAESKeyBitSize256: secd 0x1001d331c, securityd_system 0x100031614).
+constexpr size_t kMaxRefKeySymPlainBytes = 32;
 constexpr size_t kMaxEcFullBytes = 145;       // 97 + 48 (P-384 X9.63 fullkey)
 constexpr size_t kMaxRefKeyPubBytes = 1568;   // Kyber-1024 / ML-KEM-1024 public key
 constexpr size_t kMaxRefKeyFullBytes = 4736;  // Kyber-1024 / ML-KEM-1024 public + private key (1568 + 3168)
@@ -2224,8 +2229,10 @@ constexpr size_t kRefKeyNonceBytes = 16;
 constexpr size_t kRefKeyMacBytes = SHA256_DIGEST_LENGTH;
 constexpr size_t kRefKeyUuidBytes = 16;
 constexpr int64_t kRefKeyVersion = 1;
-// macOS 26C91 CryptoTokenKit aks_key_type values (verified against -[TKLocalSEPRefKey keyType]/[keySize]):
-// 4/5 = P-256/compact, 7/8 = P-384/compact, 9/10 = Kyber-768/1024, 13/14 = ML-KEM-768/1024.
+// macOS 26C91 aks_key_type values (0 = key_type_sym in SecKeybagSupport.c:492, verified as w2 = 0 in 26C91 secd
+// ks_encrypt_acl 0x1001e2438 and -[SecDbKeychainItemV7 wrapToAKS:...] 0x1001d48c4; EC/KEM via -[TKLocalSEPRefKey keyType]):
+// 0 = symmetric, 4/5 = P-256/compact, 7/8 = P-384/compact, 9/10 = Kyber-768/1024, 13/14 = ML-KEM-768/1024.
+constexpr int64_t kRefKeyTypeSym = 0;
 constexpr int64_t kRefKeyTypeEc256 = 4, kRefKeyTypeEc256Compact = 5;
 constexpr int64_t kRefKeyTypeEc384 = 7, kRefKeyTypeEc384Compact = 8;
 constexpr int64_t kRefKeyTypeKyber768 = 9, kRefKeyTypeKyber1024 = 10;
@@ -2242,6 +2249,15 @@ IOReturn validateRefKeyClass(int64_t bc)
     if (cls == kRefKeyClassWku)
         return kIOReturnNotPermitted;
     return kIOReturnSuccess;
+}
+
+// 26C91 secd (0x1001e286c) and securityd_system (0x100024f00) map WhenUnlocked, WhenUnlockedThisDeviceOnly,
+// and WhenPasscodeSetThisDeviceOnly to classes 6 (ak), 9 (aku), and 12 (akpu). Selector 43 does not consult
+// DeviceLock, so symmetric reference keys asking for these classes are refused rather than stored unprotected.
+bool refKeySymClassNeedsUnlock(int64_t bc)
+{
+    const uint32_t cls = static_cast<uint32_t>(bc) & kRefKeyClassMask;
+    return cls == 6u || cls == 9u || cls == 12u;
 }
 
 bool decodeDerInt64(const uint8_t *p, size_t n, int64_t &out)
@@ -2562,7 +2578,8 @@ IOReturn refKeyEncodeBlob(const RefKeyMeta &m, const uint8_t *pd, size_t pdLen, 
     rkFields[nRk++] = {"kt", 0x02, m.keyType, nullptr, 0};
     rkFields[nRk++] = {"kv", 0x02, kRefKeyVersion, nullptr, 0};
     rkFields[nRk++] = {"pd", 0x04, 0, pd, pdLen};
-    rkFields[nRk++] = {"pub", 0x04, 0, m.pub, m.pubLen};
+    if (m.pubLen)
+        rkFields[nRk++] = {"pub", 0x04, 0, m.pub, m.pubLen};
     if (m.hasRko)
         rkFields[nRk++] = {"rko", 0x02, m.rko, nullptr, 0};
     const size_t innerLen = encodeSortedDerDict(rkFields, nRk, inner, kMaxRefKeyDerBytes,
@@ -2630,25 +2647,30 @@ IOReturn refKeyParseAndUnwrap(const RefKeyScope &scope, const DerSlice &rkOuterT
             return kAksError;
         }
     }
-    if (at != rkDict.len || (seen & 0x3fu) != 0x3fu || kv != kRefKeyVersion)
+    if (at != rkDict.len || (seen & 0x1fu) != 0x1fu || kv != kRefKeyVersion)
         return kAksError;
+    const bool hasPub = (seen & 0x20u) != 0;
     m.hasRko = (seen & 0x40u) != 0;
     ccec_const_cp_t cp = nullptr;
     size_t primeSize = 0, kemPubLen = 0, kemPrivLen = 0, kemEncLen = 0, kemSharedLen = 0;
     const struct cckem_info *kem = nullptr;
+    const bool isSym = m.keyType == kRefKeyTypeSym;
     const bool isEc = refKeyCurve(m.keyType, cp, primeSize);
     const bool isKem = refKeyKem(m.keyType, kem, kemPubLen, kemPrivLen, kemEncLen, kemSharedLen);
-    if ((!isEc && !isKem) || (m.hasRko && (m.rko & kRefKeyOptAnonAttest)))
+    if ((!isSym && !isEc && !isKem) || (m.hasRko && (m.rko & kRefKeyOptAnonAttest)))
         return kAksUnsupported;
+    if (isSym ? hasPub : !hasPub)
+        return kAksError;
     if (validateRefKeyClass(m.bagClass) != kIOReturnSuccess)
         return kAksError;
-    const size_t pubLen = isEc ? 1 + 2 * primeSize : kemPubLen;
-    const size_t fullLen = isEc ? pubLen + primeSize : kemPrivLen + kemPubLen;
-    if (kid.len != kRefKeyUuidBytes || pub.len != pubLen ||
+    const size_t pubLen = isSym ? 0 : (isEc ? 1 + 2 * primeSize : kemPubLen);
+    const size_t fullLen = isSym ? SHA256_DIGEST_LENGTH : (isEc ? pubLen + primeSize : kemPrivLen + kemPubLen);
+    if (kid.len != kRefKeyUuidBytes || (hasPub && pub.len != pubLen) ||
         pd.len != kRefKeyNonceBytes + fullLen + kRefKeyMacBytes)
         return kAksError;
     memcpy(m.kid, kid.data, kRefKeyUuidBytes);
-    memcpy(m.pub, pub.data, pubLen);
+    if (pubLen)
+        memcpy(m.pub, pub.data, pubLen);
     m.pubLen = pubLen;
 
     uint8_t baseKey[SHA256_DIGEST_LENGTH], encKey[SHA256_DIGEST_LENGTH], macKey[SHA256_DIGEST_LENGTH];
@@ -2664,7 +2686,7 @@ IOReturn refKeyParseAndUnwrap(const RefKeyScope &scope, const DerSlice &rkOuterT
     wipe(encKey, sizeof(encKey));
     wipe(macKey, sizeof(macKey));
     wipe(expectedTag, sizeof(expectedTag));
-    if (!macOk || memcmp(rawFull, m.pub, pubLen) != 0) {
+    if (!macOk || (pubLen && memcmp(rawFull, m.pub, pubLen) != 0)) {
         wipe(rawFull, kMaxRefKeyFullBytes);
         return kAksError;
     }
@@ -3350,7 +3372,7 @@ class AppleKeyStoreUserClient final : public IOUserClient {
     }
 
     // aks_ref_key_* (selector 43): 1 scalar (bag_handle); struct in/out: libaks DER.
-    // Supports software P-256 / P-384 and Kyber / ML-KEM oc, osgn, ock, okd, oke, odel, ovk, oskc; rejects attestation.
+    // Supports software symmetric (kt=0), P-256 / P-384, and Kyber / ML-KEM oc, oe, od, osgn, ock, okd, oke, odel, ovk, oskc; rejects attestation.
     // Resolves the selector 43 keybag scope (matching 26C91 AppleSEPKeyStore ImplicitHandleTranslate +
     // effective_bag_handle_actual): 0 and -3 isolate UID >= 500 to their own unlocked user bag (system 0 for daemons);
     // -6 targets system scope 0 only for callers holding access-keychain-keys (kCapKeys); -2/-uid require caller's bag.
@@ -3448,6 +3470,26 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         return rc;
     }
 
+    __attribute__((noinline)) static IOReturn refKeyCreateSym(IOExternalMethodArguments *args, const RefKeyScope &scope,
+                                                              RefKeyMeta &meta)
+    {
+        uint8_t rawKey[SHA256_DIGEST_LENGTH]{};
+        uint8_t pd[kRefKeyNonceBytes + SHA256_DIGEST_LENGTH + kRefKeyMacBytes]{};
+        size_t pdLen = 0, outLen = 0;
+        FvDerBuf outBuf;
+        meta.pubLen = 0;
+        read_random(meta.kid, static_cast<unsigned int>(kRefKeyUuidBytes));
+        read_random(rawKey, static_cast<unsigned int>(sizeof(rawKey)));
+        IOReturn rc = refKeyWrap(scope, meta, rawKey, sizeof(rawKey), pd, pdLen)
+                          ? refKeyEncodeBlob(meta, pd, pdLen, outBuf, outLen)
+                          : kIOReturnNotReady;
+        if (rc == kIOReturnSuccess)
+            rc = writeOutput(args, outBuf.data, outLen);
+        wipe(rawKey, sizeof(rawKey));
+        wipe(pd, sizeof(pd));
+        return rc;
+    }
+
     __attribute__((noinline)) static IOReturn refKeyCreate(IOExternalMethodArguments *args, const RefKeyScope &scope,
                                                            const FvDerBuf &inDer)
     {
@@ -3470,15 +3512,20 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         ccec_const_cp_t cp = nullptr;
         size_t primeSize = 0, kemPubLen = 0, kemPrivLen = 0, kemEncLen = 0, kemSharedLen = 0;
         const struct cckem_info *kem = nullptr;
+        const bool isSym = meta.keyType == kRefKeyTypeSym;
         const bool isEc = refKeyCurve(meta.keyType, cp, primeSize);
         const bool isKem = refKeyKem(meta.keyType, kem, kemPubLen, kemPrivLen, kemEncLen, kemSharedLen);
-        if ((!isEc && !isKem) || (meta.hasRko && (meta.rko & kRefKeyOptAnonAttest))) {
+        if ((!isSym && !isEc && !isKem) || (meta.hasRko && (meta.rko & kRefKeyOptAnonAttest))) {
             return kAksUnsupported;
         }
         const IOReturn bcRc = validateRefKeyClass(meta.bagClass);
         if (bcRc != kIOReturnSuccess) {
             return bcRc;
         }
+        if (isSym && refKeySymClassNeedsUnlock(meta.bagClass))
+            return kAksUnsupported;
+        if (isSym)
+            return refKeyCreateSym(args, scope, meta);
         if (isKem)
             return refKeyCreateKem(args, scope, meta, kem, kemPubLen, kemPrivLen);
         return refKeyCreateEc(args, scope, meta, cp, primeSize);
@@ -3528,6 +3575,8 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         const IOReturn bcRc = validateRefKeyClass(newBc);
         if (bcRc != kIOReturnSuccess)
             return bcRc;
+        if (meta.keyType == kRefKeyTypeSym && refKeySymClassNeedsUnlock(newBc))
+            return kAksUnsupported;
         meta.bagClass = newBc;
         FvDerBuf pdBuf, outBuf;
         if (pdBuf.alloc(kRefKeyNonceBytes + fullLen + kRefKeyMacBytes) != kIOReturnSuccess)
@@ -3677,6 +3726,66 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         return rc;
     }
 
+    __attribute__((noinline)) static IOReturn refKeyEncrypt(IOExternalMethodArguments *args, const RefKeyScope &scope,
+                                                            const FvDerBuf &inDer, const RefKeyMeta &meta,
+                                                            const uint8_t *rawFull)
+    {
+        if (meta.keyType != kRefKeyTypeSym)
+            return kAksError;
+        DerSlice plain{};
+        if (!reqOct(inDer, "d", plain) || !plain.len || plain.len > kMaxRefKeySymPlainBytes)
+            return kIOReturnBadArgument;
+        uint8_t encKey[SHA256_DIGEST_LENGTH]{}, macKey[SHA256_DIGEST_LENGTH]{};
+        uint8_t packet[kRefKeyNonceBytes + kMaxRefKeySymPlainBytes + kRefKeyMacBytes]{};
+        uint8_t outDer[sizeof(packet) + 8]{};
+        read_random(packet, static_cast<unsigned int>(kRefKeyNonceBytes));
+        refKeyDeriveKeys(rawFull, scope.uid, 0, packet, encKey, macKey);
+        refKeyStreamXor(encKey, packet, plain.data, packet + kRefKeyNonceBytes, plain.len);
+        const ByteSpan ctSpan{packet + kRefKeyNonceBytes, plain.len};
+        hmacSha256(macKey, SHA256_DIGEST_LENGTH, &ctSpan, 1, packet + kRefKeyNonceBytes + plain.len);
+        const size_t n = encodeDerOctetString(packet, kRefKeyNonceBytes + plain.len + kRefKeyMacBytes,
+                                              outDer, sizeof(outDer));
+        const IOReturn rc = n ? writeOutput(args, outDer, n) : kAksError;
+        wipe(encKey, sizeof(encKey));
+        wipe(macKey, sizeof(macKey));
+        wipe(packet, sizeof(packet));
+        wipe(outDer, sizeof(outDer));
+        return rc;
+    }
+
+    __attribute__((noinline)) static IOReturn refKeyDecrypt(IOExternalMethodArguments *args, const RefKeyScope &scope,
+                                                            const FvDerBuf &inDer, const RefKeyMeta &meta,
+                                                            const uint8_t *rawFull)
+    {
+        if (meta.keyType != kRefKeyTypeSym)
+            return kAksError;
+        DerSlice packet{};
+        if (!reqOct(inDer, "d", packet) || packet.len <= kRefKeyNonceBytes + kRefKeyMacBytes ||
+            packet.len > kRefKeyNonceBytes + kMaxRefKeySymPlainBytes + kRefKeyMacBytes)
+            return kIOReturnBadArgument;
+        const size_t plainLen = packet.len - kRefKeyNonceBytes - kRefKeyMacBytes;
+        const uint8_t *nonce = packet.data;
+        const uint8_t *ct = packet.data + kRefKeyNonceBytes;
+        const uint8_t *tag = ct + plainLen;
+        uint8_t encKey[SHA256_DIGEST_LENGTH]{}, macKey[SHA256_DIGEST_LENGTH]{};
+        uint8_t expectedTag[kRefKeyMacBytes]{}, plain[kMaxRefKeySymPlainBytes]{}, outDer[kMaxRefKeySymPlainBytes + 8]{};
+        refKeyDeriveKeys(rawFull, scope.uid, 0, nonce, encKey, macKey);
+        const ByteSpan ctSpan{ct, plainLen};
+        hmacSha256(macKey, SHA256_DIGEST_LENGTH, &ctSpan, 1, expectedTag);
+        IOReturn rc = kAksError;
+        if (ctEqual(expectedTag, tag, kRefKeyMacBytes)) {
+            refKeyStreamXor(encKey, nonce, ct, plain, plainLen);
+            const size_t n = encodeDerOctetString(plain, plainLen, outDer, sizeof(outDer));
+            rc = n ? writeOutput(args, outDer, n) : kAksError;
+        }
+        wipe(encKey, sizeof(encKey));
+        wipe(macKey, sizeof(macKey));
+        wipe(expectedTag, sizeof(expectedTag));
+        wipe(plain, sizeof(plain));
+        wipe(outDer, sizeof(outDer));
+        return rc;
+    }
+
     IOReturn refKeyOp(IOExternalMethodArguments *args) const
     {
         if (!hasCap(kCapRefKey)) {
@@ -3702,6 +3811,8 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         if (derKeyIs(opBody.data, opBody.len, "oc"))
             return refKeyCreate(args, scope, inDer);
 
+        const bool isEncrypt = derKeyIs(opBody.data, opBody.len, "oe");
+        const bool isDecrypt = derKeyIs(opBody.data, opBody.len, "od");
         const bool isSign = derKeyIs(opBody.data, opBody.len, "osgn");
         const bool isEcdh = derKeyIs(opBody.data, opBody.len, "ock");
         const bool isDecap = derKeyIs(opBody.data, opBody.len, "okd");
@@ -3709,7 +3820,7 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         const bool isDel = derKeyIs(opBody.data, opBody.len, "odel");
         const bool isVal = derKeyIs(opBody.data, opBody.len, "ovk");
         const bool isSetClass = derKeyIs(opBody.data, opBody.len, "oskc");
-        if (!isSign && !isEcdh && !isDecap && !isEncap && !isDel && !isVal && !isSetClass)
+        if (!isEncrypt && !isDecrypt && !isSign && !isEcdh && !isDecap && !isEncap && !isDel && !isVal && !isSetClass)
             return kAksUnsupported;
 
         bool hasRk = false;
@@ -3733,6 +3844,10 @@ class AppleKeyStoreUserClient final : public IOUserClient {
                 rc = writeOutput(args, nullptr, 0);
             else if (isSetClass)
                 rc = refKeySetClass(args, scope, inDer, meta, rawBuf.data, fullLen);
+            else if (isEncrypt)
+                rc = refKeyEncrypt(args, scope, inDer, meta, rawBuf.data);
+            else if (isDecrypt)
+                rc = refKeyDecrypt(args, scope, inDer, meta, rawBuf.data);
             else if (isSign)
                 rc = refKeySign(args, inDer, meta.keyType, rawBuf.data, fullLen);
             else if (isDecap)
