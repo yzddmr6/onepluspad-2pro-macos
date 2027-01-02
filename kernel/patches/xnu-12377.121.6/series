@@ -120,3 +120,4 @@ local/vm-link-the-kernel-at-the-bottom-of-its-address-space.patch
 local/pthread-say-how-many-clusters-there-are-on-a-CPU-without-SME.patch
 local/arm64-let-loads-pass-stores-whose-address-is-not-known-yet.patch
 local/vm-wire-a-part-of-an-empty-object-in-one-pass.patch
+local/sysctl-a-CPU-brand-string-that-starts-with-Apple.patch
