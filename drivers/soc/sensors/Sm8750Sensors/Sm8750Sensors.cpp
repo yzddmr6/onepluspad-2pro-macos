@@ -29,6 +29,7 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/IONotifier.h>
+#include <IOKit/IOTimerEventSource.h>
 #include <IOKit/hidevent/IOHIDEventService.h>
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSBoolean.h>
@@ -45,6 +46,7 @@
 #include "BootArg.h"
 #include <Sm8750DisplayFollow.h>
 #include "SensorsColour.h"
+#include "SensorsReport.h"
 extern "C" {
 #include "FatVolume.h"
 #include "SensorsClient.h"
@@ -74,8 +76,13 @@ class Sm8750AlsService : public IOHIDEventService {
   uint32_t lux_ = 0;
   SsReading light_ = {};
   bool hasSample_ = false;
+  IOTimerEventSource *timer_ = nullptr;
+  SrGate gate_ = {};
 
   IOHIDEvent *makeEvent() const;
+  void report(int now, uint64_t dueUs);
+  static void reportDue(OSObject *owner, IOTimerEventSource *);
+  static IOReturn intervalAction(OSObject *owner, void *arg0, void *, void *, void *);
   static IOReturn publishAction(OSObject *owner, void *arg0, void *arg1, void *, void *);
   static IOReturn clearAction(OSObject *owner, void *, void *, void *, void *);
   static IOReturn copyAction(OSObject *owner, void *arg0, void *, void *, void *);
@@ -96,6 +103,7 @@ class Sm8750AlsService : public IOHIDEventService {
   bool configure(const char *vendor, const char *product);
   IOWorkLoop *getWorkLoop() const override;
   IOHIDEvent *copyEvent(IOHIDEventType type, IOHIDEvent *matching = nullptr, IOOptionBits options = 0) override;
+  IOReturn setProperties(OSObject *properties) override;
   void publishReading(uint32_t lux, const SsReading &light);
   void clearReading();
 };
@@ -110,6 +118,13 @@ uint64_t nowMs()
   uint64_t ns = 0;
   absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
   return ns / 1000000;
+}
+
+uint64_t nowUs()
+{
+  uint64_t ns = 0;
+  absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+  return ns / 1000;
 }
 
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -729,6 +744,8 @@ bool Sm8750AlsService::configure(const char *vendor, const char *product)
 {
   if (!init()) return false;
   workLoop_ = IOWorkLoop::workLoop();
+  timer_ = workLoop_ ? IOTimerEventSource::timerEventSource(this, &Sm8750AlsService::reportDue) : nullptr;
+  if (timer_ && workLoop_->addEventSource(timer_) != kIOReturnSuccess) OSSafeReleaseNULL(timer_);
   transport_ = OSString::withCString("SSC");
   manufacturer_ = OSString::withCString(vendor);
   product_ = OSString::withCString(product);
@@ -744,11 +761,16 @@ bool Sm8750AlsService::configure(const char *vendor, const char *product)
   OSSafeReleaseNULL(usage);
   OSSafeReleaseNULL(page);
   OSSafeReleaseNULL(pair);
-  return workLoop_ && transport_ && manufacturer_ && product_ && usagePairs_;
+  return workLoop_ && timer_ && transport_ && manufacturer_ && product_ && usagePairs_;
 }
 
 void Sm8750AlsService::free()
 {
+  if (timer_) {
+    timer_->cancelTimeout();
+    workLoop_->removeEventSource(timer_);
+    OSSafeReleaseNULL(timer_);
+  }
   OSSafeReleaseNULL(usagePairs_);
   OSSafeReleaseNULL(product_);
   OSSafeReleaseNULL(manufacturer_);
@@ -831,11 +853,53 @@ IOReturn Sm8750AlsService::publishAction(OSObject *owner, void *arg0, void *arg1
   self->light_ = *static_cast<const SsReading *>(arg1);
   self->hasSample_ = true;
   self->setProperty("CurrentLuxValue", uint64_t(lux), 32);
-  if (IOHIDEvent *ev = self->makeEvent()) {
-    self->dispatchEvent(ev, 0);
-    ev->release();
-  }
+  uint64_t due = 0;
+  self->report(sr_reading(&self->gate_, nowUs(), &due), due);
   return kIOReturnSuccess;
+}
+
+// On the work loop: the newest reading now, or the timer for the interval's end.
+void Sm8750AlsService::report(int now, uint64_t dueUs)
+{
+  if (now) {
+    timer_->cancelTimeout();
+    if (IOHIDEvent *ev = makeEvent()) {
+      dispatchEvent(ev, 0);
+      ev->release();
+    }
+  } else if (dueUs) {
+    uint64_t at = 0;
+    nanoseconds_to_absolutetime(dueUs * 1000, &at);
+    timer_->wakeAtTime(at);
+  }
+}
+
+void Sm8750AlsService::reportDue(OSObject *owner, IOTimerEventSource *)
+{
+  auto *self = static_cast<Sm8750AlsService *>(owner);
+  uint64_t due = 0;
+  if (!self->isInactive()) self->report(sr_due(&self->gate_, nowUs(), &due), due);
+}
+
+IOReturn Sm8750AlsService::intervalAction(OSObject *owner, void *arg0, void *, void *, void *)
+{
+  auto *self = static_cast<Sm8750AlsService *>(owner);
+  const uint32_t us = uint32_t(uintptr_t(arg0));
+  uint64_t due = 0;
+  self->setProperty(kIOHIDSensorPropertyReportIntervalKey, uint64_t(us), 32);
+  self->report(sr_interval(&self->gate_, us, nowUs(), &due), due);
+  return kIOReturnSuccess;
+}
+
+// The HID event system sets the report interval its clients asked for (IOHIDEventDriver::setProperties takes it to a sensor's
+// kHIDUsage_Snsr_Property_ReportInterval); the rest goes on to IOHIDEventService.
+IOReturn Sm8750AlsService::setProperties(OSObject *properties)
+{
+  OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
+  OSNumber *us = dict ? OSDynamicCast(OSNumber, dict->getObject(kIOHIDSensorPropertyReportIntervalKey)) : nullptr;
+  if (us) workLoop_->runAction(&Sm8750AlsService::intervalAction, this, reinterpret_cast<void *>(uintptr_t(us->unsigned32BitValue())));
+  const IOReturn ret = IOHIDEventService::setProperties(properties);
+  return us ? kIOReturnSuccess : ret;
 }
 
 void Sm8750AlsService::publishReading(uint32_t lux, const SsReading &light)
@@ -846,6 +910,8 @@ void Sm8750AlsService::publishReading(uint32_t lux, const SsReading &light)
 IOReturn Sm8750AlsService::clearAction(OSObject *owner, void *, void *, void *, void *)
 {
   auto *self = static_cast<Sm8750AlsService *>(owner);
+  sr_drop(&self->gate_);
+  self->timer_->cancelTimeout();
   if (self->hasSample_) {
     self->hasSample_ = false;
     self->removeProperty("CurrentLuxValue");

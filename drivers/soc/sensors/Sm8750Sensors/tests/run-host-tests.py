@@ -17,6 +17,7 @@
            with the service's message shapes: the requests byte for byte, the light and the accelerometer, off/on cycles, the
            guard, a sleep, generations, the sensor list feeding the streams
   load     SensorsLoad + FatVolume on a FAT32 image made by mtools as build-esp.py makes the ESP
+  report   SensorsReport.h: the light's readings merged to the report interval the HID event system sets
 
 Synthetic inputs only: no vendor file, no registry, no calibration of any unit is read or written. Host tests do not establish that the
 sensor hub or the DSP answers."""
@@ -103,6 +104,7 @@ def main():
                   ['-lm', '-I', str(PKG), '-I', str(INCLUDE), '-I', str(AUTO), *board_inc]))
         run(build(out, 'load', [HERE / 'load.c', *src('SensorsLoad.c', 'SensorsPack.c'), FAT / 'FatVolume.c'], ['-I', str(FAT), *board_inc]),
             esp_image(out, sample_pack()))
+        run(build(out, 'report', [HERE / 'report.c']))
     print('PASS Sm8750Sensors host tests')
 
 
