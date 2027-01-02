@@ -301,6 +301,127 @@ void testEveryRun()
 
 }  // namespace
 
+// Wire-level PD sink attachment through ChargeContract -> UsbcPresence + UsbcObservation -> PortSession:
+// covers direct iPhone (#1344) / PD monitor (#1263) swap to DFP, --development PC gadget protection, and rejected swap fallback.
+void testPdSinkDataRoleSwap()
+{
+  auto runWire = [](bool preferDfp, bool acceptSwap, uint32_t *presenceOut, unsigned *uorsOut,
+                    bool *sawTransientDeviceHost, Sm8750ChargeContract *outContract) {
+    Sm8750ChargeContract c;
+    sm8750_contract_init(&c);
+    sm8750_contract_allow_firmware_pdos(&c, 1);
+    sm8750_contract_prefer_dfp(&c, preferDfp ? 1 : 0);
+    sm8750_contract_link(&c, 1);
+    c.initialized = 1;
+    sm8750_contract_refresh(&c);
+
+    uint32_t status = (1u << 29) | (1u << 21) | (1u << 19) | (3u << 16) | (1u << 14);
+    const uint32_t rdo = (1u << 28) | (90u << 10) | 90u;
+    uint32_t word = UsbcPresence::next(0, true, false, 0);
+    uint64_t ctrl = 0, now = 1000;
+    unsigned prevCmd = 0, lastAcked = 0, uors = 0, cciCon = 1;
+    bool latchedErr = false, sawHost = false;
+
+    for (unsigned step = 0; step < 60 && !c.status_valid; ++step, ++now) {
+      if (c.stage == Sm8750ContractVerify && !c.wire && !c.in_flight) {
+        c.stage_pdos = 1;
+        c.stage_pdo[0] = 0x2701905au;  // iPhone 5 V / 900 mA dual-role PD source PDO (#1344)
+      }
+      uint8_t req[SM8750_CONTRACT_REQUEST_MAX] = {};
+      const uint32_t n = sm8750_contract_next(&c, now, req);
+      if (!n) continue;
+      const uint32_t op = sm8750_contract_u32(req + 8);
+      if (op == SM8750_CONTRACT_WRITE) {
+        prevCmd = unsigned(ctrl & 255u);
+        ctrl = uint64_t(sm8750_contract_u32(req + 20)) | (uint64_t(sm8750_contract_u32(req + 24)) << 32);
+        const unsigned cmd = unsigned(ctrl & 255u);
+        if (cmd == 4) {
+          lastAcked = prevCmd;
+          if (ctrl & (uint64_t(1) << 16)) { cciCon = 0; status &= ~0xffffu; }
+        } else if (cmd == 9) {
+          ++uors;
+        }
+        uint8_t ack[16] = {};
+        sm8750_contract_put32(ack, SM8750_CONTRACT_OWNER);
+        sm8750_contract_put32(ack + 4, 1);
+        sm8750_contract_put32(ack + 8, op);
+        sm8750_contract_receive(&c, now, ack, sizeof ack);
+      } else {
+        uint8_t resp[64] = {};
+        sm8750_contract_put32(resp, SM8750_CONTRACT_OWNER);
+        sm8750_contract_put32(resp + 4, 1);
+        sm8750_contract_put32(resp + 8, op);
+        resp[12] = 0x10; resp[13] = 0x01;
+        uint32_t cci = 0;
+        const unsigned cmd = unsigned(ctrl & 255u);
+        if (cmd == 4) {
+          if (lastAcked == 0x13) latchedErr = false;
+          cci = (1u << 29) | (latchedErr ? (1u << 30) : 0);
+        } else if (cmd == 6) {
+          cci = (1u << 31) | (16u << 8);
+          resp[28] = 4; resp[32] = 1;
+        } else if (cmd == 9) {
+          if (acceptSwap) {
+            status = (status & ~(7u << 29)) | (2u << 29) | (1u << 11);
+            cciCon = 1;
+            cci = 1u << 31;
+          } else {
+            latchedErr = true;
+            cci = (1u << 31) | (1u << 30);
+          }
+        } else if (cmd == 0x12) {
+          cci = (1u << 31) | (9u << 8);
+          sm8750_contract_put32(resp + 28, status);
+          sm8750_contract_put32(resp + 32, rdo);
+        } else if (cmd == 0x13) {
+          cci = (1u << 31) | (16u << 8) | (latchedErr ? (1u << 30) : 0);
+          resp[28] = 8;
+        }
+        cci |= cciCon << 1;
+        sm8750_contract_put32(resp + 16, cci);
+        sm8750_contract_receive(&c, now, resp, sizeof resp);
+      }
+      word = UsbcPresence::next(word, c.status_valid, c.connected, c.status_raw[3] >> 5);
+      if ((word & 3u) == UsbcPresence::kHost) sawHost = true;
+    }
+    *presenceOut = word;
+    *uorsOut = uors;
+    *sawTransientDeviceHost = sawHost;
+    *outContract = c;
+  };
+
+  // 1. Release boot-args + dual-role PD partner (iPhone / PD monitor): swaps to UFP without pulsing Sm8750Dwc3 kHost,
+  // keeps PD sink charging contract valid, and starts Sm8750UsbHost after debounce.
+  uint32_t word = 0; unsigned uors = 0; bool sawHost = false; Sm8750ChargeContract c{};
+  runWire(erhaipower::preferUsbHostRole(1, 2, 1, 0, 0), true, &word, &uors, &sawHost, &c);
+  check(uors == 1 && c.valid && c.sink && c.pd && (word & 3u) == UsbcPresence::kPeripheral && !sawHost,
+        "PD sink swaps to UFP before committing presence so Sm8750Dwc3 never transiently pulls D+ high");
+  Manager hostMgr;
+  uint64_t now = c.updated_ms;
+  check(hostMgr.pass(sm8750_usbc_observe(&c, 1, 1, now), &word, now) == Step::none, "host mode debounces");
+  now += PortSession::kDebounceMs;
+  c.updated_ms = now;
+  check(hostMgr.pass(sm8750_usbc_observe(&c, 1, 1, now), &word, now) == Step::start && hostMgr.hosting(),
+        "Sm8750UsbHost enters host mode while tablet remains a valid PD sink");
+
+  // 2. Development debug gadget mode (sm8750-usb-shell=1): never sends SET_UOR, keeps controller in Sm8750Dwc3 device mode.
+  runWire(erhaipower::preferUsbHostRole(1, 2, 1, 1, 0), true, &word, &uors, &sawHost, &c);
+  Manager devMgr;
+  now = c.updated_ms;
+  check(uors == 0 && c.valid && (word & 3u) == UsbcPresence::kHost, "development mode preserves DFP partner for USB debug gadget");
+  check(devMgr.pass(sm8750_usbc_observe(&c, 1, 1, now), &word, now) == Step::none && !devMgr.hosting() && !devMgr.session.deadline(),
+        "Sm8750UsbHost stays idle on PC debug cable");
+
+  // 3. Partner rejects DR_Swap (PC/Mac host or DFP-only PD source): drains error once, keeps valid PD charging + device mode.
+  runWire(erhaipower::preferUsbHostRole(1, 2, 1, 0, 0), false, &word, &uors, &sawHost, &c);
+  Manager rejMgr;
+  now = c.updated_ms;
+  check(uors == 1 && c.valid && !c.quarantined && (word & 3u) == UsbcPresence::kHost,
+        "rejected SET_UOR keeps PD charging contract valid in device mode");
+  check(rejMgr.pass(sm8750_usbc_observe(&c, 1, 1, now), &word, now) == Step::none && !rejMgr.hosting(),
+        "rejected SET_UOR leaves controller in device mode");
+}
+
 int main()
 {
   testPartner();
@@ -309,6 +430,7 @@ int main()
   testRole();
   testNoUcsi();
   testEveryRun();
+  testPdSinkDataRoleSwap();
   if (gFailures) return 1;
   std::printf("usb-host-session: ok\n");
   return 0;

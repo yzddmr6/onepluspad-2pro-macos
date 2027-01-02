@@ -14,7 +14,12 @@
  * transport ACK nor advertised PDOs alone authorize a contract. A cold PPM
  * must first be reset and have command notifications enabled (UCSI 1.2 4.3);
  * disabled PPMs need not process GET commands. RESET_COMPLETE is polled,
- * never acknowledged as a normal command. No connector reset or role swap.
+ * never acknowledged as a normal command. No connector reset. When opt-in
+ * host data-role preference is enabled (sm8750_contract_prefer_dfp), a PD
+ * sink attached to a DFP partner requests UCSI_SET_UOR(DFP) once per PD
+ * attachment before PDO verification (beating charger_pd.elf's 100 ms UFP VDM
+ * timer at 0x6016b728/0x6016c8a0), draining any rejection via GET_ERROR_STATUS
+ * (0x13) so 0x6014d1dc clears CCI_ERROR without invalidating PD charging.
  *
  * 1.x MessageIn is 16 bytes: fetch four PDOs, then at most three. A final
  * connector-status read must agree with the initial RDO before publication.
@@ -105,7 +110,7 @@ enum {
     Sm8750ContractStatus, Sm8750ContractPdos0, Sm8750ContractPdos4,
     Sm8750ContractVerify, Sm8750ContractAck, Sm8750ContractCommit, Sm8750ContractNotifyRead,
     Sm8750ContractClearReset, Sm8750ContractReset, Sm8750ContractEnableBasic, Sm8750ContractEnableEvents,
-    Sm8750ContractRejected
+    Sm8750ContractSetUor, Sm8750ContractErrorStatus, Sm8750ContractRejected
 };
 typedef struct {
     /* Published snapshot. valid means PD sink + complete source list + decoded
@@ -135,7 +140,7 @@ typedef struct {
     /* Firmware source list (see the header comment). pdo_fallback survives a
      * relink. pdo_origin is SM8750_CONTRACT_PDO_* of the published valid
      * snapshot (0 when invalid). */
-    uint8_t pdo_fallback, pdo_origin;
+    uint8_t pdo_fallback, pdo_origin, prefer_dfp, uor_attempted, error_ack;
 } Sm8750ChargeContract;
 enum {SM8750_CONTRACT_PDO_NONE = 0, SM8750_CONTRACT_PDO_UCSI = 1, SM8750_CONTRACT_PDO_FIRMWARE = 2};
 
@@ -155,14 +160,18 @@ static inline void sm8750_contract_invalidate(Sm8750ChargeContract *c, int error
 }
 static inline void sm8750_contract_link(Sm8750ChargeContract *c, int up) {
     uint32_t generation = c->generation + 1, seq = c->seq;
-    uint8_t fallback = c->pdo_fallback;
-    sm8750_contract_init(c); c->generation = generation; c->seq = seq; c->pdo_fallback = fallback;
+    uint8_t fallback = c->pdo_fallback, prefer_dfp = c->prefer_dfp;
+    sm8750_contract_init(c); c->generation = generation; c->seq = seq;
+    c->pdo_fallback = fallback; c->prefer_dfp = prefer_dfp;
     c->linked = (uint8_t)(up != 0); c->wanted = 0;
     c->stage = up ? Sm8750ContractProbe : Sm8750ContractIdle;
 }
 static inline void sm8750_contract_refresh(Sm8750ChargeContract *c) { c->wanted = 1; }
 static inline void sm8750_contract_allow_firmware_pdos(Sm8750ChargeContract *c, int allow) {
     c->pdo_fallback = (uint8_t)(allow != 0);
+}
+static inline void sm8750_contract_prefer_dfp(Sm8750ChargeContract *c, int prefer) {
+    c->prefer_dfp = (uint8_t)(prefer != 0);
 }
 static inline int sm8750_contract_fresh(const Sm8750ChargeContract *c, uint64_t now_ms) {
     return c->valid && !c->notify_pending && now_ms >= c->updated_ms && now_ms - c->updated_ms <= SM8750_CONTRACT_FRESH_MS;
@@ -203,6 +212,11 @@ static inline uint64_t sm8750_contract_stage_command(const Sm8750ChargeContract 
         case Sm8750ContractStatus: case Sm8750ContractVerify: return 0x12u | con;
         case Sm8750ContractPdos0: return 0x10u | con | ((uint64_t)1 << 23) | ((uint64_t)3 << 32) | ((uint64_t)1 << 34);
         case Sm8750ContractPdos4: return 0x10u | con | ((uint64_t)1 << 23) | ((uint64_t)4 << 24) | ((uint64_t)2 << 32) | ((uint64_t)1 << 34);
+        /* UCSI 1.2 6.5.9 / Linux drivers/usb/typec/ucsi/ucsi.h:123,181-182:
+         * UCSI_SET_UOR (0x09), DFP (bit 23), Accept Role Swaps (bit 25). */
+        case Sm8750ContractSetUor: return 0x09u | con | ((uint64_t)1 << 23) | ((uint64_t)1 << 25);
+        /* UCSI 1.2 6.5.16 / Linux ucsi.c:177: UCSI_GET_ERROR_STATUS (0x13). */
+        case Sm8750ContractErrorStatus: return 0x13u | con;
         case Sm8750ContractAck: return c->command;
         default: return 0;
     }
@@ -265,6 +279,7 @@ static inline uint32_t sm8750_contract_next(Sm8750ChargeContract *c, uint64_t no
     return length;
 }
 static inline void sm8750_contract_ack_stage(Sm8750ChargeContract *c, unsigned next, int connector_ack) {
+    c->error_ack = (uint8_t)(c->stage == Sm8750ContractErrorStatus);
     c->stage = Sm8750ContractAck; c->next_stage = (uint8_t)next;
     c->command = 0x04u | ((uint64_t)1 << 17) | (connector_ack ? (uint64_t)1 << 16 : 0);
     c->wire = 0;
@@ -299,6 +314,7 @@ static inline void sm8750_contract_publish(Sm8750ChargeContract *c, uint64_t now
     c->mv = valid ? d.mv : 0; c->ma = valid ? d.ma : 0; c->source_ma = valid ? d.source_ma : 0;
     /* Only a sink asks with an RDO. */
     c->last_error = valid || !c->stage_pd || !c->stage_sink ? SM8750_CONTRACT_OK : SM8750_CONTRACT_RDO;
+    if (c->uor_attempted == 1) c->uor_attempted = 2;
     c->updated_ms = now_ms; ++c->seq; c->stage = Sm8750ContractIdle; c->wire = 0;
 }
 /* Return 0 not this owner/unexpected late transport ACK; 1 consumed; 2 new
@@ -405,7 +421,14 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
      * zero/old CONTROL in a READ. Only the serialized CCI command/ACK
      * completion advances us. Keep the original deadline across CCI=0 polls;
      * a transport timeout still quarantines late, unsequenced responses. */
-    if (cci & ((1u << 25) | (1u << 26) | (1u << 27) | (1u << 30))) {
+    /* charger_pd.elf ppm_proccess_acknowledge_command (0x6014d1dc) keeps
+     * CCI_ERROR (bit 30) latched across SET_UOR's ACK and GET_ERROR_STATUS
+     * (0x13), clearing it only when GET_ERROR_STATUS itself is acknowledged. */
+    if ((cci & ((1u << 26) | (1u << 27))) ||
+        ((cci & (1u << 25)) && c->stage != Sm8750ContractSetUor) ||
+        ((cci & (1u << 30)) && c->stage != Sm8750ContractSetUor && c->stage != Sm8750ContractErrorStatus &&
+         !(c->stage == Sm8750ContractAck &&
+           (c->next_stage == Sm8750ContractErrorStatus || (c->error_ack && !(cci & (1u << 29))))))) {
         sm8750_contract_fail(c, SM8750_CONTRACT_CCI, 0); return -1;
     }
     if (c->stage == Sm8750ContractAck) {
@@ -472,10 +495,26 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
             for (i = 0; i != 16; ++i) c->stage_status_raw[i] = i < payload ? message[i] : 0;
             c->stage_connected = (uint8_t)((flags >> 19) & 1u); c->stage_sink = (uint8_t)(!(flags & (1u << 20)));
             c->stage_pd = (uint8_t)(((flags >> 16) & 7u) == 3u);
+            /* Reset the one-shot swap latch outside a PD sink session, or on a
+             * new physical CONNECT_CHANGE (bit 14, UCSI 1.2 Table 6-33) after commit. */
+            if (!(c->stage_connected && c->stage_sink && c->stage_pd) ||
+                (c->uor_attempted == 2 && c->connector_event && (flags & (1u << 14))))
+                c->uor_attempted = 0;
             c->stage_pdos = 0; sm8750_contract_zero(c->stage_pdo, (unsigned)sizeof(c->stage_pdo));
-            next = !(c->stage_connected && c->stage_sink && c->stage_pd) ? Sm8750ContractCommit :
-                   (c->features & 16u) ? Sm8750ContractPdos0 : c->pdo_fallback ? Sm8750ContractVerify : Sm8750ContractCommit;
+            /* PartnerType (bits 31:29, UCSI 1.2 Table 6-34) == 1 is DFP. */
+            if (c->prefer_dfp && !c->uor_attempted && c->stage_connected && c->stage_sink && c->stage_pd &&
+                ((flags >> 29) & 7u) == 1u) {
+                c->uor_attempted = 1;
+                next = Sm8750ContractSetUor;
+            } else {
+                next = !(c->stage_connected && c->stage_sink && c->stage_pd) ? Sm8750ContractCommit :
+                       (c->features & 16u) ? Sm8750ContractPdos0 : c->pdo_fallback ? Sm8750ContractVerify : Sm8750ContractCommit;
+            }
         }
+    } else if (c->stage == Sm8750ContractSetUor) {
+        next = (cci & (1u << 30)) ? Sm8750ContractErrorStatus : Sm8750ContractStatus;
+    } else if (c->stage == Sm8750ContractErrorStatus) {
+        next = Sm8750ContractStatus;
     } else if (c->stage == Sm8750ContractPdos0 || c->stage == Sm8750ContractPdos4) {
         unsigned offset = c->stage == Sm8750ContractPdos0 ? 0 : 4;
         if ((payload & 3u) || payload > (offset ? 12u : 16u) || (!offset && payload < 4)) {
