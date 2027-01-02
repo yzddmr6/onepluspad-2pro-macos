@@ -538,7 +538,10 @@ inline uint32_t dpReapTx(Dp &dp, const ChipIo &io)
     } else {
       ++dp.st.txOtherRelease;
     }
-    if (cookie < kDpTxBuffers && dp.tx[cookie].busy && addrOf(e) == dp.tx[cookie].bus) {
+    // Firmware HTT completions overlay struct htt_tx_wbm_completion (ath12k/dp_htt.h:42-51, wifi7/dp_tx.c:983-1028),
+    // keeping BUFFER_ADDR_INFO1_SW_COOKIE and RBM in word 1 without preserving the 40-bit DMA paddr in rsvd0[0].
+    const bool match = source == kDpRelSrcFw ? rbmOf(e) == kDpRbmSw0 : addrOf(e) == dp.tx[cookie].bus;
+    if (cookie < kDpTxBuffers && dp.tx[cookie].busy && match) {
       dp.tx[cookie].busy = false;
       dp.tx[cookie].nextFree = uint16_t(dp.freeTx);
       dp.freeTx = cookie;
@@ -909,6 +912,21 @@ inline bool deliverCoalescedEx(Dp &dp, const uint8_t *const *vas, uint32_t count
   return true;
 }
 }  // namespace dpdetail
+
+// Whether WBM2SW0 holds completed TX descriptors to reap before staging new frames.
+inline bool dpTxCompPending(const Dp &dp)
+{
+  return dp.programmed && dpdetail::pending(dp.txComp) != 0;
+}
+
+// Whether SW2TCL1 and the software TX descriptor pool currently have room to stage at least one frame.
+inline bool dpTxHasRoom(const Dp &dp)
+{
+  using namespace dpdetail;
+  if (!dp.programmed || !dp.txReady || dp.freeTx == kDpTxBuffers || !dp.tcl.entries) return false;
+  const uint32_t theirs = slotOf(dp.tcl, load(dp.tcl.theirs));
+  return (dp.tcl.ours + 1) % dp.tcl.entries != theirs;
+}
 
 // Recheck hardware ring heads and deferred refill credit before sleeping,
 // matching ath12k/pci.c ath12k_pci_ext_grp_napi_poll (work_done < budget).

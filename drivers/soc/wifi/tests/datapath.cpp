@@ -171,6 +171,7 @@ void rxBatching()
 void wakeAndClose()
 {
   Queue test;
+  assert(!netQueuePending(test.q));
   std::mutex lock;
   std::condition_variable cv;
   bool waiting = false, open = true, complete = false;
@@ -180,8 +181,9 @@ void wakeAndClose()
     cv.notify_all();
     while (!netQueueCount(test.q))
       assert(cv.wait_for(guard, std::chrono::seconds(2)) != std::cv_status::timeout);
-    assert(test.q.stalled);
+    assert(test.q.stalled && netQueuePending(test.q));
     netQueueClear(test.q);
+    assert(!netQueuePending(test.q));
     open = false;
     complete = true;
     cv.notify_all();
@@ -190,15 +192,30 @@ void wakeAndClose()
     std::unique_lock guard(lock);
     assert(cv.wait_for(guard, std::chrono::seconds(2), [&] { return waiting; }));
     for (unsigned i = 0; i < netDataCapacity(test.q); ++i) {
-      assert(test.offer(i) == NetOffer::queued);
-      if (netQueueWake(test.q)) cv.notify_one();
+      const bool wasStalled = test.q.stalled;
+      const NetOffer res = test.offer(i);
+      assert(res == NetOffer::queued);
+      assert(netOfferWakes(test.q, res, wasStalled) == (i == 0));
+      if (netOfferWakes(test.q, res, wasStalled)) cv.notify_one();
     }
-    assert(test.offer(7) == NetOffer::retry);
+    // First retry edge (stalled: false -> true) wakes once; duplicate retries while stalled do not storm wakes.
+    {
+      const bool wasStalled = test.q.stalled;
+      const NetOffer res = test.offer(7);
+      assert(res == NetOffer::retry && !wasStalled && test.q.stalled);
+      assert(netOfferWakes(test.q, res, wasStalled));
+    }
+    {
+      const bool wasStalled = test.q.stalled;
+      const NetOffer res = test.offer(7);
+      assert(res == NetOffer::retry && wasStalled && test.q.stalled);
+      assert(!netOfferWakes(test.q, res, wasStalled));
+    }
     assert(cv.wait_for(guard, std::chrono::seconds(2), [&] { return complete; }));
     assert(test.offer(8, true, open) == NetOffer::down);
     assert(!netQueueResume(test.q) && netQueueCount(test.q) == 0 && test.q.dropped == 6);
     assert(test.offer(9) == NetOffer::queued && netQueuePeek(test.q)->bytes[0] == 9);
-    assert(netQueueWake(test.q));
+    assert(netQueueWake(test.q) && netQueuePending(test.q));
   }
   worker.join();
 }

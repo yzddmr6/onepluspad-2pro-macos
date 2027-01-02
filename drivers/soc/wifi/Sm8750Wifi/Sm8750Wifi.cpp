@@ -3798,10 +3798,11 @@ extern "C" int sm8750_wifi_net_send_mbuf(void *ctx, mbuf_t packet, uint32_t leng
                                                      headerBytes, length, gNetLink.own, gNetLink.bssid)
                                     : NetInterfaceTx{};
   IOLockUnlock(gNetLock);
+  const bool wasStalled = gTxQueue.stalled;
   const NetOffer result = netOffer(gTxQueue, tx.open, tx.traffic, can_retry != 0, length, [&](NetFrame &f) {
     return mbuf_copydata(packet, 0, length, f.bytes) == 0;
   }, csum_flags);
-  if (result == NetOffer::queued) wakeTx();
+  if (netOfferWakes(gTxQueue, result, wasStalled)) workKick();
   IOLockUnlock(gTxLock);
   switch (result) {
   case NetOffer::queued: __atomic_add_fetch(&gNetSendOk, 1u, __ATOMIC_RELAXED); return 0;
@@ -5352,7 +5353,7 @@ void level8Requests(uint64_t now)
 void level8Transmit()
 {
   // Reap completed TX cookies before taking gTxLock so PCIe MMIO never runs under gTxLock.
-  if (gDp.freeTx == kDpTxBuffers) dpReapTx(gDp, gChipIo);
+  if (dpTxCompPending(gDp)) dpReapTx(gDp, gChipIo);
   // Stage frames into the TCL ring in memory under one gTxLock hold, then ring the doorbell once outside gTxLock.
   // One slice can fill up to kDpTxBuffers; re-enter the worker loop between slices so RX and WMI control get a turn.
   bool staged = false;
@@ -5399,14 +5400,20 @@ uint64_t turnMark()
   return mark;
 }
 
+bool txQueueWaiting()
+{
+  return gL8.on && gDp.txReady && netQueuePending(gTxQueue);
+}
+
 // A machine between two steps of its own: the join and its teardown, a country on its way through the firmware, a key for the
-// 802.1X client that its socket had no room for, an EAP request kept until eapolclient listens, and AWDL while it is stepping,
-// draining work, or polling kHttErrDst after hearing a peer (scheduled sync/retry deadlines sleep until awdlNextWakeMs).
+// 802.1X client that its socket had no room for, an EAP request kept until eapolclient listens, queued TX frames waiting for
+// SW2TCL1 room (which advances without a consumer MSI), and AWDL while it is stepping, draining work, or polling kHttErrDst
+// after hearing a peer (scheduled sync/retry deadlines sleep until awdlNextWakeMs).
 bool turnMoves()
 {
   const bool joining = gSta.step != kStaIdle && gSta.step != kStaProfileWait && gSta.step != kStaAssociated && !staFinished(gSta);
   return joining || gSta.outLength || gSta.saQuery.active || gLink.countryState != kCountryIdle || __atomic_load_n(&gEntPmkPending, __ATOMIC_ACQUIRE) ||
-         gL8.earlyEap.length || dpWaitsForRoom(gDp) || (gL8.on && awdlNeedsFastWake());
+         gL8.earlyEap.length || dpWaitsForRoom(gDp) || txQueueWaiting() || (gL8.on && awdlNeedsFastWake());
 }
 
 // The end of a turn of level 7's loops; `seen` and `mark` are from its beginning, `until` is the caller's own deadline.
@@ -5422,7 +5429,8 @@ void turnSleep(uint32_t seen, uint64_t mark, uint64_t until = 0)
     if (due > now && due - now < ms) ms = uint32_t(due - now);
   const bool pollErrDst = gAwdlBridge && gAwdlBridge->rxFilterDirty();
   workSleep(seen, ms, [pollErrDst] {
-    return mhiEventPending(gContexts) || cePending(gCe) || (gL8.on && dpTrafficPending(gDp, pollErrDst));
+    return mhiEventPending(gContexts) || cePending(gCe) || (gL8.on && dpTrafficPending(gDp, pollErrDst)) ||
+           (txQueueWaiting() && dpTxHasRoom(gDp));
   });
 }
 

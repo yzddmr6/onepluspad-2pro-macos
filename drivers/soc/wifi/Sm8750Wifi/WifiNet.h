@@ -413,6 +413,12 @@ struct NetQueue {
 
 inline uint32_t netQueueCount(const NetQueue &q) { return q.slots ? (q.head + q.slots - q.tail) % q.slots : 0; }
 
+// Lock-free emptiness check for the worker thread's sleep recheck (paired with release stores on head/tail under gTxLock).
+inline bool netQueuePending(const NetQueue &q)
+{
+  return q.slots && __atomic_load_n(&q.head, __ATOMIC_ACQUIRE) != __atomic_load_n(&q.tail, __ATOMIC_ACQUIRE);
+}
+
 // Leave one usable slot for the supplicant during a group rekey under load.
 inline uint32_t netDataCapacity(const NetQueue &q)
 {
@@ -440,7 +446,7 @@ inline NetOffer netOffer(NetQueue &q, bool open, NetTraffic traffic, bool canRet
   f.csumFlags = control ? 0 : uint8_t(csumFlags & SM8750_WIFI_CSUM_MASK);
   f.traffic = traffic;
   f.length = uint16_t(length);
-  q.head = (q.head + 1) % q.slots;
+  __atomic_store_n(&q.head, (q.head + 1) % q.slots, __ATOMIC_RELEASE);
   ++q.queued;
   return NetOffer::queued;
 }
@@ -453,9 +459,14 @@ inline bool netQueuePut(NetQueue &q, const uint8_t *frame, uint32_t length, bool
   }) == NetOffer::queued;
 }
 
-// The sender's thread empties the queue in one turn or leaves it full of frames the hardware has no room for: only the first
-// frame of a queue has to wake it.
+// The sender's thread empties the queue in one turn or leaves it full of frames the hardware has no room for: wake on the
+// empty -> non-empty edge and once on the stall edge if producers filled the queue during a full-ring turn.
 inline bool netQueueWake(const NetQueue &q) { return netQueueCount(q) == 1; }
+
+inline bool netOfferWakes(const NetQueue &q, NetOffer result, bool wasStalled)
+{
+  return (result == NetOffer::queued && netQueueWake(q)) || (result == NetOffer::retry && !wasStalled && q.stalled);
+}
 
 // Resume once the software ring has drained to half the usable data quota (matches Sm8750UsbNet's size / 2 low-water mark).
 inline bool netQueueResume(NetQueue &q)
@@ -474,7 +485,7 @@ inline void netQueuePop(NetQueue &q, bool sent)
   q.slot[q.tail].length = 0;
   q.slot[q.tail].csumFlags = 0;
   q.slot[q.tail].traffic = NetTraffic::data;
-  q.tail = (q.tail + 1) % q.slots;
+  __atomic_store_n(&q.tail, (q.tail + 1) % q.slots, __ATOMIC_RELEASE);
   if (sent) ++q.sent;
   else ++q.dropped;
 }
