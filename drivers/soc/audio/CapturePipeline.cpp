@@ -3,6 +3,7 @@
 #include <IOKit/IOService.h>
 #include "HardwareJobs.h"
 #include "CapturePipeline.h"
+#include "CaptureStart.h"
 #include "Sm8750Audio/AudioCapture.h"
 #include "Sm8750Gpr.h"
 #include "Sm8750PowerContract.h"
@@ -29,8 +30,10 @@ ArMicPlan plan;
 ArSeq clocks, graph;
 ArPump pump;
 uint64_t deadline, lastStats;
-uint32_t epoch, openedEpoch, tokenBase;
-bool want, attempted, dspLost, streaming, clocksHeld, cleaningGraph;
+uint32_t tokenBase;
+CaptureStartGate gate;
+Sm8750InputSink sink{};
+bool calling, dspLost, streaming, clocksHeld, cleaningGraph;
 GraphLeftovers graphLeft, clocksLeft;
 int16_t fifo[fifoFrames][channels];
 unsigned wr, rd, frames, level=100, starts, stops, dropped, prmReleased;
@@ -59,11 +62,34 @@ void publishFailure(const ArSeq &s) {
     IOLog("ErhaiAudio: capture failed at %s, error %d, DSP status %#x, undo errors %u\n",
           ar_seq_step_name(&s,s.failed_step),s.error,s.error_status,s.undo_errors);
 }
+template<class F> void tell(F call) {
+    IOLockLock(lock);
+    const Sm8750InputSink s=sink;
+    calling=true;
+    IOLockUnlock(lock);
+    call(s);
+    IOLockLock(lock);
+    calling=false;
+    IOLockWakeup(lock,&calling,false);
+    IOLockUnlock(lock);
+}
+void notifyReady(uint64_t anchorHostTime) {
+    tell([anchorHostTime](const Sm8750InputSink &s) {
+        if(s.ready) s.ready(s.context,anchorHostTime);
+    });
+}
+void notifyStopped() {
+    tell([](const Sm8750InputSink &s) {
+        if(s.stopped) s.stopped(s.context,1);
+    });
+}
 void idle() {
     IOLockLock(lock);
     frames=rd=wr=0;
+    const bool fireStopped=gate.onFail();
     IOLockUnlock(lock);
     state(Idle,!hardwareAvailable?"capture unavailable":dspLost?"waiting for the DSP to come back":"idle");
+    if(fireStopped) notifyStopped();
 }
 void closeClocks() {
     if(dspLost) {
@@ -83,7 +109,7 @@ void closeClocks() {
 }
 bool stillWanted() {
     IOLockLock(lock);
-    bool keep=want && epoch==openedEpoch;
+    bool keep=gate.current();
     IOLockUnlock(lock);
     return keep && !dspLost;
 }
@@ -116,18 +142,22 @@ void cleanup(bool graphFirst) {
 void begin() {
     IOLockLock(lock);
     bool beginNow=needsStartLocked();
-    if(beginNow) { openedEpoch=epoch; attempted=true; frames=wr=rd=0; }
+    if(beginNow) { gate.begin(); frames=wr=rd=0; }
     IOLockUnlock(lock);
     if(!beginNow) return;
     if(!preparePcmWindow()) {
         service->setProperty("CaptureStartupPhase","PCM mapping unavailable");
+        IOLockLock(lock);
+        const bool fireStopped=gate.onFail();
+        IOLockUnlock(lock);
+        if(fireStopped) notifyStopped();
         return;
     }
     ar_mic_defaults(&plan);
     plan.buffer_phys=pcmIova+pcmDirectionBytes;
     plan.buffer_bytes=pcmDirectionBytes;
     // Each opening has its own control and data token bands, including all unwind steps.
-    tokenBase=0x20000000u|((openedEpoch&0x1ffffu)<<10);
+    tokenBase=0x20000000u|((gate.openedEpoch&0x1ffffu)<<10);
     if(graphLeft.uncertain || clocksLeft.uncertain) cleanup(graphLeft.uncertain);
     else openClocks();
 }
@@ -138,22 +168,25 @@ void startGraph() {
     streaming=false; pump={};
     state(Graph,"opening microphone and capture graphs");
 }
-void copyPeriod(const ArAnswer &answer) {
+void copyPeriod(const ArAnswer &answer,uint64_t rxTime) {
     const unsigned n=answer.data_bytes/(channels*sizeof(int16_t));
     if(!n) return;
     const unsigned offset=pcmDirectionBytes+pump.last_slot*periodBytes+answer.offset;
     void *src=pcmAt(offset);
     dmaInvalidate(src,answer.data_bytes);
+    bool fireReady=false;
     IOLockLock(lock);
-    if(want && epoch==openedEpoch) {
+    if(gate.current()) {
         unsigned discard=n>(fifoFrames-frames)?n-(fifoFrames-frames):0;
         if(discard) { rd=(rd+discard)%fifoFrames; frames-=discard; dropped+=discard; }
         unsigned first=n<fifoFrames-wr?n:fifoFrames-wr;
         memcpy(fifo[wr],src,first*sizeof(fifo[0]));
         if(n>first) memcpy(fifo,static_cast<const int16_t *>(src)+first*channels,(n-first)*sizeof(fifo[0]));
         wr=(wr+n)%fifoFrames; frames+=n;
+        fireReady=gate.onFrames(frames,periodFrames);
     }
     IOLockUnlock(lock);
+    if(fireReady) notifyReady(rxTime);
 }
 void stats() {
     service->setProperty("CaptureReturnedPeriods",pump.returned,32);
@@ -173,7 +206,7 @@ void runGraph(uint64_t now,bool allowCommand) {
            ar_pump_init_capture(&pump,addr,graph.handle,dataPort,slots,periodBytes,depth,500)) {
             ar_seq_abort(&graph,ArSeqErrBuild,0); return;
         }
-        pump.token_base=0x60000000u|((openedEpoch&0xfffffu)<<4);
+        pump.token_base=0x60000000u|((gate.openedEpoch&0xfffffu)<<4);
         streaming=true; lastStats=0; ++starts;
         service->setProperty("CaptureGraphStarts",starts,32);
         service->setProperty("CaptureDSPHandle",graph.handle,32);
@@ -210,12 +243,24 @@ bool initialize(IOService *owner,IOLock *sharedLock,Sm8750AdspChannel *ch,void (
     if(!hardwareAvailable) service->setProperty("CaptureStartupPhase","hardware work allocation failed");
     return hardwareAvailable;
 }
+void bind(const Sm8750InputSink *to) {
+    IOLockLock(lock);
+    sink=to?*to:Sm8750InputSink{};
+    while(calling) IOLockSleep(lock,&calling,THREAD_UNINT);
+    IOLockUnlock(lock);
+}
+void notifyUnavailable() {
+    IOLockLock(lock);
+    const bool fireStopped=gate.onUnavailable();
+    IOLockUnlock(lock);
+    if(fireStopped) notifyStopped();
+}
 void requestLocked(bool input) {
-    if(want==input) return;
-    want=input; ++epoch; frames=wr=rd=0;
+    if(gate.want==input) return;
+    gate.request(input); frames=wr=rd=0;
 }
 unsigned popLocked(int16_t *plain,int16_t *recorded,unsigned count) {
-    if(!want) return 0;
+    if(!gate.want) return 0;
     unsigned n=count<frames?count:frames;
     if(!n) return 0;
     unsigned first=n<fifoFrames-rd?n:fifoFrames-rd;
@@ -231,7 +276,7 @@ void controlLocked(int gain,int muted) {
     if(gain>=0) level=gain>100?100:gain;
     if(muted>=0) mute=muted!=0;
 }
-bool needsStartLocked() { return want && (!attempted || openedEpoch!=epoch); }
+bool needsStartLocked() { return gate.needsStart(); }
 bool active() { return phase!=Idle; }
 bool commandPending() {
     return ((phase==ClockUp || phase==ClockDown) && clocks.state==ArSeqWaiting) ||
@@ -250,10 +295,10 @@ void reconnect() {
     clocksHeld=false;
     graphLeft.reset(); clocksLeft.reset();
     IOLockLock(lock);
-    attempted=false;
+    gate.resetAttempt();
     IOLockUnlock(lock);
 }
-void packet(const uint8_t *bytes,unsigned size,const ArAnswer &a,int kind) {
+void packet(const uint8_t *bytes,unsigned size,uint64_t rxTime,const ArAnswer &a,int kind) {
     if(phase==Graph && streaming && a.opcode==AR_OP_READ_DONE) {
         if(a.dst_port!=dataPort || a.token<pump.token_base || a.token-pump.token_base>=slots) return;
         if(kind!=ArReadDone || ar_pump_done(&pump,&a)<0) {
@@ -264,7 +309,7 @@ void packet(const uint8_t *bytes,unsigned size,const ArAnswer &a,int kind) {
             service->setProperty("CaptureFirstReadOffset",a.offset,32);
             service->setProperty("CaptureReadDonePayloadBytes",a.payload_bytes,32);
         }
-        copyPeriod(a); return;
+        copyPeriod(a,rxTime); return;
     }
     ArSeq *s=phase==Graph?&graph:(phase==ClockUp||phase==ClockDown?&clocks:
              phase==Cleanup?(cleaningGraph?&graph:&clocks):nullptr);
@@ -286,6 +331,7 @@ void advance(uint64_t now,bool allowCommand) {
     switch(phase) {
     case Idle:
         if(usable()) begin();
+        else notifyUnavailable();
         return;
     case Cleanup: {
         ArSeq &s=cleaningGraph?graph:clocks;

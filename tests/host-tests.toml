@@ -420,6 +420,20 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 '''
 
 [[test]]
+name = "audio-capture-start"
+paths = ["drivers/soc/audio/CaptureStart.h", "drivers/soc/audio/CapturePipeline.", "drivers/soc/audio/ErhaiAudio.cpp", "drivers/soc/audio/Sm8750Audio/AudioPcm.h", "drivers/soc/audio/Sm8750Audio/Sm8750AudioDevice.cpp", "drivers/soc/audio/Sm8750Audio/AudioTiming.h", "drivers/soc/audio/tests/capture_start.cpp"]
+run = '''
+grep -q 'bind_input' drivers/soc/audio/Sm8750Audio/AudioPcm.h
+grep -q 'gate.onFrames(frames,periodFrames)' drivers/soc/audio/CapturePipeline.cpp
+grep -q 'gate.onFail()' drivers/soc/audio/CapturePipeline.cpp
+grep -q 'gate.onUnavailable()' drivers/soc/audio/CapturePipeline.cpp
+grep -q 'erhaicapture::notifyUnavailable()' drivers/soc/audio/ErhaiAudio.cpp
+grep -q 'pacedInput' drivers/soc/audio/Sm8750Audio/Sm8750AudioDevice.cpp
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/audio drivers/soc/audio/tests/capture_start.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "audio-capture-hardware"
 paths = ["drivers/soc/audio-input/", "drivers/soc/audio/Hardware.h", "boards/erhai/board.toml"]
 run = '''

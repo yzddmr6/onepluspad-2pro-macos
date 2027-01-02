@@ -16,6 +16,12 @@ typedef struct Sm8750OutputSink {
     uint32_t (*pull)(void *context, void *stereo, uint32_t frames, uint64_t host_time);
 } Sm8750OutputSink;
 
+typedef struct Sm8750InputSink {
+    void *context;
+    void (*ready)(void *context, uint64_t anchor_host_time);
+    void (*stopped)(void *context, int failed);
+} Sm8750InputSink;
+
 typedef struct Sm8750PcmTransport {
     const char *name;
     void *context;
@@ -34,6 +40,8 @@ typedef struct Sm8750PcmTransport {
     void (*input_control)(void *context, int level_percent, int mute);
     /* Optional single-clock output consumer driven by hardware/DSP period completions; null keeps the host timer loop. */
     void (*bind_output)(void *context, const Sm8750OutputSink *sink);
+    /* Optional input readiness notification fired once the capture transport buffers its first full period. */
+    void (*bind_input)(void *context, const Sm8750InputSink *sink);
 } Sm8750PcmTransport;
 
 /* ErhaiAudio.cpp: the DSP transport. */
