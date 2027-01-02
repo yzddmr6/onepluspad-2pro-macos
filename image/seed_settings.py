@@ -107,12 +107,16 @@ def launchd_overrides(previous, jobs=DESKTOP_DISABLED):
 
 
 def wallpaper_index(now):
-    """WallpaperAgent's store with the still picture on every display and space; the screen saver stays macOS's."""
-    image = {'type': 'imageFile', 'url': {'relative': WALLPAPER}}
-    choice = {'Configuration': plistlib.dumps(image, fmt=plistlib.FMT_BINARY), 'Files': [{'relative': WALLPAPER}],
-              'Provider': 'com.apple.wallpaper.choice.image'}
-    desktop = {'Content': {'Choices': [choice], 'Shuffle': '$null'}, 'LastSet': now, 'LastUse': now}
-    index = {'AllSpacesAndDisplays': {'Desktop': desktop, 'Type': 'individual'}, 'Displays': {}, 'Spaces': {}}
+    """WallpaperAgent's store with the still picture linked across desktop and lock screen; the screen saver stays macOS's."""
+    background = {'components': [0.0, 0.0, 0.0, 1.0],
+                  'colorSpace': plistlib.dumps('kCGColorSpaceSRGB', fmt=plistlib.FMT_BINARY)}
+    # WallpaperImageExtension decodes Configuration as ImageWallpaperConfiguration: placement is
+    # DesktopPicturePlacement raw value 1 (Crop / Fill Screen; see commit f8e7e9ab).
+    choice = {'Configuration': plistlib.dumps({'placement': 1, 'backgroundColor': background}, fmt=plistlib.FMT_BINARY),
+              'Files': [{'relative': WALLPAPER}], 'Provider': 'com.apple.wallpaper.choice.image'}
+    content = {'Choices': [choice], 'EncodedOptionValues': '$null', 'Shuffle': '$null'}
+    group = {'Linked': {'Content': content, 'LastSet': now, 'LastUse': now}, 'Type': 'linked'}
+    index = {'AllSpacesAndDisplays': group, 'Displays': {}, 'Spaces': {}, 'SystemDefault': group}
     return plistlib.dumps(index, fmt=plistlib.FMT_BINARY)
 
 
