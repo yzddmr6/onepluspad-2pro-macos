@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Data seed: macOS defaults kept (screen saver, lock delay) or changed (still wallpaper); the language."""
+import datetime
 from pathlib import Path
 import plistlib
 import sys
@@ -56,19 +57,54 @@ class NativeDefaults(unittest.TestCase):
 
     def test_still_wallpaper_for_the_account_and_later_ones(self):
         # The animated default keeps an extension of about 164 MB, 100 MB of it GPU memory, resident.
+        expected_config = {
+            'placement': 1,
+            'backgroundColor': {
+                'components': [0.0, 0.0, 0.0, 1.0],
+                'colorSpace': plistlib.dumps('kCGColorSpaceSRGB', fmt=plistlib.FMT_BINARY),
+            },
+        }
+
+        def check_linked_index(index):
+            self.assertEqual(set(index), {'AllSpacesAndDisplays', 'Displays', 'Spaces', 'SystemDefault'})
+            self.assertEqual(index['Displays'], {})
+            self.assertEqual(index['Spaces'], {})
+            for key in ('AllSpacesAndDisplays', 'SystemDefault'):
+                group = index[key]
+                self.assertEqual(set(group), {'Type', 'Linked'})
+                self.assertEqual(group['Type'], 'linked')
+                self.assertNotIn('Desktop', group)
+                self.assertNotIn('Idle', group)
+                placement = group['Linked']
+                self.assertEqual(set(placement), {'Content', 'LastSet', 'LastUse'})
+                self.assertIsInstance(placement['LastSet'], datetime.datetime)
+                self.assertIsInstance(placement['LastUse'], datetime.datetime)
+                content = placement['Content']
+                self.assertEqual(set(content), {'Choices', 'EncodedOptionValues', 'Shuffle'})
+                self.assertEqual(content['EncodedOptionValues'], '$null')
+                self.assertEqual(content['Shuffle'], '$null')
+                choice, = content['Choices']
+                self.assertEqual(set(choice), {'Configuration', 'Files', 'Provider'})
+                self.assertEqual(choice['Provider'], 'com.apple.wallpaper.choice.image')
+                self.assertEqual(choice['Files'], [{'relative': seed.WALLPAPER}])
+                self.assertEqual(plistlib.loads(choice['Configuration']), expected_config)
+
+        template_path = f'{seed.TEMPLATE}/Non_localized/{seed.WALLPAPER_INDEX}'
         for auto in (True, False):
             entries = seeded(auto_login=auto)
             for path, owner in ((f'{HOME}/{seed.WALLPAPER_INDEX}', [0o600, 501, 20]),
-                                (f'{seed.TEMPLATE}/Non_localized/{seed.WALLPAPER_INDEX}', [0o644, 0, 0])):
+                                (template_path, [0o644, 0, 0])):
                 index, *mode = entries[path]
                 self.assertEqual(mode, owner)
-                choice, = index['AllSpacesAndDisplays']['Desktop']['Content']['Choices']
-                self.assertEqual(choice['Provider'], 'com.apple.wallpaper.choice.image')
-                self.assertEqual(choice['Files'], [{'relative': seed.WALLPAPER}])
-                self.assertEqual(plistlib.loads(choice['Configuration']),
-                                 {'type': 'imageFile', 'url': {'relative': seed.WALLPAPER}})
-                self.assertNotIn('Idle', index['AllSpacesAndDisplays'])
+                check_linked_index(index)
             self.assertFalse([p for p in entries if p.endswith('com.apple.screensaver.plist')])
+
+        userless = {path: (plistlib.loads(data) if path.endswith('.plist') else data, mode, uid, gid)
+                    for path, data, mode, uid, gid in seed.files({}, {})}
+        index, *mode = userless[template_path]
+        self.assertEqual(mode, [0o644, 0, 0])
+        check_linked_index(index)
+        self.assertFalse([p for p in userless if p.endswith('com.apple.screensaver.plist')])
 
     def test_display_options_are_the_accessibility_switches(self):
         path = HOME + '/Library/Preferences/com.apple.universalaccess.plist'
