@@ -315,6 +315,7 @@ static Session session;
 static OtgSource otg;
 static PortRole portRole;
 static bool usbDecided;            // the model has decided on the USB fields: its online stands for the source
+static bool preferUsbHost;         // request UCSI_SET_UOR(DFP) on dual-role PD sinks when USB host handoff is active
 
 static void flag(const char *key, bool value) {
     runtime.service->setProperty(key, value ? kOSBooleanTrue : kOSBooleanFalse);
@@ -344,6 +345,7 @@ static void reset(uint32_t epoch, uint32_t pd, bool ready) {
     gaugeAuth.publish(session.battery);
     sm8750_contract_init(&session.contract);
     sm8750_contract_allow_firmware_pdos(&session.contract, 1);
+    sm8750_contract_prefer_dfp(&session.contract, preferUsbHost);
     sm8750_contract_link(&session.contract, ready);
     session.contract.connector = ERHAI_UCSI_CONNECTOR;
     session.port.enable = ready;
@@ -1140,6 +1142,14 @@ static bool start(IOService *service) {
     if (runtime.service) return false;
     runtime.lock = IOLockAlloc();
     if (!runtime.lock) return false;
+    auto bootFlag = [](const char *name) {
+        uint32_t v = 0;
+        PE_parse_boot_argn(name, &v, sizeof(v));
+        return v;
+    };
+    preferUsbHost = erhaipower::preferUsbHostRole(bootFlag("sm8750-usbhost"), bootFlag("sm8750-usb"),
+                                                  bootFlag("sm8750-usb-handoff"), bootFlag("sm8750-usb-shell"),
+                                                  bootFlag("sm8750-usb-hid"));
     unsigned bootLimit = 0;
     PE_parse_boot_argn("erhai-charge-limit", &bootLimit, sizeof(bootLimit));
     chargeState = packSmcChargeState(validSmcChargeLimit(bootLimit) ? bootLimit : 0, 0);

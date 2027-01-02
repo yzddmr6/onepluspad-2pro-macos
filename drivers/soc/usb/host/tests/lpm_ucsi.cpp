@@ -143,11 +143,27 @@ static void testPresence()
 
 }  // namespace
 
+static void testPreferUsbHostRole()
+{
+    // Release desktop defaults (sm8750-usbhost=1 sm8750-usb=2 sm8750-usb-handoff=1, debug shell/hid off).
+    check(preferUsbHostRole(1, 2, 1, 0, 0), "release handoff configuration prefers DFP on PD sink attachments");
+    check(preferUsbHostRole(1, 0, 0, 0, 0), "host-only configuration without Sm8750Dwc3 prefers DFP");
+    check(preferUsbHostRole(1, 1, 0, 0, 0), "read-only Sm8750Dwc3 probe (sm8750-usb=1) prefers DFP");
+    // Host mode disabled or controller locked to Sm8750Dwc3 gadget.
+    check(!preferUsbHostRole(0, 2, 1, 0, 0), "sm8750-usbhost=0 keeps UFP");
+    check(!preferUsbHostRole(1, 2, 0, 0, 0), "sm8750-usb-handoff=0 keeps controller in Sm8750Dwc3 device mode");
+    // Development USB debug channel (--development / boot-switch debug on) never steals host role from PC/Mac.
+    check(!preferUsbHostRole(1, 2, 1, 1, 0), "sm8750-usb-shell=1 preserves device debug gadget");
+    check(!preferUsbHostRole(1, 2, 1, 0, 1), "sm8750-usb-hid=1 preserves device HID gadget");
+    check(!preferUsbHostRole(1, 2, 1, 1, 1), "full DEBUG_ARGS preserves device gadget");
+}
+
 int main()
 {
     testUcsiWakeTracker();
     testUsbcWakeSlot();
     testPresence();
+    testPreferUsbHostRole();
     if (gFailures) return 1;
     std::printf("usb-host-lpm-ucsi: ok\n");
     return 0;

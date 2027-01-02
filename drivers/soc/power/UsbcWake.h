@@ -144,4 +144,13 @@ struct UsbcWakeSlot {
     }
 };
 
+// Request UCSI_SET_UOR(DFP) on a PD sink attachment only when Sm8750UsbHost is
+// enabled to borrow the controller (Sm8750UsbHost/README.md, UsbHandoff.h) and
+// the development USB debug channel (boot/menu/config.py DEBUG_ARGS) is off.
+inline bool preferUsbHostRole(uint32_t usbHost, uint32_t usbLevel, uint32_t usbHandoff,
+                              uint32_t usbShell, uint32_t usbHid)
+{
+    return usbHost != 0 && (usbLevel < 2 || usbHandoff != 0) && usbShell == 0 && usbHid == 0;
+}
+
 }  // namespace erhaipower

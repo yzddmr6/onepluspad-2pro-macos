@@ -46,6 +46,11 @@ struct Ppm {
     unsigned count=5;
     uint16_t version=0x110;
     unsigned stage=0, reads=0, writes=0, acks=0, connectorAcks=0, snapshots=0;
+    unsigned uors=0, uorBeforeVerify=0, errorReads=0, lastAckedCmd=0;
+    uint64_t lastUor=0;
+    int uorAction=0; // 0 accept (DFP->UFP), 1 reject with SM8750 latched CCI_ERROR, 2 CCI_NOT_SUPPORTED
+    uint16_t errorStatus=1u<<3; // UCSI_ERROR_INCOMPATIBLE_PARTNER
+    bool latchedError=false, firmwarePdoFeed=false;
     bool busy=false, shortStatus=false, changeOnVerify=false;
     bool transportError=false, ucsiError=false, echoControl=false, shortPayload=false, missingPdoFeature=false;
     uint64_t staleControl=0;
@@ -55,6 +60,10 @@ struct Ppm {
     // independent cold wire model in contract_init_host covers initialization.
     Ppm() { sm8750_contract_init(&c); sm8750_contract_link(&c,1); c.initialized=1; }
     int step() {
+        if (firmwarePdoFeed && c.stage==Sm8750ContractVerify && !c.wire && !c.in_flight) {
+            c.stage_pdos=uint8_t(count);
+            for (unsigned i=0; i<count; ++i) c.stage_pdo[i]=pdos[i];
+        }
         uint8_t request[SM8750_CONTRACT_REQUEST_MAX];
         auto n=sm8750_contract_next(&c,now,request); ++now;
         if (!n) { now+=200; return 0; }
@@ -63,12 +72,19 @@ struct Ppm {
         if(op==SM8750_CONTRACT_WRITE) {
             ++writes;
             assert(n==(version<0x200 ? 64u:544u));
+            unsigned prevCmd=control&255;
             control=uint64_t(sm8750_contract_u32(request+20)) | uint64_t(sm8750_contract_u32(request+24))<<32;
             pendingPolls=completionDelay;
             unsigned cmd=control&255;
-            assert(cmd==4 || cmd==6 || cmd==0x10 || cmd==0x12);
-            if(cmd==4) { ++acks; if(control & (uint64_t(1)<<16)) {++connectorAcks; cciConnector=0;} }
-            else if(cmd==0x12) ++stage;
+            assert(cmd==4 || cmd==6 || cmd==9 || cmd==0x10 || cmd==0x12 || cmd==0x13);
+            if(cmd==4) {
+                ++acks; lastAckedCmd=prevCmd;
+                if(control & (uint64_t(1)<<16)) { ++connectorAcks; cciConnector=0; status &= ~0xffffu; }
+            } else if(cmd==9) {
+                ++uors; lastUor=control;
+                if(!c.stage_pdos) ++uorBeforeVerify;
+            } else if(cmd==0x12) ++stage;
+            else if(cmd==0x13) ++errorReads;
             uint8_t reply[16]={};
             sm8750_contract_put32(reply,SM8750_CONTRACT_OWNER); sm8750_contract_put32(reply+4,1); sm8750_contract_put32(reply+8,op);
             if(transportError) sm8750_contract_put32(reply+12,9);
@@ -84,13 +100,28 @@ struct Ppm {
         uint32_t cci=0;
         unsigned cmd=control&255;
         if(c.stage!=Sm8750ContractProbe) {
-            if(pendingPolls) --pendingPolls; // transport ACK precedes CCI completion
-            else if(busy) cci=1u<<28;
-            else if(cmd==4) cci=1u<<29;
-            else {
+            if(pendingPolls) {
+                --pendingPolls; // transport ACK precedes CCI completion; latched CCI_ERROR stays visible
+                if(latchedError) cci|=1u<<30;
+            } else if(busy) cci=1u<<28;
+            else if(cmd==4) {
+                // SM8750 charger_pd.elf ppm_proccess_acknowledge_command (0x6014d1dc):
+                // CCI_ERROR clears only when acknowledging GET_ERROR_STATUS (0x13).
+                if(lastAckedCmd==0x13) { latchedError=false; errorStatus=0; }
+                cci=1u<<29 | (latchedError ? 1u<<30 : 0);
+            } else {
                 cci=1u<<31;
                 if(cmd==6) { cci|=16u<<8; msg[0]=4; msg[4]=uint8_t(connectorCount); msg[5]=missingPdoFeature?0:16; }
-                else if(cmd==0x12) {
+                else if(cmd==9) {
+                    if(uorAction==0) {
+                        status=(status & ~(7u<<29)) | (2u<<29) | (1u<<11);
+                        cciConnector=c.connector;
+                    } else if(uorAction==1) {
+                        latchedError=true; cci|=1u<<30;
+                    } else {
+                        cci|=1u<<25;
+                    }
+                } else if(cmd==0x12) {
                     cci|=(shortStatus?8u:9u)<<8;
                     sm8750_contract_put32(msg,status);
                     sm8750_contract_put32(msg+4,changeOnVerify&&c.stage==Sm8750ContractVerify ? fixedRdo(1,500) : rdo);
@@ -101,6 +132,9 @@ struct Ppm {
                     if(available>want) available=want;
                     cci|=available*4<<8;
                     for(unsigned i=0;i<available;++i) sm8750_contract_put32(msg+4*i,pdos[offset+i]);
+                } else if(cmd==0x13) {
+                    cci|=16u<<8 | (latchedError ? 1u<<30 : 0);
+                    msg[0]=uint8_t(errorStatus); msg[1]=uint8_t(errorStatus>>8);
                 }
             }
         }
@@ -319,4 +353,86 @@ static void asynchronousNonPd() {
     uint8_t request[544]; assert(!sm8750_contract_next(&stuck.c,deadline,request));
     assert(stuck.c.quarantined && stuck.c.last_error==SM8750_CONTRACT_TIMEOUT && stuck.writes==writes && !stuck.c.status_valid);
 }
-int main() { decoding(); protocol(); invalidation(); asynchronousNonPd(); std::puts("charge contract: fixed/PPS, zero/stale CONTROL, asynchronous CCI/ACK, fresh non-PD refresh/events and timeout quarantine PASS"); }
+static void dataRoleSwap() {
+    constexpr uint32_t kPdSinkDfp = (1u<<29) | (1u<<21) | (1u<<19) | (3u<<16);
+    constexpr uint32_t kNonPdDfp = (1u<<29) | (1u<<21) | (1u<<19) | (1u<<16);
+
+    // 1. Default / development gadget mode (prefer_dfp off): never requests SET_UOR.
+    Ppm off; off.status=kPdSinkDfp; off.complete();
+    assert(off.uors==0 && off.c.valid && (off.c.status_raw[3]>>5)==1u);
+
+    // 2. Dual-role PD partner on SM8750 firmware-PDO path (#1344 iPhone 0x2701905a / #1263 PD DP monitor):
+    // SET_UOR(DFP) runs before Verify/PDO fetch, commits UFP (partnerType 2) in one snapshot, and survives relink.
+    Ppm fw; fw.missingPdoFeature=true; fw.firmwarePdoFeed=true;
+    sm8750_contract_allow_firmware_pdos(&fw.c,1);
+    sm8750_contract_prefer_dfp(&fw.c,1);
+    sm8750_contract_link(&fw.c,1); fw.c.initialized=1;
+    fw.status=kPdSinkDfp | (1u<<14);
+    fw.pdos[0]=0x2701905au; fw.count=1; fw.rdo=fixedRdo(1,900);
+    fw.cciConnector=1;
+    fw.complete();
+    assert(fw.uors==1 && fw.uorBeforeVerify==1 && fw.lastUor==0x02810009ull);
+    assert(fw.snapshots==1 && fw.c.valid && fw.c.sink && fw.c.pd && fw.c.mv==5000 && fw.c.ma==900);
+    assert((fw.c.status_raw[3]>>5)==2u && fw.connectorAcks==2 && !fw.c.connector_event);
+    sm8750_contract_refresh(&fw.c); fw.snapshots=0; fw.complete();
+    assert(fw.uors==1 && fw.c.valid && (fw.c.status_raw[3]>>5)==2u);
+
+    // 3. Dual-role PD partner on UCSI GET_PDOS path (UCSI 1.1 and 2.0).
+    const uint16_t versions[] = {0x110, 0x200};
+    for (uint16_t ver : versions) {
+        Ppm ucsi; ucsi.version=ver; sm8750_contract_prefer_dfp(&ucsi.c,1);
+        ucsi.status=kPdSinkDfp; ucsi.complete();
+        assert(ucsi.uors==1 && ucsi.uorBeforeVerify==1 && ucsi.c.valid && (ucsi.c.status_raw[3]>>5)==2u);
+    }
+
+    // 4. Non-DRD PD charger or computer rejecting DR_Swap: drains latched CCI_ERROR via GET_ERROR_STATUS (0x13)
+    // without failing or retrying across refreshes or voltage steps, then resets cleanly on detach.
+    Ppm rej; rej.missingPdoFeature=true; rej.firmwarePdoFeed=true; rej.completionDelay=1;
+    sm8750_contract_allow_firmware_pdos(&rej.c,1);
+    sm8750_contract_prefer_dfp(&rej.c,1);
+    rej.uorAction=1; rej.errorStatus=1u<<10; // UCSI_ERROR_PARTNER_REJECTED_SWAP
+    rej.status=kPdSinkDfp | (1u<<14); rej.cciConnector=1;
+    rej.complete();
+    assert(rej.uors==1 && rej.errorReads==1 && !rej.latchedError);
+    assert(rej.c.valid && !rej.c.quarantined && !rej.c.failures && rej.c.last_error==SM8750_CONTRACT_OK);
+    assert((rej.c.status_raw[3]>>5)==1u);
+    // Periodic refresh and RDO step (5V -> 9V) on the same attachment must not re-send SET_UOR.
+    sm8750_contract_refresh(&rej.c); rej.snapshots=0; rej.complete();
+    assert(rej.uors==1 && rej.errorReads==1 && rej.c.valid);
+    rej.rdo=fixedRdo(2,1800); sm8750_contract_refresh(&rej.c); rej.snapshots=0; rej.complete();
+    assert(rej.uors==1 && rej.c.valid && rej.c.ma==1800);
+    // Detach resets per-attachment latch so the next dual-role PD partner swaps to DFP.
+    rej.status=1u<<14; rej.rdo=0; rej.cciConnector=1;
+    sm8750_contract_refresh(&rej.c); rej.snapshots=0; rej.complete();
+    assert(rej.c.status_valid && !rej.c.connected && rej.uors==1);
+    rej.uorAction=0; rej.status=kPdSinkDfp | (1u<<14); rej.rdo=fixedRdo(2,1600); rej.cciConnector=1;
+    sm8750_contract_refresh(&rej.c); rej.snapshots=0; rej.complete();
+    assert(rej.uors==2 && rej.c.valid && (rej.c.status_raw[3]>>5)==2u);
+
+    // 5. Coalesced fast unplug+replug (CONNECT_CHANGE 1<<14 with connector_event after a committed reject) resets latch.
+    Ppm fast; sm8750_contract_prefer_dfp(&fast.c,1);
+    fast.uorAction=1; fast.status=kPdSinkDfp | (1u<<14); fast.cciConnector=1;
+    fast.complete();
+    assert(fast.uors==1 && fast.c.valid && (fast.c.status_raw[3]>>5)==1u);
+    fast.uorAction=0; fast.status=kPdSinkDfp | (1u<<14); fast.cciConnector=1;
+    uint8_t notify[24]={}; sm8750_contract_put32(notify,SM8750_CONTRACT_OWNER);
+    sm8750_contract_put32(notify+4,2); sm8750_contract_put32(notify+8,SM8750_CONTRACT_NOTIFY);
+    assert(sm8750_contract_receive(&fast.c,fast.now,notify,24)==1);
+    fast.snapshots=0;
+    for(unsigned i=0; i<100 && (fast.c.status_raw[3]>>5)!=2u; ++i) assert(fast.step()>=0);
+    assert(fast.uors==2 && fast.c.valid && (fast.c.status_raw[3]>>5)==2u);
+
+    // 6. PPM returning CCI_NOT_SUPPORTED falls back cleanly without GET_ERROR_STATUS or retry loop.
+    Ppm unsup; sm8750_contract_prefer_dfp(&unsup.c,1);
+    unsup.uorAction=2; unsup.status=kPdSinkDfp; unsup.complete();
+    assert(unsup.uors==1 && unsup.errorReads==0 && unsup.c.valid && (unsup.c.status_raw[3]>>5)==1u);
+
+    // 7. Non-PD PC connection and OTG power source never request SET_UOR even with prefer_dfp enabled.
+    Ppm pc; sm8750_contract_prefer_dfp(&pc.c,1);
+    pc.status=kNonPdDfp; pc.rdo=0; pc.complete();
+    assert(pc.uors==0 && pc.c.status_valid && !pc.c.pd);
+    Ppm otg; sm8750_contract_prefer_dfp(&otg.c,1);
+    otg.status=kPdSinkDfp | (1u<<20); otg.rdo=0; otg.complete();
+    assert(otg.uors==0 && otg.c.status_valid && !otg.c.sink);
+}
+int main() { decoding(); protocol(); invalidation(); asynchronousNonPd(); dataRoleSwap(); std::puts("charge contract: fixed/PPS, zero/stale CONTROL, asynchronous CCI/ACK, fresh non-PD refresh/events, UOR swap and timeout quarantine PASS"); }
