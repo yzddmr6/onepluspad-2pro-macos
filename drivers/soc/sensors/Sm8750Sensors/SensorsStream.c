@@ -109,23 +109,92 @@ static void set_edge(SsEngine *e, int edge, uint64_t at)
     emit(e, SS_ACCEL, &t, at, 0);
 }
 
-static void light_sample(SsEngine *e)
+static uint32_t u32_diff(uint32_t a, uint32_t b)
 {
-    unsigned changed = 0;
-    const SsReading r = e->light.reading;
+    return a >= b ? a - b : b - a;
+}
+
+static uint32_t ema_step(uint32_t ema, uint32_t raw)
+{
+    return (uint32_t)((3ull * ema + raw + 2ull) / 4ull);
+}
+
+static int lux_exceeds_deadband(uint32_t prev, uint32_t cur)
+{
+    if (prev == cur) return 0;
+    if (prev == 0 || cur == 0) return 1;
+    const uint32_t thresh = prev / 16u;
+    return u32_diff(prev, cur) >= (thresh > 4u ? thresh : 4u);
+}
+
+static int lux_is_step(uint32_t prev, uint32_t cur)
+{
+    if (prev == cur) return 0;
+    if (prev == 0 || cur == 0) return 1;
+    const uint32_t pct = (uint32_t)(((uint64_t)prev * 15u) / 100u);
+    return u32_diff(prev, cur) >= (pct > 20u ? pct : 20u);
+}
+
+static int kelvin_exceeds_deadband(uint32_t prev, uint32_t cur)
+{
+    if (prev == cur) return 0;
+    if (prev == 0 || cur == 0) return 1;
+    return u32_diff(prev, cur) >= 150u;
+}
+
+static int kelvin_is_step(uint32_t prev, uint32_t cur)
+{
+    if (prev == cur) return 0;
+    if (prev == 0 || cur == 0) return 1;
+    return u32_diff(prev, cur) >= 500u;
+}
+
+static void light_sample(SsEngine *e, uint64_t at)
+{
+    SsLight *l = &e->light;
+    const SsReading r = l->reading;
     const uint32_t lux = sfx_lux(r.lux, 1000);
-    const int fresh = !e->out.light_valid || e->out.light_session != e->light.stream.sessions;
+    const uint32_t kelvin = r.kelvin ? sfx_lux(r.kelvin, 1000) : 0u;
+    const int fresh = !e->out.light_valid || e->out.light_session != l->stream.sessions;
+    unsigned changed = 0;
     if (fresh) {
         e->out.light_valid = 1;
-        e->out.light_session = e->light.stream.sessions;
-        changed |= SS_OUT_LIGHT_STATE;
-    }
-    if (fresh || lux != e->out.lux) {
+        e->out.light_session = l->stream.sessions;
         e->out.lux = lux;
+        l->ema_lux = lux;
+        l->ema_kelvin = kelvin;
+        changed = SS_OUT_LIGHT_STATE | SS_OUT_LUX;
+        if (r.kelvin != e->out.light.kelvin) changed |= SS_OUT_COLOUR;
+        e->out.light = r;
+        l->last_pub_ms = at;
+        publish(e, changed);
+        return;
+    }
+    const uint32_t prev_kelvin = e->out.light.kelvin ? sfx_lux(e->out.light.kelvin, 1000) : 0u;
+    const int lux_step = lux_is_step(e->out.lux, lux);
+    const int kelvin_step = kelvin_is_step(prev_kelvin, kelvin);
+    l->ema_lux = lux_step ? lux : ema_step(l->ema_lux, lux);
+    l->ema_kelvin = kelvin_step ? kelvin : (kelvin ? (l->ema_kelvin ? ema_step(l->ema_kelvin, kelvin) : kelvin) : 0u);
+    const int interval_ok = at >= l->last_pub_ms && (at - l->last_pub_ms) >= SS_LIGHT_MIN_PUB_MS;
+    if (!lux_step && !kelvin_step && !interval_ok) return;
+    if (lux_step) {
+        e->out.lux = lux;
+        e->out.light.lux = r.lux;
+        changed |= SS_OUT_LUX;
+    } else if (interval_ok && lux_exceeds_deadband(e->out.lux, l->ema_lux)) {
+        e->out.lux = l->ema_lux;
+        e->out.light.lux = sfx_float_from_ratio(l->ema_lux, 1u);
         changed |= SS_OUT_LUX;
     }
-    if (r.kelvin != e->out.light.kelvin) changed |= SS_OUT_COLOUR;
-    e->out.light = r;
+    if (kelvin_step) {
+        e->out.light.kelvin = r.kelvin;
+        changed |= SS_OUT_COLOUR;
+    } else if (interval_ok && kelvin_exceeds_deadband(prev_kelvin, l->ema_kelvin)) {
+        e->out.light.kelvin = l->ema_kelvin ? sfx_float_from_ratio(l->ema_kelvin, 1u) : 0u;
+        changed |= SS_OUT_COLOUR;
+    }
+    if (!changed) return;
+    l->last_pub_ms = at;
     publish(e, changed);
 }
 
@@ -315,7 +384,9 @@ static uint32_t build(const SsEngine *e, int i, int action, uint16_t txn, uint8_
             if (!n) return 0;
         }
     }
-    const uint32_t m = ssc_build_request(message, sizeof message, &ch->suid, msg_id, SSC_DELIVERY_WAKEUP, payload, n, -1);
+    const uint32_t delivery = action == PAS_ACT_ENABLE ? SSC_DELIVERY_NO_WAKEUP : SSC_DELIVERY_WAKEUP;
+    const int64_t batch_us = action == PAS_ACT_ENABLE ? (i == SS_LIGHT ? 1000000LL : 500000LL) : -1;
+    const uint32_t m = ssc_build_request(message, sizeof message, &ch->suid, msg_id, delivery, payload, n, batch_us);
     return m ? ssc_build_qmi_request(out, cap, txn, message, m, -1) : 0;
 }
 
@@ -475,7 +546,7 @@ static void sample(SsEngine *e, int i, const SscSensorEvent *se, uint64_t at)
             snt_kd(&t, "session", s->sessions);
             emit(e, i, &t, at, 0);
         }
-        light_sample(e);
+        light_sample(e, at);
         return;
     }
     if (se->count < 3) {ch->malformed++; return;}

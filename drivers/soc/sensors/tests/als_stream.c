@@ -345,6 +345,109 @@ static void test_colour_stream(void)
     assert(gPublishes == 2);
 }
 
+static void test_flicker_and_steps(void)
+{
+    SsConfig config;
+    ss_defaults(&config);
+    config.light_rgb = 1;
+    SsEngine eng;
+    gNowMs = 1000;
+    gSentCount = gPublishes = 0;
+    memset(&gOut, 0, sizeof gOut);
+    ss_init(&eng, &kOps, &config);
+    ss_port_opened(&eng, SS_LIGHT);
+    ss_service(&eng, SS_LIGHT, 1, 1);
+    ss_sensor(&eng, SS_LIGHT, 1, &kAlsSuid, SSC_STREAM_ON_CHANGE, 0);
+    SsConditions cond = {.light_consumer = 1, .display = 1, .lid = -1};
+    ss_conditions(&eng, &cond);
+    ss_tick(&eng);
+    deliver_response(&eng, gLastTxn, 1);
+
+    /* 60 s of 10 Hz indoor 50/60 Hz flicker aliasing (155 +/- 8 lux, 3850 +/- 120 K), starting at a peak. */
+    static const int lux_wave[10] = {8, -7, 5, -8, 6, -5, 7, -6, 4, -4};
+    static const int cct_wave[10] = {120, -110, 95, -120, 85, -90, 115, -105, 70, -60};
+    for (unsigned s = 0; s < 600; ++s) {
+        gNowMs += 100;
+        const float raw_lux = 155.0f + (float)lux_wave[s % 10];
+        const float raw_cct = 3850.0f + (float)cct_wave[s % 10];
+        deliver_rgb(&eng, &kAlsSuid, float_bits(raw_cct), float_bits(raw_lux), 16);
+    }
+    assert(eng.light.samples == 600u && gPublishes <= 5u && gOut.light_valid);
+
+    /* Slow-beat aliasing (0.5 Hz envelope) + 1 s QSH batches (60 batches x 10 samples). */
+    static const int slow_lux[20] = {8, 7, 5, 3, 0, -3, -5, -7, -8, -7, -5, -3, 0, 3, 5, 7, 8, 6, 2, -2};
+    static const int slow_cct[20] = {120, 105, 80, 45, 0, -45, -80, -105, -120, -105, -80, -45, 0, 45, 80, 105, 120, 90, 30, -30};
+    const uint32_t before_batch = gPublishes;
+    for (unsigned b = 0; b < 60; ++b) {
+        gNowMs += 1000;
+        for (unsigned k = 0; k < 10; ++k) {
+            const unsigned idx = (b * 10u + k) % 20u;
+            const float raw_lux = 155.0f + (float)slow_lux[idx];
+            const float raw_cct = 3850.0f + (float)slow_cct[idx];
+            deliver_rgb(&eng, &kAlsSuid, float_bits(raw_cct), float_bits(raw_lux), 16);
+        }
+    }
+    assert(eng.light.samples == 1200u && gPublishes - before_batch <= 2u);
+
+    /* Invalid samples mid-session must not corrupt EMA state or publish. */
+    const uint32_t before_inv = gPublishes;
+    gNowMs += 100;
+    deliver_rgb(&eng, &kAlsSuid, 0u, float_bits(155.0f), 16);
+    deliver_rgb(&eng, &kAlsSuid, float_bits(3850.0f), 0x7fc00001u, 16);
+    deliver_rgb(&eng, &kAlsSuid, float_bits(3850.0f), float_bits(-5.0f), 16);
+    assert(eng.light.invalid == 3u && gPublishes == before_inv);
+
+    /* Real ambient step changes pass through immediately (<1 s interval, zero EMA lag). */
+    uint32_t pubs = gPublishes;
+    gNowMs += 100;
+    deliver_rgb(&eng, &kAlsSuid, float_bits(3850.0f), float_bits(500.0f), 16);
+    assert(gPublishes == pubs + 1u && gOut.lux == 500u && gOut.changed == SS_OUT_LUX);
+
+    pubs = gPublishes;
+    gNowMs += 100;
+    deliver_rgb(&eng, &kAlsSuid, float_bits(3850.0f), float_bits(150.0f), 16);
+    assert(gPublishes == pubs + 1u && gOut.lux == 150u && gOut.changed == SS_OUT_LUX);
+
+    pubs = gPublishes;
+    gNowMs += 100;
+    deliver_rgb(&eng, &kAlsSuid, float_bits(3850.0f), float_bits(0.0f), 16);
+    assert(gPublishes == pubs + 1u && gOut.lux == 0u && gOut.changed == SS_OUT_LUX);
+
+    pubs = gPublishes;
+    gNowMs += 100;
+    deliver_rgb(&eng, &kAlsSuid, float_bits(3850.0f), float_bits(50.0f), 16);
+    assert(gPublishes == pubs + 1u && gOut.lux == 50u && gOut.changed == SS_OUT_LUX);
+
+    /* Gradual ambient drift (non-step) waits for the 1 s publish interval and tracks smoothly. */
+    pubs = gPublishes;
+    for (unsigned k = 0; k < 5; ++k) {
+        gNowMs += 100;
+        deliver_rgb(&eng, &kAlsSuid, float_bits(3850.0f), float_bits(60.0f), 16);
+    }
+    assert(gPublishes == pubs);
+    for (unsigned k = 0; k < 6; ++k) {
+        gNowMs += 100;
+        deliver_rgb(&eng, &kAlsSuid, float_bits(3850.0f), float_bits(60.0f), 16);
+    }
+    assert(gPublishes == pubs + 1u && gOut.lux >= 54u && gOut.lux <= 60u && gOut.changed == SS_OUT_LUX);
+
+    /* Display sleep/wake resets EMA and publishes the new room level immediately. */
+    pubs = gPublishes;
+    cond.display = 0;
+    ss_conditions(&eng, &cond);
+    assert(gPublishes == pubs + 1u && !gOut.light_valid);
+    ss_tick(&eng);
+    deliver_response(&eng, gLastTxn, 1);
+    gNowMs += 500;
+    cond.display = 1;
+    ss_conditions(&eng, &cond);
+    ss_tick(&eng);
+    deliver_response(&eng, gLastTxn, 1);
+    pubs = gPublishes;
+    deliver_rgb(&eng, &kAlsSuid, float_bits(4200.0f), float_bits(12.0f), 16);
+    assert(gPublishes == pubs + 1u && gOut.light_valid && gOut.lux == 12u);
+}
+
 static void test_colour_conversion(void)
 {
     /* CIE 015: illuminant A, a Planckian radiator at 2856 K, is x 0.44757 y 0.40745. */
@@ -367,6 +470,7 @@ int main(void)
     test_stream_state_machine(0);
     test_stream_state_machine(1);
     test_colour_stream();
+    test_flicker_and_steps();
     test_colour_conversion();
     return 0;
 }

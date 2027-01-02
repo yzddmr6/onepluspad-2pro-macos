@@ -1139,7 +1139,7 @@ uint32_t Sm8750Sensors::runStreams(uint64_t t, int state)
     __atomic_store_n(&gAckDue, 0u, __ATOMIC_RELEASE);
     acknowledgeSetPowerState();
   }
-  uint32_t wait = sc_settled(gClient) ? 1000 : 250;
+  uint32_t wait = sc_settled(gClient) ? ((c.display != 0 || !ss_idle(gEngine)) ? 1000 : 30000) : 250;
   const uint64_t due = ss_deadline(gEngine);
   if (due && due <= t) wait = 10;
   else if (due && due - t < wait) wait = due - t < 10 ? 10 : uint32_t(due - t);

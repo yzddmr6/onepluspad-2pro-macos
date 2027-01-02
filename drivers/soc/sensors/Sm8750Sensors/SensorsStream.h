@@ -38,6 +38,7 @@ extern "C" {
 enum {SS_LIGHT = 0, SS_ACCEL = 1, SS_STREAMS = 2};
 enum {SS_OUT_LUX = 1, SS_OUT_COLOUR = 2, SS_OUT_EDGE = 4, SS_OUT_LIGHT_STATE = 8};
 #define SS_ACCEL_HZ 10u                  /* the rotation's rate (sensors.md 5a.5): the lowest that still turns within a second */
+#define SS_LIGHT_MIN_PUB_MS 1000u        /* steady-state ALS publish interval; step changes bypass it */
 #define SS_LOG_BURST 8u
 #define SS_LOG_REFILL_MS 30000u
 
@@ -128,6 +129,8 @@ typedef struct {
     int sample_valid;
     uint32_t samples, invalid;
     uint64_t sample_ms, valid_ms;
+    uint32_t ema_lux, ema_kelvin;
+    uint64_t last_pub_ms;
 } SsLight;
 
 typedef struct {

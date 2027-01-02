@@ -161,7 +161,8 @@ static Req parse_req(const uint8_t *data, uint32_t length)
             CHECK(!"an unknown field in the request");
         }
     }
-    CHECK(seen == 15 && r.processor == SSC_PROC_APSS && r.delivery == SSC_DELIVERY_WAKEUP);   // every required field
+    const uint32_t want_delivery = (r.msg_id == SSC_MSG_ON_CHANGE_CONFIG || r.msg_id == SSC_MSG_SENSOR_CONFIG) ? SSC_DELIVERY_NO_WAKEUP : SSC_DELIVERY_WAKEUP;
+    CHECK(seen == 15 && r.processor == SSC_PROC_APSS && r.delivery == want_delivery);   // every required field
     return r;
 }
 
@@ -180,7 +181,8 @@ static int hub_take(int stream, const uint8_t *data, uint32_t length)
         CHECK(!r.has_payload && !r.has_batching);
     } else {
         CHECK(r.msg_id == SSC_MSG_ON_CHANGE_CONFIG || r.msg_id == SSC_MSG_SENSOR_CONFIG);
-        CHECK(r.msg_id == SSC_MSG_SENSOR_CONFIG ? r.has_payload : !r.has_payload && !r.has_batching);
+        CHECK(r.msg_id == SSC_MSG_SENSOR_CONFIG ? r.has_payload : !r.has_payload);
+        CHECK(r.has_batching && r.batch_us == (stream == SS_LIGHT ? 1000000u : 500000u));
         h->enables++;
         if (h->enabled) h->nested++;                        // an enable on a streaming client, without its disable
         h->rate_bits = r.rate_bits;
@@ -429,8 +431,8 @@ static void test_bytes(void)
     want[w++] = 0x09; wr64(want + w, kLight.low); w += 8;
     want[w++] = 0x11; wr64(want + w, kLight.high); w += 8;
     want[w++] = 0x15; wr32(want + w, 514); w += 4;               // on-change config
-    want[w++] = 0x1a; want[w++] = 4; want[w++] = 0x08; want[w++] = 1; want[w++] = 0x10; want[w++] = 0;
-    want[w++] = 0x22; want[w++] = 0;                             // request {}: no payload
+    want[w++] = 0x1a; want[w++] = 4; want[w++] = 0x08; want[w++] = 1; want[w++] = 0x10; want[w++] = 1;
+    want[w++] = 0x22; want[w++] = 6; want[w++] = 0x0a; want[w++] = 4; want[w++] = 0x08; want[w++] = 0xc0; want[w++] = 0x84; want[w++] = 0x3d;
     wr16(want + 5, w - 7);
     wr16(want + 8, w - message + 2);
     wr16(want + 10, w - message);
@@ -443,8 +445,9 @@ static void test_bytes(void)
     want[w++] = 0x09; wr64(want + w, kAccel.low); w += 8;
     want[w++] = 0x11; wr64(want + w, kAccel.high); w += 8;
     want[w++] = 0x15; wr32(want + w, 513); w += 4;
-    want[w++] = 0x1a; want[w++] = 4; want[w++] = 0x08; want[w++] = 1; want[w++] = 0x10; want[w++] = 0;
-    want[w++] = 0x22; want[w++] = 7; want[w++] = 0x12; want[w++] = 5; want[w++] = 0x0d; wr32(want + w, 0x41200000u); w += 4;
+    want[w++] = 0x1a; want[w++] = 4; want[w++] = 0x08; want[w++] = 1; want[w++] = 0x10; want[w++] = 1;
+    want[w++] = 0x22; want[w++] = 13; want[w++] = 0x0a; want[w++] = 4; want[w++] = 0x08; want[w++] = 0xa0; want[w++] = 0xc2; want[w++] = 0x1e;
+    want[w++] = 0x12; want[w++] = 5; want[w++] = 0x0d; wr32(want + w, 0x41200000u); w += 4;
     wr16(want + 5, w - 7);
     wr16(want + 8, w - message + 2);
     wr16(want + 10, w - message);
@@ -471,10 +474,10 @@ static void test_bytes(void)
     bring_up(0);
     conditions(0, 1, 1, 1);
     ss_tick(&eng);
-    static const uint8_t request[] = {0x22, 7, 0x12, 5, 0x0d, 0x00, 0x00, 0x20, 0x41};
+    static const uint8_t request[] = {0x22, 13, 0x0a, 4, 0x08, 0xa0, 0xc2, 0x1e, 0x12, 5, 0x0d, 0x00, 0x00, 0x20, 0x41};
     CHECK(last_req_length[SS_ACCEL] == 12 + 31 + sizeof request);   // QMI 7 + TLV 3 + u16 2; suid 20, msg_id 5, susp_config 6
     CHECK(same_bytes(last_req[SS_ACCEL] + 43, sizeof request, request, sizeof request));
-    CHECK(hub[SS_ACCEL].batch_us == -1 && hub[SS_ACCEL].rate_bits == fb(10.0f) && hub[SS_LIGHT].requests == 0);
+    CHECK(hub[SS_ACCEL].batch_us == 500000 && hub[SS_ACCEL].rate_bits == fb(10.0f) && hub[SS_LIGHT].requests == 0);
     // a report written byte for byte (QMI 0x21: TLV 0x01 u64 client id, TLV 0x02 u16 n + {suid, events {1025, timestamp, {data
     // 300.0f, status 3}}}), into the light's stream, an "ambient_light" sensor's: its first sample
     cfg.light_rgb = 0;
@@ -553,9 +556,10 @@ static void test_light(void)
     CHECK(ss_deadline(&eng) == 0);               // at rest: no timer
     const uint64_t seq = out.seq;
     set_lux(990.0f);
-    CHECK(out.seq == seq + 1 && out.lux == 990 && out.changed == SS_OUT_LUX);
     set_lux(985.0f);
-    CHECK(out.lux == 985 && out.seq == seq + 2 && out.changed == SS_OUT_LUX);
+    CHECK(out.seq == seq && out.lux == 1000);    // sub-5% indoor jitter suppressed
+    for (int k = 0; k < 12; ++k) { run(100); set_lux(900.0f); }
+    CHECK(out.seq > seq && out.lux <= 950 && out.lux >= 900 && out.changed == SS_OUT_LUX);
     set_lux(0.0f);
     CHECK(out.lux == 0 && out.light_valid);
     CHECK(clean() == 0 && results_bad == 0);
@@ -641,7 +645,7 @@ static void test_accel(void)
     bring_up(0);
     conditions(0, 1, 1, 1);                   // the agent reads the edge, the display is on
     run(100);
-    CHECK(hub[SS_ACCEL].enables == 1 && hub[SS_ACCEL].rate_bits == fb(10.0f) && hub[SS_ACCEL].batch_us == -1 && hub[SS_LIGHT].requests == 0);
+    CHECK(hub[SS_ACCEL].enables == 1 && hub[SS_ACCEL].rate_bits == fb(10.0f) && hub[SS_ACCEL].batch_us == 500000 && hub[SS_LIGHT].requests == 0);
     CHECK(eng.ch[SS_ACCEL].hub_rate_milli == 12500);
     hold_pose(9.81f, 0, 0, 600);                 // docked pose (SSC +x up): the top edge
     CHECK(out.edge == PS_EDGE_TOP);
