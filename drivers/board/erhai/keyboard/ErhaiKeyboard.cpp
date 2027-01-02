@@ -79,7 +79,6 @@ struct Session {
     int touchpadState,touchpadAtSync;
     unsigned touchpadChanges,touchpadReports,heartbeatLength;
     bool touchpadOnSent;
-    bool touchpadKeyBypassSent;
     erhaiwire::CoverBattery battery;
     erhaiwire::AttachState attach;
     erhaiwire::KeyGate keyGate;
@@ -997,29 +996,9 @@ void switchTouchpadOn() {
              session.parser.junk,session.parser.touchHeaders);
     session.owner->setProperty("CoverTouchpadOn",line);
 }
-// Undocumented cover command 0x32 (sub-command 0x0c: f1 02 0c 00) reads the
-// 6-byte touchpad info block and sets the volatile MCU flag that bypasses the
-// cover firmware's 600 ms post-keystroke touchpad lockout. macOS's
-// touchEnabled() still independently enforces hallClosed and touchpadState == 1.
-void disableTouchpadKeyLockout() {
-    const Result r=transfer(0x32,erhaiwire::touchpadKeyBypass,sizeof(erhaiwire::touchpadKeyBypass),true);
-    if(r==Result::unavailable)return;
-    session.touchpadKeyBypassSent=true;
-    const auto &p=session.pending;
-    char hex[33]={};
-    if(r==Result::okay) {
-        const unsigned shown=p.length<16u?p.length:16u;
-        for(unsigned i=0;i<shown;++i)
-            snprintf(hex+i*2,sizeof(hex)-i*2,"%02x",unsigned(p.payload[i]));
-    }
-    char line[128];
-    snprintf(line,sizeof(line),"rc=%u len=%u reply=%s uptime=%llu",unsigned(r),
-             r==Result::okay?p.length:0u,hex[0]?hex:"none",(unsigned long long)erhaiuart::milliseconds());
-    session.owner->setProperty("CoverTouchpadKeyBypass",line);
-}
 void clearControls(const char *state) {
     session.knownVersion=session.knownAwake=session.businessEcho=false;
-    session.awaitHeartbeat=session.awaitChange=false;session.touchpadOnSent=false;session.touchpadKeyBypassSent=false;
+    session.awaitHeartbeat=session.awaitChange=false;session.touchpadOnSent=false;
     session.sent={};session.echoed={};session.fresh={};session.changed={};
     session.owner->setProperty("CoverControlReady",kOSBooleanFalse);
     session.owner->setProperty("CoverAwakeConfirmed",kOSBooleanFalse);
@@ -1031,7 +1010,6 @@ void clearControls(const char *state) {
     session.owner->removeProperty("InitialVersionConfirmed");
     session.owner->removeProperty("InitialAwakeConfirmed");
     session.owner->removeProperty("CoverTouchpadOn");
-    session.owner->removeProperty("CoverTouchpadKeyBypass");
     session.owner->setProperty("CoverControlPhase",state);
 }
 void queryControls(bool afterBusinessEcho=false) {
@@ -1252,9 +1230,6 @@ void worker(void *,wait_result_t) {
             // A confirmed awake exchange proves the line carries host frames; respect an explicit user disable.
             if(session.touchpadPolicy.shouldAutoEnable(session.knownAwake,session.touchpadOnSent)){
                 switchTouchpadOn();counts();
-            }
-            if(session.knownAwake && !session.touchpadKeyBypassSent){
-                disableTouchpadKeyLockout();counts();
             }
         }
         now=erhaiuart::milliseconds();
