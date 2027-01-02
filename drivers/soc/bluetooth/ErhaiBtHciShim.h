@@ -9,7 +9,7 @@
 //     never reach WCN7860, full-MTU A2DP L2CAP/ACL frames stay intact, and unknown H4
 //     indicators or oversized frames are drained and dropped without losing frame sync.
 //   - Local Command Complete replies for Broadcom/Apple/SRS vendor commands (OGF 0x3f:
-//     0xfc79/0xfc5a identify BCM4377 0x92, 0xfdd0 sub (0x01, 0x17) returns 0x7992 (BCM4377 0x92 / SRS_7932),
+//     0xfc79/0xfc5a identify BCM4388C2 0xb8, 0xfdd0 sub (0x01, 0x17) returns 0x79b8 (BCM4388C2 0xb8 / SRS_7932),
 //     0xfc01/0xfc1a acknowledge BD_ADDR, 0xfc1c/0xfc1e/0xfc7e/0xfd02 acknowledge Broadcom SCO/PCM/WBS
 //     setup so HFP proceeds to standard HCI SCO, 0xfdd0 sub 0x04 and 0xfe29 become standard scan
 //     commands, remaining 0xfc00..0xffff return Unknown HCI Command 0x01 and the first two
@@ -25,7 +25,8 @@
 //     0x0c5a/0x0c5b, learns Read_Buffer_Size (0x1005) SCO MTU and LE_Read_Local_Supported_Features
 //     (0x2003) capability bits, filters unsupported LE_Set_Event_Mask (0x2001) bits such as BT 5.4
 //     PAwR bit 40, tracks active LE handles to normalize LE ACL TX PB=0b10 -> 0b00, and completes
-//     passive BLE 5.0 0x3e/0x07 & 0x3e/0x0c link-ready events after 0x3e/0x04.
+//     passive BLE 5.0 0x3e/0x07 & 0x3e/0x0c link-ready events after 0x3e/0x04, and strips 3-slot
+//     stereo HFP codecs (128, 129, 130, 255) from incoming AT+BAC= offers.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
@@ -38,10 +39,10 @@ struct ErhaiBtHciShim {
   // H4 wire frame bound: 1-byte H4 indicator + 4-byte ACL/ISO header + 2064-byte payload (1 + H4Decoder::kMax).
   static constexpr size_t kMaxRxFrameBytes = 5u + kTxBufBytes;
   static constexpr size_t kMaxLeHandles = 32;
-  // The chip bluetoothd takes this for, in the 0xfc79/0xfc5a/0xfdd0 replies. It picks AirPods' microphone link by the chip's
-  // generation: from 0x14 only stereo in 2-EV5 packets, which take three slots, and WCN7860 has no three-slot EDR eSCO (LMP
-  // feature 47 is 0). BCM4377, generation 0x13, gets mono in 2-EV3.
-  static constexpr uint8_t kBcm4377ChipId = 0x92;
+  static constexpr size_t kMaxBrEdrHandles = 16;
+  // macOS 27.3 bluetoothd Broadcom/SRS vendor parser accepts 0xb8 (BCM_4388C2) in 0xfc79/0xfc5a/0xfdd0 replies,
+  // keeping is15msSupportedByController = 1 so third-party BLE HID mice negotiate 7.5 ms (#1369).
+  static constexpr uint8_t kBcm4388C2ChipId = 0xb8;
 
   uint8_t txBuf[kTxBufBytes] = {};
   size_t txHave = 0;
@@ -107,6 +108,8 @@ struct ErhaiBtHciShim {
   uint16_t leHandles[kMaxLeHandles] = {};
   uint8_t leHandleReadySeen[kMaxLeHandles] = {};
   uint8_t leHandleCount = 0;
+  uint16_t brEdrHandles[kMaxBrEdrHandles] = {};
+  uint8_t brEdrHandleCount = 0;
   uint64_t leMaskCount = 0;
   uint64_t leMaskPatched = 0;
   uint64_t lastLeMaskFrom = 0;
@@ -138,6 +141,17 @@ struct ErhaiBtHciShim {
   size_t scanFlushLen = 0;
   uint64_t scanTranslated = 0;
 
+  // Holds a single candidate BR/EDR RFCOMM UIH AT+BAC= frame so 3-slot stereo HFP codecs
+  // (128, 129, 130, 255) are stripped before bluetoothd sees them; WCN7860 LMP bit 47 is 0.
+  static constexpr size_t kMaxBacAclLen = 123u;
+  static constexpr size_t kMaxBacFrameBytes = 5u + kMaxBacAclLen;
+  uint8_t bacHold[kMaxBacFrameBytes] = {};
+  size_t bacHoldLen = 0;
+  uint8_t bacFlush[kMaxBacFrameBytes] = {};
+  size_t bacFlushPos = 0;
+  size_t bacFlushLen = 0;
+  uint64_t hfpStereoStripped = 0;
+
   // Discards client-scoped TX partial state and queued synthetic replies on /dev/cu.BLTH close
   // while keeping rxFramer synchronized with the controller's continuous UART byte stream.
   void resetSession()
@@ -149,6 +163,8 @@ struct ErhaiBtHciShim {
     for (size_t i = 0; i < advRandHoldLen; ++i) (void)filterRxByte(rxFramer, advRandHold[i]);
     for (size_t i = scanFlushPos; i < scanFlushLen; ++i) (void)filterRxByte(rxFramer, scanFlush[i], this);
     for (size_t i = 0; i < scanHoldLen; ++i) (void)filterRxByte(rxFramer, scanHold[i]);
+    for (size_t i = bacFlushPos; i < bacFlushLen; ++i) (void)filterRxByte(rxFramer, bacFlush[i], this);
+    for (size_t i = 0; i < bacHoldLen; ++i) (void)filterRxByte(rxFramer, bacHold[i]);
     txHave = 0;
     txNeed = 0;
     txDiscard = 0;
@@ -160,6 +176,9 @@ struct ErhaiBtHciShim {
     scanHoldLen = 0;
     scanFlushPos = 0;
     scanFlushLen = 0;
+    bacHoldLen = 0;
+    bacFlushPos = 0;
+    bacFlushLen = 0;
     advRandTrans = AdvRandTrans::Idle;
     advRandNeedReplay = false;
     advRandHoldLen = 0;
@@ -195,6 +214,7 @@ struct ErhaiBtHciShim {
     advRandFlushPos = 0;
     advRandFlushLen = 0;
     leHandleCount = 0;
+    brEdrHandleCount = 0;
     scanTrans = ScanTrans::Idle;
     leScanActive = false;
     pendingScanOpcode = 0;
@@ -202,6 +222,9 @@ struct ErhaiBtHciShim {
     scanHoldLen = 0;
     scanFlushPos = 0;
     scanFlushLen = 0;
+    bacHoldLen = 0;
+    bacFlushPos = 0;
+    bacFlushLen = 0;
   }
 
   void resetController()
@@ -222,6 +245,7 @@ struct ErhaiBtHciShim {
   void addLeHandle(uint16_t handle)
   {
     handle &= 0x0fffu;
+    removeBrEdrHandle(handle);
     const int idx = findLeHandle(handle);
     if (idx >= 0) {
       leHandleReadySeen[idx] = 0;
@@ -252,6 +276,33 @@ struct ErhaiBtHciShim {
 
   bool isLeHandle(uint16_t handle) const { return findLeHandle(handle) >= 0; }
 
+  bool isBrEdrHandle(uint16_t handle) const
+  {
+    handle &= 0x0fffu;
+    for (uint8_t i = 0; i < brEdrHandleCount; ++i)
+      if (brEdrHandles[i] == handle) return true;
+    return false;
+  }
+
+  void removeBrEdrHandle(uint16_t handle)
+  {
+    handle &= 0x0fffu;
+    for (uint8_t i = 0; i < brEdrHandleCount; ++i) {
+      if (brEdrHandles[i] == handle) {
+        brEdrHandles[i] = brEdrHandles[--brEdrHandleCount];
+        return;
+      }
+    }
+  }
+
+  void addBrEdrHandle(uint16_t handle)
+  {
+    handle &= 0x0fffu;
+    removeLeHandle(handle);
+    if (isBrEdrHandle(handle) || brEdrHandleCount >= kMaxBrEdrHandles) return;
+    brEdrHandles[brEdrHandleCount++] = handle;
+  }
+
   bool waitingForController() const
   {
     return scanTrans != ScanTrans::Idle || advRandTrans != AdvRandTrans::Idle || (scanHeld && pendingScanOpcode);
@@ -266,7 +317,7 @@ struct ErhaiBtHciShim {
   }
   bool hasDrainableRx() const
   {
-    return scanFlushLen != 0 || advRandFlushLen != 0 || (rxLen != 0 && rxFramer.pos == 0);
+    return scanFlushLen != 0 || advRandFlushLen != 0 || bacFlushLen != 0 || (rxLen != 0 && rxFramer.pos == 0);
   }
   bool hasReadyWork() const { return hasTxWork() || hasDrainableRx(); }
   size_t rxAvailable() const { return rxLen; }
@@ -527,7 +578,10 @@ struct ErhaiBtHciShim {
       if (f.hdr[1] == 0x05u || f.hdr[1] == 0x03u || f.hdr[1] == 0x2cu) {
         const uint16_t handle = uint16_t(f.hdr[4]) | (uint16_t(b & 0x0fu) << 8);
         self->removeLeHandle(handle);
-        if (f.hdr[1] == 0x05u && handle == self->wbsHandle) self->wbsHandle = kNoHandle;
+        if (f.hdr[1] == 0x05u) {
+          self->removeBrEdrHandle(handle);
+          if (handle == self->wbsHandle) self->wbsHandle = kNoHandle;
+        }
       }
     } else if (f.hdr[0] == 0x04u && f.pos == 6) {
       if (self && f.hdr[1] == 0x0eu && f.total >= 7u) {
@@ -603,6 +657,10 @@ struct ErhaiBtHciShim {
       b = uint8_t(b & ~0x20u);
     } else if (f.watchBufSize && f.pos == 9 && self) {
       self->scoMtu = b;
+    } else if (self && f.hdr[0] == 0x04u && f.hdr[1] == 0x03u && f.total == 14u &&
+               f.hdr[3] == 0x00u && f.pos == 12u && b == 0x01u) {
+      const uint16_t handle = uint16_t(f.hdr[4]) | (uint16_t(f.hdr[5] & 0x0fu) << 8);
+      self->addBrEdrHandle(handle);
     }
 
     if (f.hdr[0] == 0x04u && f.hdr[1] == 0x3eu && f.pos >= 3u) {
@@ -864,11 +922,191 @@ struct ErhaiBtHciShim {
     return true;
   }
 
+  static uint8_t rfcommUihFcs(uint8_t addr, uint8_t ctrl)
+  {
+    // GSM 07.10 / Bluetooth RFCOMM §5.2.1.1: UIH FCS covers address and control bytes only (reversed poly 0xe0).
+    uint8_t crc = 0xffu;
+    const uint8_t hdr[2] = {addr, ctrl};
+    for (uint8_t byte : hdr) {
+      crc ^= byte;
+      for (int i = 0; i < 8; ++i) crc = (crc & 1u) ? uint8_t((crc >> 1) ^ 0xe0u) : uint8_t(crc >> 1);
+    }
+    return uint8_t(0xffu - crc);
+  }
+
+  static bool isThreeSlotStereoHfpCodec(uint32_t id)
+  {
+    // Apple HFP stereo codecs use 240-360 B 3-slot (2-EV5) eSCO packets: 128 AAC-ELD-Stereo,
+    // 129 AAC-ELD-Stereo48K, 130 AAC-ELD-Stereo48K-10ms, 255 LC3-Stereo. Mono 1/2/127/256 fit 60 B 2-EV3.
+    return id == 128u || id == 129u || id == 130u || id == 255u;
+  }
+
+  static uint8_t asciiUpper(uint8_t c)
+  {
+    return (c >= 'a' && c <= 'z') ? uint8_t(c - ('a' - 'A')) : c;
+  }
+
+  bool bacHeaderMismatch() const
+  {
+    const size_t len = bacHoldLen;
+    if (len == 3u) {
+      const uint16_t handle = uint16_t(bacHold[1]) | (uint16_t(bacHold[2] & 0x0fu) << 8);
+      const uint8_t pb = uint8_t((bacHold[2] >> 4) & 0x03u);
+      const uint8_t bc = uint8_t((bacHold[2] >> 6) & 0x03u);
+      return pb != 0x02u || bc != 0x00u || !isBrEdrHandle(handle);
+    }
+    if (len == 5u) {
+      const size_t aclLen = size_t(bacHold[3]) | (size_t(bacHold[4]) << 8);
+      return aclLen < 17u || aclLen > kMaxBacAclLen;
+    }
+    if (len == 9u) {
+      const size_t aclLen = size_t(bacHold[3]) | (size_t(bacHold[4]) << 8);
+      const size_t l2capLen = size_t(bacHold[5]) | (size_t(bacHold[6]) << 8);
+      const uint16_t cid = uint16_t(bacHold[7]) | (uint16_t(bacHold[8]) << 8);
+      return l2capLen + 4u != aclLen || cid < 0x0040u;
+    }
+    if (len == 11u) {
+      const uint8_t addr = bacHold[9];
+      const uint8_t ctrl = bacHold[10];
+      const uint8_t dlci = uint8_t((addr >> 2) & 0x3fu);
+      return (addr & 0x01u) == 0u || dlci < 2u || (ctrl != 0xefu && ctrl != 0xffu);
+    }
+    if (len == 12u) {
+      const size_t l2capLen = size_t(bacHold[5]) | (size_t(bacHold[6]) << 8);
+      const size_t creditBytes = bacHold[10] == 0xffu ? 1u : 0u;
+      const uint8_t lenByte = bacHold[11];
+      if ((lenByte & 0x01u) == 0u) return true;
+      const size_t infoLen = size_t(lenByte >> 1);
+      return infoLen < 9u || 3u + creditBytes + infoLen + 1u != l2capLen;
+    }
+    if (len < 13u) return false;
+    const size_t infoOff = 12u + (bacHold[10] == 0xffu ? 1u : 0u);
+    if (len > infoOff && len <= infoOff + 7u) {
+      static constexpr char kPrefix[7] = {'A', 'T', '+', 'B', 'A', 'C', '='};
+      return asciiUpper(bacHold[len - 1u]) != uint8_t(kPrefix[len - 1u - infoOff]);
+    }
+    return false;
+  }
+
+  void finishBacHold()
+  {
+    const uint8_t addr = bacHold[9];
+    const uint8_t ctrl = bacHold[10];
+    const size_t creditBytes = ctrl == 0xffu ? 1u : 0u;
+    const size_t infoOff = 12u + creditBytes;
+    const size_t infoLen = size_t(bacHold[11] >> 1);
+    const size_t total = bacHoldLen;
+    const bool fcsOk = bacHold[total - 1u] == rfcommUihFcs(addr, ctrl);
+
+    const size_t end = infoOff + infoLen;
+    size_t termLen = 0;
+    if (infoLen >= 2u && bacHold[end - 2u] == '\r' && bacHold[end - 1u] == '\n') termLen = 2u;
+    else if (infoLen >= 1u && bacHold[end - 1u] == '\r') termLen = 1u;
+
+    uint8_t kept[kMaxBacFrameBytes];
+    size_t keptLen = 0;
+    size_t keptCount = 0;
+    size_t removedCount = 0;
+    bool ok = fcsOk && termLen != 0u && infoLen > 7u + termLen;
+    if (ok) {
+      size_t pos = infoOff + 7u;
+      const size_t listEnd = end - termLen;
+      while (pos < listEnd) {
+        const size_t tokStart = pos;
+        uint32_t id = 0;
+        bool overflow = false;
+        while (pos < listEnd && bacHold[pos] != ',') {
+          const uint8_t c = bacHold[pos++];
+          if (c < '0' || c > '9') {
+            ok = false;
+            break;
+          }
+          if (id < 1000000u) id = id * 10u + uint32_t(c - '0');
+          else overflow = true;
+        }
+        if (!ok || pos == tokStart) {
+          ok = false;
+          break;
+        }
+        const size_t tokLen = pos - tokStart;
+        if (!overflow && isThreeSlotStereoHfpCodec(id)) {
+          ++removedCount;
+        } else {
+          if (keptCount > 0u) kept[keptLen++] = ',';
+          for (size_t i = 0; i < tokLen; ++i) kept[keptLen++] = bacHold[tokStart + i];
+          ++keptCount;
+        }
+        if (pos < listEnd) {
+          ++pos;
+          if (pos == listEnd) {
+            ok = false;
+            break;
+          }
+        }
+      }
+    }
+
+    if (!ok || removedCount == 0u || keptCount == 0u) {
+      for (size_t i = 0; i < total; ++i) bacFlush[i] = bacHold[i];
+      bacFlushLen = total;
+    } else {
+      const size_t newInfoLen = 7u + keptLen + termLen;
+      const size_t newL2capLen = 3u + creditBytes + newInfoLen + 1u;
+      const size_t newAclLen = 4u + newL2capLen;
+      size_t w = 0;
+      bacFlush[w++] = bacHold[0];
+      bacFlush[w++] = bacHold[1];
+      bacFlush[w++] = bacHold[2];
+      bacFlush[w++] = uint8_t(newAclLen & 0xffu);
+      bacFlush[w++] = uint8_t(newAclLen >> 8);
+      bacFlush[w++] = uint8_t(newL2capLen & 0xffu);
+      bacFlush[w++] = uint8_t(newL2capLen >> 8);
+      bacFlush[w++] = bacHold[7];
+      bacFlush[w++] = bacHold[8];
+      bacFlush[w++] = addr;
+      bacFlush[w++] = ctrl;
+      bacFlush[w++] = uint8_t((newInfoLen << 1) | 1u);
+      if (creditBytes != 0u) bacFlush[w++] = bacHold[12];
+      for (size_t i = 0; i < 7u; ++i) bacFlush[w++] = bacHold[infoOff + i];
+      for (size_t i = 0; i < keptLen; ++i) bacFlush[w++] = kept[i];
+      for (size_t i = 0; i < termLen; ++i) bacFlush[w++] = bacHold[end - termLen + i];
+      bacFlush[w++] = bacHold[total - 1u];
+      bacFlushLen = w;
+      ++hfpStereoStripped;
+    }
+    bacFlushPos = 0;
+    bacHoldLen = 0;
+  }
+
+  template <class Deliver>
+  bool flushBacHeld(Deliver &&deliver)
+  {
+    while (bacFlushPos < bacFlushLen) {
+      uint8_t tmp[kMaxBacFrameBytes];
+      const size_t rem = bacFlushLen - bacFlushPos;
+      RxFramer trial = rxFramer;
+      trial.stopAfterFrame = false;
+      for (size_t i = 0; i < rem; ++i) {
+        const uint8_t *q = bacFlush + bacFlushPos + i;
+        tmp[i] = filterRxByte(trial, q[0], nullptr, i + 1u < rem ? q[1] : -1);
+      }
+      const size_t took = deliver(tmp, rem);
+      for (size_t i = 0; i < took; ++i)
+        (void)filterRxByte(rxFramer, bacFlush[bacFlushPos + i], this);
+      bacFlushPos += took;
+      if (took < rem) return false;
+    }
+    bacFlushPos = 0;
+    bacFlushLen = 0;
+    return true;
+  }
+
   template <class Deliver>
   bool drainHeldRx(Deliver &&deliver)
   {
     if (scanFlushPos < scanFlushLen && !flushScanHeld(deliver)) return false;
     if (advRandFlushPos < advRandFlushLen && !flushAdvRandHeld(deliver)) return false;
+    if (bacFlushPos < bacFlushLen && !flushBacHeld(deliver)) return false;
     return true;
   }
 
@@ -879,7 +1117,7 @@ struct ErhaiBtHciShim {
     size_t totalAccepted = 0;
     while (totalAccepted < n) {
       if (!drainHeldRx(deliver)) break;
-      if (rxLen != 0 && rxFramer.pos == 0 && scanHoldLen == 0 && advRandHoldLen == 0) break;
+      if (rxLen != 0 && rxFramer.pos == 0 && scanHoldLen == 0 && advRandHoldLen == 0 && bacHoldLen == 0) break;
 
       if (advRandTrans != AdvRandTrans::Idle && rxFramer.pos == 0 &&
           (advRandHoldLen > 0 || p[totalAccepted] == 0x04u)) {
@@ -1010,6 +1248,26 @@ struct ErhaiBtHciShim {
         continue;
       }
 
+      if (rxFramer.pos == 0 && scanHoldLen == 0 && advRandHoldLen == 0 &&
+          (bacHoldLen > 0 || (brEdrHandleCount != 0u && p[totalAccepted] == 0x02u))) {
+        const uint8_t b = p[totalAccepted++];
+        bacHold[bacHoldLen++] = b;
+        if (bacHeaderMismatch()) {
+          for (size_t i = 0; i < bacHoldLen; ++i) bacFlush[i] = bacHold[i];
+          bacFlushPos = 0;
+          bacFlushLen = bacHoldLen;
+          bacHoldLen = 0;
+          if (!flushBacHeld(deliver)) break;
+        } else if (bacHoldLen >= 5u) {
+          const size_t expectLen = 5u + (size_t(bacHold[3]) | (size_t(bacHold[4]) << 8));
+          if (bacHoldLen == expectLen) {
+            finishBacHold();
+            if (!flushBacHeld(deliver)) break;
+          }
+        }
+        continue;
+      }
+
       uint8_t tmp[256];
       const size_t rem = n - totalAccepted;
       const size_t limit = rem < sizeof(tmp) ? rem : sizeof(tmp);
@@ -1019,12 +1277,18 @@ struct ErhaiBtHciShim {
       for (size_t i = 0; i < limit; ++i) {
         const uint8_t *q = p + totalAccepted + i;
         const int next = i + 1u < rem ? q[1] : -1;
+        if (brEdrHandleCount != 0u && i > 0u && trial.pos == 0 && q[0] == 0x02u) {
+          chunk = i;
+          break;
+        }
         if (next < 0 && enhancedScoLow(trial, q[0])) {
           chunk = i;
           break;
         }
         tmp[i] = filterRxByte(trial, q[0], nullptr, next);
-        if (trial.stopAfterFrame || (rxLen != 0 && trial.pos == 0) ||
+        if (trial.stopAfterFrame ||
+            (trial.pos == 0 && trial.hdr[0] == 0x04u && trial.hdr[1] == 0x03u && trial.hdr[3] == 0x00u) ||
+            (rxLen != 0 && trial.pos == 0) ||
             (scanTrans != ScanTrans::Idle && trial.pos == 0) ||
             (advRandTrans != AdvRandTrans::Idle && trial.pos == 0)) {
           chunk = i + 1u;
@@ -1121,7 +1385,7 @@ struct ErhaiBtHciShim {
       break;
     case 0xfc79u:
       ev[2] = 10u;
-      ev[7] = kBcm4377ChipId;
+      ev[7] = kBcm4388C2ChipId;
       ev[8] = 0x01u;
       ev[9] = 0x00u;
       ev[10] = 0x01u;
@@ -1131,7 +1395,7 @@ struct ErhaiBtHciShim {
       break;
     case 0xfc5au:
       ev[2] = 12u;
-      ev[7] = kBcm4377ChipId;
+      ev[7] = kBcm4388C2ChipId;
       ev[8] = 0x01u;
       evLen = 15u;
       break;
@@ -1146,12 +1410,12 @@ struct ErhaiBtHciShim {
       break;
     case 0xfdd0u:  // SRS multiplexed VSC: _SRS_SubOpcodeChecker requires echoing [sub1, sub2] after status.
       if (plen >= 2u && params[0] == 0x01u && params[1] == 0x17u) {
-        // _SRS_ReadVerboseConfigVersionInfo: ev[9] is the chip for the Broadcom callback, when customization falls back
-        // on UART, and with ev[10] = 0x79 the SRS callback keeps SRS_7932 (0x1389).
+        // _SRS_ReadVerboseConfigVersionInfo: ev[9] = kBcm4388C2ChipId (0xb8) satisfies the Broadcom callback
+        // (BCM_4388C2), and with ev[10] = 0x79 the SRS callback keeps SRS_7932 (0x1389).
         ev[2] = 9u;
         ev[7] = 0x01u;
         ev[8] = 0x17u;
-        ev[9] = kBcm4377ChipId;
+        ev[9] = kBcm4388C2ChipId;
         ev[10] = 0x79u;
         ev[11] = 0x01u;
         evLen = 12u;

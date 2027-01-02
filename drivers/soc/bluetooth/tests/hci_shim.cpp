@@ -55,13 +55,13 @@ static void testVscAndRxFramerAcrossSessions()
 
   Fifo txIn;
   txIn.push({0x01, 0x03, 0x0c, 0x00});              // HCI_Reset -> forwarded
-  txIn.push({0x01, 0x79, 0xfc, 0x00});              // Broadcom verbose config -> 0x92 (BCM4377)
+  txIn.push({0x01, 0x79, 0xfc, 0x00});              // Broadcom verbose config -> 0xb8 (BCM_4388C2)
   txIn.push({0x01, 0x5a, 0x0c, 0x00});              // Read_Default_Erroneous_Data_Reporting -> 0x00 (disabled)
   txIn.push({0x01, 0x5b, 0x0c, 0x01, 0x01});        // Write_Default_Erroneous_Data_Reporting -> 0x00
-  txIn.push({0x01, 0x5a, 0xfc, 0x00});              // Broadcom extended config -> 0x92 (BCM4377)
+  txIn.push({0x01, 0x5a, 0xfc, 0x00});              // Broadcom extended config -> 0xb8 (BCM_4388C2)
   txIn.push({0x01, 0x01, 0xfc, 0x06, 1, 2, 3, 4, 5, 6});  // Broadcom Write_BD_ADDR -> 0x00
   txIn.push({0x01, 0x1a, 0xfc, 0x06, 6, 5, 4, 3, 2, 1});  // SRS Write_BD_ADDR -> 0x00
-  txIn.push({0x01, 0xd0, 0xfd, 0x02, 0x01, 0x17});        // SRS ReadVerboseConfigVersionInfo -> 0x7992 (0x92/SRS_7932) rev 1
+  txIn.push({0x01, 0xd0, 0xfd, 0x02, 0x01, 0x17});        // SRS ReadVerboseConfigVersionInfo -> 0x79b8 (0xb8/SRS_7932) rev 1
   txIn.push({0x01, 0xd0, 0xfd, 0x04, 0x02, 0x99, 0xaa, 0xbb});  // Other SRS 0xfdd0 -> 0x01 echoing [sub1, sub2]
   txIn.push({0x01, 0xd0, 0xfd, 0x01, 0x05});              // Short SRS 0xfdd0 (<2 B) -> 0x01, padded
   txIn.push({0x01, 0x2e, 0xfc, 0x00});              // Broadcom Download_Minidriver -> 0x01 Unknown Command
@@ -77,13 +77,13 @@ static void testVscAndRxFramerAcrossSessions()
   assert(shim.vscCount == 10);
 
   const std::vector<uint8_t> expectedVsc = {
-      0x04, 0x0e, 0x0a, 0x01, 0x79, 0xfc, 0x00, 0x92, 0x01, 0x00, 0x01, 0x01, 0x00,
+      0x04, 0x0e, 0x0a, 0x01, 0x79, 0xfc, 0x00, 0xb8, 0x01, 0x00, 0x01, 0x01, 0x00,
       0x04, 0x0e, 0x05, 0x01, 0x5a, 0x0c, 0x00, 0x00,
       0x04, 0x0e, 0x04, 0x01, 0x5b, 0x0c, 0x00,
-      0x04, 0x0e, 0x0c, 0x01, 0x5a, 0xfc, 0x00, 0x92, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x04, 0x0e, 0x0c, 0x01, 0x5a, 0xfc, 0x00, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
       0x04, 0x0e, 0x04, 0x01, 0x01, 0xfc, 0x00,
       0x04, 0x0e, 0x04, 0x01, 0x1a, 0xfc, 0x00,
-      0x04, 0x0e, 0x09, 0x01, 0xd0, 0xfd, 0x00, 0x01, 0x17, 0x92, 0x79, 0x01,
+      0x04, 0x0e, 0x09, 0x01, 0xd0, 0xfd, 0x00, 0x01, 0x17, 0xb8, 0x79, 0x01,
       0x04, 0x0e, 0x06, 0x01, 0xd0, 0xfd, 0x01, 0x02, 0x99,
       0x04, 0x0e, 0x06, 0x01, 0xd0, 0xfd, 0x01, 0x05, 0x00,
       0x04, 0x0e, 0x06, 0x01, 0x2e, 0xfc, 0x01, 0x00, 0x00,
@@ -1574,6 +1574,227 @@ static void testExtAdvSetRandDeferredReplay()
   toCtrl.clear();
 }
 
+
+static uint8_t rfcommUihFcs(uint8_t addr, uint8_t ctrl)
+{
+  uint8_t crc = 0xffu;
+  const uint8_t hdr[2] = {addr, ctrl};
+  for (uint8_t byte : hdr) {
+    crc ^= byte;
+    for (int i = 0; i < 8; ++i) crc = (crc & 1u) ? uint8_t((crc >> 1) ^ 0xe0u) : uint8_t(crc >> 1);
+  }
+  return uint8_t(0xffu - crc);
+}
+
+static std::vector<uint8_t> makeRfcommAcl(uint16_t handle, uint8_t pb, uint16_t cid, uint8_t addr, uint8_t ctrl,
+                                          const char *payload, int credit = -1, bool badFcs = false)
+{
+  const size_t infoLen = std::strlen(payload);
+  assert(infoLen <= 127u);
+  const size_t creditBytes = credit >= 0 ? 1u : 0u;
+  const uint16_t l2capLen = uint16_t(3u + creditBytes + infoLen + 1u);
+  const uint16_t aclLen = uint16_t(4u + l2capLen);
+  std::vector<uint8_t> f;
+  f.reserve(5u + aclLen);
+  f.push_back(0x02u);
+  f.push_back(uint8_t(handle & 0xffu));
+  f.push_back(uint8_t(((handle >> 8) & 0x0fu) | ((pb & 0x03u) << 4)));
+  f.push_back(uint8_t(aclLen & 0xffu));
+  f.push_back(uint8_t(aclLen >> 8));
+  f.push_back(uint8_t(l2capLen & 0xffu));
+  f.push_back(uint8_t(l2capLen >> 8));
+  f.push_back(uint8_t(cid & 0xffu));
+  f.push_back(uint8_t(cid >> 8));
+  f.push_back(addr);
+  f.push_back(ctrl);
+  f.push_back(uint8_t((infoLen << 1) | 1u));
+  if (credit >= 0) f.push_back(uint8_t(credit));
+  for (size_t i = 0; i < infoLen; ++i) f.push_back(uint8_t(payload[i]));
+  const uint8_t fcs = rfcommUihFcs(addr, ctrl);
+  f.push_back(badFcs ? uint8_t(fcs ^ 0xffu) : fcs);
+  return f;
+}
+
+static std::vector<uint8_t> makeCmd1002Event()
+{
+  std::vector<uint8_t> ev(71u, 0x00u);
+  ev[0] = 0x04u;
+  ev[1] = 0x0eu;
+  ev[2] = 0x44u;
+  ev[3] = 0x01u;
+  ev[4] = 0x02u;
+  ev[5] = 0x10u;
+  ev[6] = 0x00u;
+  return ev;
+}
+
+static std::vector<uint8_t> runRx(ErhaiBtHciShim &shim, const std::vector<uint8_t> &in, size_t maxDeliver = 4096u)
+{
+  std::vector<uint8_t> out;
+  size_t off = 0;
+  while (off < in.size()) {
+    const size_t took = shim.forwardRealRx(in.data() + off, in.size() - off, [&](const uint8_t *p, size_t n) {
+      const size_t take = n < maxDeliver ? n : maxDeliver;
+      out.insert(out.end(), p, p + take);
+      return take;
+    });
+    assert(took > 0u || shim.hasDrainableRx());
+    off += took;
+    (void)shim.drainHeldRx([&](const uint8_t *p, size_t n) {
+      const size_t take = n < maxDeliver ? n : maxDeliver;
+      out.insert(out.end(), p, p + take);
+      return take;
+    });
+  }
+  while (shim.hasDrainableRx()) {
+    (void)shim.drainHeldRx([&](const uint8_t *p, size_t n) {
+      const size_t take = n < maxDeliver ? n : maxDeliver;
+      out.insert(out.end(), p, p + take);
+      return take;
+    });
+  }
+  return out;
+}
+
+// WCN7860 has no 3-slot EDR eSCO (LMP bit 47 = 0), so while reporting BCM4388C2 (0xb8) for 7.5 ms BLE HID,
+// the shim strips 3-slot stereo HFP codecs (128, 129, 130, 255) from incoming AT+BAC= offers.
+static void testHfpAtBacStripsThreeSlotStereoCodecs()
+{
+  ErhaiBtHciShim shim;
+  shim.resetController();
+
+  // Back-to-back BR/EDR Connection Complete (0x03, ACL link_type=1) + AT+BAC= offer with RFCOMM credits (ctrl=0xff).
+  const std::vector<uint8_t> brConn = {0x04, 0x03, 0x0b, 0x00, 0x0b, 0x00, 1, 2, 3, 4, 5, 6, 0x01, 0x00};
+  const auto apOffer = makeRfcommAcl(0x000b, 0x02, 0x0041, 0x0d, 0xff, "AT+BAC=1,2,127,255,128,129,130,256\r", 0x05);
+  const auto apWant = makeRfcommAcl(0x000b, 0x02, 0x0041, 0x0d, 0xff, "AT+BAC=1,2,127,256\r", 0x05);
+  std::vector<uint8_t> firstBurst = brConn;
+  firstBurst.insert(firstBurst.end(), apOffer.begin(), apOffer.end());
+  std::vector<uint8_t> firstWant = brConn;
+  firstWant.insert(firstWant.end(), apWant.begin(), apWant.end());
+  assert(runRx(shim, firstBurst) == firstWant);
+  assert(shim.isBrEdrHandle(0x000bu));
+  assert(shim.hfpStereoStripped == 1u);
+
+
+  // First, middle and last positions removed without credits (ctrl=0xef), preserving CRLF and case.
+  const auto edgeOffer = makeRfcommAcl(0x000b, 0x02, 0x0041, 0x0b, 0xef, "at+bac=128,1,2,129,256,130,255\r\n");
+  const auto edgeWant = makeRfcommAcl(0x000b, 0x02, 0x0041, 0x0b, 0xef, "at+bac=1,2,256\r\n");
+  assert(runRx(shim, edgeOffer) == edgeWant);
+  assert(shim.hfpStereoStripped == 2u);
+
+  // Non-AirPods and already-mono lists pass through untouched.
+  const auto mono1 = makeRfcommAcl(0x000b, 0x02, 0x0041, 0x0d, 0xff, "AT+BAC=1,2\r", 0x01);
+  const auto mono2 = makeRfcommAcl(0x000b, 0x02, 0x0041, 0x0d, 0xff, "AT+BAC=1,2,127,256\r", 0x01);
+  const auto brsf = makeRfcommAcl(0x000b, 0x02, 0x0041, 0x0d, 0xff, "AT+BRSF=959\r", 0x01);
+  assert(runRx(shim, mono1) == mono1);
+  assert(runRx(shim, mono2) == mono2);
+  assert(runRx(shim, brsf) == brsf);
+  assert(shim.hfpStereoStripped == 2u);
+
+  // Huge decimal token does not overflow and is kept while 128 is stripped.
+  const auto bigTok = makeRfcommAcl(0x000b, 0x02, 0x0041, 0x0d, 0xff, "AT+BAC=1,99999999999999999999,128\r", 0x02);
+  const auto bigTokWant = makeRfcommAcl(0x000b, 0x02, 0x0041, 0x0d, 0xff, "AT+BAC=1,99999999999999999999\r", 0x02);
+  assert(runRx(shim, bigTok) == bigTokWant);
+  assert(shim.hfpStereoStripped == 3u);
+
+  // Malformed or non-target frames pass through byte-for-byte unchanged.
+  const auto badFcs = makeRfcommAcl(0x000b, 0x02, 0x0041, 0x0d, 0xff, "AT+BAC=1,2,128\r", 0x01, true);
+  const auto allStereo = makeRfcommAcl(0x000b, 0x02, 0x0041, 0x0d, 0xff, "AT+BAC=128,129\r", 0x01);
+  const auto nonDigit = makeRfcommAcl(0x000b, 0x02, 0x0041, 0x0d, 0xff, "AT+BAC=1,x,128\r", 0x01);
+  const auto noCr = makeRfcommAcl(0x000b, 0x02, 0x0041, 0x0d, 0xff, "AT+BAC=1,128", 0x01);
+  const auto contFrag = makeRfcommAcl(0x000b, 0x01, 0x0041, 0x0d, 0xff, "AT+BAC=1,2,128\r", 0x01);
+  const auto sigCid = makeRfcommAcl(0x000b, 0x02, 0x0001, 0x0d, 0xff, "AT+BAC=1,2,128\r", 0x01);
+  const auto dlci0 = makeRfcommAcl(0x000b, 0x02, 0x0041, 0x03, 0xff, "AT+BAC=1,2,128\r", 0x01);
+  assert(runRx(shim, badFcs) == badFcs);
+  assert(runRx(shim, allStereo) == allStereo);
+  assert(runRx(shim, nonDigit) == nonDigit);
+  assert(runRx(shim, noCr) == noCr);
+  assert(runRx(shim, contFrag) == contFrag);
+  assert(runRx(shim, sigCid) == sigCid);
+  assert(runRx(shim, dlci0) == dlci0);
+  assert(shim.hfpStereoStripped == 3u);
+
+  // Oversized ACL frame (> 123 B payload) bypasses bacHold and stays framed.
+  std::vector<uint8_t> bigAcl(5u + 130u, 0x5au);
+  bigAcl[0] = 0x02u;
+  bigAcl[1] = 0x0bu;
+  bigAcl[2] = 0x20u;
+  bigAcl[3] = 130u;
+  bigAcl[4] = 0x00u;
+  assert(runRx(shim, bigAcl) == bigAcl);
+  assert(shim.rxFramer.pos == 0u);
+
+  // LE handle is never treated as BR/EDR RFCOMM.
+  const uint8_t leConn[22] = {0x04, 0x3e, 0x13, 0x01, 0x00, 0x40, 0x00};
+  (void)runRx(shim, std::vector<uint8_t>(leConn, leConn + sizeof(leConn)));
+  const auto onLe = makeRfcommAcl(0x0040, 0x02, 0x0041, 0x0d, 0xff, "AT+BAC=1,2,128\r", 0x01);
+  assert(runRx(shim, onLe) == onLe);
+  assert(shim.hfpStereoStripped == 3u);
+
+  // Combined buffer [HCI Event][AT+BAC][0x1002 CC] with 1-byte backpressure keeps rxFramer aligned.
+  const std::vector<uint8_t> nopEv = {0x04u, 0x13u, 0x05u, 0x01u, 0x0bu, 0x00u, 0x01u, 0x00u};
+  const auto cmd1002 = makeCmd1002Event();
+  std::vector<uint8_t> combo;
+  combo.insert(combo.end(), nopEv.begin(), nopEv.end());
+  combo.insert(combo.end(), apOffer.begin(), apOffer.end());
+  combo.insert(combo.end(), cmd1002.begin(), cmd1002.end());
+  std::vector<uint8_t> comboWant;
+  comboWant.insert(comboWant.end(), nopEv.begin(), nopEv.end());
+  comboWant.insert(comboWant.end(), apWant.begin(), apWant.end());
+  auto cmd1002Want = cmd1002;
+  cmd1002Want[25] = 0x0cu;
+  comboWant.insert(comboWant.end(), cmd1002Want.begin(), cmd1002Want.end());
+  assert(runRx(shim, combo, 1u) == comboWant);
+  assert(shim.hfpStereoStripped == 4u);
+
+  // resetSession() mid-bacHold keeps rxFramer aligned across the rest of the raw ACL frame.
+  std::vector<uint8_t> holdOut;
+  assert(shim.forwardRealRx(apOffer.data(), 18u, [&](const uint8_t *p, size_t n) {
+    holdOut.insert(holdOut.end(), p, p + n);
+    return n;
+  }) == 18u);
+  assert(holdOut.empty());
+  shim.resetSession();
+  assert(shim.rxFramer.pos == 18u);
+  assert(runRx(shim, std::vector<uint8_t>(apOffer.begin() + 18, apOffer.end())) ==
+         std::vector<uint8_t>(apOffer.begin() + 18, apOffer.end()));
+  assert(shim.rxFramer.pos == 0u);
+  assert(runRx(shim, cmd1002) == cmd1002Want);
+
+  // resetSession() mid-bacFlush (partial delivery of rewritten frame) returns rxFramer.pos to 0.
+  std::vector<uint8_t> flushOut;
+  assert(shim.forwardRealRx(apOffer.data(), apOffer.size(), [&](const uint8_t *p, size_t n) {
+    const size_t take = n < 10u ? n : 10u;
+    flushOut.insert(flushOut.end(), p, p + take);
+    return take;
+  }) == apOffer.size());
+  assert(flushOut.size() == 10u);
+  assert(shim.hfpStereoStripped == 5u);
+  shim.resetSession();
+  assert(shim.rxFramer.pos == 0u);
+  assert(runRx(shim, cmd1002) == cmd1002Want);
+
+  // Disconnection Complete (0x05) clears the BR/EDR handle so subsequent unknown ACL bytes bypass bacHold.
+  const std::vector<uint8_t> brDisc = {0x04, 0x05, 0x04, 0x00, 0x0b, 0x00, 0x13};
+  assert(runRx(shim, brDisc) == brDisc);
+  assert(!shim.isBrEdrHandle(0x000bu));
+  assert(shim.forwardRealRx(apOffer.data(), 4u, [&](const uint8_t *, size_t n) { return n; }) == 4u);
+  assert(shim.rxFramer.pos == 4u);
+  shim.resetController();
+
+  // [0x03 Connection Complete][0x13 NOP][AT+BAC=] in one read still updates brEdrHandles before AT+BAC=.
+  const std::vector<uint8_t> nopBetween = {0x04u, 0x13u, 0x05u, 0x01u, 0x0bu, 0x00u, 0x01u, 0x00u};
+  std::vector<uint8_t> interBurst = brConn;
+  interBurst.insert(interBurst.end(), nopBetween.begin(), nopBetween.end());
+  interBurst.insert(interBurst.end(), apOffer.begin(), apOffer.end());
+  std::vector<uint8_t> interWant = brConn;
+  interWant.insert(interWant.end(), nopBetween.begin(), nopBetween.end());
+  interWant.insert(interWant.end(), apWant.begin(), apWant.end());
+  assert(runRx(shim, interBurst) == interWant);
+  assert(shim.hfpStereoStripped == 6u);
+  shim.resetController();
+}
+
 }  // namespace
 
 int main()
@@ -1591,6 +1812,7 @@ int main()
   testDirectScanCompletion();
   testSrsAtomicScanTranslation();
   testExtAdvSetRandDeferredReplay();
+  testHfpAtBacStripsThreeSlotStereoCodecs();
   std::puts("hci_shim: Broadcom VSCs, SRS atomic scan translation, deferred ExtAdv rand-addr replay, continuous RX framer, LE address/mask/PB sanitization, ready events, HFP/SCO routing, oversized drop and A2DP MTU PASS");
   return 0;
 }
