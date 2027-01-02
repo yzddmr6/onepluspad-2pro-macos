@@ -44,6 +44,7 @@ def render_boot_board_header(board_cfg):
         ("ERHAI_REBOOT_REASON_OFFSET", reason.get("reboot_reason_offset", 0), "U"),
         ("ERHAI_REBOOT_REASON_SHIFT", reason.get("reboot_reason_shift", 0), "U"),
         ("ERHAI_REBOOT_MODE_BOOTLOADER", reason.get("reboot_mode_bootloader", 0), "U"),
+        ("ERHAI_PON_LOG_PPID", reason.get("pon_log_ppid", 0), "U"),
     ]
     if touch := board_cfg.get("touch"):
         miso, mosi, clk, cs = touch["spi_pins"]
@@ -174,6 +175,7 @@ def main():
     shutil.copyfile(repo / "boot/darwin/Handoff.h", unixnu_lib / "Handoff.h")
     shutil.copyfile(bm_src / "BootHandoff.h", unixnu_lib / "BootHandoff.h")
     shutil.copyfile(bm_src / "ErhaiSdam.h", unixnu_lib / "ErhaiSdam.h")
+    shutil.copyfile(bm_src / "ErhaiPmicLog.h", unixnu_lib / "ErhaiPmicLog.h")
     shutil.copyfile(bm_src / "ErhaiBootTerminal.h", unixnu_lib / "ErhaiBootTerminal.h")
     shutil.copyfile(bm_src / "LinuxFdtTransplant.h", unixnu_lib / "LinuxFdtTransplant.h")
     shutil.copyfile(bm_src / "ErhaiBootBridge.c", unixnu_lib / "ErhaiBootBridge.c")

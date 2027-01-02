@@ -23,6 +23,7 @@
 #include "Handoff.h"
 #include "ErhaiBootBoard.h"
 #include "ErhaiSdam.h"
+#include "ErhaiPmicLog.h"
 #include "ErhaiGuardStore.h"
 #include "ErhaiBootTerminal.h"
 #include "LinuxFdtTransplant.h"
@@ -374,6 +375,45 @@ STATIC VOID FilterUninstalledEntries(UNIXNU_CONFIG *Config, stage0_u32 Installed
     FreePool(Ids);
 }
 
+STATIC EFI_STATUS ErhaiReadPmicLog(struct erhai_pmic_log *Log)
+{
+#if defined(ERHAI_PON_LOG_PPID) && (ERHAI_PON_LOG_PPID != 0)
+    if (Log == NULL) {
+        return EFI_INVALID_PARAMETER;
+    }
+    ZeroMem(Log, sizeof(*Log));
+    for (UINTN Block = 0; Block < ERHAI_PMIC_LOG_BLOCKS; ++Block) {
+        UINT16 Apid = 0;
+        EFI_STATUS Status = ErhaiSdamFindReadApid((UINT16)(ERHAI_PON_LOG_PPID + Block), &Apid);
+        if (EFI_ERROR(Status)) {
+            return Status;
+        }
+        for (UINTN At = 0; At < ERHAI_PMIC_LOG_BYTES; At += ERHAI_SPMI_MAX_BURST) {
+            UINTN Len = ERHAI_PMIC_LOG_BYTES - At;
+            if (Len > ERHAI_SPMI_MAX_BURST) {
+                Len = ERHAI_SPMI_MAX_BURST;
+            }
+            Status = ErhaiSdamRead(Apid, (UINT8)(ERHAI_PMIC_LOG_FIRST + At), &Log->bytes[Block][At], Len);
+            if (EFI_ERROR(Status)) {
+                return Status;
+            }
+        }
+        if (Block == 0) {
+            if (Log->bytes[0][0] >= ERHAI_PMIC_LOG_BLOCKS) {
+                return EFI_VOLUME_CORRUPTED;
+            }
+            if (Log->bytes[0][0] == 0U) {
+                break;
+            }
+        }
+    }
+    return EFI_SUCCESS;
+#else
+    (VOID)Log;
+    return EFI_UNSUPPORTED;
+#endif
+}
+
 STATIC VOID AppendArg(UNIXNU_ENTRY *Entry, CONST CHAR8 *Arg)
 {
     UINTN   Length = (Entry->Args != NULL ? StrLen(Entry->Args) : 0) + AsciiStrLen(Arg) + 2;
@@ -461,9 +501,28 @@ VOID ErhaiApplyStage0Handoff(UNIXNU_CONFIG *Config)
     for (UINTN i = 0; i < Config->EntryCount; ++i) {
         Ids[i] = Config->Entries[i].Id;
     }
+    struct erhai_pmic_start PmicStart;
+    ZeroMem(&PmicStart, sizeof(PmicStart));
+    if (mHandoffSeen) {
+        struct erhai_pmic_log PmicLog;
+        EFI_STATUS PmicStatus = ErhaiReadPmicLog(&PmicLog);
+        if (!EFI_ERROR(PmicStatus)) {
+            (VOID)erhai_pmic_log_inspect(&PmicLog, &PmicStart);
+            CHAR8 Line[128];
+            AsciiSPrint(Line, sizeof(Line),
+                        "Menu pmic log valid=%u blk=%u push=%02x reset=%04x trig=%04x charger=%u\n",
+                        PmicStart.valid, PmicStart.active_block, PmicStart.push,
+                        PmicStart.reset_type, PmicStart.last_trigger, PmicStart.charger_start);
+            MenuCheckpoint(Line);
+        } else {
+            MenuCheckpoint("Menu pmic log unavailable\n");
+        }
+    }
+
     struct boot_menu_decision Decision = boot_apply_handoff_policy_ex(
         Ids, (unsigned)Config->EntryCount, (unsigned)Config->DefaultIndex,
-        (int)Config->Timeout, mHandoffSeen ? &Handoff : NULL, &mGuard, mHasMacosPrev ? 1 : 0);
+        (int)Config->Timeout, mHandoffSeen ? &Handoff : NULL, &mGuard, mHasMacosPrev ? 1 : 0,
+        PmicStart.charger_start);
     FreePool(Ids);
 
     Config->DefaultIndex = Decision.default_index;

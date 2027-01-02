@@ -281,15 +281,15 @@ static inline int boot_handoff_wants_fastboot(const struct stage0_record *handof
 }
 
 /*
- * Whether the charger alone started the tablet. With Android, Stage 0 has handed such a start to its charging
- * screen. The installer environment has the other one: charging needs the firmware an operating system loads, and
- * the firmware here has none of it running.
+ * Whether the PMIC's own power-on log reports that a charger started the tablet from off (ErhaiPmicLog.h).
+ * Applies to macOS-only and Android-kept layouts alike when ABL reports a normal start; charging needs the
+ * firmware an operating system loads, so UEFI hands such a start to the installer environment.
  */
-static inline int boot_handoff_charging(const struct stage0_record *handoff)
+static inline int boot_handoff_charging(const struct stage0_record *handoff, int pmic_charger_start)
 {
-    return handoff && handoff->boot_mode == STAGE0_MODE_CHARGER && handoff->target == STAGE0_ID_NONE &&
+    return handoff && pmic_charger_start && handoff->target == STAGE0_ID_NONE &&
            (handoff->keys & STAGE0_KEY_VOL_MASK) == 0U &&
-           (handoff->flags & (STAGE0_HF_HAVE_ANDROID | STAGE0_HF_FORCE_MENU | STAGE0_HF_REQ_CLEAR_ERR)) == 0U;
+           (handoff->flags & (STAGE0_HF_FORCE_MENU | STAGE0_HF_REQ_CLEAR_ERR)) == 0U;
 }
 
 static inline void boot_apply_request(
@@ -347,7 +347,8 @@ static inline struct boot_menu_decision boot_apply_handoff_policy_ex(
     int current_countdown_sec,
     const struct stage0_record *handoff,
     const struct boot_guard *guard,
-    int has_macos_prev)
+    int has_macos_prev,
+    int pmic_charger_start)
 {
     struct boot_menu_decision d;
     d.default_index      = (entry_count > 0U && current_default < entry_count) ? current_default : 0U;
@@ -355,7 +356,7 @@ static inline struct boot_menu_decision boot_apply_handoff_policy_ex(
     d.notice             = (const char *)0;
     d.arg                = (const char *)0;
 
-    if (boot_handoff_charging(handoff)) {
+    if (boot_handoff_charging(handoff, pmic_charger_start)) {
         unsigned installer = boot_entry_index(entry_ids, entry_count, BOOT_INSTALLER_ENTRY);
         if (installer < entry_count) {
             d.default_index      = installer;
@@ -394,7 +395,7 @@ static inline struct boot_menu_decision boot_apply_handoff_policy(
     const struct stage0_record *handoff)
 {
     return boot_apply_handoff_policy_ex(
-        entry_ids, entry_count, current_default, current_countdown_sec, handoff, (const struct boot_guard *)0, 0);
+        entry_ids, entry_count, current_default, current_countdown_sec, handoff, (const struct boot_guard *)0, 0, 0);
 }
 
 /* Inputs observed by UEFI after driver injection to compute the installed-OS bitmap. */
