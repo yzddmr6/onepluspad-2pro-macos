@@ -1146,7 +1146,8 @@ void ppsCollapse() {
 }
 
 // 23. Full above 4540 mV three times in a row at 12-51 C (P497-529), and the taper: under 300 mA for four polls on
-// the last row (P951-957): both Tail, the pumps off.
+// the last row at the region's full voltage (P951-957): both Tail, the pumps off. Single-row curves below CV must
+// exit Failed pump-low-ibus instead of cell-taper-complete (#1388).
 void ppsFull() {
     Bench b;
     b.open(5000);
@@ -1156,18 +1157,56 @@ void ppsFull() {
     assert(b.sim.out.status.end == PumpStatus::Tail && !strcmp(b.sim.s.lastExit, "cell-full"));
     assert(!b.sim.pump[0].on() && !b.sim.pump[1].on() && !b.sim.out.status.needsBuckOff);
 
+    // Single-row curves below CV (warm_soc75 at 45 C / 3.98 V and 4.00 V, cool_soc90, little_cold_soc85): low IBUS
+    // is a source drop, never cell-taper-complete.
+    const struct { int soc, temp, mv, accept; } belowCv[] = {
+        {65, 450, 3980, 39},    // #1388: warm_soc75 throttled to 1 A at 65 % / 3.98 V
+        {70, 450, 4000, 200},   // warm_soc75 below 4130 mV
+        {90, 100, 4200, 200},   // cool_soc90 below 4490 mV
+        {85, 30, 4200, 200},    // little_cold_soc85 below 4490 mV
+    };
+    for (const auto &c : belowCv) {
+        Bench w;
+        w.sim.in.gauge = {true, c.soc, c.temp, c.mv, 200, 0};
+        w.sim.pump[0].vbatMv = w.sim.pump[1].vbatMv = c.mv;
+        w.src.acceptMa = c.accept;
+        w.open(5000);
+        while (!w.sim.pump[0].on()) w.run(100);
+        while (w.sim.out.status.end == PumpStatus::Running) w.run(100);
+        assert(w.sim.out.status.end == PumpStatus::Failed && !strcmp(w.sim.s.lastExit, "pump-low-ibus"));
+        assert(!w.sim.pump[0].on());
+    }
+
+    // Normal temperature stepping onto the last row at CV (> 4490 mV): low IBUS is genuine taper.
     Bench t;
-    t.sim.in.gauge = {true, 70, 450, 4000, 200, 0};   // warm_soc75: one last row of 1 A
-    t.sim.pump[0].vbatMv = t.sim.pump[1].vbatMv = 4000;
-    t.src.acceptMa = 200;
+    t.sim.in.gauge = {true, 90, 250, 4520, 1500, 0};
+    t.sim.pump[0].vbatMv = t.sim.pump[1].vbatMv = 4520;
     t.open(5000);
     while (!t.sim.pump[0].on()) t.run(100);
-    const uint64_t engaged = t.sim.now;
+    t.sim.in.gauge.mv = 4536;
+    const uint64_t walkEnd = t.sim.now + 20000;
+    while (t.sim.out.status.ppsCellMa != 1000 && t.sim.out.status.end == PumpStatus::Running && t.sim.now < walkEnd) t.run(100);
+    assert(t.sim.out.status.end == PumpStatus::Running && t.sim.out.status.ppsCellMa == 1000);
+    t.sim.in.gauge.mv = 4520;
+    t.src.acceptMa = 200;
+    const uint64_t taperAt = t.sim.now;
     while (t.sim.out.status.end == PumpStatus::Running) t.run(100);
     assert(t.sim.out.status.end == PumpStatus::Tail && !strcmp(t.sim.s.lastExit, "cell-taper-complete"));
-    assert(!t.sim.pump[0].on() && t.sim.now - engaged <= 2100);
-    printf("  full: Tail cell-full; taper: Tail after %llu ms under 300 mA\n",
-           (unsigned long long)(t.sim.now - engaged));
+    assert(!t.sim.pump[0].on() && t.sim.now - taperAt <= 3000);
+
+    // Warm region once at its 4130 mV CV ceiling: low IBUS still ends as warm taper (Tail).
+    Bench tw;
+    tw.sim.in.gauge = {true, 70, 450, 4100, 200, 0};
+    tw.sim.pump[0].vbatMv = tw.sim.pump[1].vbatMv = 4100;
+    tw.src.acceptMa = 200;
+    tw.open(5000);
+    while (!tw.sim.pump[0].on()) tw.run(100);
+    tw.sim.in.gauge.mv = 4135;
+    while (tw.sim.out.status.end == PumpStatus::Running) tw.run(100);
+    assert(tw.sim.out.status.end == PumpStatus::Tail && !strcmp(tw.sim.s.lastExit, "cell-taper-complete"));
+    assert(!tw.sim.pump[0].on());
+    printf("  full: Tail cell-full; below-CV last row: Failed pump-low-ibus; taper: Tail after %llu ms\n",
+           (unsigned long long)(t.sim.now - taperAt));
 }
 
 // 24. irq() runs the frame exchange and the pump registers only (L2101-2160 for the frames): an adapter's bad
