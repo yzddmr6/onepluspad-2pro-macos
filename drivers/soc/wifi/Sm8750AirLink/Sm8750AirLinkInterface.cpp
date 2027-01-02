@@ -225,7 +225,7 @@ IOReturn Sm8750AirLinkInterface::activate(IOService *controller, IOWorkLoop *loo
   ops.channel_changed = &Sm8750AirLinkInterface::onChannelChanged;
   ops.peer_state = &Sm8750AirLinkInterface::onPeerState;
   radioAttached_ = (sm8750_wifi_awdl_attach(&ops, this) == 0);
-  if (radioAttached_) pushRadioConfig(true);
+  if (radioAttached_) pushRadioConfig(false);
 
   const IOReturn bsdGo = appleDeferBSD(this, false);
   if (bsdGo != kIOReturnSuccess) return failActivate(10u, bsdGo);
@@ -253,6 +253,7 @@ void Sm8750AirLinkInterface::retire()
   __atomic_store_n(&retiring_, true, __ATOMIC_RELEASE);
 
   if (radioAttached_) {
+    radioActive_ = false;
     pushRadioConfig(false);
     // Detach first so Sm8750Wifi's gAwdlCallLock drains all in-flight callbacks (onPeerState/onActionRx/
     // onChannelChanged) and disables VDEV 1 (flushing/deleting all peers) before touching state_.peers.
@@ -478,15 +479,27 @@ void Sm8750AirLinkInterface::syncQueuesAndLink()
   const bool radioOk = __atomic_load_n(&radioReady_, __ATOMIC_ACQUIRE);
 
   ether_addr hw{};
+  bool macChanged = false;
   if (enabled && getHardwareAddress(&hw) == kIOReturnSuccess && sm8750_airlink::isNonZeroMac(hw.octet) &&
       memcmp(&hw, &mac_, sizeof(mac_)) != 0) {
     mac_ = hw;
+    macChanged = true;
+  }
+
+  const auto act = sm8750_airlink::planDatapathSync(enabled, radioOk, queuesEnabled_, linkReportedUp_, radioActive_);
+  if (act.pushRadioOn) {
+    radioActive_ = true;
+    pushRadioConfig(true);
+    pushSyncFrame();
+    pushMifFrame();
+  } else if (act.pushRadioOff) {
+    radioActive_ = false;
+    pushRadioConfig(false);
+  } else if (macChanged) {
     pushRadioConfig(true);
     pushSyncFrame();
     pushMifFrame();
   }
-
-  const auto act = sm8750_airlink::planDatapathSync(enabled, radioOk, queuesEnabled_, linkReportedUp_);
   if (act.enableQueues) {
     queues_.enableQueues();
     queuesEnabled_ = true;
@@ -522,6 +535,12 @@ void Sm8750AirLinkInterface::pushRadioConfig(bool active)
   if (sm8750_wifi_awdl_configure(&cfg) == 0) {
     ++radioCfgPushed_;
   }
+}
+
+void Sm8750AirLinkInterface::syncRadioConfig()
+{
+  pushRadioConfig(sm8750_airlink::radioRoleAllowed(__atomic_load_n(&bsdUp_, __ATOMIC_ACQUIRE),
+                                                   appleInterfaceIsEnabled(this)));
 }
 
 void Sm8750AirLinkInterface::pushSyncFrame()
@@ -595,7 +614,7 @@ IOReturn Sm8750AirLinkInterface::setMacAddress(ether_addr &addr)
   }
   if (memcmp(&addr, &mac_, sizeof(mac_)) == 0) return kIOReturnSuccess;
   mac_ = addr;
-  pushRadioConfig(true);
+  syncRadioConfig();
   pushSyncFrame();
   pushMifFrame();
   publishDiagnostics();
@@ -680,7 +699,7 @@ IOReturn Sm8750AirLinkInterface::setAWDL_SYNC_PARAMS(apple80211_awdl_sync_params
 IOReturn Sm8750AirLinkInterface::setAWDL_SYNC_ENABLED(apple80211_awdl_sync_enabled *arg)
 {
   if (!sm8750_airlink::handleSetSyncEnabled(state_, arg)) return kIOReturnBadArgument;
-  pushRadioConfig(true);
+  syncRadioConfig();
   publishDiagnostics();
   return kIOReturnSuccess;
 }
@@ -700,7 +719,7 @@ IOReturn Sm8750AirLinkInterface::setAWDL_ELECTION_ID(apple80211_awdl_election_id
 IOReturn Sm8750AirLinkInterface::setAWDL_BSSID(apple80211_awdl_bssid *arg)
 {
   if (!sm8750_airlink::handleSetBssid(state_, arg)) return kIOReturnBadArgument;
-  pushRadioConfig(true);
+  syncRadioConfig();
   pushSyncFrame();
   pushMifFrame();
   return kIOReturnSuccess;
@@ -718,14 +737,14 @@ IOReturn Sm8750AirLinkInterface::setAWDL_SYNCHRONIZATION_CHANNEL_SEQUENCE(
     apple80211_awdl_sync_channel_sequence *arg)
 {
   if (!sm8750_airlink::handleSetChanSeq(state_, arg)) return kIOReturnBadArgument;
-  pushRadioConfig(true);
+  syncRadioConfig();
   return kIOReturnSuccess;
 }
 
 IOReturn Sm8750AirLinkInterface::setAWDL_MASTER_CHANNEL(apple80211_awdl_master_channel *arg)
 {
   if (!sm8750_airlink::handleSetMasterChannel(state_, arg)) return kIOReturnBadArgument;
-  pushRadioConfig(true);
+  syncRadioConfig();
   pushSyncFrame();
   pushMifFrame();
   return kIOReturnSuccess;
@@ -745,7 +764,7 @@ IOReturn Sm8750AirLinkInterface::setAWDL_ELECTION_RSSI_THRESHOLDS(apple80211_awd
 IOReturn Sm8750AirLinkInterface::setAWDL_PRESENCE_MODE(apple80211_awdl_presence_mode *arg)
 {
   if (!sm8750_airlink::handleSetPresenceMode(state_, arg)) return kIOReturnBadArgument;
-  pushRadioConfig(true);
+  syncRadioConfig();
   pushSyncFrame();
   pushMifFrame();
   return kIOReturnSuccess;
@@ -793,7 +812,7 @@ IOReturn Sm8750AirLinkInterface::setAWDL_PEER_TRAFFIC_REGISTRATION(apple80211_aw
 IOReturn Sm8750AirLinkInterface::setAWDL_SECONDARY_MASTER_CHANNEL(apple80211_awdl_secondary_master_channel *arg)
 {
   if (!sm8750_airlink::handleSetSecondaryMasterChannel(state_, arg)) return kIOReturnBadArgument;
-  pushRadioConfig(true);
+  syncRadioConfig();
   pushSyncFrame();
   pushMifFrame();
   return kIOReturnSuccess;

@@ -1305,18 +1305,25 @@ struct ActionRxRing {
   }
 };
 
-// Event-driven Skywalk queue and BSD link transitions once awdl0 is BSD-attached.
+// Whether awdl0 may hold an active radio VDEV: only while BSD-attached and administratively enabled (IFF_UP / Skywalk enabled).
+inline bool radioRoleAllowed(bool bsdUp, bool ifaceEnabled)
+{
+  return bsdUp && ifaceEnabled;
+}
+
+// Event-driven Skywalk queue, BSD link, and radio VDEV active-state transitions once awdl0 is BSD-attached.
 struct DatapathAction {
-  bool enableQueues, disableQueues, reportLinkUp, reportLinkDown;
+  bool enableQueues, disableQueues, reportLinkUp, reportLinkDown, pushRadioOn, pushRadioOff;
 };
 
 inline DatapathAction planDatapathSync(bool ifaceEnabled, bool radioReady,
-                                       bool queuesEnabled, bool linkReportedUp)
+                                       bool queuesEnabled, bool linkReportedUp,
+                                       bool radioActive = false)
 {
   if (ifaceEnabled) {
-    return {!queuesEnabled, false, radioReady && !linkReportedUp, !radioReady && linkReportedUp};
+    return {!queuesEnabled, false, radioReady && !linkReportedUp, !radioReady && linkReportedUp, !radioActive, false};
   }
-  return {false, queuesEnabled, false, linkReportedUp};
+  return {false, queuesEnabled, false, linkReportedUp, false, radioActive};
 }
 
 // Sanitized state summary string (never emits raw MAC or BSSID bytes).
