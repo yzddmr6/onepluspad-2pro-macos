@@ -23,6 +23,13 @@ struct sched_perfcontrol_callbacks {
     void (*state_update)(perfcontrol_event, uint32_t, uint64_t, uint32_t, perfcontrol_thread_data *, uint64_t *);
 };
 sched_perfcontrol_callbacks installed{};
+uint32_t recommendedMask = 0;
+unsigned recommendedCalls = 0;
+[[maybe_unused]] void sched_perfcontrol_update_recommended_cores(uint32_t mask)
+{
+    recommendedMask = mask;
+    ++recommendedCalls;
+}
 [[maybe_unused]] void sched_perfcontrol_register_callbacks(sched_perfcontrol_callbacks *table, unsigned bytes)
 {
     CHECK(bytes == (table ? sizeof(governor::ThreadLoad) : 0));
@@ -387,29 +394,46 @@ void testDropWithoutIdleAndBackgroundFloorExclusion()
     CHECK(tracker.coreInteractiveFloorKhz(0, clockNow) == 0u);
     CHECK((tracker.cores[0].burstSlot & 2047u) == 0u);
 
-    // 3. NONUI, KERNEL, and REALTIME remain floor-eligible; switching to BACKGROUND/UTILITY drops the floor immediately.
+    // 3a. Quiet idle: NONUI/KERNEL background daemons do not trigger 1.69 GHz floor, while UI/REALTIME always do.
     governor::ThreadLoad uiA{100000, governor::kUtilOne / 32, governor::kUtilOne / 32, 0, 0};
     governor::ThreadLoad uiB{100000, governor::kUtilOne / 32, governor::kUtilOne / 32, 0, 0};
     governor::ThreadLoad kernA{100000, governor::kUtilOne / 32, governor::kUtilOne / 32, 0, 0};
     governor::ThreadLoad rtA{100000, governor::kUtilOne / 32, governor::kUtilOne / 32, 0, 0};
-    perfcontrol_thread_data uiAT{PERFCONTROL_CLASS_NONUI, &uiA};
-    perfcontrol_thread_data uiBT{PERFCONTROL_CLASS_NONUI, &uiB};
+    perfcontrol_thread_data nonUiAT{PERFCONTROL_CLASS_NONUI, &uiA};
+    perfcontrol_thread_data nonUiBT{PERFCONTROL_CLASS_NONUI, &uiB};
+    perfcontrol_thread_data uiClassAT{PERFCONTROL_CLASS_UI, &uiA};
+    perfcontrol_thread_data uiClassBT{PERFCONTROL_CLASS_UI, &uiB};
     perfcontrol_thread_data kernT{PERFCONTROL_CLASS_KERNEL, &kernA};
     perfcontrol_thread_data rtT{PERFCONTROL_CLASS_REALTIME, &rtA};
     clockNow += 200;
-    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &bgAT, &uiAT, nullptr, nullptr);
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &bgAT, &nonUiAT, nullptr, nullptr);
     clockNow += 200;
-    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &uiAT, &uiBT, nullptr, nullptr);
-    CHECK(tracker.coreInteractiveFloorKhz(0, clockNow) == governor::kInteractiveFloorKhz);
-    clockNow += 200;
-    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &uiBT, &kernT, nullptr, nullptr);
-    CHECK(tracker.coreInteractiveFloorKhz(0, clockNow) == governor::kInteractiveFloorKhz);
-    clockNow += 200;
-    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &kernT, &rtT, nullptr, nullptr);
-    CHECK(tracker.coreInteractiveFloorKhz(0, clockNow) == governor::kInteractiveFloorKhz);
-    clockNow += 200;
-    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &rtT, &utilBT, nullptr, nullptr);
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &nonUiAT, &nonUiBT, nullptr, nullptr);
     CHECK(tracker.coreInteractiveFloorKhz(0, clockNow) == 0u);
+    clockNow += 200;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &nonUiBT, &kernT, nullptr, nullptr);
+    CHECK(tracker.coreInteractiveFloorKhz(0, clockNow) == 0u);
+    // UI and REALTIME trigger the floor even without recent touch/key input:
+    clockNow += 200;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &kernT, &uiClassAT, nullptr, nullptr);
+    clockNow += 200;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &uiClassAT, &uiClassBT, nullptr, nullptr);
+    CHECK(tracker.coreInteractiveFloorKhz(0, clockNow) == governor::kInteractiveFloorKhz);
+    clockNow += 200;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &uiClassBT, &rtT, nullptr, nullptr);
+    CHECK(tracker.coreInteractiveFloorKhz(0, clockNow) == governor::kInteractiveFloorKhz);
+    // 3b. Active input window: NONUI and KERNEL remain floor-eligible; switching to BACKGROUND/UTILITY drops it.
+    tracker.boostInput(clockNow, uint64_t(governor::kInputBoostDurationMs) * 1000ULL);
+    clockNow += 200;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &rtT, &nonUiAT, nullptr, nullptr);
+    clockNow += 200;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &nonUiAT, &kernT, nullptr, nullptr);
+    CHECK(tracker.coreInteractiveFloorKhz(0, clockNow) == governor::kInteractiveFloorKhz);
+    clockNow += 200;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &kernT, &utilBT, nullptr, nullptr);
+    CHECK(tracker.coreInteractiveFloorKhz(0, clockNow) == 0u);
+    // Prime lowest idle OPP (1017.6 MHz) votes 547 MHz DDR instead of 1353 MHz.
+    CHECK(governor::memoryKbps(1, 1017600u) == 547u * 4000u);
 
     // 4. Preempting a migrated high-util thread on a cold core must not dip below going idle,
     //    and demand must fall cleanly once the low-util preemptor switches out.
@@ -505,6 +529,127 @@ void testEstimateFallsPerSleepNotPerPreemption()
     heavyT.scheduling_latency_at_same_basepri = 10;   // woken 10 us ago
     installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &idleT, &heavyT, nullptr, nullptr);
     CHECK(heavy.fiEst == est - ((est - left) >> 2));
+}
+
+void testInputBoostUnparksPrime()
+{
+    TestDomain hw;
+    schedState.perfCoreMask = 0x3fu;
+    schedState.allCoreMask = 0xffu;
+    schedState.inputBoostDurationAbs = 500000;
+    recommendedMask = 0x3fu;
+    recommendedCalls = 0;
+    __atomic_store_n(&schedState.primeParked, 1u, __ATOMIC_RELEASE);
+    clockNow = 300000;
+
+    boostInputNow();
+    CHECK(__atomic_load_n(&schedState.primeParked, __ATOMIC_ACQUIRE) == 0u);
+    CHECK(recommendedMask == 0xffu && recommendedCalls == 1u);
+
+    // Subsequent input while already unparked must not call into XNU redundantly.
+    clockNow += 1000;
+    boostInputNow();
+    CHECK(recommendedCalls == 1u);
+}
+
+void testStorageBoostIdleGatingAndCalmPerfRateLimit()
+{
+    TestDomain hw;
+    const auto &perf = schedState.domains[0];
+    const auto &prime = schedState.domains[1];
+    const unsigned wantPerf = scmi::slowestAtLeast(perf, governor::kInputBoostFloorPerfKhz);
+    const unsigned wantPrime = scmi::slowestAtLeast(prime, governor::kInputBoostFloorPrimeKhz);
+    tracker.storageIdleDelayAbs = uint64_t(governor::kStorageIdleDelayMs) * 1000ULL;
+    schedState.sched[0].rateLimitAbs = 500;
+    schedState.sched[0].idleRateLimitAbs = governor::kIdlePerfRateLimitUs;
+
+    // 1. Short non-interactive background I/O (< 15 ms) must not slam Perf to 2.4 GHz.
+    clockNow = 500000;
+    boostStorage(true);
+    CHECK(hw.mmio == 0 && tracker.boostFloorKhz(0, clockNow) == 0u);
+    clockNow += 10000;  // 10 ms linger < 15 ms
+    CHECK(tracker.boostFloorKhz(0, clockNow) == 0u);
+    boostStorage(false);
+    CHECK(hw.mmio == 0);
+
+    // 2. Sustained non-interactive storage (>= 15 ms) activates 2.4 GHz floor.
+    clockNow += 10000;
+    boostStorage(true);
+    CHECK(hw.mmio == 0 && tracker.boostFloorKhz(0, clockNow + 14999) == 0u);
+    clockNow += 15000;
+    CHECK(tracker.boostFloorKhz(0, clockNow) == governor::kInputBoostFloorPerfKhz);
+    governor::ThreadLoad light{clockNow, 0, 0, 0, 0};
+    perfcontrol_thread_data waiter{PERFCONTROL_CLASS_NONUI, &light};
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, nullptr, &waiter, nullptr, nullptr);
+    CHECK(schedState.sched[0].nextLevel == wantPerf && hw.mmio == perf.levels[wantPerf].key);
+    perfcontrol_thread_data idleT{PERFCONTROL_CLASS_IDLE, nullptr};
+    clockNow += 1000;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &waiter, &idleT, nullptr, nullptr);
+    boostStorage(false);
+
+    // 3. Prime-submitted storage boosts both Perf (IRQ domain) and Prime immediately even when non-interactive.
+    schedState.sched[0].nextLevel = schedState.sched[1].nextLevel = 0;
+    hw.mmio = hw.mmio1 = 0;
+    clockNow += 50000;
+    boostStorage(true);
+    CHECK(hw.mmio == 0);
+    boostStoragePrime();
+    CHECK(hw.mmio == perf.levels[wantPerf].key && hw.mmio1 == prime.levels[wantPrime].key);
+    CHECK(tracker.boostFloorKhz(0, clockNow) == governor::kInputBoostFloorPerfKhz);
+    CHECK(tracker.boostFloorKhz(1, clockNow) == governor::kInputBoostFloorPrimeKhz);
+    boostStorage(false);
+
+    // 4. Inside the 2 s interactive window (after the 200 ms input boost itself expires), storage boosts immediately.
+    schedState.sched[0].nextLevel = 0;
+    hw.mmio = 0;
+    clockNow += 50000;
+    boostInputNow();
+    clockNow += uint64_t(governor::kInputBoostDurationMs) * 1000ULL + 10000;  // past 200 ms, still < 2000 ms
+    CHECK(tracker.interactiveWindowActive(clockNow) && tracker.boostFloorKhz(0, clockNow) == 0u);
+    schedState.sched[0].nextLevel = 0;
+    hw.mmio = 0;
+    boostStorage(true);
+    CHECK(hw.mmio == perf.levels[wantPerf].key && tracker.boostFloorKhz(0, clockNow) == governor::kInputBoostFloorPerfKhz);
+    boostStorage(false);
+
+    // 5. Calm Perf rate limit while Prime is parked & non-interactive: modest (< 1.8 GHz) background blips wait 4 ms,
+    //    while >= 1.8 GHz bursts and UI threads bypass it immediately at 500 us.
+    clockNow += 3000000;  // exit interactive window
+    CHECK(!tracker.interactiveWindowActive(clockNow));
+    __atomic_store_n(&schedState.primeParked, 1u, __ATOMIC_RELEASE);
+    schedState.sched[0].nextLevel = 0;
+    schedState.curKhz[0] = perf.levels[0].khz;
+    schedState.sched[0].lastUpdate = clockNow;
+    hw.mmio = 0;
+    governor::ThreadLoad bgMod{clockNow, governor::kUtilOne / 4, governor::kUtilOne / 4, 0, 0};
+    perfcontrol_thread_data bgT{PERFCONTROL_CLASS_BACKGROUND, &bgMod};
+    clockNow += 1000;  // > 500 us active RL, < 4000 us calm idle RL
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, nullptr, &bgT, nullptr, nullptr);
+    CHECK(hw.mmio == 0 && schedState.sched[0].nextLevel == 0);
+    // Once 4 ms passes, the update commits cleanly.
+    clockNow += 3000;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, nullptr, &bgT, nullptr, nullptr);
+    CHECK(schedState.sched[0].nextLevel > 0 && hw.mmio == perf.levels[schedState.sched[0].nextLevel].key);
+    // UI thread (floorEligible) bypasses 4 ms calm RL and commits at 500 us.
+    schedState.sched[0].nextLevel = 0;
+    schedState.curKhz[0] = perf.levels[0].khz;
+    schedState.sched[0].lastUpdate = clockNow;
+    hw.mmio = 0;
+    governor::ThreadLoad uiLoad{clockNow, governor::kUtilOne / 4, governor::kUtilOne / 4, 0, 0};
+    perfcontrol_thread_data uiT{PERFCONTROL_CLASS_UI, &uiLoad};
+    clockNow += 600;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &bgT, &uiT, nullptr, nullptr);
+    CHECK(schedState.sched[0].nextLevel > 0 && hw.mmio == perf.levels[schedState.sched[0].nextLevel].key);
+    // Heavy burst (>= 1.8 GHz) bypasses 4 ms calm RL and commits at 500 us.
+    schedState.sched[0].nextLevel = 0;
+    schedState.curKhz[0] = perf.levels[0].khz;
+    schedState.sched[0].lastUpdate = clockNow;
+    hw.mmio = 0;
+    governor::ThreadLoad heavy{clockNow, governor::kUtilOne, governor::kUtilOne, 0, 0};
+    perfcontrol_thread_data heavyBg{PERFCONTROL_CLASS_BACKGROUND, &heavy};
+    clockNow += 600;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &uiT, &heavyBg, nullptr, nullptr);
+    CHECK(schedState.sched[0].nextLevel == 15 && hw.mmio == perf.levels[15].key);
 }
 
 }  // namespace registered_callbacks

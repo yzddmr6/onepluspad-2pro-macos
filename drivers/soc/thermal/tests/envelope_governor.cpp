@@ -690,6 +690,45 @@ void testMemorySteps()
             CHECK(governor::memoryKbps(d, khz) <= governor::memoryKbps(d, khz + 19200));
 }
 
+void testPrimeParkingPolicy()
+{
+    governor::PrimeParkingPolicy p{};
+    constexpr uint32_t kPerf = 0x3fu, kAll = 0xffu;
+    // Bright screen (screenOff == false) never parks even across sustained quiet cool ticks.
+    for (int i = 0; i < 6; ++i)
+        CHECK(p.step(kPerf, kAll, false, true, false, false, 384000, 384000, 1017600) == kAll && !p.parked);
+    CHECK(p.quietTicks == 0 && p.parkEntries == 0);
+    // Dark screen (screenOff == true): requires 3 consecutive quiet cool ticks before parking.
+    CHECK(p.step(kPerf, kAll, true, true, false, false, 384000, 384000, 1017600) == kAll && !p.parked);
+    CHECK(p.step(kPerf, kAll, true, true, false, false, 384000, 384000, 1017600) == kAll && !p.parked);
+    // Interrupting before tick 3 resets the counter.
+    CHECK(p.step(kPerf, kAll, true, true, false, false, 1500000, 1500000, 1017600) == kAll && p.quietTicks == 0);
+    CHECK(p.step(kPerf, kAll, true, true, false, false, 384000, 384000, 1017600) == kAll);
+    CHECK(p.step(kPerf, kAll, true, true, false, false, 384000, 384000, 1017600) == kAll);
+    CHECK(p.step(kPerf, kAll, true, true, false, false, 384000, 384000, 1017600) == kPerf && p.parked && p.parkEntries == 1);
+    // Turning display back on (screenOff == false) while parked immediately unparks to allCoreMask.
+    CHECK(p.step(kPerf, kAll, false, true, false, false, 384000, 384000, 1017600) == kAll && !p.parked && p.quietTicks == 0);
+    // Re-park on dark screen after 3 quiet ticks.
+    for (int i = 0; i < 2; ++i) CHECK(p.step(kPerf, kAll, true, true, false, false, 384000, 384000, 1017600) == kAll);
+    CHECK(p.step(kPerf, kAll, true, true, false, false, 384000, 384000, 1017600) == kPerf && p.parked && p.parkEntries == 2);
+    // Hysteresis band [1.4, 1.8) GHz on cpu0 stays parked once parked.
+    CHECK(p.step(kPerf, kAll, true, true, false, false, 1500000, 1500000, 1017600) == kPerf && p.parked);
+    // Load spike >= 1.8 GHz on cpu0 immediately unparks.
+    CHECK(p.step(kPerf, kAll, true, true, false, false, 1800000, 384000, 1017600) == kAll && !p.parked);
+    // Re-park after 3 quiet ticks.
+    for (int i = 0; i < 2; ++i) CHECK(p.step(kPerf, kAll, true, true, false, false, 384000, 384000, 1017600) == kAll);
+    CHECK(p.step(kPerf, kAll, true, true, false, false, 384000, 384000, 1017600) == kPerf && p.parkEntries == 3);
+    // Interactive window immediately unparks; notifyUnparked requires fresh 3-tick window.
+    CHECK(p.step(kPerf, kAll, true, true, true, false, 384000, 384000, 1017600) == kAll && !p.parked);
+    for (int i = 0; i < 2; ++i) CHECK(p.step(kPerf, kAll, true, true, false, false, 384000, 384000, 1017600) == kAll);
+    CHECK(p.step(kPerf, kAll, true, true, false, false, 384000, 384000, 1017600) == kPerf && p.parkEntries == 4);
+    p.notifyUnparked();
+    CHECK(!p.parked && p.quietTicks == 0);
+    // Disallowed (allClusters / warm / mode != 2) or storagePrime never parks even on dark screen.
+    for (int i = 0; i < 5; ++i) CHECK(p.step(kPerf, kAll, true, false, false, false, 384000, 384000, 1017600) == kAll);
+    for (int i = 0; i < 5; ++i) CHECK(p.step(kPerf, kAll, true, true, false, true, 384000, 384000, 1017600) == kAll);
+}
+
 }  // namespace
 
 extern "C" void sm8750_bandwidth(unsigned user, uint32_t average, uint32_t peak)
@@ -728,5 +767,8 @@ int main()
     testIdleReleaseAndPeriodicDaemonWakeDropsToMinOpp();
     registered_callbacks::testShortBurstIdleDropWithoutStuckClock();
     registered_callbacks::testEstimateFallsPerSleepNotPerPreemption();
+    testPrimeParkingPolicy();
+    registered_callbacks::testInputBoostUnparksPrime();
+    registered_callbacks::testStorageBoostIdleGatingAndCalmPerfRateLimit();
     return 0;
 }

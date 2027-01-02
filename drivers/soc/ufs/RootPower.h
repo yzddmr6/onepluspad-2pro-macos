@@ -67,13 +67,13 @@ static_assert (ufsAhitEncode (10231) == 0x1467 && ufsAhitEncode (100000) == 0x17
 static_assert (ufsAhitEncode (kAhitDefaultMs) == 0xc96U, "Linux ufshcd.c 150 ms default");
 static_assert (ufsAhitMicros (ufsAhitEncode (150)) == 150000 && ufsAhitMicros (ufsAhitEncode (1500)) == 1500000, "round trip");
 
-// At the end of the bring-up: enable the 150 ms runtime Auto-Hibern8 timer. The controller must have auto-hibernate
-// and take the value back; anything else leaves AHIT 0 and says why.
-static void hostAutoHibernateStart (void)
+// At the end of the bring-up: enable the runtime Auto-Hibern8 timer (defaults to kAhitDefaultMs = 150 ms).
+// The controller must have auto-hibernate and take the value back; anything else leaves AHIT 0 and says why.
+static void hostAutoHibernateStart (uint32_t idleMs = kAhitDefaultMs)
 {
   const uint32_t cap = read32 (gHost.hc, 0x00);
-  constexpr uint32_t ahit = ufsAhitEncode (kAhitDefaultMs);
-  static_assert (ahit == 0xc96U, "Linux ufshcd.c 150 ms default");
+  const uint32_t ahit = ufsAhitEncode (idleMs);
+  if (!ahit) return;
   if (!(cap & (1U << 23))) {
     hostPowerLog ("auto-hibernate: refused: the controller has no auto-hibernate (CAP %08x bit 23 clear); AHIT stays 0", cap);
     return;

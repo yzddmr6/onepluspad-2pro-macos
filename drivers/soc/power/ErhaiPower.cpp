@@ -1079,7 +1079,7 @@ static void worker(void *, wait_result_t) {
         bool woke = false;
         if (!runtime.count && !runtime.wake) {
             uint64_t deadline;
-            unsigned delay = !ready ? 1000 : session.contract.stage != Sm8750ContractIdle ? 100 : 1000;
+            unsigned delay = !ready ? 1000 : session.contract.stage != Sm8750ContractIdle ? 100 : 10000;
             const uint32_t penWait = penLink.bridge.remainingTimeoutMs(now);
             if (penWait && penWait < delay) delay = penWait;
             // A refresh comes on time, a pump session's without DarkWake timer coalescing (timer_call.c).

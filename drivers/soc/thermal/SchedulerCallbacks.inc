@@ -17,6 +17,9 @@ struct SchedState {
     uint64_t inputBoosts = 0;
     uint32_t callbackState = 0;  // bit 0 admits callbacks, the upper bits count users
     uint32_t fastSwitchReady = 0;
+    uint32_t perfCoreMask = 0;
+    uint32_t allCoreMask = 0;
+    uint32_t primeParked = 0;
 } schedState;
 // Admission and counting share one atomic operation so stop cannot see zero
 // between an entrant observing the open gate and acquiring its reference.
@@ -51,11 +54,19 @@ governor::ThreadLoad *threadLoad(struct perfcontrol_thread_data *thread) {
     return thread && thread->perfctl_class != PERFCONTROL_CLASS_IDLE ?
         static_cast<governor::ThreadLoad *>(thread->perfctl_state) : nullptr;
 }
-bool interactiveFloorEligible(const struct perfcontrol_thread_data *thread) {
-    return thread &&
-           thread->perfctl_class != PERFCONTROL_CLASS_IDLE &&
-           thread->perfctl_class != PERFCONTROL_CLASS_BACKGROUND &&
-           thread->perfctl_class != PERFCONTROL_CLASS_UTILITY;
+bool interactiveFloorEligible(const struct perfcontrol_thread_data *thread, uint64_t now) {
+    if (!thread) return false;
+    switch (thread->perfctl_class) {
+    case PERFCONTROL_CLASS_UI:
+    case PERFCONTROL_CLASS_ABOVEUI:
+    case PERFCONTROL_CLASS_REALTIME:
+        return true;
+    case PERFCONTROL_CLASS_NONUI:
+    case PERFCONTROL_CLASS_KERNEL:
+        return tracker.interactiveWindowActive(now);
+    default:
+        return false;
+    }
 }
 void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
                      governor::ThreadLoad *off, governor::ThreadLoad *on, bool floorEligible, uint64_t onWait) {
@@ -69,12 +80,21 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
         !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&cpuMode, __ATOMIC_RELAXED) != 2) return;
     auto &ds = schedState.sched[d];
-    if (!ds.shouldUpdate(mach_absolute_time())) return;
+    const uint64_t now = mach_absolute_time();
+    if (!ds.shouldUpdate(now)) return;
     const uint32_t capIdx = __atomic_load_n(&ds.maxLevel, __ATOMIC_ACQUIRE);
     const uint32_t thermalCapKhz =
         capIdx < schedState.domains[d].count ? schedState.domains[d].levels[capIdx].khz : maxKhz;
     const uint32_t reqKhz =
         tracker.domainDemandKhz(schedState.domainMask[d], timestamp, curKhz, maxKhz, thermalCapKhz, unsigned(d));
+    const uint64_t calmRl =
+        (d == 0 && ds.idleRateLimitAbs > ds.rateLimitAbs && !floorEligible &&
+         reqKhz < governor::kPrimeUnparkCpu0Khz &&
+         __atomic_load_n(&schedState.primeParked, __ATOMIC_RELAXED) != 0u &&
+         !tracker.interactiveWindowActive(timestamp))
+            ? ds.idleRateLimitAbs
+            : ds.rateLimitAbs;
+    if (calmRl != ds.rateLimitAbs && !ds.shouldUpdate(now, calmRl)) return;
     unsigned target = scmi::slowestAtLeast(schedState.domains[d], reqKhz);
     const uint32_t curTarget = __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED);
     target = ds.clampLevel(target);
@@ -86,7 +106,7 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
             !schedState.fcSet[d].ready()) return;
         const auto request = quantum ? governor::FastRequest::RiseOnly : governor::FastRequest::Demand;
         const int appliedTarget = ds.commitFast(schedState.fcSet[d], schedState.domains[d], target,
-                                                mach_absolute_time, request);
+                                                mach_absolute_time, request, calmRl);
         if (appliedTarget >= 0) {
             setFrequency(unsigned(d), schedState.domains[d].levels[appliedTarget].khz);
             __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
@@ -109,7 +129,7 @@ void contextSwitch(perfcontrol_event event, uint32_t cpu, uint64_t timestamp, ui
     CallbackScope scope;
     if (!scope.accepts(timestamp)) return;
     updateFrequency(event, cpu, timestamp, threadLoad(offcore), threadLoad(oncore),
-                    interactiveFloorEligible(oncore), oncore ? oncore->scheduling_latency_at_same_basepri : 0);
+                    interactiveFloorEligible(oncore, timestamp), oncore ? oncore->scheduling_latency_at_same_basepri : 0);
 }
 void stateUpdate(perfcontrol_event event, uint32_t cpu, uint64_t timestamp, uint32_t,
                  struct perfcontrol_thread_data *thread, uint64_t *) {
@@ -150,22 +170,39 @@ void boostInputNow() {
     if (!governing(scope) || !duration) return;
     const uint64_t now = mach_absolute_time();
     tracker.boostInput(now, duration);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__atomic_exchange_n(&schedState.primeParked, 0u, __ATOMIC_SEQ_CST) != 0u) {
+        const uint32_t allMask = __atomic_load_n(&schedState.allCoreMask, __ATOMIC_RELAXED);
+        if (allMask) sched_perfcontrol_update_recommended_cores(allMask);
+    }
     __atomic_fetch_add(&schedState.inputBoosts, 1u, __ATOMIC_RELAXED);
     raiseToBoost(now, 3u);
 }
 // The next context switches lower the clock again.
 void boostStorage(bool busy) {
     CallbackScope scope;
-    if (!busy) __atomic_store_n(&tracker.storagePrime, false, __ATOMIC_RELEASE);
-    __atomic_store_n(&tracker.storageBusy, busy, __ATOMIC_RELEASE);
-    if (busy && governing(scope)) raiseToBoost(mach_absolute_time(), 1u);
+    if (!busy) {
+        __atomic_store_n(&tracker.storagePrime, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&tracker.storageBusy, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&tracker.storageBusySince, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+    const uint64_t now = mach_absolute_time();
+    __atomic_store_n(&tracker.storageBusySince, now, __ATOMIC_RELEASE);
+    __atomic_store_n(&tracker.storageBusy, true, __ATOMIC_RELEASE);
+    if (governing(scope)) {
+        const uint64_t delay = __atomic_load_n(&tracker.storageIdleDelayAbs, __ATOMIC_RELAXED);
+        if (!delay || tracker.interactiveWindowActive(now) ||
+            __atomic_load_n(&tracker.storagePrime, __ATOMIC_ACQUIRE))
+            raiseToBoost(now, 1u);
+    }
 }
 // A command submitted on domain 1 while the storage boost is held.
 void boostStoragePrime() {
     if (__atomic_load_n(&tracker.storagePrime, __ATOMIC_RELAXED)) return;
     CallbackScope scope;
     __atomic_store_n(&tracker.storagePrime, true, __ATOMIC_RELEASE);
-    if (governing(scope)) raiseToBoost(mach_absolute_time(), 2u);
+    if (governing(scope)) raiseToBoost(mach_absolute_time(), 3u);
 }
 struct sched_perfcontrol_callbacks callbacks;
 

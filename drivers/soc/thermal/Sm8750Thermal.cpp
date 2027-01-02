@@ -34,6 +34,8 @@ void adreno830_dcvs_park(void);
 void adreno830_dcvs_park_if_above(uint32_t requiredKhz);
 // The fused bin's GPU levels in kHz, lowest first, up to the effective top; returns how many.
 uint32_t erhai_gpu_levels_khz(uint32_t *khz, uint32_t capacity);
+// Display off word exported by Sm8750Gpu (A830Dcvs.cpp): bit 0 = 1 while panel is off, 0 while bright.
+extern volatile uint32_t pagani_screen_state;
 // The reported thermal state (envelope::Stage), -1 while unknown: before the first poll and after stop.
 volatile int32_t sm8750_thermal_state = -1;
 int reboot_kernel(int howto, char *message);
@@ -42,8 +44,11 @@ int reboot_kernel(int howto, char *message);
 namespace {
 // Mode 2 switches on scheduler events (Governor.h); the poll reads TSENS, applies the cooling states and publishes.
 constexpr unsigned kThermalPeriodMs = 100;
+constexpr unsigned kThermalIdlePeriodMs = 500;
+constexpr int kThermalIdleTempDeciC = 550;
 // The XO and connector thermistors are read every second: the XO zone's trip-crossing latency.
 constexpr uint64_t kXoPollTicks = 1000 / kThermalPeriodMs, kLogPollTicks = 60000 / kThermalPeriodMs;
+uint64_t lastXoPollMs = 0, lastLogPollMs = 0;
 constexpr bool shouldPollXo(uint64_t tickNum) { return (tickNum % kXoPollTicks) == 0; }
 constexpr bool shouldLog(uint64_t tickNum) { return (tickNum % kLogPollTicks) == 0; }
 static_assert(shouldPollXo(0) && shouldLog(0) && shouldPollXo(kLogPollTicks) && shouldLog(kLogPollTicks),
@@ -197,6 +202,14 @@ class Sm8750Thermal : public IOService {
     char fastSwitchReason[128]{};
     int appliedClassPolicy = -1;
     void applyClassPolicy();
+    governor::PrimeParkingPolicy primeParking{};
+    uint32_t lastRecommendedMask = 0;
+    uint32_t lastDomainReqKhz[2]{};
+    uint32_t lastCeilingKhz[2]{}, lastCapKhz[2]{}, lastCoolingState[2]{};
+    int lastScmiStatus[2]{};
+    bool cpuPropsInit[2]{};
+    uint32_t lastPublishedRecommendedMask = 0;
+    uint64_t lastPublishedParkEntries = UINT64_MAX;
     envelope::Zones zones{};
     envelope::GpuVote gpuVote{};
     int publishedThermalState = -1;
@@ -451,6 +464,7 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
     const uint32_t reqKhz = (taskDemand && !critical)
         ? tracker.domainDemandKhz(schedState.domainMask[d], now, curKhz, schedState.maxKhz[d], thermalCapKhz, d)
         : 0;
+    lastDomainReqKhz[d] = reqKhz;
 
     int status = 0;
     if (schedState.fcSet[d].ready()) {
@@ -516,11 +530,21 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
     if (!status && current == int(dom.count - 1) && publishedTarget == dom.count - 1) ++boostSamples[d];
 
     char name[48];
+    const uint32_t ceilingKhz = dom.levels[ceiling].khz;
+    const uint32_t capKhz = cap ? dom.levels[scmi::fastestAtMost(dom, cap)].khz : 0u;
     snprintf(name, sizeof(name), "cpu%u-target-khz", d); setProperty(name, dom.levels[publishedTarget].khz, 32);
-    snprintf(name, sizeof(name), "cpu%u-ceiling-khz", d); setProperty(name, dom.levels[ceiling].khz, 32);
-    snprintf(name, sizeof(name), "cpu%u-cap-khz", d);
-    setProperty(name, cap ? dom.levels[scmi::fastestAtMost(dom, cap)].khz : 0u, 32);
-    snprintf(name, sizeof(name), "cpu%u-cooling-state", d); setProperty(name, coolingState, 32);
+    if (!cpuPropsInit[d] || ceilingKhz != lastCeilingKhz[d]) {
+        snprintf(name, sizeof(name), "cpu%u-ceiling-khz", d); setProperty(name, ceilingKhz, 32);
+        lastCeilingKhz[d] = ceilingKhz;
+    }
+    if (!cpuPropsInit[d] || capKhz != lastCapKhz[d]) {
+        snprintf(name, sizeof(name), "cpu%u-cap-khz", d); setProperty(name, capKhz, 32);
+        lastCapKhz[d] = capKhz;
+    }
+    if (!cpuPropsInit[d] || coolingState != lastCoolingState[d]) {
+        snprintf(name, sizeof(name), "cpu%u-cooling-state", d); setProperty(name, coolingState, 32);
+        lastCoolingState[d] = coolingState;
+    }
     snprintf(name, sizeof(name), "cpu%u-boost-samples", d); setProperty(name, boostSamples[d], 64);
     snprintf(name, sizeof(name), "cpu%u-level-changes", d);
     setProperty(name, __atomic_load_n(&schedState.levelChanges[d], __ATOMIC_RELAXED), 64);
@@ -532,15 +556,21 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
     snprintf(name, sizeof(name), "cpu%u-current-khz", d);
     if (!status && current >= 0) setProperty(name, dom.levels[current].khz, 32);
     else removeProperty(name);
-    snprintf(name, sizeof(name), "cpu%u-scmi-status", d); setProperty(name, uint32_t(status), 32);
+    if (!cpuPropsInit[d] || status != lastScmiStatus[d]) {
+        snprintf(name, sizeof(name), "cpu%u-scmi-status", d); setProperty(name, uint32_t(status), 32);
+        lastScmiStatus[d] = status;
+    }
+    cpuPropsInit[d] = true;
     snprintf(name, sizeof(name), "cpu%u-demand-khz", d); setProperty(name, reqKhz, 32);
 }
 
 void Sm8750Thermal::poll() {
     const uint64_t tickNum = polls++;
-    const bool doXo = adcReady && shouldPollXo(tickNum);
-    const bool doLog = shouldLog(tickNum);
     const uint64_t nowMs = nowUs(nullptr) / 1000;
+    const bool doXo = adcReady && (tickNum == 0 || nowMs - lastXoPollMs >= 1000u);
+    const bool doLog = (tickNum == 0 || nowMs - lastLogPollMs >= 60000u);
+    if (doXo) lastXoPollMs = nowMs;
+    if (doLog) lastLogPollMs = nowMs;
     applyClassPolicy();
     uint32_t gpuLevels[scmi::kMaxLevels];
     uint32_t gpuLevelCount = erhai_gpu_levels_khz(gpuLevels, scmi::kMaxLevels);
@@ -648,7 +678,63 @@ void Sm8750Thermal::poll() {
         IOLog("Sm8750Thermal: thermal state %d (CPU %d/%d deci-C, states %u/%u; GPU %d deci-C, state %u, %u kHz)\n",
               sm8750_thermal_state, readings.domain[envelope::kCpu0], readings.domain[envelope::kCpu1],
               zones.cdev[0].state, zones.cdev[1].state, readings.domain[envelope::kGpu], gpuState, gpuCap);
-    timer->setTimeoutMS(kThermalPeriodMs);
+    const int gpuTemp = readings.domain[envelope::kGpu];
+    const bool coolNominal = zones.stage() == envelope::Stage::Nominal &&
+                             peakCpu < kThermalIdleTempDeciC && gpuTemp < kThermalIdleTempDeciC &&
+                             !zones.xo.hotState.reached;
+    if (schedState.allCoreMask) {
+        const bool screenOff = (__atomic_load_n(&pagani_screen_state, __ATOMIC_ACQUIRE) & 1u) != 0u;
+        const bool allowPark = fastSwitchReady &&
+                               __atomic_load_n(&cpuMode, __ATOMIC_RELAXED) == 2 &&
+                               __atomic_load_n(&allClusters, __ATOMIC_RELAXED) == 0 &&
+                               coolNominal;
+        if (primeParking.parked && __atomic_load_n(&schedState.primeParked, __ATOMIC_ACQUIRE) == 0u)
+            primeParking.notifyUnparked();
+        const uint32_t cur0 = __atomic_load_n(&schedState.curKhz[0], __ATOMIC_RELAXED);
+        const bool interactive = tracker.interactiveWindowActive(now);
+        const bool storageP = __atomic_load_n(&tracker.storagePrime, __ATOMIC_RELAXED);
+        const uint32_t desired = primeParking.step(
+            schedState.perfCoreMask, schedState.allCoreMask, screenOff, allowPark, interactive, storageP,
+            lastDomainReqKhz[0], cur0, lastDomainReqKhz[1]);
+        if (desired == schedState.perfCoreMask) {
+            if (lastRecommendedMask != desired || __atomic_load_n(&schedState.primeParked, __ATOMIC_RELAXED) == 0u) {
+                __atomic_store_n(&schedState.primeParked, 1u, __ATOMIC_SEQ_CST);
+                if (tracker.interactiveWindowActive(mach_absolute_time()) ||
+                    (__atomic_load_n(&pagani_screen_state, __ATOMIC_ACQUIRE) & 1u) == 0u) {
+                    __atomic_store_n(&schedState.primeParked, 0u, __ATOMIC_RELEASE);
+                    primeParking.notifyUnparked();
+                    if (lastRecommendedMask != schedState.allCoreMask) {
+                        sched_perfcontrol_update_recommended_cores(schedState.allCoreMask);
+                        lastRecommendedMask = schedState.allCoreMask;
+                    }
+                } else {
+                    sched_perfcontrol_update_recommended_cores(desired);
+                    if (__atomic_load_n(&schedState.primeParked, __ATOMIC_SEQ_CST) == 0u) {
+                        sched_perfcontrol_update_recommended_cores(schedState.allCoreMask);
+                        primeParking.notifyUnparked();
+                        lastRecommendedMask = schedState.allCoreMask;
+                    } else {
+                        lastRecommendedMask = desired;
+                    }
+                }
+            }
+        } else {
+            const bool wasParked = __atomic_exchange_n(&schedState.primeParked, 0u, __ATOMIC_SEQ_CST) != 0u;
+            if (wasParked || lastRecommendedMask != schedState.allCoreMask) {
+                sched_perfcontrol_update_recommended_cores(schedState.allCoreMask);
+                lastRecommendedMask = schedState.allCoreMask;
+            }
+        }
+        if (lastRecommendedMask != lastPublishedRecommendedMask) {
+            setProperty("recommended-cores", lastRecommendedMask, 32);
+            lastPublishedRecommendedMask = lastRecommendedMask;
+        }
+        if (primeParking.parkEntries != lastPublishedParkEntries) {
+            setProperty("prime-park-entries", primeParking.parkEntries, 64);
+            lastPublishedParkEntries = primeParking.parkEntries;
+        }
+    }
+    timer->setTimeoutMS(coolNominal ? kThermalIdlePeriodMs : kThermalPeriodMs);
 }
 
 void Sm8750Thermal::cleanup() {
@@ -714,8 +800,13 @@ bool Sm8750Thermal::prepareHardware() {
         setFrequency(d, initKhz);
         __atomic_store_n(&schedState.sched[d].nextLevel, saved[d] >= 0 ? uint32_t(saved[d]) : 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&schedState.sched[d].maxLevel, uint32_t(domains[d].count - 1), __ATOMIC_RELEASE);
-        const uint32_t rlUs = governor::rateLimitUs(domains[d], schedState.fcSet[d].rateLimitUs);
+        const uint32_t hwRlUs = governor::rateLimitUs(domains[d], schedState.fcSet[d].rateLimitUs);
+        const uint32_t rlUs = hwRlUs < 500u ? 500u : hwRlUs;
         nanoseconds_to_absolutetime(uint64_t(rlUs) * 1000ULL, &schedState.sched[d].rateLimitAbs);
+        if (d == 0) {
+            const uint32_t idleRlUs = rlUs < governor::kIdlePerfRateLimitUs ? governor::kIdlePerfRateLimitUs : rlUs;
+            nanoseconds_to_absolutetime(uint64_t(idleRlUs) * 1000ULL, &schedState.sched[d].idleRateLimitAbs);
+        }
         char name[48];
         snprintf(name, sizeof(name), "cpu%u-rate-limit-us", d);
         setProperty(name, rlUs, 32);
@@ -732,8 +823,21 @@ bool Sm8750Thermal::prepareHardware() {
                 schedState.domainMask[d] |= uint64_t(1) << cid;
             }
         }
+        const uint64_t allMask64 = schedState.domainMask[0] | schedState.domainMask[1];
+        if (schedState.domainMask[0] && schedState.domainMask[1] && allMask64 <= 0xffffffffULL) {
+            schedState.perfCoreMask = uint32_t(schedState.domainMask[0]);
+            schedState.allCoreMask = uint32_t(allMask64);
+            __atomic_store_n(&schedState.primeParked, 0u, __ATOMIC_RELEASE);
+            lastRecommendedMask = schedState.allCoreMask;
+        } else {
+            schedState.perfCoreMask = 0;
+            schedState.allCoreMask = 0;
+            lastRecommendedMask = 0;
+        }
         tracker = {};  // Packed per-core stamps are relative to this registration.
         nanoseconds_to_absolutetime(32 * NSEC_PER_MSEC, &tracker.halfLife);   // PELT's half-life
+        nanoseconds_to_absolutetime(uint64_t(governor::kStorageIdleDelayMs) * NSEC_PER_MSEC,
+                                    &tracker.storageIdleDelayAbs);
         tracker.base = mach_absolute_time();
         nanoseconds_to_absolutetime(uint64_t(governor::kInputBoostDurationMs) * NSEC_PER_MSEC,
                                     &schedState.inputBoostDurationAbs);
@@ -742,6 +846,8 @@ bool Sm8750Thermal::prepareHardware() {
 }
 
 void Sm8750Thermal::startPolling() {
+    lastXoPollMs = 0;
+    lastLogPollMs = 0;
     setProperty("task-demand", taskDemand);
     setProperty("low-power-mode", __atomic_load_n(&lowPower, __ATOMIC_RELAXED));
     applyClassPolicy();
@@ -774,6 +880,11 @@ void Sm8750Thermal::stop(IOService *provider) {
     if (__atomic_exchange_n(&attached, false, __ATOMIC_ACQ_REL)) {
         timer->cancelTimeout();
         loop->removeEventSource(timer);
+    }
+    if (schedState.allCoreMask) {
+        __atomic_store_n(&schedState.primeParked, 0u, __ATOMIC_RELEASE);
+        sched_perfcontrol_update_recommended_cores(schedState.allCoreMask);
+        lastRecommendedMask = schedState.allCoreMask;
     }
     taskDemand = false;
     for (unsigned i = sizeof(controls) / sizeof(controls[0]); i > 0; --i) sysctl_unregister_oid(controls[i - 1]);

@@ -13,6 +13,8 @@ namespace {
 constexpr uint64_t NsPerMs=1000000,NsPerS=1000000000;
 A830Dcvs *gDcvs;
 uint32_t gExternalCeilingKhz;   /* UniXNU-piano: adreno830_dcvs_set_ceiling's kHz (any thread), read by init and the service tick */
+uint64_t gResumeGapNs=0;
+inline bool screenOffNow() {return (__atomic_load_n(&pagani_screen_state,__ATOMIC_ACQUIRE)&1u)!=0;}
 
 constexpr uint32_t gmuReg(uint32_t dword) {return A830_GMU_REG_BYTE(dword);}
 /* 19.2 MHz XO ticks to ns: 1e9 / 19.2e6 = 625 / 12. */
@@ -54,6 +56,7 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
     levelSince_=0;haveSample_=false;lastBusyPermille_=0;khzNs_=0;idle_=false;
     submits_=seenSubmits_=inputEvents_=inputSeen_=0;
     lastSubmitNs_=0;
+    __atomic_store_n(&gResumeGapNs,0u,__ATOMIC_RELEASE);
     nextStatus_=nextWatchdog_=0;residencyStart_=lastAccount_=0;statusBusyNs_=statusNs_=0;
     for(auto &ns:residencyNs_)ns=0;
     /* UniXNU-piano: a ceiling set before S10 holds from the first vote (pagani-gpu-dcvs=0's at start included). */
@@ -164,7 +167,9 @@ uint32_t A830Dcvs::abQuantize(uint32_t abKbps,uint32_t topKbps)
 
 void A830Dcvs::updateWakeTarget()
 {
-    const uint8_t level=min8(max8(levelAtLeast(governor_.khz()),floor_),ceiling());
+    /* Drop ResumeKhz cold-wake floor only when the display is off; bright-screen compute/benchmarks always wake with ResumeKhz. */
+    const uint32_t submitKhz=(!screenOffNow() || !idle_)?governor_.khz():governor_.khzNoFloor();
+    const uint8_t level=min8(max8(levelAtLeast(submitKhz),floor_),ceiling());
     power_->setWakeTarget(level,busOf(level));
 }
 
@@ -175,6 +180,8 @@ void A830Dcvs::noteSubmit()
     const uint64_t now=env_.nowNs(env_.context);
     __atomic_fetch_add(&submits_,1u,__ATOMIC_SEQ_CST);
     const uint64_t previous=__atomic_exchange_n(&lastSubmitNs_,now,__ATOMIC_ACQ_REL);
+    const uint64_t gap=!previous?UINT64_MAX:(now>previous?now-previous:0);
+    if(__atomic_load_n(&idle_,__ATOMIC_ACQUIRE))__atomic_store_n(&gResumeGapNs,gap,__ATOMIC_RELEASE);
     /* One inside a burst at the lowest level is a frame demand did not cover (machdep.sm8750_gpu_busy). */
     const bool burst=now-previous>=ms(config_.burstGapMs);
     if(burst)__atomic_fetch_add(&stats_.burstStarts,1u,__ATOMIC_RELAXED);
@@ -276,6 +283,7 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         haveSample_=false;
         governor_.pause();
         __atomic_store_n(&idle_,true,__ATOMIC_RELEASE);
+        updateWakeTarget();
         const uint8_t level=wanted();
         power_->setTarget(level,busOf(level));
     }
@@ -285,8 +293,10 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         if(now>=nextWatchdog_) {recovery_->watchdogTick(now);nextWatchdog_=now+period;}
         if(power_->inFlight() && nextWatchdog_<next)next=nextWatchdog_;
     }
-    /* 6. Once a second: status rows, memory row, unwired fault lines. */
-    if(now>=nextStatus_) {periodic(now);nextStatus_=now+ms(config_.statusMs);}
+    /* 6. Once a second while active (10x slower while in slumber): status rows, memory row, unwired fault lines. */
+    const uint64_t statusPeriod=ms(active?config_.statusMs:config_.statusMs*10);
+    if(active && nextStatus_>now+statusPeriod)nextStatus_=now+statusPeriod;
+    if(now>=nextStatus_) {periodic(now);nextStatus_=now+statusPeriod;}
     if(nextStatus_<next)next=nextStatus_;
     return next>now?next:now+ms(1);
 }
@@ -369,7 +379,9 @@ void A830Dcvs::window(uint64_t now)
 uint8_t A830Dcvs::wanted() const
 {
     if(!config_.governor)return fixedLevel();
-    return min8(idle_?floor_:max8(levelAtLeast(governor_.khz()),floor_),ceiling());
+    const uint64_t gap=__atomic_load_n(&gResumeGapNs,__ATOMIC_ACQUIRE);
+    const uint32_t govKhz=(!screenOffNow() || gap<ms(1000))?governor_.khz():governor_.khzNoFloor();
+    return min8(idle_?floor_:max8(levelAtLeast(govKhz),floor_),ceiling());
 }
 
 void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille)

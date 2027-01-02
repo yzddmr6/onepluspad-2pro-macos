@@ -18,7 +18,7 @@
 #include <stdint.h>
 
 static constexpr uint32_t kSm8750CpuQosLimitUs = 44U;      // < ret's 129 us exit -> WFI only while active
-static constexpr uint32_t kSm8750CpuQosLingerUs = 10000U;  // 10 ms idle linger before releasing hold
+static constexpr uint32_t kSm8750CpuQosLingerUs = 3000U;   // 3 ms idle linger: spans I/O bursts while freeing CPUs for deep sleep
 
 struct Sm8750CpuQos {
   uint32_t limitUs = kSm8750CpuQosLimitUs;
@@ -114,5 +114,43 @@ static inline void sm8750CpuQosResume (Port &port, Sm8750CpuQos &q)
   port.lock ();
   q.quiesced = false;
   if (__atomic_load_n (&q.inflight, __ATOMIC_SEQ_CST)) sm8750CpuQosTakeLocked (port, q);
+  port.unlock ();
+}
+
+// Burst gate for storage DDR peak bandwidth votes: 547 MHz LPDDR5X already covers isolated 4 KB idle ops;
+// promote to peak UFS DDR bandwidth once a hold sees concurrent (inflight >= 2) or sustained (>= 4 ops) traffic.
+static constexpr uint32_t kSm8750UfsBwBurstOps = 4U;
+
+struct Sm8750UfsBwGate {
+  uint32_t opsInHold = 0;
+  bool voted = false;
+};
+
+static inline void sm8750UfsBwOnHoldLocked (Sm8750UfsBwGate &g)
+{
+  __atomic_store_n (&g.opsInHold, 0U, __ATOMIC_RELAXED);
+  __atomic_store_n (&g.voted, false, __ATOMIC_RELAXED);
+}
+
+template <class BwOff>
+static inline void sm8750UfsBwOnReleaseLocked (Sm8750UfsBwGate &g, BwOff &&bwOff)
+{
+  const bool wasVoted = __atomic_exchange_n (&g.voted, false, __ATOMIC_ACQ_REL);
+  __atomic_store_n (&g.opsInHold, 0U, __ATOMIC_RELAXED);
+  if (wasVoted) bwOff ();
+}
+
+template <class Port, class BwOn>
+static inline void sm8750UfsBwMaybePromote (Port &port, const Sm8750CpuQos &q, Sm8750UfsBwGate &g, BwOn &&bwOn)
+{
+  if (__atomic_load_n (&g.voted, __ATOMIC_ACQUIRE)) return;
+  const uint32_t ops = __atomic_add_fetch (&g.opsInHold, 1U, __ATOMIC_RELAXED);
+  const uint32_t inflight = __atomic_load_n (&q.inflight, __ATOMIC_RELAXED);
+  if (inflight < 2U && ops < kSm8750UfsBwBurstOps) return;
+  port.lock ();
+  if (__atomic_load_n (&q.handle, __ATOMIC_ACQUIRE) >= 0 && !__atomic_load_n (&g.voted, __ATOMIC_RELAXED)) {
+    __atomic_store_n (&g.voted, true, __ATOMIC_RELEASE);
+    bwOn ();
+  }
   port.unlock ();
 }

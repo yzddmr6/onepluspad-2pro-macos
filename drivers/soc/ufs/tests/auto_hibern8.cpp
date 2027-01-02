@@ -478,12 +478,34 @@ void testManualHibern8GuardClearsLinkBitOnError ()
 
 }  // namespace
 
+
+static void testRuntimeAhit15ms ()
+{
+  resetFixture ();
+  assert (ufsAhitEncode (15) == 0xc0fU);
+  assert (ufsAhitMicros (0xc0fU) == 15000ULL);
+  gHc.is = kUfsHibern8Status;
+  hostAutoHibernateStart (15);
+  assert (gHc.ahit == 0xc0fU && gPower.ahitRuntime == 0xc0fU);
+  assert ((gHc.is & kUfsHibern8Status) == 0);
+  assert (gEngine.isAutoHibern8 ());
+  assert (gHc.ie == (kUfsIrqEnableMask | kUfsIrqHibern8));
+  assert (hostSuspend ());
+  assert (gPower.state == UfsPower::Suspended && gHc.ahit == 0 && !gEngine.isAutoHibern8 ());
+  gHc.is = 0x60U;
+  hostResume ();
+  assert (gPower.state == UfsPower::On && gHc.ahit == 0xc0fU && gEngine.isAutoHibern8 ());
+  assert ((gHc.is & kUfsHibern8Status) == 0);
+  assert (gHc.ie == (kUfsIrqEnableMask | kUfsIrqHibern8));
+}
+
 int main ()
 {
   testDefaultEncodingAndStartup ();
   testAsyncIrqUhesUhxsRecovery ();
   testTransferPollUhesUhxs ();
   testSuspendResumeAndAbortTransitions ();
+  testRuntimeAhit15ms ();
   rq_test::testManualHibern8GuardClearsLinkBitOnError ();
   std::printf ("ufs-auto-hibern8: all tests passed\n");
   return 0;

@@ -77,6 +77,12 @@ public:
         for(const Ask &ask:asks_)most=ask.work>most?ask.work:most,most=ask.frame>most?ask.frame:most;
         return !resuming_?most:most*2>ResumeKhz?most*2:ResumeKhz;
     }
+    uint32_t khzNoFloor() const
+    {
+        uint32_t most=0;
+        for(const Ask &ask:asks_)most=ask.work>most?ask.work:most,most=ask.frame>most?ask.frame:most;
+        return resuming_?most*2:most;
+    }
 
 private:
     struct Ask {uint32_t work,frame;} asks_[Windows]={};

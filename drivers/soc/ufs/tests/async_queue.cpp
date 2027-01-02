@@ -986,6 +986,62 @@ static void testCpuQosEndDuringQuiesce ()
 
 } // namespace
 
+
+static void testStorageBwBurstGate ()
+{
+  struct GatePort : FakeQosPort {
+    Sm8750UfsBwGate gate;
+    int bwOn = 0, bwOff = 0;
+    int hold (uint32_t limitUs) {
+      const int h = FakeQosPort::hold (limitUs);
+      if (h >= 0) sm8750UfsBwOnHoldLocked (gate);
+      return h;
+    }
+    void release (int h) {
+      sm8750UfsBwOnReleaseLocked (gate, [&] { ++bwOff; });
+      FakeQosPort::release (h);
+    }
+    void beginOp (Sm8750CpuQos &q) {
+      sm8750CpuQosBegin (*this, q);
+      if (q.handle >= 0) sm8750UfsBwMaybePromote (*this, q, gate, [&] { ++bwOn; });
+    }
+  };
+
+  GatePort port;
+  Sm8750CpuQos q;
+
+  // 1. Scattered single 4 KB idle ops never vote peak storage DDR bandwidth.
+  for (int i = 0; i < 3; ++i) {
+    port.beginOp (q);
+    assert (port.bwOn == 0 && port.bwOff == 0);
+    sm8750CpuQosEnd (port, q);
+    port.nowUs += kSm8750CpuQosLingerUs;
+    sm8750CpuQosTimer (port, q);
+    assert (port.activeHandle < 0 && port.bwOn == 0 && port.bwOff == 0);
+  }
+
+  // 2. Concurrent QD=2 immediately promotes storage DDR bandwidth and releases cleanly on linger expiry.
+  port.beginOp (q);
+  assert (port.bwOn == 0);
+  port.beginOp (q);
+  assert (port.bwOn == 1 && port.bwOff == 0);
+  sm8750CpuQosEnd (port, q);
+  sm8750CpuQosEnd (port, q);
+  port.nowUs += kSm8750CpuQosLingerUs;
+  sm8750CpuQosTimer (port, q);
+  assert (port.activeHandle < 0 && port.bwOn == 1 && port.bwOff == 1);
+
+  // 3. Sustained QD=1 burst (>= kSm8750UfsBwBurstOps within one hold) promotes on the 4th op and releases on quiesce.
+  for (uint32_t i = 1; i <= kSm8750UfsBwBurstOps + 2; ++i) {
+    port.beginOp (q);
+    assert (port.bwOn == (i >= kSm8750UfsBwBurstOps ? 2 : 1));
+    sm8750CpuQosEnd (port, q);
+    port.nowUs += 200;
+  }
+  sm8750CpuQosQuiesce (port, q);
+  assert (port.activeHandle < 0 && port.bwOn == 2 && port.bwOff == 2);
+}
+
 int main ()
 {
   testCpuQosEndDuringResume ();
@@ -1068,6 +1124,7 @@ int main ()
     assert (!liveRec.called);
   }
   testCpuQosLifecycle ();
+  testStorageBwBurstGate ();
   std::printf ("ufs-async-queue: all tests passed\n");
   return 0;
 }

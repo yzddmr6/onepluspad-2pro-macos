@@ -19,7 +19,7 @@ public:
         HighestPeak=4761*4000,
         /* A cluster's rise counts after this: memlat.c dev_data->sample_ms, which this tablet's stock memlat.ko has too. */
         WindowMs=8,
-        HoldMs=64,                                     /* Linux icc-bwmon.c: lower after 16 windows of 4 ms below the threshold */
+        HoldMs=32,                                     /* lower after 32 ms quiet instead of 64 ms to trim idle DDR tail */
     };
     IOReturn start(const Sm8750RpmhIo *,const Sm8750RpmhResources *);
     void need(unsigned user,Sm8750BandwidthRate);

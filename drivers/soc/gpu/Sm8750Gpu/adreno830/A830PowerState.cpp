@@ -6,7 +6,10 @@
 
 namespace {
 constexpr uint64_t NsPerUs=1000,NsPerMs=1000000,NsPerS=1000000000;
+constexpr uint32_t QuietSlumberMs=800;
+constexpr uint64_t QuietInputGapNs=4000*NsPerMs;
 A830PowerState *gPower;
+uint64_t gLastTouchNs=0;
 
 constexpr uint32_t gpuReg(uint32_t dword) {return A830_GPU_REG_BYTE(dword);}
 constexpr uint32_t gmuReg(uint32_t dword) {return A830_GMU_REG_BYTE(dword);}
@@ -58,6 +61,7 @@ IOReturn A830PowerState::init(const A830PowerConfig &config,const A830PowerIo &i
     screenOff_=screenSlept_=screenEntering_=false;screenOffAt_=0;
     suspended_=serviceWoken_=false;
     upSince_=0;
+    __atomic_store_n(&gLastTouchNs,0u,__ATOMIC_RELEASE);
     targetLevel_=votedLevel_=config.defaultLevel;targetBus_=votedBus_=config.defaultBus;
     submitLevel_=submitBus_=0;
     initialized_=true;
@@ -201,7 +205,9 @@ void A830PowerState::noteTouch()
 {
     /* The screen rule: a touch on the dark display (a pocket, a sleeve) is no activity and no reason to wake the GPU. */
     if(config_.screenSlumber!=A830SlumberOff && screenOff())return;
-    __atomic_store_n(&lastActivity_,now(),__ATOMIC_RELEASE);
+    const uint64_t ts=now();
+    __atomic_store_n(&lastActivity_,ts,__ATOMIC_RELEASE);
+    __atomic_store_n(&gLastTouchNs,ts,__ATOMIC_RELEASE);
     touchPending_=true;
 }
 
@@ -231,7 +237,7 @@ uint64_t A830PowerState::tick(uint64_t now)
             return now+idleNs;
         }
         touchPending_=false;
-        if(now>=nextSlumberRow_) {publishSlumber(now);nextSlumberRow_=now+NsPerS;}
+        if(now>=nextSlumberRow_) {publishSlumber(now);nextSlumberRow_=now+(now-sleptAt_>=3*NsPerS?10*NsPerS:NsPerS);}
         return nextSlumberRow_;
     case A830PowerActive: break;
     default: touchPending_=false;return now+NsPerS;
@@ -259,6 +265,10 @@ uint64_t A830PowerState::tick(uint64_t now)
      * quiet for screenIdleMs, counted from the later of the two. */
     uint8_t mode=config_.slumber;
     uint64_t from=since,wait=idleNs;
+    if(mode!=A830SlumberOff && config_.idleMs>QuietSlumberMs) {
+        const uint64_t lt=__atomic_load_n(&gLastTouchNs,__ATOMIC_ACQUIRE);
+        if(!lt || (now>lt && now-lt>=QuietInputGapNs))wait=uint64_t(QuietSlumberMs)*NsPerMs;
+    }
     const bool screen=mode==A830SlumberOff && config_.screenSlumber!=A830SlumberOff && screenOff();
     if(screen) {
         mode=config_.screenSlumber;

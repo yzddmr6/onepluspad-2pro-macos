@@ -423,11 +423,15 @@ struct UfsDirectWait {
 static UfsDirectWait gDirectWait[kSlots];
 
 static Sm8750CpuQos gCpuQos;
+static Sm8750UfsBwGate gUfsBwGate;
 static IOSimpleLock *gCpuQosLock = nullptr;
 static thread_call_t gCpuQosCall = nullptr;
 
 // Each DRAM channel's, for HS-G5 rate B on two lanes: Linux ufs-qcom.c ufs_qcom_bw_table, mem_bw.
 static constexpr uint32_t kUfsMemoryKbps = 5836800;
+// Runtime Auto-Hibern8 idle timer: 15 ms lets the HS-G5 link enter Hibern8 between scattered idle ops
+// (~36 ms average interval) without interrupting sustained bursts.
+static constexpr uint32_t kUfsRuntimeAhitMs = 15;
 
 struct XnuCpuQosPort {
   uint64_t now () { return mach_absolute_time (); }
@@ -439,14 +443,14 @@ struct XnuCpuQosPort {
   int hold (uint32_t limitUs) {
     const int handle = sm8750_cpuidle_latency_hold (limitUs);
     if (handle >= 0) {
-      sm8750_bandwidth (SM8750_BANDWIDTH_STORAGE, 0, kUfsMemoryKbps);
+      sm8750UfsBwOnHoldLocked (gUfsBwGate);
       sm8750_cpu_storage_boost (true);
     }
     return handle;
   }
   void release (int handle) {
     sm8750_cpu_storage_boost (false);
-    sm8750_bandwidth (SM8750_BANDWIDTH_STORAGE, 0, 0);
+    sm8750UfsBwOnReleaseLocked (gUfsBwGate, [] { sm8750_bandwidth (SM8750_BANDWIDTH_STORAGE, 0, 0); });
     sm8750_cpuidle_latency_release (handle);
   }
   bool wanted () { return hostInterruptMode (); }
@@ -469,7 +473,12 @@ static void hostCpuQosBegin (void)
 {
   if (!gCpuQosLock) return;
   sm8750CpuQosBegin (gCpuQosPort, gCpuQos);
-  if (__atomic_load_n (&gCpuQos.handle, __ATOMIC_ACQUIRE) >= 0) sm8750_cpu_storage_submit ();
+  if (__atomic_load_n (&gCpuQos.handle, __ATOMIC_ACQUIRE) >= 0) {
+    sm8750_cpu_storage_submit ();
+    sm8750UfsBwMaybePromote (gCpuQosPort, gCpuQos, gUfsBwGate, [] {
+      sm8750_bandwidth (SM8750_BANDWIDTH_STORAGE, 0, kUfsMemoryKbps);
+    });
+  }
 }
 static void hostCpuQosEnd (void)
 {
@@ -1007,7 +1016,7 @@ static bool hostBringUp (const char **why)
       IOLog ("NativeUfs: WriteBooster: %u of 3 flags set\n", ufs_reset::enableWriteBooster (port));
       hostEnableInterrupt ();
       // Default 150 ms runtime Auto-Hibern8 (AHIT 0xc96, Linux drivers/ufs/core/ufshcd.c).
-      hostAutoHibernateStart ();
+      hostAutoHibernateStart (kUfsRuntimeAhitMs);
       return true;
     }
     if (gHost.down) break;

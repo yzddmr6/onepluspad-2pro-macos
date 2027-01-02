@@ -41,6 +41,11 @@ constexpr uint32_t kRapidWakeBoost = 256;
 constexpr uint32_t kInputBoostFloorPerfKhz = 2400000;
 constexpr uint32_t kInputBoostFloorPrimeKhz = 2438400;
 constexpr uint32_t kInputBoostDurationMs = 200;
+// During non-interactive background idle, require storage I/O to stay busy past one isolated
+// 10 ms UFS linger window before slamming Perf to 2.4 GHz + 3.19 GHz DDR.
+constexpr uint32_t kStorageIdleDelayMs = 15;
+// Calm Perf OPP rate limit while Prime is parked and non-interactive for modest (< 1.8 GHz) background blips.
+constexpr uint32_t kIdlePerfRateLimitUs = 4000;
 
 // Storage commands in flight ask for the same floor, on Prime only once it submits one: a thread that waits for the disk loads its
 // core too little for the clock to follow, and each wait then costs more CPU time (Linux: schedutil's iowait boost).
@@ -156,6 +161,9 @@ class Tracker {
   uint64_t halfLife = 0;   // timestamp units
   uint64_t base = 0;       // a timestamp before the first switch
   uint64_t inputBoostUntilAbs = 0;
+  uint64_t interactiveWindowUntilAbs = 0;   // 10x inputBoost window (~2 s): gates NONUI/KERNEL interactive floor
+  uint64_t storageBusySince = 0;            // timestamp when current storageBusy hold started
+  uint64_t storageIdleDelayAbs = 0;         // non-interactive idle delay before raising domain 0 to 2.4 GHz
   bool storageBusy = false;    // storage commands in flight: domain 0 holds the boot CPU, which takes their interrupt
   bool storagePrime = false;   // domain 1 submitted some of them
   CoreLoad cores[kCores]{};
@@ -168,12 +176,32 @@ class Tracker {
     while (until > prev &&
            !__atomic_compare_exchange_n(&inputBoostUntilAbs, &prev, until, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
     }
+    const uint64_t winUntil = now + durationAbs * 10u;
+    uint64_t wPrev = __atomic_load_n(&interactiveWindowUntilAbs, __ATOMIC_RELAXED);
+    while (winUntil > wPrev &&
+           !__atomic_compare_exchange_n(&interactiveWindowUntilAbs, &wPrev, winUntil, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+    }
+  }
+
+  bool interactiveWindowActive(uint64_t now) const
+  {
+    const uint64_t until = __atomic_load_n(&interactiveWindowUntilAbs, __ATOMIC_ACQUIRE);
+    return until && now < until;
   }
 
   uint32_t boostFloorKhz(unsigned domain, uint64_t now) const
   {
-    if (__atomic_load_n(&storageBusy, __ATOMIC_ACQUIRE) && (!domain || __atomic_load_n(&storagePrime, __ATOMIC_ACQUIRE)))
-      return boostTargetKhz(domain);
+    if (__atomic_load_n(&storageBusy, __ATOMIC_ACQUIRE)) {
+      const bool prime = __atomic_load_n(&storagePrime, __ATOMIC_ACQUIRE);
+      if (domain) {
+        if (prime) return boostTargetKhz(domain);
+      } else {
+        const uint64_t delay = __atomic_load_n(&storageIdleDelayAbs, __ATOMIC_RELAXED);
+        if (!delay || prime || interactiveWindowActive(now)) return boostTargetKhz(domain);
+        const uint64_t since = __atomic_load_n(&storageBusySince, __ATOMIC_ACQUIRE);
+        if (since && now >= since && now - since >= delay) return boostTargetKhz(domain);
+      }
+    }
     const uint64_t until = __atomic_load_n(&inputBoostUntilAbs, __ATOMIC_ACQUIRE);
     return (until && now < until) ? boostTargetKhz(domain) : 0u;
   }
@@ -254,9 +282,10 @@ class Tracker {
     if (on) {
       core.lastIdleStamp = 0;
       if (!on->stamp) {
-        // Linux post_init_entity_util_avg (kernel/sched/fair.c): new thread starts at half capacity.
-        on->util = kUtilOne / 2;
-        on->fiUtil = kUtilOne / 2;
+        // Avoid slamming idle Prime/Perf to 2.84/2.23 GHz + 3.68 GHz DDR on short-lived background threads.
+        const uint32_t initUtil = floorEligible ? (kUtilOne / 4) : (kUtilOne / 8);
+        on->util = initUtil;
+        on->fiUtil = initUtil;
       } else if (now > on->stamp) {
         // The estimate follows a lower load once per sleep, not per preemption (kernel/sched/fair.c dequeue_entity,
         // util_est_update): a thread runnable all the time it was off the core did not sleep.
@@ -393,8 +422,8 @@ struct MemoryStep {
   uint32_t khz, mhz;
 };
 constexpr MemoryStep kMemorySteps[2][7] = {
-  {{748800, 547}, {960000, 1353}, {1363200, 1555}, {1785600, 2092}, {2572800, 3187}, {3072000, 3686}, {UINT32_MAX, 4761}},
-  {{614400, 547}, {1017600, 1353}, {1689600, 2092}, {2246400, 3187}, {2841600, 3686}, {3513600, 4224}, {UINT32_MAX, 4761}},
+  {{748800, 547}, {960000, 1353}, {1363200, 1555}, {1785600, 2092}, {2572800, 3187}, {3072800, 3686}, {UINT32_MAX, 4761}},
+  {{1017600, 547}, {1401600, 1353}, {1689600, 2092}, {2246400, 3187}, {2841600, 3686}, {3513600, 4224}, {UINT32_MAX, 4761}},
 };
 // kB/s of each channel, which is 4 bytes wide.
 constexpr uint32_t memoryKbps(unsigned domain, uint32_t khz)
@@ -407,15 +436,18 @@ constexpr uint32_t memoryKbps(unsigned domain, uint32_t khz)
 // Per-domain schedutil state shared between IRQ-disabled csw fast-switch and the 100 ms poll loop.
 struct SchedutilDomain {
   uint64_t rateLimitAbs = 0;
+  uint64_t idleRateLimitAbs = 0;
   uint64_t lastUpdate = 0;
   uint32_t nextLevel = 0;
   uint32_t maxLevel = 0;   // atomic upper OPP ceiling (thermal / cap* / fixed* / mode 0/1)
 
-  bool shouldUpdate(uint64_t now) const
+  bool shouldUpdate(uint64_t now, uint64_t minIntervalAbs) const
   {
     const uint64_t prev = __atomic_load_n(&lastUpdate, __ATOMIC_ACQUIRE);
-    return !prev || (now >= prev && now - prev >= rateLimitAbs);
+    return !prev || (now >= prev && now - prev >= minIntervalAbs);
   }
+
+  bool shouldUpdate(uint64_t now) const { return shouldUpdate(now, rateLimitAbs); }
 
   unsigned clampLevel(unsigned target) const
   {
@@ -427,17 +459,64 @@ struct SchedutilDomain {
   // register/doorbell write, even when the load sample originated much earlier.
   template <typename Clock>
   int commitFast(const scmi::FastChannel &fc, const scmi::Domain &dom, unsigned target,
-                 Clock clock, FastRequest request = FastRequest::Demand)
+                 Clock clock, FastRequest request = FastRequest::Demand, uint64_t minIntervalAbs = 0)
   {
     target = clampLevel(target);
     const unsigned current = __atomic_load_n(&nextLevel, __ATOMIC_RELAXED);
+    const uint64_t interval = minIntervalAbs ? minIntervalAbs : rateLimitAbs;
     if ((request == FastRequest::RiseOnly && target <= current) ||
         (request == FastRequest::Demand && target == current) ||
-        (request != FastRequest::Clamp && !shouldUpdate(clock())) ||
+        (request != FastRequest::Clamp && !shouldUpdate(clock(), interval)) ||
         !scmi::fastLevelSet(fc, dom, target)) return -1;
     __atomic_store_n(&lastUpdate, clock(), __ATOMIC_RELEASE);
     __atomic_store_n(&nextLevel, uint32_t(target), __ATOMIC_RELEASE);
     return int(target);
+  }
+};
+
+// Dynamic Prime-cluster idle parking (via XNU sched_perfcontrol_update_recommended_cores):
+// dark-screen only (keeps all 8 cores available on bright screen for zero compute/submit latency
+// regression). While dark, cool, and sustained quiet, parks background daemons on the 6 Perf cores
+// and immediately unparks the 2 Prime cores on display wake, user input, storage Prime submit,
+// rising CPU demand, non-cool thermal state, or manual all_clusters/fixed-mode override.
+constexpr uint32_t kPrimeParkQuietTicks = 3;        // 3 x 500 ms = 1.5 s quiet before parking
+constexpr uint32_t kPrimeParkMaxCpu0Khz = 1400000;  // Perf demand must stay < 1.4 GHz
+constexpr uint32_t kPrimeParkMaxCpu1Khz = 1100000;  // Prime demand must stay < 1.1 GHz
+constexpr uint32_t kPrimeUnparkCpu0Khz = 1800000;   // Perf demand/cur >= 1.8 GHz unparks immediately
+constexpr uint32_t kPrimeUnparkCpu1Khz = 1400000;   // Prime demand >= 1.4 GHz unparks immediately
+
+struct PrimeParkingPolicy {
+  uint32_t quietTicks = 0;
+  bool parked = false;
+  uint64_t parkEntries = 0;
+
+  uint32_t step(uint32_t perfMask, uint32_t allMask, bool screenOff, bool allowed, bool interactive,
+                bool storagePrime, uint32_t cpu0DemandKhz, uint32_t cpu0CurKhz,
+                uint32_t cpu1DemandKhz)
+  {
+    if (!perfMask || perfMask == allMask || !screenOff || !allowed || interactive || storagePrime ||
+        cpu0DemandKhz >= kPrimeUnparkCpu0Khz || cpu0CurKhz >= kPrimeUnparkCpu0Khz ||
+        cpu1DemandKhz >= kPrimeUnparkCpu1Khz) {
+      quietTicks = 0;
+      parked = false;
+      return allMask;
+    }
+    if (cpu0DemandKhz < kPrimeParkMaxCpu0Khz && cpu1DemandKhz < kPrimeParkMaxCpu1Khz) {
+      if (quietTicks < kPrimeParkQuietTicks) ++quietTicks;
+      if (!parked && quietTicks >= kPrimeParkQuietTicks) {
+        parked = true;
+        ++parkEntries;
+      }
+    } else if (!parked) {
+      quietTicks = 0;
+    }
+    return parked ? perfMask : allMask;
+  }
+
+  void notifyUnparked()
+  {
+    quietTicks = 0;
+    parked = false;
   }
 };
 

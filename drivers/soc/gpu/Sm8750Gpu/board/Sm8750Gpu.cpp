@@ -233,8 +233,8 @@ void logger(void *, wait_result_t)
 {
   char line[RingBytes];
   canaryStart();
-  uint64_t second = 0, lastLook = mach_absolute_time();
-  nanoseconds_to_absolutetime(1000000000ull, &second);
+  uint64_t idlePeriod = 0, lastLook = mach_absolute_time();
+  nanoseconds_to_absolutetime(10000000000ull, &idlePeriod);
   for (;;) {
     uint32_t drops = 0;
     while (ringPop(line, &drops)) {
@@ -242,14 +242,14 @@ void logger(void *, wait_result_t)
       erhai_log::logLine("Sm8750Gpu: ", line);
     }
     if (drops) IOLog("Sm8750Gpu: (%u lines dropped: the ring was full)\n", drops);
-    // Once a second: the canary and the rows held back.
+    // Every 10 s when idle (matching gRowEvery): canary check and held rows.
     const uint64_t now = mach_absolute_time();
-    if (now - lastLook >= second) {
+    if (now - lastLook >= idlePeriod) {
       lastLook = now;
       canaryCheck();
       flushHeldRows();
     }
-    loggerWait(lastLook + second);
+    loggerWait(lastLook + idlePeriod);
   }
 }
 }  // namespace
