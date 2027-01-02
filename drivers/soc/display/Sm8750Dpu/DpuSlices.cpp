@@ -800,8 +800,9 @@ void coldInit()
     note("cold: the display cannot be powered down (%s): every system sleep will be cancelled", why);
     return;
   }
-  note("cold: vddio %s at %#x, mmcx.lvl at %#x (%u levels)", cold::kVddio ? cold::kVddio : "kept", gColdLdo, gColdMmcx.addr,
-       gColdMmcx.count);
+  const bool gating = cold::enableMdpClockGating(gColdIo);
+  note("cold: MDP clock gating %s, vddio %s at %#x, mmcx.lvl at %#x (%u levels)", gating ? "on" : "FAILED",
+       cold::kVddio ? cold::kVddio : "kept", gColdLdo, gColdMmcx.addr, gColdMmcx.count);
   // The PLLs a power-off stops, as the boot left them (loads only: DISPCC is in MMCX, up while the display runs).
   cold::readCcPlls(gColdIo, *gColdSnap);
   coldCcNote("cold");

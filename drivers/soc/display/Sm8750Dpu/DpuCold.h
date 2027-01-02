@@ -93,8 +93,21 @@ constexpr uint32_t kCcGdscCfg = 0x9004, kGdscCollapse = 1u << 0, kGdscHwCtrl = 1
 constexpr uint32_t kGdscCfgUp = 1u << 16, kGdscCfgDown = 1u << 15;
 // In MMCX but outside the GDSC: the critical branches qcom_cc_really_probe enables (sleep, xo, RSCC AHB / vsync) and MISC_CMD (the
 // MDP clock gating bit dispcc's probe sets). Lost only with MMCX.
-constexpr uint32_t kCcAon[] = {0xe07c, 0xe05c, 0xc00c, 0xc008, 0xf000};
+constexpr uint32_t kCcMiscCmd = 0xf000, kMdpClockGating = 0x10;   // dispcc-sm8750.c:50,1926-1927 (v7.2.6)
+constexpr uint32_t kCcAon[] = {0xe07c, 0xe05c, 0xc00c, 0xc008, kCcMiscCmd};
 constexpr unsigned kCcAonCount = sizeof kCcAon / sizeof kCcAon[0];
+
+template <class Io>
+bool enableMdpClockGating(Io &io)
+{
+  const uint64_t pa = kDispCc + kCcMiscCmd;
+  uint32_t v = io.rd(pa);
+  if (!(v & kMdpClockGating)) {
+    if (!io.wr(pa, v | kMdpClockGating)) return false;
+    v = io.rd(pa);
+  }
+  return v != 0xffffffffu && (v & kMdpClockGating);
+}
 
 // VBIF (the downstream sde_hw_vbif.c set_axi_halt: CLKON bit 0 forced, AXI_HALT_CTRL0 bit 0 the request, CTRL1 bit 0 the ack).
 constexpr uint32_t kVbifClkOn = 0x004, kVbifAxiHalt0 = 0x208, kVbifAxiHalt1 = 0x20c;

@@ -515,6 +515,13 @@ static void cycle(uint32_t ahbCfg)
   Model m;
   Boot b = boot(m, ahbCfg);
   slaveAsLinux(b);
+  const uint64_t misc = kDispCc + 0xf000;
+  m.reg[misc] = 0xffffffffu;
+  CHECK(!enableMdpClockGating(m) && m.stored.empty());
+  m.reg[misc] = ahbCfg == kAhbOnXo ? 0u : 0x81u;
+  b.words[misc] = m.reg[misc] | 0x10;
+  CHECK(enableMdpClockGating(m) && m.get(misc) == b.words[misc]);
+  CHECK(enableMdpClockGating(m) && m.stored.size() == 1 && m.stored[0] == misc);
   const bool pll1 = ahbCfg != kAhbOnXo;
   Snapshot s;
   const char *why = "";
