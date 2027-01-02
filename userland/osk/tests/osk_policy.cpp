@@ -447,6 +447,20 @@ struct Step {
     bool enabled, running, switches;
 };
 
+static void testHides() {
+    // The two places of the split keyboard on a screen of 1484 x 1050 points.
+    const ErhaiOskRect low = {0, 721, 1484, 329}, high = {0, 30, 1484, 329};
+    const auto caret = [](double y) { return ErhaiOskRect{200, y, 0, 18}; };
+    assert(!erhai_osk_hides(low, caret(300)) && erhai_osk_hides(low, caret(950)));
+    assert(erhai_osk_hides(high, caret(60)) && !erhai_osk_hides(high, caret(950)));
+    // Between the two it is hidden by neither, and the keyboard has no reason to move.
+    assert(!erhai_osk_hides(low, caret(520)) && !erhai_osk_hides(high, caret(520)));
+    assert(erhai_osk_hides(low, caret(703)) && !erhai_osk_hides(low, caret(702)));
+    assert(!erhai_osk_hides(low, {}) && !erhai_osk_hides(low, {200, 950, 0, 0}));
+    // On another display.
+    assert(!erhai_osk_hides(low, {1600, 950, 0, 18}));
+}
+
 static void testSystemKeyboard() {
     const Step sequence[] = {
         {ERHAI_OSK_OFF, true, true, true},     // at startup with a keyboard attached, still on from the last session
@@ -496,6 +510,7 @@ int main(int, char **argv) {
     testRise();
     testLook();
     testTaps(argv[1]);
+    testHides();
     testSystemKeyboard();
     std::puts("osk policy PASS");
     return 0;
