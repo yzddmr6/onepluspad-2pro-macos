@@ -80,9 +80,14 @@ enum ErhaiOskState { ERHAI_OSK_LEAVE, ERHAI_OSK_ON, ERHAI_OSK_OFF };
 // What raises ErhaiTouchKeyboard. On a desktop its menu bar icon, alone while nothing is known yet (AWAY), and a tap in a text if one
 // types on the glass (ErhaiOskRise): the cover is on (COVERED), an external keyboard is connected (BESIDE), or there is no real one
 // (AUTO). At the login window and on the lock screen, which have neither the icon nor a focus to follow, any finger (FINGER), or
-// nothing has to (ALWAYS).
-enum ErhaiOskMode { ERHAI_OSK_AWAY, ERHAI_OSK_COVERED, ERHAI_OSK_BESIDE, ERHAI_OSK_AUTO, ERHAI_OSK_FINGER, ERHAI_OSK_ALWAYS };
+// nothing has to (ALWAYS), or it is up until a key of a real keyboard is typed (UNTIL_KEY).
+enum ErhaiOskMode { ERHAI_OSK_AWAY, ERHAI_OSK_COVERED, ERHAI_OSK_BESIDE, ERHAI_OSK_AUTO,
+                    ERHAI_OSK_FINGER, ERHAI_OSK_ALWAYS, ERHAI_OSK_UNTIL_KEY };
 enum { ERHAI_OSK_MODE_BITS = 7 };
+
+static inline bool erhai_osk_raised(enum ErhaiOskMode mode) {
+    return mode == ERHAI_OSK_ALWAYS || mode == ERHAI_OSK_UNTIL_KEY;
+}
 
 static inline bool erhai_osk_locked_mode(enum ErhaiOskMode mode) {
     return mode >= ERHAI_OSK_FINGER;
@@ -100,9 +105,9 @@ static inline bool erhai_osk_desktop_mode(enum ErhaiOskMode mode) {
 // What was asked for on a locked screen.
 enum ErhaiOskAsked {
     ERHAI_OSK_NOTHING,
-    ERHAI_OSK_DOWN,    // by the hide key
+    ERHAI_OSK_DOWN,    // by the hide key or typing on a real keyboard
     ERHAI_OSK_UP,      // by a finger
-    ERHAI_OSK_SYSTEM,  // the system's keyboard, by the screenshot keys: there is nothing to take a picture of
+    ERHAI_OSK_SYSTEM,  // the system's keyboard, by the screenshot keys or when ours did not answer
 };
 
 // loginwindow's word that the screen locks is enough, the SESSION may say so later. Its word that it unlocks only ends that: it also
@@ -133,11 +138,6 @@ static inline enum ErhaiOskAsked erhai_osk_unasked(ErhaiOskFacts now) {
     return now.keyboard || now.coverUnknown ? ERHAI_OSK_DOWN : ERHAI_OSK_UP;
 }
 
-// What was asked for counts until the screen is unlocked or things are that way anyway: a keyboard that comes later lowers ours.
-static inline enum ErhaiOskAsked erhai_osk_still_asked(ErhaiOskFacts now) {
-    return now.loginOrLocked && now.asked != erhai_osk_unasked(now) ? now.asked : ERHAI_OSK_NOTHING;
-}
-
 // Who cannot type on a locked screen stays locked out. So a keyboard that is believed to be there only lowers ours until a finger
 // comes, and only an answer keeps the system's away: that ours waits for that finger, or that its window shows.
 static inline ErhaiOskTarget erhai_osk_target(ErhaiOskFacts now) {
@@ -150,7 +150,8 @@ static inline ErhaiOskTarget erhai_osk_target(ErhaiOskFacts now) {
             target.system = ERHAI_OSK_ON;
             return target;
         }
-        target.touch = asked == ERHAI_OSK_UP ? ERHAI_OSK_ALWAYS : ERHAI_OSK_FINGER;
+        target.touch = asked == ERHAI_OSK_DOWN ? ERHAI_OSK_FINGER : now.keyboard ? ERHAI_OSK_UNTIL_KEY : ERHAI_OSK_ALWAYS;
+        if (!now.touchDevice && now.waiting) return target;  // leave the only keyboard alone while ours starts
         works = works && now.touchSeen;
     } else {
         if (now.coverUnknown && !now.keyboard) return target;
@@ -159,6 +160,17 @@ static inline ErhaiOskTarget erhai_osk_target(ErhaiOskFacts now) {
     }
     target.system = works || now.waiting ? ERHAI_OSK_OFF : ERHAI_OSK_ON;
     return target;
+}
+
+// A cover or external keyboard that connects by itself must not interrupt a password. Only give up on the very mode we waited
+// for: a new one gets its own wait. Hand over as with the screenshot keys so ours cannot come up late beside the system's.
+static inline enum ErhaiOskAsked erhai_osk_still_asked(ErhaiOskFacts now, uint64_t mode, bool canSwitch) {
+    if (!now.loginOrLocked) return ERHAI_OSK_NOTHING;
+    const enum ErhaiOskMode before = (enum ErhaiOskMode)(mode & ERHAI_OSK_MODE_BITS);
+    if (!now.asked && now.keyboard && erhai_osk_raised(before)) now.asked = ERHAI_OSK_UP;
+    if (canSwitch && now.touchDevice && !now.waiting && !now.touchSeen && erhai_osk_locked_mode(before) &&
+        erhai_osk_target(now).touch == before) return ERHAI_OSK_SYSTEM;
+    return now.asked == erhai_osk_unasked(now) ? ERHAI_OSK_NOTHING : now.asked;
 }
 
 // When ErhaiTouchKeyboard is up. On a desktop a tap in a text raises it, and it goes with the text; but not for who types on a real
@@ -171,15 +183,28 @@ typedef struct {
     bool real;        // one types on a real keyboard
     unsigned finger;  // the number of the last one; the pen counts as one
     bool watched;     // it may have tapped in a text
+    double raisedAt;  // system uptime in seconds, for keys at the lock screen
 } ErhaiOskRise;
 
-static inline void erhai_osk_set_mode(ErhaiOskRise *k, enum ErhaiOskMode mode) {
-    if (mode == k->mode) return;
+// Whether the window and the fingers on it have to be reset. A keyboard coming or going changes neither while ours is up.
+static inline bool erhai_osk_set_mode(ErhaiOskRise *k, uint64_t asked) {
+    const enum ErhaiOskMode mode = (enum ErhaiOskMode)(asked & ERHAI_OSK_MODE_BITS);
+    if (mode == k->mode) return false;
+    // setMode stamps requests in CLOCK_UPTIME_RAW nanoseconds. Ignore keys from before locking or before a keyboard left.
+    // Do not advance this on connection: the Bluetooth cover's first key itself tells ErhaiKeyboard it is in use.
+    if (mode == ERHAI_OSK_ALWAYS || !erhai_osk_locked_mode(k->mode))
+        k->raisedAt = (asked & ~(uint64_t)ERHAI_OSK_MODE_BITS) / 1e9;
+    // A finger can also beat the reply to a hide key back to us. Answer with what that finger did.
+    if (erhai_osk_locked_mode(k->mode) && erhai_osk_locked_mode(mode) && (k->up || erhai_osk_raised(k->mode))) {
+        k->mode = mode;
+        return false;
+    }
     if (mode == ERHAI_OSK_COVERED || mode == ERHAI_OSK_AUTO) k->real = mode == ERHAI_OSK_COVERED;
-    k->up = mode == ERHAI_OSK_ALWAYS || (k->up && !k->real && erhai_osk_desktop_mode(k->mode) && erhai_osk_desktop_mode(mode));
+    k->up = erhai_osk_raised(mode) || (k->up && !k->real && erhai_osk_desktop_mode(k->mode) && erhai_osk_desktop_mode(mode));
     k->mode = mode;
     k->watched = false;
     ++k->finger;
+    return true;
 }
 
 // By its hide key or its icon, which overrule the last finger; the icon for a TEXT or without one.
@@ -196,8 +221,20 @@ static inline void erhai_osk_toggle(ErhaiOskRise *k, bool text) {
     k->real = !k->up && k->mode != ERHAI_OSK_AUTO;
 }
 
+// On a locked screen only a key after both the last rise and the last finger lowers ours. OURS includes the time it takes
+// for a report we sent to become a key. On the desktop a key may count even while the window is down.
+static inline bool erhai_osk_real_key(const ErhaiOskRise *k, double key, double ours, double pressed) {
+    if (key <= ours) return false;
+    if (erhai_osk_locked_mode(k->mode)) return k->mode == ERHAI_OSK_UNTIL_KEY && k->up && key > k->raisedAt && key > pressed;
+    return !k->real;
+}
+
 // A key came from a real keyboard. In AUTO that is a program's.
 static inline void erhai_osk_typed(ErhaiOskRise *k) {
+    if (k->mode == ERHAI_OSK_UNTIL_KEY) {
+        erhai_osk_put(k, false, false);
+        return;
+    }
     if (k->real || !erhai_osk_desktop_mode(k->mode) || k->mode == ERHAI_OSK_AUTO) return;
     erhai_osk_put(k, false, false);
     k->real = true;
@@ -236,13 +273,16 @@ static inline void erhai_osk_left(ErhaiOskRise *k) {
 static inline uint64_t erhai_osk_answer(const ErhaiOskRise *k, uint64_t asked, bool shows) {
     const enum ErhaiOskMode mode = (enum ErhaiOskMode)(asked & ERHAI_OSK_MODE_BITS);
     if (mode != k->mode || !erhai_osk_locked_mode(mode)) return 0;
-    const enum ErhaiOskMode is = !k->up ? ERHAI_OSK_FINGER : shows || mode == ERHAI_OSK_FINGER ? ERHAI_OSK_ALWAYS : ERHAI_OSK_AWAY;
+    const enum ErhaiOskMode is = !k->up ? ERHAI_OSK_FINGER : mode == ERHAI_OSK_FINGER ? ERHAI_OSK_ALWAYS :
+                                 shows ? mode : ERHAI_OSK_AWAY;
     return (asked & ~(uint64_t)ERHAI_OSK_MODE_BITS) | is;
 }
 
 // What is asked for after that ANSWER to MODE. One to an earlier mode does not count.
-static inline enum ErhaiOskAsked erhai_osk_heard(enum ErhaiOskAsked before, uint64_t mode, uint64_t answer) {
-    if (((mode ^ answer) & ~(uint64_t)ERHAI_OSK_MODE_BITS) || mode == answer) return before;
+static inline enum ErhaiOskAsked erhai_osk_heard(enum ErhaiOskAsked before, uint64_t mode, uint64_t answer, uint64_t *seen) {
+    if ((mode ^ answer) & ~(uint64_t)ERHAI_OSK_MODE_BITS) return before;
+    *seen = answer;
+    if (mode == answer) return before;
     const enum ErhaiOskMode is = (enum ErhaiOskMode)(answer & ERHAI_OSK_MODE_BITS);
     return is == ERHAI_OSK_ALWAYS ? ERHAI_OSK_UP : is == ERHAI_OSK_FINGER ? ERHAI_OSK_DOWN : before;
 }
@@ -323,12 +363,12 @@ static inline bool erhai_osk_in_text(const ErhaiOskLook *now) {
 }
 
 // Whether the system's keyboard has to be switched. ENABLED is the setting, RUNNING its process: one can be there without the
-// other. Where it is the only way to type it comes back whenever it is closed; otherwise it is closed once and is then the
-// user's to open. LAST is what was wanted before.
-static inline bool erhai_osk_switches(enum ErhaiOskState *last, enum ErhaiOskState wanted, bool enabled, bool running) {
+// other. Where it is the only way to type it comes back whenever it is closed. Only on the desktop is it the user's to open
+// after we close it once. At login it can start after that, from an earlier installation's settings.
+static inline bool erhai_osk_switches(enum ErhaiOskState *last, enum ErhaiOskState wanted, bool enabled, bool running, bool locked) {
     const bool changed = wanted != *last;
     *last = wanted;
-    return wanted == ERHAI_OSK_ON ? !(enabled && running) : wanted == ERHAI_OSK_OFF && (enabled || running) && changed;
+    return wanted == ERHAI_OSK_ON ? !(enabled && running) : wanted == ERHAI_OSK_OFF && (enabled || running) && (changed || locked);
 }
 
 #ifdef __cplusplus

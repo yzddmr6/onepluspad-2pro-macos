@@ -91,7 +91,7 @@ static void testDesktop() {
             assert(target.touch == (cover ? ERHAI_OSK_COVERED : keyboard ? ERHAI_OSK_BESIDE : ERHAI_OSK_AUTO));
             assert(target.system == (keyboard || device || waiting ? ERHAI_OSK_OFF : ERHAI_OSK_ON));
         }
-        assert(erhai_osk_still_asked(now) == ERHAI_OSK_NOTHING);
+        assert(erhai_osk_still_asked(now, ERHAI_OSK_ALWAYS, true) == ERHAI_OSK_NOTHING);
     }
 }
 
@@ -160,12 +160,12 @@ struct Tablet {
     void decide() {
         facts.loginOrLocked = erhai_osk_is_locked(word, session);
         facts.touchSeen = mode && answer == mode;
-        facts.asked = erhai_osk_still_asked(facts);
+        facts.asked = erhai_osk_still_asked(facts, mode, true);
         const ErhaiOskMode touch = erhai_osk_target(facts).touch;
         if (!mode || (mode & ERHAI_OSK_MODE_BITS) != touch) {
-            mode = ++time * (ERHAI_OSK_MODE_BITS + 1) | touch;
+            mode = ++time * 1000000000ULL | touch;  // requests a second apart, in uptime nanoseconds as in setMode
             facts.touchSeen = false;
-            facts.waiting = facts.touchDevice;
+            if (facts.touchDevice) facts.waiting = true;
         }
         system = erhai_osk_target(facts).system;
     }
@@ -174,8 +174,7 @@ struct Tablet {
         if (!facts.touchDevice || !answers) return;
         const uint64_t said = erhai_osk_answer(&ours, mode, ours.up && shows);
         if (!said) return;
-        answer = said;
-        facts.asked = erhai_osk_heard(facts.asked, mode, answer);
+        facts.asked = erhai_osk_heard(facts.asked, mode, said, &answer);
     }
 
     // Until nobody has anything left to say and nothing is waited for: the cover, and then a mode that comes of it.
@@ -183,7 +182,7 @@ struct Tablet {
         for (;;) {
             for (unsigned i = 0; i < 3; ++i) {
                 decide();
-                if (facts.touchDevice && answers) erhai_osk_set_mode(&ours, ErhaiOskMode(mode & ERHAI_OSK_MODE_BITS));
+                if (facts.touchDevice && answers) erhai_osk_set_mode(&ours, mode);
                 tell();
             }
             decide();
@@ -207,6 +206,7 @@ struct Tablet {
     }
 
     void check() const {
+        if (locked && system == ERHAI_OSK_ON && facts.touchDevice && answers) assert(!ours.up);
         // Without a real keyboard there is one, unless it was hidden just now. Beside one it stays out of the way.
         if (locked && !facts.keyboard && !hidden) assert(typing());
         // With one, or hidden: a finger brings it.
@@ -232,7 +232,6 @@ struct Tablet {
                 hidden = false;
                 facts.keyboard = !facts.keyboard;
                 facts.cover = false;
-                if (facts.keyboard && (mode & ERHAI_OSK_MODE_BITS) == ERHAI_OSK_ALWAYS) facts.asked = ERHAI_OSK_UP;
                 break;
             case 4:  // ErhaiTouchKeyboard ends, or starts
                 facts.touchDevice = !facts.touchDevice;
@@ -295,7 +294,105 @@ static void testLocked() {
     tablet.finger();
     assert(tablet.system == ERHAI_OSK_ON);
     // An answer to an earlier mode asks for nothing.
-    assert(erhai_osk_heard(ERHAI_OSK_NOTHING, 16 | ERHAI_OSK_FINGER, 8 | ERHAI_OSK_ALWAYS) == ERHAI_OSK_NOTHING);
+    uint64_t seen = 16 | ERHAI_OSK_FINGER;
+    assert(erhai_osk_heard(ERHAI_OSK_NOTHING, seen, 8 | ERHAI_OSK_ALWAYS, &seen) == ERHAI_OSK_NOTHING);
+    assert(seen == (16 | ERHAI_OSK_FINGER));
+}
+
+static void testLoginKeyboards() {
+    for (const bool cover : {false, true}) {
+        Tablet tablet = {true, true};
+        tablet.facts.touchDevice = true;
+        tablet.settle();
+        assert(tablet.ours.up);
+        erhai_osk_typed(&tablet.ours);  // only a program can have typed
+        assert(tablet.ours.up);
+        // Do not reset the window or release a finger holding Shift as the keyboard comes or goes.
+        const unsigned finger = tablet.ours.finger;
+        tablet.facts.keyboard = true;
+        tablet.facts.cover = cover;
+        tablet.decide();
+        assert(!erhai_osk_set_mode(&tablet.ours, tablet.mode));
+        assert(tablet.ours.finger == finger);
+        tablet.settle();
+        assert(tablet.ours.up && tablet.ours.mode == ERHAI_OSK_UNTIL_KEY && tablet.system == ERHAI_OSK_OFF);
+        tablet.ours.real = cover;  // the desktop may already have seen a real key
+        // A key from before the lock, our own report, then the key that told the Bluetooth cover it was in use.
+        const double key = tablet.time - 0.5;
+        assert(!erhai_osk_real_key(&tablet.ours, key - 1, 0, 0));
+        assert(!erhai_osk_real_key(&tablet.ours, key, key, 0));
+        assert(erhai_osk_real_key(&tablet.ours, key, 0, 0));
+        erhai_osk_typed(&tablet.ours);
+        assert(!tablet.ours.up && tablet.ours.real == cover);
+        tablet.tell();
+        tablet.settle();
+        assert(!tablet.ours.up && tablet.system == ERHAI_OSK_OFF);
+        // Disconnect and reconnect. Neither that key nor one typed while ours was down should lower it again.
+        Tablet again = tablet;
+        again.step(3);
+        again.step(3);
+        assert(again.ours.up && !erhai_osk_real_key(&again.ours, key, 0, 0));
+        assert(!erhai_osk_real_key(&again.ours, tablet.time + 0.5, 0, 0));
+        assert(erhai_osk_real_key(&again.ours, again.time + 0.5, 0, 0));
+        tablet.finger();
+        assert(tablet.ours.up && tablet.system == ERHAI_OSK_OFF);
+        // The hide request has reached erhai-osk, but the finger beats the reply back to us.
+        assert(erhai_osk_real_key(&tablet.ours, tablet.time - 0.1, 0, tablet.time - 0.2));
+        erhai_osk_typed(&tablet.ours);
+        tablet.tell();
+        tablet.decide();
+        assert((tablet.mode & ERHAI_OSK_MODE_BITS) == ERHAI_OSK_FINGER);
+        erhai_osk_touched(&tablet.ours, true);
+        tablet.tell();
+        tablet.settle();
+        assert(tablet.ours.up && tablet.system == ERHAI_OSK_OFF);
+        // A finger immediately after the key: only the last answer may reach erhai-osk.
+        erhai_osk_typed(&tablet.ours);
+        erhai_osk_touched(&tablet.ours, true);
+        tablet.tell();
+        assert(!erhai_osk_real_key(&tablet.ours, tablet.time, 0, tablet.time + 0.1));
+        tablet.facts.cover = tablet.facts.keyboard = false;
+        tablet.decide();
+        assert(!erhai_osk_set_mode(&tablet.ours, tablet.mode));
+        tablet.settle();
+        assert(tablet.ours.up && tablet.ours.mode == ERHAI_OSK_ALWAYS);
+    }
+
+    Tablet starting = {true, true};
+    starting.facts.waiting = true;
+    starting.decide();
+    assert(starting.system == ERHAI_OSK_LEAVE);
+    starting.settle();
+    assert(starting.system == ERHAI_OSK_ON);
+    starting.step(4);  // the device comes late
+    assert(starting.ours.up && starting.system == ERHAI_OSK_OFF);
+    starting.facts.switchControl = true;
+    starting.settle();
+    assert(!starting.ours.up && starting.system == ERHAI_OSK_LEAVE);
+
+    Tablet late = {true, false};
+    late.facts.touchDevice = true;
+    late.decide();
+    const uint64_t first = late.mode;
+    assert(late.facts.waiting && late.system == ERHAI_OSK_OFF);
+    late.facts.waiting = false;
+    assert(erhai_osk_still_asked(late.facts, first, false) == ERHAI_OSK_NOTHING);  // no substitute available
+    late.settle();
+    assert(late.system == ERHAI_OSK_ON && (late.mode & ERHAI_OSK_MODE_BITS) == ERHAI_OSK_AWAY);
+    late.answers = true;
+    late.step(4);
+    late.step(4);  // a replacement cannot come up beside the system keyboard either
+    late.settle();
+    assert(!late.ours.up && late.system == ERHAI_OSK_ON);
+    late.step(2);
+    assert(late.ours.up && late.system == ERHAI_OSK_OFF && late.mode != first);
+    late.facts.asked = erhai_osk_heard(late.facts.asked, late.mode, first, &late.answer);
+    late.decide();
+    assert(late.facts.touchSeen && late.system == ERHAI_OSK_OFF);
+    late.shows = false;  // a report about this window does count
+    late.tell();
+    late.settle();
+    assert(!late.ours.up && late.system == ERHAI_OSK_ON);
 }
 
 static void testRise() {
@@ -468,9 +565,9 @@ static void testSystemKeyboard() {
     };
     ErhaiOskState last = ERHAI_OSK_LEAVE;
     for (const Step &step : sequence)
-        assert(erhai_osk_switches(&last, step.wanted, step.enabled, step.running) == step.switches);
+        assert(erhai_osk_switches(&last, step.wanted, step.enabled, step.running, false) == step.switches);
 
-    // Exhaustive truth table across all 3 x 3 x 2 x 2 = 36 (prev, wanted, enabled, running) combinations.
+    // At login the setting or process may come late even though we already asked for OFF.
     for (const auto prev : {ERHAI_OSK_LEAVE, ERHAI_OSK_ON, ERHAI_OSK_OFF}) {
         for (const auto wanted : {ERHAI_OSK_LEAVE, ERHAI_OSK_ON, ERHAI_OSK_OFF}) {
             for (const bool enabled : {false, true}) {
@@ -479,7 +576,11 @@ static void testSystemKeyboard() {
                     const bool wantSwitch = wanted == ERHAI_OSK_ON
                                                 ? !(enabled && running)
                                                 : (wanted == ERHAI_OSK_OFF && prev != ERHAI_OSK_OFF && (enabled || running));
-                    assert(erhai_osk_switches(&st, wanted, enabled, running) == wantSwitch);
+                    assert(erhai_osk_switches(&st, wanted, enabled, running, false) == wantSwitch);
+                    assert(st == wanted);
+                    st = prev;
+                    const bool late = wanted == ERHAI_OSK_OFF && (enabled || running);
+                    assert(erhai_osk_switches(&st, wanted, enabled, running, true) == (late || wantSwitch));
                     assert(st == wanted);
                 }
             }
@@ -492,6 +593,7 @@ int main(int, char **argv) {
     testLetters();
     testDesktop();
     testLocked();
+    testLoginKeyboards();
     testHands();
     testRise();
     testLook();

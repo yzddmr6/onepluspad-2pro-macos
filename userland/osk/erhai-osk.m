@@ -318,7 +318,7 @@ static const char *stateName(enum ErhaiOskState state) {
 }
 
 static const char *modeName(enum ErhaiOskMode mode) {
-    static const char *const names[] = {"away", "covered", "beside", "auto", "finger", "always"};
+    static const char *const names[] = {"away", "covered", "beside", "auto", "finger", "always", "until-key"};
     return names[mode];
 }
 
@@ -350,14 +350,14 @@ static void setMode(enum ErhaiOskMode mode) {
 }
 
 static void reconcile(const char *trigger) {
-    gAsked = erhai_osk_still_asked(facts());
+    gAsked = erhai_osk_still_asked(facts(), gMode, gUa.ready);
     setMode(erhai_osk_target(facts()).touch);
     if (!gUa.ready) return;
     const ErhaiOskFacts now = facts();
     const ErhaiOskTarget target = erhai_osk_target(now);
     const bool enabled = gUa.isEnabled();
     const bool running = gUa.isRunning();
-    if (!erhai_osk_switches(&gSystemWanted, target.system, enabled, running)) return;
+    if (!erhai_osk_switches(&gSystemWanted, target.system, enabled, running, now.loginOrLocked)) return;
     gUa.setEnabled(target.system == ERHAI_OSK_ON, false, true, true);
     note("trigger=%s keyboard=%d login-or-locked=%d touch-keyboard=%d seen=%d waiting=%d -> system keyboard %s, enabled=%d->%d running=%d->%d",
          trigger, now.keyboard, now.loginOrLocked, now.touchDevice, now.touchSeen, now.waiting, stateName(target.system),
@@ -457,8 +457,6 @@ static void drainHidMatched(io_iterator_t iterator, bool notifyReconcile) {
                  (unsigned long long)info.regId, info.ioClass, info.vendorId, info.productId,
                  info.primaryUsagePage, info.primaryUsage,
                  info.transport[0] ? info.transport : "-", info.product[0] ? info.product : "-", gExternalCount);
-            // One that connects by itself does not take away what a password is being typed on.
-            if ((gMode & ERHAI_OSK_MODE_BITS) == ERHAI_OSK_ALWAYS) gAsked = ERHAI_OSK_UP;
             changed = true;
         }
     }
@@ -568,8 +566,9 @@ int main(int argc, char **argv) {
         notify_register_check(name, &gModeToken);
         snprintf(name, sizeof(name), ERHAI_OSK_SEEN_FORMAT, getuid());
         notify_register_dispatch(name, &gSeenToken, dispatch_get_main_queue(), ^(int token) {
-            notify_get_state(token, &gSeen);
-            gAsked = erhai_osk_heard(gAsked, gMode, gSeen);
+            uint64_t answer = 0;
+            notify_get_state(token, &answer);
+            gAsked = erhai_osk_heard(gAsked, gMode, answer, &gSeen);
             if (gRunning) reconcile("touch-keyboard-seen");
         });
 
