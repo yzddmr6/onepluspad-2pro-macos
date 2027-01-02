@@ -23,6 +23,8 @@
 //             placeholder, told apart from a tablet that has its own.
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. wmi_host.cpp -o /tmp/wmi_host && /tmp/wmi_host
 #include "WifiLink.h"
+#include "WifiProfile.h"
+#include "WifiNameScan.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -1034,6 +1036,78 @@ static void testLadder()
   scanFormatBssid(h.link.scan.entries[0], true, full, sizeof full);
   CHECK(std::string(masked) == "02:11:22:**:**:**");
   CHECK(std::string(full) == "02:11:22:33:44:55");
+}
+
+static void testBackgroundScan()
+{
+  Host h;
+  Link &link = h.link;
+  link.options.vdevId = 2;
+  link.reg.seen = true;
+  link.regAccepted = link.regApplied = 1;
+  link.reg.rule[0] = {2402, 2422, 20, 20, 0};
+  link.reg.rule[1] = {5170, 5190, 20, 23, kRegRuleFlagNoIr};
+  link.reg.rule[2] = {5190, 5210, 20, 23, kRegRuleFlagDisabled};
+  link.reg.rule[3] = {5250, 5270, 20, 23, kRegRuleFlagRadar};
+  link.reg.rule[4] = {5735, 5755, 20, 23, 0};
+  link.reg.ruleCount = 5;
+  linkdetail::chanListFromReg(link);
+  WmiWriter w;
+  uint8_t buf[kStaOutBytes];
+  const uint32_t bytes = assocBuildChanList(w, buf, sizeof buf, link.chanList, false);
+  h.firmware.onCommand(buf, bytes);
+  link.chanListSent = true;
+  const auto &channels = h.firmware.chanEntries;
+  CHECK(channels.size() == 4);
+  if (channels.size() != 4) return;
+  CHECK(channels[0].first == 2412 && !(channels[0].second & kWmiChanInfoPassive));
+  CHECK(channels[1].first == 5180 && (channels[1].second & kWmiChanInfoPassive));
+  CHECK(channels[2].first == 5260 && (channels[2].second & kWmiChanInfoPassive) && (channels[2].second & kWmiChanInfoDfs));
+  CHECK(channels[3].first == 5745 && !(channels[3].second & kWmiChanInfoPassive));
+
+  WmiScanRequest req;
+  planBgScan(req, link, kBgScanId + 1, false);
+  const uint32_t length = wmiBuildStartScan(w, buf, sizeof buf, req);
+  CHECK(length > kWmiCmdHeaderBytes);
+  if (length <= kWmiCmdHeaderBytes) return;
+  const uint8_t *tlvs = buf + kWmiCmdHeaderBytes;
+  const uint32_t left = length - kWmiCmdHeaderBytes;
+  uint32_t size = 0;
+  const uint8_t *cmd = wmiFind(tlvs, left, kWmiTagStartScanCmd, &size);
+  CHECK(cmd && size == kWmiStartScanWords * 4);
+  if (!cmd || size != kWmiStartScanWords * 4) return;
+  CHECK(wmiGet(cmd, 0) == kBgScanId + 1 && wmiGet(cmd, 2) == 2);
+  CHECK(wmiGet(cmd, 5) == 50 && wmiGet(cmd, 6) == 150 && wmiGet(cmd, 35) == 0);
+  CHECK(!(wmiGet(cmd, 14) & kWmiScanFlagPassive) && wmiGet(cmd, 16) == 4 && wmiGet(cmd, 18) == 1);
+  const uint8_t *freq = wmiFind(tlvs, left, kWmiTagArrayUint32, &size);
+  CHECK(freq && size == channels.size() * 4);
+  if (freq && size == channels.size() * 4)
+    for (uint32_t i = 0; i < channels.size(); ++i) CHECK(wmiGet(freq, i) == channels[i].first);
+  const uint8_t *ssid = wmiFind(tlvs, left, kWmiTagArrayFixedStruct, &size);
+  CHECK(ssid && size == 4 + kSsidMax && !wmiGet(ssid, 0));
+  const uint8_t *rates = wmiFind(tlvs, left, kWmiTagArrayByte, &size);
+  CHECK(wmiGet(cmd, 19) == sizeof stadetail::kProbeIes && rates && size >= sizeof stadetail::kProbeIes &&
+        !std::memcmp(rates, stadetail::kProbeIes, sizeof stadetail::kProbeIes));
+
+  // Reuse the same request as the radio thread, including while a replacement channel list is pending.
+  auto passive = [&](bool idle) {
+    planBgScan(req, link, kBgScanId, idle);
+    CHECK(req.passive && req.channelCount && !req.ssidCount && !req.extraIeLength);
+  };
+  passive(true);
+  link.chanListSent = false;
+  passive(false);
+  link.chanListSent = true;
+  ++link.regAccepted;
+  passive(false);
+  link.regApplied = link.regAccepted;
+  link.reg.rule[0].flags = link.reg.rule[4].flags = kRegRuleFlagNoIr;
+  linkdetail::chanListFromReg(link);
+  passive(false);
+  link.reg.seen = false;
+  wmiScanChannels(link.request);
+  linkdetail::chanListFromReg(link);
+  passive(false);
 }
 
 // ====================================================== the radio's set-up before the virtual device (P22, section 10.27)
@@ -2130,6 +2204,7 @@ int main()
   testRings();
   testLadder();
   testRadioSetup();
+  testBackgroundScan();
   testReceiveBuffers();
   testHandOff();
   testFaults();

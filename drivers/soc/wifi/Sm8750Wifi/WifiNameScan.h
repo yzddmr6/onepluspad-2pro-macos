@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Sm8750Wifi level 7: the menu's live scans. Every SCAN_REQ or SCAN_REQ_MULTIPLE that does not ask for the held results returns at
 // once and is an ask here; the radio's thread runs a scan for it and, when that scan ended and the list is published, the
-// front end posts the scan's end (CARD_CAPABILITIES bit 46: airportd reads the results after it). An ask for every network is
-// a passive scan of every channel, the background scan's (Sm8750Wifi.cpp bgScanTurn), or rides the scan already running; an
+// front end posts the scan's end (CARD_CAPABILITIES bit 46: airportd reads the results after it). An ask for every network
+// starts a background scan (Sm8750Wifi.cpp bgScanTurn) or rides the scan already running; an
 // ask that names networks the scan list does not name (WifiApple80211.h scanAskProbes: "Join Other Network" with a network
 // that hides its name, airportd's auto-join of a saved hidden network) is the machine below, because such an access point
 // answers only a probe request that carries its name. Linux sends a scan that names networks as an active scan with the names
@@ -10,8 +10,9 @@
 // extraie; wmi.c ath12k_wmi_send_scan_start_cmd). Here the names go out as level 7's own directed scans do (WifiSta.h
 // planDirected): the 5 GHz channels the station may transmit on, then the 2.4 GHz ones, each with its band's rates. The answers
 // name the list's nameless entries (WifiWmi.h scanAdd), and the owner publishes the list once both scans ended. Portable: the
-// owner steps it with a clock, sends what it plans and hands it the scan events. Host tests: tests/sta_host.cpp.
+// owner steps it with a clock, sends what it plans and hands it the scan events. Tests: tests/sta_host.cpp, tests/wmi_host.cpp.
 #pragma once
+#include "WifiLink.h"
 #include "WifiSta.h"
 
 namespace sm8750wifi {
@@ -22,6 +23,21 @@ inline bool stationMayScan(const Sta &sta, bool linkUp, uint64_t authorizedAt, u
 {
   return linkUp && sta.step == kStaAssociated && sta.authorized && !sta.disconnect &&
          now >= authorizedAt && now - authorizedAt >= kBgScanAfterOpenMs;
+}
+
+// Beside an association, use the active dwell (ath12k wmi.c:2541-2543, 50 vs 150 ms) where the
+// firmware's applied channel list permits probes. The static list cannot tell us that.
+inline void planBgScan(WmiScanRequest &req, const Link &link, uint32_t scanId, bool idle)
+{
+  req = link.request;   // level 6's passive scan
+  req.scanId = scanId;
+  req.vdevId = link.options.vdevId;
+  if (!idle && link.chanListFromEvent && link.chanListSent && link.regApplied == link.regAccepted &&
+      link.chanList.passive < link.chanList.count) {
+    // One empty SSID is the wildcard. No SSIDs would be passive (ath12k mac.c:5729-5735).
+    static constexpr WmiScanName wildcard{};
+    stadetail::planDirected(req, &link.chanList, 4, &wildcard, 1);   // kind 4 visits both bands, including passive channels
+  }
 }
 
 // The radio owns the edge. Only the current reading crosses to the Apple80211 snapshot.
