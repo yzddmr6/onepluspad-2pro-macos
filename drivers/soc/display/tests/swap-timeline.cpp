@@ -417,6 +417,29 @@ void testModeChangeKeepsShownBuffer()
     }
 }
 
+// A brightness ramp's swaps carry no layer and complete while they are submitted: neither they nor the waits on them keep the panel
+// out of its still frames. A frame's swap does, and so does a wait for a frame or a VBlank.
+void testBrightnessOnlySwapsLeaveThePanelStill()
+{
+    CHECK(!swapWakesPanel(0u));
+    for (uint32_t layers = 1; layers < 16u; ++layers)
+        CHECK(swapWakesPanel(layers));
+    SwapChainTimeline tl;
+    for (uint32_t id = 1; id <= 60u; ++id) {
+        tl.noteSubmit(id);
+        tl.noteFinished(id);   // program_hardware_gated: a swap that asks for nothing new completes at once
+        for (uint32_t options : {kSwapWaitBufferReleased, kSwapWaitCompleted, kSwapWaitAllCompleted}) {
+            const WaitDecision d = tl.evaluate(id, options, 0, tl.vblankCount, false);
+            CHECK(!waitWakesPanel(options, d.verdict));
+        }
+    }
+    tl.noteSubmit(61u);   // a frame, queued
+    CHECK(waitWakesPanel(kSwapWaitCompleted, tl.evaluate(61u, kSwapWaitCompleted, 0, tl.vblankCount, true).verdict));
+    CHECK(!waitWakesPanel(kSwapWaitNonBlocking | kSwapWaitCompleted,
+                          tl.evaluate(61u, kSwapWaitNonBlocking | kSwapWaitCompleted, 0, tl.vblankCount, true).verdict));
+    CHECK(waitWakesPanel(kSwapWaitForVblank, tl.evaluate(0u, kSwapWaitForVblank, 0, tl.vblankCount, false).verdict));
+}
+
 }  // namespace
 
 int main()
@@ -429,5 +452,6 @@ int main()
     testAbortEvictionAndIdleReconciliation();
     testOptionsAndBudgetBounds();
     testConcurrentInFlightWakeup();
+    testBrightnessOnlySwapsLeaveThePanelStill();
     return 0;
 }

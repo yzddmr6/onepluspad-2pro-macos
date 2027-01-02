@@ -54,6 +54,15 @@ struct WaitDecision {
     uint64_t vblankTimestampNs = 0;
 };
 
+// Whether a swap or a wait on one keeps the panel at its mode's rate (Sm8750Dpu's vsync activity ends the long still frames). A swap
+// with no layer in it, as a brightness ramp's, changes nothing on the panel (GopCompose.h applySwap: a layer whose bit is clear stays
+// as it is) and completes while it is submitted; a wait that completes now waits for no frame.
+constexpr bool swapWakesPanel(uint32_t layerMask) { return layerMask != 0; }
+constexpr bool waitWakesPanel(uint32_t options, WaitVerdict verdict)
+{
+    return (options & kSwapWaitNonBlocking) == 0 && verdict != WaitVerdict::CompleteNow;
+}
+
 // A swap is complete once the family completed, dropped or aborted that swap itself. Completions come out of submission order (the
 // family puts priority swaps at the head of its queue, and a swap with no render fence passes one that waits for its renderer), so no
 // single "last completed" number can stand for the swaps before it.
