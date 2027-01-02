@@ -589,32 +589,38 @@ inline uint32_t dpRxCksumValid(uint32_t info11, uint32_t info13)
 }
 
 // Stage one 802.3 frame into a TX buffer and the TCL ring in memory without MMIO.
-// Caller must reap completions beforehand if dp.freeTx == kDpTxBuffers and call dpFlushTx() after a non-empty batch.
-inline bool dpStageTx(Dp &dp, const uint8_t *frame, uint32_t length, uint32_t csumFlags = 0)
+// Caller reaps pending completions beforehand and calls dpFlushTx() after a non-empty batch.
+enum class TxStage { blocked, invalid, sent };
+
+template <class Fill>
+inline TxStage dpStageTx(Dp &dp, uint32_t length, uint32_t csumFlags, Fill fill)
 {
   using namespace dpdetail;
   if (!dp.txReady) {
     ++dp.st.txNotReady;
-    return false;
+    return TxStage::blocked;
   }
-  if (!frame || length < 14 || length > kDpTxBufferBytes) {
+  if (length < 14 || length > kDpTxBufferBytes) {
     ++dp.st.txTooLong;
-    return false;
+    return TxStage::invalid;
   }
   const uint32_t buffer = dp.freeTx;
   if (buffer == kDpTxBuffers) {
     ++dp.st.txNoBuffer;
-    return false;
+    return TxStage::blocked;
   }
   CeRing &r = dp.tcl;
   const uint32_t theirs = slotOf(r, load(r.theirs));
   if ((r.ours + 1) % r.entries == theirs) {
     ++dp.st.txRingFull;
-    return false;
+    return TxStage::blocked;
   }
   DpTxBuf &b = dp.tx[buffer];
+  if (!fill(b.va)) {
+    ++dp.st.txTooLong;
+    return TxStage::invalid;
+  }
   dp.freeTx = b.nextFree;
-  __builtin_memcpy(b.va, frame, length);
   b.length = length;
   b.busy = true;
   uint8_t *e = r.va + r.ours * r.words * 4;
@@ -629,8 +635,21 @@ inline bool dpStageTx(Dp &dp, const uint8_t *frame, uint32_t length, uint32_t cs
   r.ours = (r.ours + 1) % r.entries;
   ++dp.st.txFrames;
   dp.st.txBytes += length;
-  if (frame[12] == 0x88 && frame[13] == 0x8e) ++dp.st.txEapol;
-  return true;
+  if (b.va[12] == 0x88 && b.va[13] == 0x8e) ++dp.st.txEapol;
+  return TxStage::sent;
+}
+
+inline bool dpStageTx(Dp &dp, const uint8_t *frame, uint32_t length, uint32_t csumFlags = 0)
+{
+  if (!frame) {
+    if (!dp.txReady) ++dp.st.txNotReady;
+    else ++dp.st.txTooLong;
+    return false;
+  }
+  return dpStageTx(dp, length, csumFlags, [&](uint8_t *dst) {
+    __builtin_memcpy(dst, frame, length);
+    return true;
+  }) == TxStage::sent;
 }
 
 // Publish all staged TCL descriptors to hardware with one DMA barrier and doorbell write.

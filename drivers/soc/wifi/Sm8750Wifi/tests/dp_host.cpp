@@ -994,6 +994,34 @@ int main()
     CHECK(dp.st.txRingFull == 2 && dp.freeTx == headBefore && !dp.tx[headBefore].busy);
     *dp.tcl.theirs = ((dp.tcl.ours + 2) % dp.tcl.entries) * dp.tcl.words;
     CHECK(dpTxHasRoom(dp));
+    // Fill-callback dpStageTx: failed fill leaves freeTx and tcl.ours untouched; blocked ring never calls fill;
+    // valid fill writes directly into DpTxBuf::va once without an intermediate bounce buffer.
+    {
+      const uint32_t oursBefore = dp.tcl.ours, freeBefore = dp.freeTx, tooLongBefore = dp.st.txTooLong;
+      CHECK(dpStageTx(dp, uint32_t(out.size()), 0, [](uint8_t *) { return false; }) == TxStage::invalid);
+      CHECK(dp.freeTx == freeBefore && dp.tcl.ours == oursBefore && !dp.tx[freeBefore].busy);
+      CHECK(dp.st.txTooLong == tooLongBefore + 1);
+      unsigned fillCalls = 0;
+      CHECK(dpStageTx(dp, uint32_t(out.size()), SM8750_WIFI_CSUM_IP4 | SM8750_WIFI_CSUM_UDP4, [&](uint8_t *dst) {
+        ++fillCalls;
+        std::memcpy(dst, ip.data(), ip.size());
+        return true;
+      }) == TxStage::sent);
+      CHECK(fillCalls == 1 && dp.tx[freeBefore].busy && !dpTxHasRoom(dp));
+      // Full SW2TCL1 ring blocks before calling fill().
+      CHECK(dpStageTx(dp, uint32_t(out.size()), 0, [&](uint8_t *) { ++fillCalls; return true; }) == TxStage::blocked);
+      CHECK(fillCalls == 1);
+      dpFlushTx(dp, io);
+      *dp.tcl.theirs = ((dp.tcl.ours + 2) % dp.tcl.entries) * dp.tcl.words;
+      // Complete freeBefore so headBefore check below sees the next free buffer cleanly.
+      const uint32_t cslot = dp.txComp.ours;
+      uint8_t *ce = dp.txComp.va + cslot * dp.txComp.words * 4;
+      put32(ce, uint32_t(dp.tx[freeBefore].bus));
+      put32(ce + 4, (uint32_t(dp.tx[freeBefore].bus >> 32) & 0xffu) | kDpRbmSw0 << 8 | freeBefore << 12);
+      put32(ce + 8, kDpRelSrcTqm);
+      *dp.txComp.theirs = ((cslot + 1) % dp.txComp.entries) * dp.txComp.words;
+      CHECK(dpReapTx(dp, io) == 1 && dp.freeTx == freeBefore);
+    }
     CHECK(sendOne(out.data(), uint32_t(out.size())) && dp.tx[headBefore].busy);
     // A SW2TCL1 doorbell write missed during MHI M1 transition is re-published by dpFlushPending() on M0 recovery,
     // and emits zero MMIO once hardware catches up.
