@@ -29,7 +29,6 @@ class NativeProperties {
     return ok;
   }
   bool number(const char *key, uint32_t value) { return put(fields_, key, value); }
-  bool scalar(const char *key, uint32_t value) { return service_.setProperty(key, uint64_t(value), 32); }
   bool data(const char *key, const void *bytes, unsigned size)
   {
     OSData *data = OSData::withBytes(bytes, size);
@@ -62,14 +61,19 @@ inline bool publish(IOService &service, const Range &r, uint32_t level, uint32_t
 }
 // No force-brightness-control, as on the Apple silicon backlight nodes: brightness arrives with the swap (ErhaiBacklightNits), and
 // WindowServer's sandbox allows brightness-nits only on AppleARMBacklight.
+// CoreBrightness reads LminProduct, LmidProduct, LmaxProduct and EDRPotentialHeadroom as 4-byte 16.16 fixed-point OSData, matching
+// Apple silicon built-in backlight nodes (EDRPotentialHeadroom = 16.0x; CoreBrightness bounds live headroom by PanelMax / sdrNits).
 inline bool publishCalibration(IOService &service, const Range &r)
 {
   NativeProperties props(service);
+  constexpr uint32_t kEdrPotentialHeadroom = 16u << 16;
   return props.number("lMinProduct", r.nits[0]) && props.number("lMidProduct", r.nits[1]) && props.number("lMaxProduct", r.nits[2]) &&
          props.number("lMinPanel", r.nits[0]) && props.number("lMidPanel", r.nits[1]) && props.number("lMaxPanel", r.nits[2]) &&
          props.commit("backlight-calibration-parameters") && props.data("backlight-marketing-table", r.nits, sizeof r.nits) &&
-         props.data("LmaxProduct", &r.nits[2], sizeof r.nits[2]) && props.scalar("LminProduct", (r.nits[0] + 32768) >> 16) &&
-         props.scalar("LmidProduct", (r.nits[1] + 32768) >> 16) && service.setProperty("backlight-control", true);
+         props.data("LmaxProduct", &r.nits[2], sizeof r.nits[2]) && props.data("LminProduct", &r.nits[0], sizeof r.nits[0]) &&
+         props.data("LmidProduct", &r.nits[1], sizeof r.nits[1]) &&
+         props.data("EDRPotentialHeadroom", &kEdrPotentialHeadroom, sizeof kEdrPotentialHeadroom) &&
+         service.setProperty("backlight-control", true);
 }
 
 }  // namespace sm8750backlight

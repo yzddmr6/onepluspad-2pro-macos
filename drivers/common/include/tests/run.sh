@@ -19,5 +19,11 @@ for h in IOKit/IOService.h IOKit/IOLocks.h IOKit/IOMessage.h libkern/c++/OSBoole
 done
 "${CXX:-c++}" -std=c++20 "${flags[@]}" -I "$T/host" -I "$P/tests" -I "$P" "$P/tests/display_follow_host.cpp" -o "$T/display_follow_host"
 "$T/display_follow_host"
+mkdir -p "$T/bl_host/IOKit" "$T/bl_host/libkern/c++"
+for h in IOKit/IOService.h libkern/c++/OSData.h libkern/c++/OSDictionary.h libkern/c++/OSNumber.h; do
+  : > "$T/bl_host/$h"
+done
+"${CXX:-c++}" -std=c++20 "${flags[@]}" -I "$T/bl_host" -I "$P" "$P/tests/backlight_properties_host.cpp" -o "$T/backlight_properties_host"
+"$T/backlight_properties_host"
 printf '#include "Sm8750ScmLock.h"\n#include "Sm8750WcnRails.h"\n#include "Sm8750MmVotes.h"\n#include "Sm8750Spmi.h"\nint main(void) { return sm8750_scm_lock_owner(0) == 0 && sm8750_wcn_rails_owners(0) == 0 && sm8750_mm_need(0, 0, 0) == 0 && sm8750_spmi_owner(0) == 0 ? 0 : 1; }\n' > "$T/c.c"
 "${CC:-cc}" -std=c11 "${flags[@]}" -I "$P" -I "$T" "$T/c.c" -o "$T/c" && "$T/c"
