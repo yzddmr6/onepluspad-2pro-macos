@@ -145,6 +145,7 @@ void setArray(IOService *service, const char *name, const uint64_t *values, unsi
     if (array) service->setProperty(name, array);
     OSSafeReleaseNULL(array);
 }
+#include "FrequencyReport.inc"
 bool gpuCeiling(unsigned khz) {
     auto *matching = IOService::serviceMatching("Sm8750Gpu");
     auto *service = matching ? IOService::copyMatchingService(matching) : nullptr;
@@ -516,7 +517,6 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
     if (!status && current == int(dom.count - 1) && publishedTarget == dom.count - 1) ++boostSamples[d];
 
     char name[48];
-    snprintf(name, sizeof(name), "cpu%u-target-khz", d); setProperty(name, dom.levels[publishedTarget].khz, 32);
     snprintf(name, sizeof(name), "cpu%u-ceiling-khz", d); setProperty(name, dom.levels[ceiling].khz, 32);
     snprintf(name, sizeof(name), "cpu%u-cap-khz", d);
     setProperty(name, cap ? dom.levels[scmi::fastestAtMost(dom, cap)].khz : 0u, 32);
@@ -529,10 +529,9 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
     uint64_t ms[scmi::kMaxLevels];
     for (unsigned i = 0; i < dom.count; ++i) { absolutetime_to_nanoseconds(residency[d][i], &ms[i]); ms[i] /= 1000000; }
     snprintf(name, sizeof(name), "cpu%u-residency-ms", d); setArray(this, name, ms, dom.count);
-    snprintf(name, sizeof(name), "cpu%u-current-khz", d);
-    if (!status && current >= 0) setProperty(name, dom.levels[current].khz, 32);
-    else removeProperty(name);
-    snprintf(name, sizeof(name), "cpu%u-scmi-status", d); setProperty(name, uint32_t(status), 32);
+    const bool currentValid = !status && current >= 0;
+    publishFrequencyReport(this, d, dom.levels[publishedTarget].khz,
+                           currentValid ? dom.levels[current].khz : 0u, currentValid, status);
     snprintf(name, sizeof(name), "cpu%u-demand-khz", d); setProperty(name, reqKhz, 32);
 }
 

@@ -896,6 +896,8 @@ c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 "$OUT/t_env"
 c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/thermal drivers/soc/thermal/governor-model.cpp -o "$OUT/t_gov"
 "$OUT/t_gov" >/dev/null
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/thermal drivers/soc/thermal/tests/frequency_report.cpp -o "$OUT/t_report"
+"$OUT/t_report"
 '''
 
 [[test]]
