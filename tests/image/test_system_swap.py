@@ -148,6 +148,16 @@ class Installed(unittest.TestCase):
         for name in ('mkapfs', 'apfsck'):
             subprocess.run(['make', '-s', '-C', source / name], check=True, stdout=subprocess.DEVNULL)
         cls.mkapfs, cls.apfsck = source / 'mkapfs/mkapfs', source / 'apfsck/apfsck'
+        # patches/apfsprogs-root-owner.patch already gives the fixture root:wheel. The CI host need not allow user namespaces.
+        run = subprocess.run
+
+        def format_volume(args, **kwargs):
+            if args[:3] == ['unshare', '-r', str(cls.mkapfs)]:
+                args = args[2:]
+            return run(args, **kwargs)
+        formatter = mock.patch.object(subprocess, 'run', format_volume)
+        formatter.start()
+        cls.addClassCleanup(formatter.stop)
         cls.contents = {}   # {System volume: {slot: data}}
         # Installed by a version before 0.17.0.
         with mock.patch.multiple(system_disk, ISC_VOLUMES={'xART': 'X', 'Hardware': 'H'}, ISC_SLOTS=2):
@@ -160,7 +170,7 @@ class Installed(unittest.TestCase):
         image = cls.root / 'os.img'
         with open(image, 'wb') as handle:
             handle.truncate(512 << 20)
-        subprocess.run(['unshare', '-r', cls.mkapfs, '-s', '-L', 'System', '-u', system, image], check=True)
+        subprocess.run([cls.mkapfs, '-s', '-L', 'System', '-u', system, image], check=True)
         tools = system_disk.volume_tools(cls.mkapfs)
         container = tools.Image(image)
         (_, _, block, apsb), = tools.Container(container).volumes()
@@ -357,6 +367,12 @@ class Move(Installed):
         with disk, mock.patch.object(system_disk, 'volume_tools', return_value=tools):
             contents, pages = self.partition.data(), self.partition.pages
             move = store_move.StoreMove(disk, self.old, new, [(self.BEFORE - 256, 256)])
+            end, needed = store_move.move_end(self.partition.read, pages)
+            self.assertEqual(end, sum(move.runs[-1]))
+            # A relocated internal pool can extend beyond every occupied page of the original disk.
+            changed = move.changes.keys() - system_disk.gpt_pages(move.pages * PAGE, 0).keys()
+            self.assertGreater(max(changed), sum(move.runs[-1]))
+            self.assertEqual(needed(move.pages), max(changed) + 1)
             before = self.used(move)
             move.copy()
             move.finish()

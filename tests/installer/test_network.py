@@ -252,7 +252,7 @@ class ReleaseAssets(unittest.TestCase):
             self.assertEqual(len(self.server.asked), self.aea.RETRIES)
             self.server.content = whole
         self.server.ranges, self.server.content = True, b''   # 416 for a file nothing is known of
-        with self.assertRaisesRegex(OSError, 'Requested Range Not Satisfiable'):
+        with self.assertRaisesRegex(OSError, f'HTTP Error 416: {http.client.responses[416]}'):
             self.get()
 
     def test_the_next_source_goes_on_where_one_failed(self):

@@ -22,6 +22,7 @@
 {"screen":"progress","battery":null,"charging":true,"mode":"restore-android","percent":60,"eta_s":30,"steps":[{"id":"check","state":"done"},{"id":"boot","state":"active"},{"id":"partition","state":"pending"}]}
 {"screen":"done","mode":"restore-android","reboot_in":10,"reserved":[],"note":null}
 {"screen":"done","mode":"restore-android","reboot_in":0,"reserved":[],"note":"slot-b"}
+{"screen":"resize_space","end_gib":205.8,"need_gib":212.91236,"room_gib":46.979}
 {"screen":"confirm","mode":"resize","erase":[],"keep":["android_data","android_system","linux_data","macos_data"],"sizes":[["macos",378],["linux",64],["android",16]],"minutes":9,"reserved":[],"change":null,"target_version":null,"relays":[]}
 {"screen":"progress","battery":80,"charging":true,"mode":"resize","percent":40,"eta_s":300,"steps":[{"id":"check","state":"done"},{"id":"partition","state":"active"}]}
 {"screen":"done","mode":"resize","reboot_in":10,"reserved":[],"note":null}

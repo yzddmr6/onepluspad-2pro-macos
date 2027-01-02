@@ -267,7 +267,8 @@ def give_to_macos(table, *, android_gib=None, linux_gib=None):
     if linux:
         need(android_gib is None, 'Android can only give space where no Linux follows it')
         root, data = linux
-        parts += [root, shorter(data, root.first + linux_gib * GIB // SECTOR - 1)]
+        # Like shares(), count the partitions themselves, even if a resize left a gap between them.
+        parts += [root, shorter(data, data.first + (linux_gib * GIB - root.size) // SECTOR - 1)]
     else:
         need(android_gib >= CFG['android_gib'], f'android-gib must be at least {CFG["android_gib"]} GiB')
         parts[14] = shorter(parts[14], parts[14].first + android_gib * GIB // SECTOR - 1)

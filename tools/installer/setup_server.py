@@ -370,9 +370,11 @@ class Server(tablet.Events):
         if self.mode == 'resize':
             name, regions = probe.installed_layout(), []
             system, gib, least = probe.can_give(name)
-            macos = shares(probe.table, name)['macos']
-            given = gib - self.sizes.get(system, gib)
-            options = [dict(id=name, parts=[[system, gib - given, least], ['macos', macos + given, macos]])]
+            limit, shortage = probe.resize_limit(system, gib, least)
+            if limit is None:
+                return dict(screen='resize_space', **shortage)
+            sizes = shares(limit, name)
+            options = [dict(id=name, parts=[[system, sizes[system], least], ['macos', sizes['macos'], sizes['macos']]])]
         elif self.mode == 'reinstall-macos':
             name = probe.installed_layout()
             options = [dict(id=name, parts=[[system, gib, None] for system, gib in shares(probe.table, name).items()])]
@@ -695,10 +697,12 @@ class Server(tablet.Events):
             else:
                 self.send(self.confirm())
         elif kind == 'layout' and screen == 'layouts' and self.mode == 'resize':
-            system, gib, least = self.probe.can_give(self.probe.installed_layout())
-            if least <= action['sizes'][system] < gib:
-                self.sizes = {system: action['sizes'][system]}
-                self.history[-1] = self.layouts()   # what Back shows
+            donor, macos = self.current()['options'][0]['parts']
+            keep = (action.get('sizes') or {}).get(donor[0])
+            total = donor[1] + macos[1]
+            if type(keep) is int and donor[2] <= keep <= total - macos[2]:
+                self.sizes = {donor[0]: keep}
+                donor[1], macos[1] = keep, total - keep   # what Back shows
                 self.send(self.confirm())
         elif kind == 'layout' and screen == 'layouts':
             self.layout, self.sizes = action['id'], action.get('sizes') or {}
