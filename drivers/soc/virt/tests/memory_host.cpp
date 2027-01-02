@@ -351,6 +351,39 @@ void bigThenSmall()
   gone(true);
 }
 
+// The blocks of 64 KiB are gone, and what is free comes in 32 KiB, then in 16 KiB: every size down from 2 MiB is asked for once, and
+// each block after it is of the size that was last met.
+void smallBlocks(uint64_t block, uint64_t bytes)
+{
+  begin();
+  Machine m = {};
+  holes(block);
+  assert(create(m, bytes) == kIOReturnSuccess);
+  ladder();
+  size_t refused = 0;
+  for (uint64_t size = 2 * MiB; size > block; size /= 2, ++refused)
+    assert(state.requests[refused].first == size && !state.requests[refused].second);
+  assert(state.requests.size() == refused + bytes / block);
+  for (size_t i = refused; i < state.requests.size(); ++i) assert(state.requests[i] == std::make_pair(block, true));
+  runsOf(m, bytes / block);
+  assert(m.takeDown());
+  gone(true);
+}
+
+// More than the holes of 32 KiB have: the rest is of 16 KiB, which the leftovers of the holes have.
+void bothSizes()
+{
+  begin();
+  Machine m = {};
+  holes(32 * KiB);
+  const uint64_t big = uint64_t(kPages / 16) * 32 * KiB;   // all the holes of 32 KiB
+  assert(create(m, big + 12 * MiB) == kIOReturnSuccess);
+  ladder();
+  runsOf(m, big / (32 * KiB) + 12 * MiB / (16 * KiB));
+  assert(m.takeDown());
+  gone(true);
+}
+
 // More than there is of it, in holes of this size or none: the machine does not come up, and every page that it had taken is free.
 void outOfMemory(uint64_t block, uint64_t bytes)
 {
@@ -513,6 +546,11 @@ int main()
   bigBlocksFirst();
   bigThenSmall();
   outOfMemory(0, 258 * MiB);
+  smallBlocks(32 * KiB, 20 * MiB);
+  smallBlocks(16 * KiB, 20 * MiB);
+  smallBlocks(16 * KiB, 128 * MiB);   // all of the holes: as many runs as there is room for
+  bothSizes();
+  outOfMemory(16 * KiB, 130 * MiB);
   creatingFails();
   imageFails();
   vmRefused(kVmAllocVmid);
@@ -523,7 +561,7 @@ int main()
   lostReply();
   reclaimRefused();
   lifeCycle();
-  for (uint64_t block : {64 * KiB}) {
+  for (uint64_t block : {64 * KiB, 32 * KiB, 16 * KiB}) {
     runs(block);
     limitReached(block);
     for (bool forgets : {false, true})

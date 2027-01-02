@@ -22,7 +22,7 @@ static IOReturn vmCall(uint32_t message, uint16_t vmid)
 
 IOReturn Memory::allocate(uint64_t size)
 {
-  constexpr uint64_t kSmallest = 64 << 10;
+  constexpr uint64_t kSmallest = 16 << 10;
   if (!size || size % SM8750_GUNYAH_CHUNK) return kIOReturnBadArgument;
   bytes = size;
   room = uint32_t(size / kSmallest);
@@ -31,9 +31,10 @@ IOReturn Memory::allocate(uint64_t size)
   if (!runs || mach_make_memory_entry_64(kernel_map, &made, 0, MAP_MEM_NAMED_CREATE | VM_PROT_READ | VM_PROT_WRITE, &entry,
                                          IPC_PORT_NULL) != KERN_SUCCESS)
     return kIOReturnNoMemory;
-  // Blocks of the size the hypervisor maps with one stage 2 entry. Once those run out, smaller ones down to 64 KiB, the sizes that
-  // GunyahVM d3b352e has Linux use (packaging/usr/lib/tmpfiles.d/gunyahvm-memory.conf): the RM maps every contiguous run separately,
-  // from a fixed heap. The large ones come first, so they stay aligned in the guest too.
+  // Blocks of the size the hypervisor maps with one stage 2 entry. Once those run out, smaller ones: 64 KiB, the size that GunyahVM
+  // d3b352e has Linux use (packaging/usr/lib/tmpfiles.d/gunyahvm-memory.conf), and below it 32 and 16 KiB, for when every 64 KiB block
+  // has a page in use (issue #1339). The RM maps every contiguous run separately, from a fixed heap. The large ones come first, so
+  // they stay aligned in the guest too.
   for (uint64_t block = SM8750_GUNYAH_CHUNK, done = 0; done < size;) {
     // The limit of mlock(), for what is left: another machine may be taking memory too.
     if (mach_vm_wire_level_monitor(int64_t((size - done) >> page_shift)) != KERN_SUCCESS) return kIOReturnNoResources;
