@@ -1217,6 +1217,7 @@ void irqClose()
 constexpr uint32_t kStepMs = 2;   // between two turns of a state machine that moves a step a turn
 SleepWatch gSleepWatch;
 sm8750irq::WakeStats gWakeStats;
+sm8750irq::WakeStats::Window gLastWakeWindow;
 
 void workKick() { gWork.kick(); }
 
@@ -1241,9 +1242,11 @@ __attribute__((noinline)) void workSleep(uint32_t seen, uint32_t ms, Entries ent
   // (one lost alone may be an entry that came as the sleep ran out)
   if (slept == Slept::lost && gSleepWatch.inARow == 3) irqReport("lost (three sleeps in a row ended with entries in a ring)");
   sm8750irq::WakeStats::Window w;
-  if (gWakeStats.due(nowMs(), &w))
+  if (gWakeStats.due(nowMs(), &w)) {
+    gLastWakeWindow = w;
     note("wakes: %u in %u s: %u by an interrupt, %u by a kick, %u by the clock; %u interrupt(s) lost since the boot", w.wakeups,
          w.seconds, w.irqs, w.kicks, w.timeouts, gSleepWatch.lost);
+  }
 }
 
 void rasArm()
@@ -3527,11 +3530,9 @@ extern "C" uint32_t sm8750_wifi_scan_done(int *result, uint32_t *published)
 
 // The station's power save (applied: what the firmware was told for the association of `generation`), the firmware's device
 // counters (the last answer) and the rates over a status interval.
-constexpr uint32_t kPsIdleMs = 200;   // of silence before the station dozes between beacons; our choice (mac80211 mlme.c: 100)
-struct PsState {
-  uint32_t applied = 0, generation = 0, step = 0, changes = 0;
-};
-PsState gPs;
+constexpr uint32_t kPsIdleMs = kStaPsIdleMs;   // of silence before the station dozes between beacons (mac80211 mlme.c: 100)
+StaPsState gPs;
+uint64_t gPsLastPropMs;
 struct VdevCounters {
   bool seen = false;
   uint32_t recordBytes = 0, answers = 0, asked = 0;
@@ -4077,8 +4078,10 @@ __attribute__((noinline)) void awdlPublishProperty(IOService *owner, uint64_t no
   const sm8750_wifi_awdl_stats &s = gAwdlBridge->stats;
   char line[448];
   snprintf(line, sizeof line,
-           "state=%u.%u up=%u type=%u freq=%u st=%u peers=%u tsf=%u rx_act=%u tx_act=%u/%u(to=%u,st=%u) rx_data=%u(snap=%u,amsdu=%u) tx_data=%u/%u(ok=%u,er=%u,rt=%u,fw=%u,r=%#x) td=%u rxf=%#x dp=rxd:%u/reo:%u/err:%u/rxe:%u ed=%u/%u/%u(c=%u/%u,p=%u,e=%u,d=%u,l=%u,i13=%#x,fc=%#x) lr=%u/%u reo_rx=%u",
+           "state=%u.%u up=%u type=%u freq=%u st=%u peers=%u ph=%u idle=%u ps_blk=%u pdec=%u tsf=%u rx_act=%u tx_act=%u/%u(to=%u,st=%u) rx_data=%u(snap=%u,amsdu=%u) tx_data=%u/%u(ok=%u,er=%u,rt=%u,fw=%u,r=%#x) td=%u rxf=%#x dp=rxd:%u/reo:%u/err:%u/rxe:%u ed=%u/%u/%u(c=%u/%u,p=%u,e=%u,d=%u,l=%u,i13=%#x,fc=%#x) lr=%u/%u reo_rx=%u",
            st, unsigned(gAwdlBridge->subStep), s.vdev_up, s.vdev_type, s.freq_mhz, s.last_start_status, s.peers_active,
+           unsigned(gAwdlBridge->peerHeard), unsigned(gAwdlBridge->isIdleStandby(now)),
+           unsigned(gAwdlBridge->blocksStaPs(now)), gAwdlBridge->peerIdleDecays,
            s.hw_tsf_seen, s.rx_action, s.tx_action_ok, s.tx_action_err, s.tx_action_timeout, s.last_tx_act_status,
            s.rx_data, s.rx_rfc1042_stripped, gAwdlBridge->rxAmsduSubframes, s.tx_data_ok, s.tx_data_drop,
            s.tx_data_tqm_ok, s.tx_data_tqm_err, gAwdlBridge->txDataRetries, s.tx_data_fw_rel, s.last_tx_data_reason,
@@ -4643,20 +4646,39 @@ bool level8Counters(uint32_t id, const uint8_t *payload, uint32_t length)
   return true;
 }
 
-// The station's power save: on once the port is open, off while AWDL shares the radio; level 7 turns it off at every join, so a
-// new association starts from off. One command per turn.
-__attribute__((noinline)) void psTurn()
+__attribute__((noinline)) void psPublishProperty(IOService *owner, uint64_t now, bool awdlBlocked, bool force)
+{
+  if (!owner) return;
+  if (!force && gPsLastPropMs && now < gPsLastPropMs + 5000u) return;
+  gPsLastPropMs = now ? now : 1u;
+  char line[256];
+  snprintf(line, sizeof line,
+           "ps=%s idle_ms=%u gen=%u chg=%u awdl_blk=%u awdl_blks=%u awdl_st=%u on_ms=%llu off_ms=%llu on_pct=%u wakes=%u/%us(irq=%u,kick=%u,clk=%u)",
+           gPs.applied ? "on" : "off", kPsIdleMs, gPs.generation, gPs.changes, unsigned(awdlBlocked), gPs.awdlBlocks,
+           gAwdlBridge ? unsigned(gAwdlBridge->state) : 0u, (unsigned long long)gPs.onMs,
+           (unsigned long long)gPs.offMs, gPs.onPercent(), gLastWakeWindow.wakeups, gLastWakeWindow.seconds,
+           gLastWakeWindow.irqs, gLastWakeWindow.kicks, gLastWakeWindow.timeouts);
+  owner->setProperty("sm8750-wifi-ps", line);
+}
+
+// The station's power save: on once the port is open, off while AWDL actively uses the radio (bringup/teardown,
+// discovery burst, heard peer, or queued/in-flight AWDL work); allowed while AWDL is Off or in unpeered idle standby.
+// Level 7 turns it off at every join, so a new association starts from off. One command per turn.
+__attribute__((noinline)) void psTurn(IOService *owner, uint64_t now)
 {
   if (gPs.generation != gNetLink.generation) {
-    gPs.generation = gNetLink.generation;
-    gPs.applied = 0;
-    gPs.step = 0;
+    gPs.resetForGeneration(gNetLink.generation, now);
+  } else {
+    gPs.account(now);
   }
-  const bool awdlActive = gAwdlBridge && gAwdlBridge->state != AwdlState::Off;
-  const uint32_t want = awdlActive ? 0u : 1u;
+  const bool awdlBlocked = staPsBlockedByAwdl(gAwdlBridge, now);
+  const uint32_t want = awdlBlocked ? 0u : 1u;
   if (want == gPs.applied) {
     if (!want) gPs.step = 0;
-    if (gPs.step == 0) return;
+    if (gPs.step == 0) {
+      psPublishProperty(owner, now, awdlBlocked, false);
+      return;
+    }
   }
   WmiWriter w;
   uint32_t n = 0;
@@ -4672,6 +4694,7 @@ __attribute__((noinline)) void psTurn()
     note("level 8: power save %s: the command could not be sent (it stays %s)", want ? "on" : "off", gPs.applied ? "on" : "off");
     gPs.step = 0;
     gPs.applied = want;   // not tried again until the next change
+    psPublishProperty(owner, now, awdlBlocked, true);
     return;
   }
   if (want && gPs.step < 2) {
@@ -4681,9 +4704,13 @@ __attribute__((noinline)) void psTurn()
   gPs.step = 0;
   gPs.applied = want;
   ++gPs.changes;
+  if (!want && awdlBlocked) ++gPs.awdlBlocks;
+  const char *why = awdlBlocked ? "AWDL active"
+                    : (gAwdlBridge && gAwdlBridge->state == AwdlState::Running) ? "AWDL idle"
+                                                                                : "AWDL off";
   note("level 8: power save %s (the station's mode %u%s), association generation %u, change %u (%s)",
-       want ? "on" : "off", want, want ? ", dozing after the inactivity time" : "", gPs.generation, gPs.changes,
-       awdlActive ? "AWDL active" : "AWDL off");
+       want ? "on" : "off", want, want ? ", dozing after the inactivity time" : "", gPs.generation, gPs.changes, why);
+  psPublishProperty(owner, now, awdlBlocked, true);
 }
 
 // The counters, in lines short enough for the console (boot 10e: the console and the kernel log cut a line at about 250
@@ -5416,7 +5443,8 @@ bool turnMoves()
 {
   const bool joining = gSta.step != kStaIdle && gSta.step != kStaProfileWait && gSta.step != kStaAssociated && !staFinished(gSta);
   return joining || gSta.outLength || gSta.saQuery.active || gLink.countryState != kCountryIdle || __atomic_load_n(&gEntPmkPending, __ATOMIC_ACQUIRE) ||
-         gL8.earlyEap.length || dpWaitsForRoom(gDp) || (gL8.on && awdlNeedsFastWake());
+         gL8.earlyEap.length || dpWaitsForRoom(gDp) || (gL8.on && gL8.live && gSta.authorized && gPs.step != 0) ||
+         (gL8.on && awdlNeedsFastWake());
 }
 
 // The end of a turn of level 7's loops; `seen` and `mark` are from its beginning, `until` is the caller's own deadline.
@@ -5478,7 +5506,7 @@ void level8Turn(uint64_t now)
       dpPollEx(
           gDp, gChipIo,
           [&](DpRxKind kind, const DpRxMeta &meta, const uint8_t *frame, uint32_t length) {
-            if (gAwdlBridge->onRxData(aio, meta, frame, length)) return;
+            if (gAwdlBridge->onRxData(aio, meta, frame, length, now)) return;
             if (dpAllowEn0Frame(kind, meta, gL8.live, gSta.rsn, gSta.bssid, gLink.vdevMac, true))
               level8Deliver(kind, frame, length, meta.csumValid, now, batch);
           },
@@ -5499,7 +5527,7 @@ void level8Turn(uint64_t now)
     gL8.nextPointers = now - gL8.associatedAt < 1000 ? now + 50 : now - gL8.associatedAt < 10000 ? now + 1000 : 0;
   }
   if (gL8.live && !gRelRecordsLogged && gDp.st.relRecorded >= kDpRelRecords) level8Releases("after 16 releases", true);
-  if (gL8.live && gSta.authorized) psTurn();
+  if (gL8.live && gSta.authorized) psTurn(gLevel7Owner, now);
   if (gArgs.l8status && gL8.live && now >= gL8.lastStatus + gArgs.l8status) {
     gL8.lastStatus = now;
     level8Status(now, "while associated");
@@ -6049,6 +6077,8 @@ __attribute__((noinline)) void ladderReset()
     IOLockUnlock(gPortLock);
   }
   if (gAwdlBridge) gAwdlBridge->resetRadioPass();
+  renew(gPs);
+  gPsLastPropMs = 0;
   renew(gRates);
   renew(gVdevCounters);
 }

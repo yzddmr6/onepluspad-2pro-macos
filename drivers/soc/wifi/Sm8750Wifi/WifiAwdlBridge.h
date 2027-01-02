@@ -41,6 +41,16 @@ constexpr uint32_t kAwdlDataQueueCap = 128;
 constexpr uint32_t kAwdlPeerCmdQueueCap = 16;
 // The sync template's period when Sm8750AirLink gives none (1 TU = 1024 us).
 constexpr uint32_t kAwdlDefaultSyncIntervalMs = SM8750_WIFI_AWDL_PSF_INTERVAL_TU * 1024u / 1000u;
+// Idle standby grace after AWDL enters Running or sees fresh local discovery/TX activity, before allowing STA PS
+// and backing off unpeered PSF/MIF beacons from 112 ms (~9 Hz) to 1000 ms (1 Hz).
+constexpr uint32_t kAwdlBringupGraceMs = 5000u;
+// Unpeered idle PSF/MIF period once AWDL is Running with no peer heard and no active discovery/TX traffic.
+constexpr uint32_t kAwdlIdleSyncIntervalMs = 1000u;
+// Peer inactivity timeout before clearing peerHeard, restoring FP-only HTT RX filters, and allowing STA PS.
+// Well above the ~112 ms AWDL PSF period and ~3 s Apple peer expiry so active peers never drop out.
+constexpr uint32_t kAwdlPeerIdleTimeoutMs = 15000u;
+// Station power-save inactivity timeout before dozing between beacons (matches Linux mac80211 mlme.c: 100 ms).
+constexpr uint32_t kStaPsIdleMs = 100u;
 // Bounded WMI step and mgmt TX timeouts derived from Linux ath12k WMI_TIMEOUT_HZ (3000 ms):
 // half-timeout (1500 ms) per non-blocking AWDL bringup step, one-third (1000 ms) per WMI mgmt/data TX slot.
 constexpr uint32_t kAwdlStepTimeoutMs = 1500;
@@ -151,6 +161,7 @@ struct AwdlMgmtSlot {
   bool busy = false;
   bool orphaned = false;   // Timed out while firmware may still hold DMA; reclaimed only on late completion or VDEV_STOPPED
   bool retryWait = false;  // Completed with NO_ACK; DMA owned by host awaiting retryAtMs
+  bool idleBeacon = false; // Idle standby PSF/MIF beacon; does not block STA PS while in flight
   uint8_t retriesLeft = 0;
   uint16_t frameLen = 0;
   uint32_t descId = 0;
@@ -244,6 +255,11 @@ struct WifiAwdlBridge {
   // An AWDL action frame of another station came since the bring-up. Those need no selection (WMI_MGMT_RX) and precede
   // any data a peer sends; the selection also takes en0's unicast frames past the reorder unit, so it waits for one.
   bool peerHeard = false;
+  uint64_t runningSinceMs = 0;       // when state last entered Running
+  uint64_t lastPeerActivityMs = 0;   // last remote AWDL Action RX or Data RX timestamp
+  uint64_t lastLocalTxMs = 0;        // last local AWDL Action/Data/PeerAdd/MIF-update timestamp
+  bool localTxPendingWake = false;   // latched by producer enqueue/setMifTemplate until step() stamps lastLocalTxMs
+  uint32_t peerIdleDecays = 0;       // count of peerHeard -> false idle timeouts
   bool startRespSeen = false;
   uint32_t startRespStatus = 0;
   bool stopEvtSeen = false;
@@ -310,6 +326,11 @@ struct WifiAwdlBridge {
     vdevDeleteStuck = false;
     rxFilterMask = 0;
     peerHeard = false;
+    runningSinceMs = 0;
+    lastPeerActivityMs = 0;
+    lastLocalTxMs = 0;
+    localTxPendingWake = false;
+    peerIdleDecays = 0;
     startRespSeen = false;
     stopEvtSeen = false;
     deleteRespSeen = false;
@@ -423,6 +444,7 @@ struct WifiAwdlBridge {
     mifTemplateLen = len;
     mifIntervalMs = (intervalMs >= 16u && intervalMs <= 1000u) ? intervalMs : kAwdlDefaultSyncIntervalMs;
     nextMifTxMs = 0;  // Emit fresh DNS-SD / ServiceResponse MIF on the next ladder turn
+    localTxPendingWake = true;
   }
 
   bool enqueueAction(const uint8_t *frame, uint32_t len)
@@ -432,6 +454,7 @@ struct WifiAwdlBridge {
     it.length = uint16_t(len);
     __builtin_memcpy(it.frame, frame, len);
     ++actionCount;
+    localTxPendingWake = true;
     return true;
   }
 
@@ -448,6 +471,7 @@ struct WifiAwdlBridge {
     it.length = uint16_t(len);
     if (len) __builtin_memcpy(it.payload, payload, len);
     ++dataCount;
+    localTxPendingWake = true;
     return true;
   }
 
@@ -459,6 +483,7 @@ struct WifiAwdlBridge {
     macCopy(c.mac, mac);
     c.flags = flags;
     ++peerCmdCount;
+    if (add) localTxPendingWake = true;
     return true;
   }
 
@@ -473,6 +498,63 @@ struct WifiAwdlBridge {
   }
   bool hasActionSlot() const { return allocActionSlot() >= 0; }
   bool hasDataSlot() const { return allocDataSlot() >= 0; }
+  bool hasActiveMgmtInFlight() const
+  {
+    for (uint32_t i = 0; i < kAwdlActionSlotCount; ++i) {
+      if (mgmtSlots[i].busy && !mgmtSlots[i].orphaned && !mgmtSlots[i].idleBeacon) return true;
+    }
+    return false;
+  }
+  bool hasRetryWait() const
+  {
+    for (uint32_t i = kAwdlActionSlotCount; i < kAwdlMgmtBufCount; ++i) {
+      if (mgmtSlots[i].busy && mgmtSlots[i].retryWait) return true;
+    }
+    return false;
+  }
+  bool hasActiveTxWork() const
+  {
+    return peerCmdCount > 0 || actionCount > 0 || dataCount > 0 || dataWmiInFlight > 0 ||
+           hasActiveMgmtInFlight() || hasRetryWait() || localTxPendingWake;
+  }
+  bool isDiscoveryBurst(uint64_t nowMs) const
+  {
+    if (state != AwdlState::Running) return false;
+    if (nowMs < runningSinceMs + kAwdlBringupGraceMs) return true;
+    if (lastLocalTxMs != 0 && nowMs < lastLocalTxMs + kAwdlBringupGraceMs) return true;
+    return false;
+  }
+  bool isIdleStandby(uint64_t nowMs) const
+  {
+    if (state != AwdlState::Running) return false;
+    if (!desiredEnabled || shuttingDown || configDirty) return false;
+    if (peerHeard || rxFilterMask != 0u) return false;
+    if (hasActiveTxWork()) return false;
+    if (isDiscoveryBurst(nowMs)) return false;
+    return true;
+  }
+  // True when AWDL requires STA VDEV 0 to stay awake (WMI_STA_PS_MODE = OFF).
+  // Allows STA PS when AWDL is Off (with RX filters clean) or Running in unpeered idle standby.
+  bool blocksStaPs(uint64_t nowMs) const
+  {
+    if (state == AwdlState::Off) return rxFilterMask != 0u;
+    if (state != AwdlState::Running) return true;
+    return !isIdleStandby(nowMs);
+  }
+  uint32_t effectiveSyncIntervalMs(uint64_t nowMs) const
+  {
+    if (isIdleStandby(nowMs)) {
+      return syncIntervalMs > kAwdlIdleSyncIntervalMs ? syncIntervalMs : kAwdlIdleSyncIntervalMs;
+    }
+    return syncIntervalMs;
+  }
+  uint32_t effectiveMifIntervalMs(uint64_t nowMs) const
+  {
+    if (isIdleStandby(nowMs)) {
+      return mifIntervalMs > kAwdlIdleSyncIntervalMs ? mifIntervalMs : kAwdlIdleSyncIntervalMs;
+    }
+    return mifIntervalMs;
+  }
   // Minimum 40 B vendor AWDL Action frame (24 B 802.11 mgmt + 16 B fixed AWDL header; WifiAwdlFrame.h:276-277).
   bool validTemplateLen(uint32_t len) const
   {
@@ -623,6 +705,7 @@ struct WifiAwdlBridge {
               const bool wasOrphaned = mgmtSlots[i].orphaned;
               mgmtSlots[i].busy = false;
               mgmtSlots[i].orphaned = false;
+              mgmtSlots[i].idleBeacon = false;
               if (!wasOrphaned) {
                 if (mgmtInFlight > 0) --mgmtInFlight;
                 if (c.status == kWmiMgmtTxStatusOk) ++stats.tx_action_ok;
@@ -705,6 +788,9 @@ struct WifiAwdlBridge {
           if (macEquals(av.srcMac, activeSelfMac)) return true;
           ++stats.rx_action;
           peerHeard = true;
+          lastPeerActivityMs = eventNowMs;
+          if (nextSyncTxMs > eventNowMs + syncIntervalMs) nextSyncTxMs = eventNowMs;
+          if (validTemplateLen(mifTemplateLen) && nextMifTxMs > eventNowMs + mifIntervalMs) nextMifTxMs = eventNowMs;
           if (io && io->onRxAction) {
             sm8750_wifi_awdl_rx_action meta{};
             meta.freq_mhz = rx.freq;
@@ -726,13 +812,16 @@ struct WifiAwdlBridge {
 
   // Classifies a received data-path MSDU (or raw/native-wifi A-MSDU) and delivers AWDL frames via io.onRxData.
   // Returns true if the frame belonged to AWDL and must NOT be passed to en0.
-  bool onRxData(const AwdlBridgeIo &io, const DpRxMeta &meta, const uint8_t *frame, uint32_t length)
+  bool onRxData(const AwdlBridgeIo &io, const DpRxMeta &meta, const uint8_t *frame, uint32_t length, uint64_t nowMs = 0)
   {
     if (meta.ppduTs) observePpduTs(meta.ppduTs);
     if (!rxActive()) return false;
+    const uint64_t rxNowMs = nowMs ? nowMs : lastStepMs;
     return awdlForEachRxData(meta, frame, length, rxFilter(), [&](const AwdlRxData &view) {
       if (macEquals(view.srcMac, activeSelfMac)) return;
       ++stats.rx_data;
+      peerHeard = true;
+      lastPeerActivityMs = rxNowMs;
       if (view.strippedRfc1042) ++stats.rx_rfc1042_stripped;
       if (view.fromAmsdu) ++rxAmsduSubframes;
       if (io.onRxData) {
@@ -933,6 +1022,9 @@ struct WifiAwdlBridge {
       stats.vdev_up = 1;
       stats.freq_mhz = activeFreq;
       refreshPeerCount();
+      runningSinceMs = nowMs;
+      lastPeerActivityMs = 0;
+      lastLocalTxMs = 0;
       nextSyncTxMs = nowMs;
       nextMifTxMs = nowMs;
       enterState(AwdlState::Running, nowMs);
@@ -945,7 +1037,22 @@ struct WifiAwdlBridge {
         enterState(AwdlState::TeardownPeers, nowMs);
         return;
       }
+      if (localTxPendingWake || peerCmdCount > 0 || actionCount > 0 || dataCount > 0 || dataWmiInFlight > 0 ||
+          hasRetryWait()) {
+        lastLocalTxMs = nowMs;
+        if (localTxPendingWake) {
+          localTxPendingWake = false;
+          if (nextSyncTxMs > nowMs + syncIntervalMs) nextSyncTxMs = nowMs;
+          if (validTemplateLen(mifTemplateLen) && nextMifTxMs > nowMs + mifIntervalMs) nextMifTxMs = nowMs;
+        }
+      }
+      if (peerHeard && !hasActiveTxWork() && nowMs >= lastPeerActivityMs + kAwdlPeerIdleTimeoutMs &&
+          (lastLocalTxMs == 0 || nowMs >= lastLocalTxMs + kAwdlPeerIdleTimeoutMs)) {
+        peerHeard = false;
+        ++peerIdleDecays;
+      }
       if (peerHeard && rxFilterMask != kAwdlRxFilterAllRadios) syncRxFilter(io, true);
+      else if (!peerHeard && rxFilterMask != 0u) syncRxFilter(io, false);
       if (configDirty) {
         configDirty = false;
         // The peer's rates are its association's, made for one band: a new channel needs a new link as a new address does,
@@ -1125,6 +1232,7 @@ struct WifiAwdlBridge {
       mgmtSlots[i].busy = false;
       mgmtSlots[i].orphaned = false;
       mgmtSlots[i].retryWait = false;
+      mgmtSlots[i].idleBeacon = false;
       mgmtSlots[i].retriesLeft = 0;
       mgmtSlots[i].frameLen = 0;
       mgmtSlots[i].descId = 0;
@@ -1155,6 +1263,10 @@ struct WifiAwdlBridge {
     activeChannel = 0;
     vdevUp = false;
     peerHeard = false;
+    runningSinceMs = 0;
+    lastPeerActivityMs = 0;
+    lastLocalTxMs = 0;
+    localTxPendingWake = false;
     stats.vdev_up = 0;
     stats.freq_mhz = 0;
     stats.peers_active = 0;
@@ -1378,7 +1490,8 @@ struct WifiAwdlBridge {
     return -1;
   }
 
-  bool submitMgmtFrame(const AwdlBridgeIo &io, const uint8_t *frame, uint32_t len, uint64_t nowMs)
+  bool submitMgmtFrame(const AwdlBridgeIo &io, const uint8_t *frame, uint32_t len, uint64_t nowMs,
+                       bool idleBeacon = false)
   {
     if (!frame || len < 24 || len > kAwdlMgmtBufBytes) return false;
     const int slot = allocActionSlot();
@@ -1402,6 +1515,7 @@ struct WifiAwdlBridge {
     lastMgmtTxLen = len;
     s.busy = true;
     s.orphaned = false;
+    s.idleBeacon = idleBeacon;
     s.descId = descId;
     s.sentAtMs = nowMs;
     ++mgmtInFlight;
@@ -1524,29 +1638,33 @@ struct WifiAwdlBridge {
   bool maybeSendMifTemplate(const AwdlBridgeIo &io, uint64_t nowMs, uint64_t hostUs)
   {
     if (!desiredSyncEnabled || !validTemplateLen(mifTemplateLen) || nowMs < nextMifTxMs) return false;
+    const bool idle = isIdleStandby(nowMs);
+    const uint32_t interval = effectiveMifIntervalMs(nowMs);
     __builtin_memcpy(txScratch, mifTemplate, mifTemplateLen);
     macCopy(txScratch + 10, activeSelfMac);
     macCopy(txScratch + 16, activeBssid);
     const uint16_t nextSeq = uint16_t(mgmtSeq + 1u);
     stampAwdlAction(txScratch, mifTemplateLen, nextSeq, hostUs);
-    if (!submitMgmtFrame(io, txScratch, mifTemplateLen, nowMs)) return false;
+    if (!submitMgmtFrame(io, txScratch, mifTemplateLen, nowMs, idle)) return false;
     mgmtSeq = nextSeq;
-    nextMifTxMs = nowMs + mifIntervalMs;
-    if (nextSyncTxMs <= nowMs) nextSyncTxMs = nowMs + (mifIntervalMs / 2u);
+    nextMifTxMs = nowMs + interval;
+    if (nextSyncTxMs <= nowMs) nextSyncTxMs = nowMs + (interval / 2u);
     return true;
   }
 
   bool maybeSendSyncTemplate(const AwdlBridgeIo &io, uint64_t nowMs, uint64_t hostUs)
   {
     if (!desiredSyncEnabled || !validTemplateLen(syncTemplateLen) || nowMs < nextSyncTxMs) return false;
+    const bool idle = isIdleStandby(nowMs);
+    const uint32_t interval = effectiveSyncIntervalMs(nowMs);
     __builtin_memcpy(txScratch, syncTemplate, syncTemplateLen);
     macCopy(txScratch + 10, activeSelfMac);
     macCopy(txScratch + 16, activeBssid);
     const uint16_t nextSeq = uint16_t(mgmtSeq + 1u);
     stampAwdlAction(txScratch, syncTemplateLen, nextSeq, hostUs);
-    if (!submitMgmtFrame(io, txScratch, syncTemplateLen, nowMs)) return false;
+    if (!submitMgmtFrame(io, txScratch, syncTemplateLen, nowMs, idle)) return false;
     mgmtSeq = nextSeq;
-    nextSyncTxMs = nowMs + syncIntervalMs;
+    nextSyncTxMs = nowMs + interval;
     return true;
   }
 
@@ -1583,5 +1701,50 @@ struct WifiAwdlBridge {
     }
   }
 };
+
+// Portable STA power-save state and AWDL coexistence policy (shared by Sm8750Wifi.cpp and host tests).
+struct StaPsState {
+  uint32_t applied = 0;
+  uint32_t generation = 0;
+  uint32_t step = 0;
+  uint32_t changes = 0;
+  uint32_t awdlBlocks = 0;
+  uint64_t lastSampleMs = 0;
+  uint64_t onMs = 0;
+  uint64_t offMs = 0;
+
+  void resetForGeneration(uint32_t gen, uint64_t nowMs)
+  {
+    generation = gen;
+    applied = 0;
+    step = 0;
+    lastSampleMs = nowMs;
+  }
+
+  void account(uint64_t nowMs)
+  {
+    if (!lastSampleMs) {
+      lastSampleMs = nowMs;
+      return;
+    }
+    if (nowMs > lastSampleMs) {
+      const uint64_t dt = nowMs - lastSampleMs;
+      if (applied) onMs += dt;
+      else offMs += dt;
+      lastSampleMs = nowMs;
+    }
+  }
+
+  uint32_t onPercent() const
+  {
+    const uint64_t total = onMs + offMs;
+    return total ? uint32_t((onMs * 100ull) / total) : 0u;
+  }
+};
+
+inline bool staPsBlockedByAwdl(const WifiAwdlBridge *bridge, uint64_t nowMs)
+{
+  return bridge && bridge->blocksStaPs(nowMs);
+}
 
 }  // namespace sm8750wifi
