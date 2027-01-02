@@ -356,6 +356,16 @@ static bool raises(const ErhaiOskLook &now) {
     return erhai_osk_tap(&now) == ERHAI_OSK_TAPS && erhai_osk_in_text(&now);
 }
 
+static void testFollow() {
+    const ErhaiOskRect field = {80, 900, 400, 36}, caret = {80, 100, 0, 20};
+    // Focus leaves a low field, then activates without a caret before the keyboard has lowered.
+    const auto pending = erhai_osk_follow(true, field, {});
+    assert(pending.y == field.y && pending.height == field.height);
+    // A caret can have zero width. A fresh manual opening can have no field at all.
+    assert(erhai_osk_follow(true, pending, caret).y == caret.y);
+    assert(erhai_osk_follow(false, pending, {}).height == 0);
+}
+
 static void testLook() {
     const auto with = [](auto change) { ErhaiOskLook now = tapped(); change(now); return raises(now); };
     assert(raises(tapped()));
@@ -494,6 +504,7 @@ int main(int, char **argv) {
     testLocked();
     testHands();
     testRise();
+    testFollow();
     testLook();
     testTaps(argv[1]);
     testSystemKeyboard();
