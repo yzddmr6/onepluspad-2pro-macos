@@ -469,6 +469,10 @@ static ErhaiOskRect caretOf(TouchKeyboardController *controller) {
     return (ErhaiOskRect){NSMinX(line), topOf(NSMaxY(line)), NSWidth(line), NSHeight(line)};
 }
 
+static BOOL isUnder(ErhaiOskRect text, NSRect keyboard) {
+    return erhai_osk_hides((ErhaiOskRect){NSMinX(keyboard), topOf(NSMaxY(keyboard)), NSWidth(keyboard), NSHeight(keyboard)}, text);
+}
+
 @implementation Keyboard {
     IMKServer *server;
     IOHIDUserDeviceRef device, mouse;
@@ -489,6 +493,7 @@ static ErhaiOskRect caretOf(TouchKeyboardController *controller) {
 
     ErhaiOskRise rise;
     NSTimeInterval lastKey;  // when one was last typed here, or its icon pressed, in the system's uptime
+    NSTimeInterval heeded;   // the last one after which the text was looked for
     NSTimer *typing;
     // Of the clients that have the focus, the last one to get it last. There can be two: the panel that offers a password comes beside
     // the password's field, and the next client before the last one leaves. Weak: one that dies with its application does not leave,
@@ -780,6 +785,25 @@ static ErhaiOskRect caretOf(TouchKeyboardController *controller) {
     [self settle];
 }
 
+// What is typed can take the text under the keyboard while it keeps the focus: a line is added, a terminal scrolls or is cleared. Asked
+// once in each pause, for the keys not to go from under the fingers.
+- (void)heedText {
+    if (_showsPad || !erhai_osk_desktop_mode(rise.mode) || lastKey == heeded || touch_holds(&state) || uptime() - lastKey < kTyping) return;
+    heeded = lastKey;
+    const ErhaiOskRect text = caretOf(self.textClient);
+    NSRect place = builtinScreen().frame;
+    place.origin.y = NSMinY(panels[0].frame);
+    place.size.height = NSHeight(panels[0].frame);
+    if (!isUnder(text, place)) return;
+    typed = text;
+    [self settle];
+}
+
+- (void)heedTyping {
+    [self heedRealKeyboard];
+    if (shown) [self heedText];
+}
+
 - (void)touchedElsewhere:(Contact (^)(void))reader {
     [self heedRealKeyboard];
     contact = reader;
@@ -940,10 +964,8 @@ static ErhaiOskRect caretOf(TouchKeyboardController *controller) {
         const CGFloat across = place.size.width, tall = place.size.height;
         const BOOL halves = split && !_showsPad && across > tall;
         place.size.height = touch_height((float)(halves ? tall : across), (float)tall);
-        // Not over the password, which is in the lower half. The caret may have no width, and then intersects nothing.
-        const NSRect text = NSMakeRect(typed.x, topOf(typed.y + typed.height), typed.width, typed.height);
-        // The trackpad stays where the keys were: it would go from under the fingers with the focus it moves.
-        if (!_showsPad) atTop = erhai_osk_locked_mode(rise.mode) || (typed.height > 0 && NSIntersectsRect(NSInsetRect(text, -1, -1), place));
+        // Not over the password, which is in the lower half. The trackpad stays where the keys were: it would go from under the fingers with the focus it moves.
+        if (!_showsPad) atTop = erhai_osk_locked_mode(rise.mode) || isUnder(typed, place);
         if (atTop) place.origin.y = NSMaxY(screen.visibleFrame) - place.size.height;
         views[0].part = halves ? kTouchLeftHalf : kTouchWhole;
         views[1].part = kTouchRightHalf;
@@ -958,7 +980,7 @@ static ErhaiOskRect caretOf(TouchKeyboardController *controller) {
     if (raise == shown) return;
     shown = raise;
     [typing invalidate];
-    typing = shown ? [NSTimer scheduledTimerWithTimeInterval:kTyping target:self selector:@selector(heedRealKeyboard) userInfo:nil repeats:YES] : nil;
+    typing = shown ? [NSTimer scheduledTimerWithTimeInterval:kTyping target:self selector:@selector(heedTyping) userInfo:nil repeats:YES] : nil;
 
     for (KeyView *view in views) {
         CALayer *layer = view.layer;

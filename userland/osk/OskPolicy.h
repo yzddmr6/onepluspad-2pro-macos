@@ -297,6 +297,12 @@ static inline bool erhai_osk_in(ErhaiOskRect r, double x, double y, double aside
     return r.height > 0 && x >= r.x - aside && x <= r.x + r.width + aside && y >= r.y - above && y <= r.y + r.height + above;
 }
 
+// Whether the KEYBOARD is over the text, or touches it. The caret may have no width; without height nothing tells where it is.
+static inline bool erhai_osk_hides(ErhaiOskRect keyboard, ErhaiOskRect text) {
+    return text.height > 0 && text.x - 1 < keyboard.x + keyboard.width && text.x + text.width + 1 > keyboard.x &&
+           text.y - 1 < keyboard.y + keyboard.height && text.y + text.height + 1 > keyboard.y;
+}
+
 // How much more a finger has than a box of this size.
 static inline double erhai_osk_room(double size) {
     return size < ERHAI_OSK_TARGET ? (ERHAI_OSK_TARGET - size) / 2 : 0;
