@@ -37,6 +37,30 @@
       "ProductID": 14441,
       "IOProbeScore": 3001
     },
+    "ErhaiPrecisionTouchpad": {
+      "CFBundleIdentifier": "org.erhai.driver.ErhaiKeyboard",
+      "IOClass": "ErhaiPrecisionTouchpad",
+      "IOProviderClass": "IOHIDInterface",
+      "DeviceUsagePairs": [
+        {
+          "DeviceUsagePage": 13,
+          "DeviceUsage": 5
+        }
+      ],
+      "IOProbeScore": 3001
+    },
+    "ErhaiPrecisionHIDEventDriver": {
+      "CFBundleIdentifier": "com.apple.iokit.IOHIDFamily",
+      "IOClass": "IOHIDEventDriver",
+      "IOProviderClass": "IOHIDInterface",
+      "IOParentMatch": {
+        "IOProviderClass": "ErhaiPrecisionHID"
+      },
+      "IOPropertyMatch": {
+        "Transport": "Virtual"
+      },
+      "IOProbeScore": 3000
+    },
     "ErhaiKeyboardHIDEventDriver": {
       "CFBundleIdentifier": "com.apple.iokit.IOHIDFamily",
       "IOClass": "IOHIDEventDriver",
@@ -46,13 +70,24 @@
       "IOProbeScore": 3000
     }
   },
-  "vtable": {
-    "class": "ErhaiCoverHID",
-    "base": "IOHIDDevice",
-    "base_kext": "com.apple.iokit.IOHIDFamily",
-    "slots": 334,
-    "ignore_slots": [
-      16
-    ]
-  }
+  "vtable": [
+    {
+      "class": "ErhaiCoverHID",
+      "base": "IOHIDDevice",
+      "base_kext": "com.apple.iokit.IOHIDFamily",
+      "slots": 334,
+      "ignore_slots": [
+        16
+      ]
+    },
+    {
+      "class": "ErhaiPrecisionHID",
+      "base": "IOHIDDevice",
+      "base_kext": "com.apple.iokit.IOHIDFamily",
+      "slots": 334,
+      "ignore_slots": [
+        16
+      ]
+    }
+  ]
 }
