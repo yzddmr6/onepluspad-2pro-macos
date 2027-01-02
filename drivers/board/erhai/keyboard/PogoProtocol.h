@@ -56,10 +56,6 @@ inline bool batteryStatus(const uint8_t *d,unsigned n,CoverBattery &out) {
 }
 // General command 0x3a, sub-command 0x11 with 0: switch the touchpad on.
 constexpr uint8_t touchpadOn[3]={0x11,0x01,0x00};
-// Undocumented command 0x32 (sub-command 0x0c): reads the 6-byte touchpad info
-// block and sets the volatile MCU flag that bypasses the 600 ms post-keystroke
-// touchpad lockout.
-constexpr uint8_t touchpadKeyBypass[4]={0xf1,0x02,0x0c,0x00};
 struct Parser {
     uint8_t frame[265];
     unsigned used,sync,crcErrors,badTail;

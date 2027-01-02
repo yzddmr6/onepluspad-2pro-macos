@@ -72,17 +72,6 @@ int main() {
     assert(parser.junk==expected && parser.junkTail[(parser.junk-1)%16]==0xfe);
     feed(touch);
     assert(frames==4 && parser.touchHeaders==1 && parser.junk==expected);
-    // Undocumented command 0x32 (sub-command 0x0c) bypasses the 600 ms post-keystroke touchpad lockout.
-    uint8_t bypassTx[32];
-    const unsigned bypassSize=erhaiwire::emit(bypassTx,0x32,erhaiwire::touchpadKeyBypass,sizeof(erhaiwire::touchpadKeyBypass),crc);
-    const uint8_t bypassHeader[]={0xf1,erhaiwire::host,erhaiwire::cover,0x32,4,0xf1,2,0x0c,0};
-    assert(bypassSize==24);
-    for(unsigned i=0;i<8;++i)assert(bypassTx[i]==0x55);
-    for(unsigned i=0;i<sizeof(bypassHeader);++i)assert(bypassTx[8+i]==bypassHeader[i]);
-    for(unsigned i=0;i<bypassSize;++i)if(parser.push(bypassTx[i]))++frames;
-    assert(frames==5 && parser.frame[1]==erhaiwire::host && parser.frame[3]==0x32);
-    feed(cover(0x33,{0xf1,7,0x0c,1,2,3,4,5,6}));
-    assert(frames==6 && parser.frame[1]==erhaiwire::cover && parser.frame[3]==0x33 && parser.frame[4]==9 && parser.frame[5]==0xf1);
 
     // Cover attach state machine + development-only simulation override (-1 hardware, 0 detached, 1 attached).
     erhaiwire::AttachState attach{};
