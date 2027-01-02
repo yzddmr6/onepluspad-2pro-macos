@@ -1219,6 +1219,17 @@ static void testVblankOffDelay()
   uint32_t frames = 1;
   while (!r.f.frameStarted() && frames < 1000) ++frames;
   CHECK(frames == kSm8750DpuVsyncOffFrames && r.dpu.regs[avr1] == 1 && r.dpu.regs[avr2] == 1);
+
+  // Input keep-alive (1 s = refresh() frames) holds the panel out of 30 Hz AVR across interaction gaps, then re-enters AVR.
+  const uint32_t holdFrames = r.f.refresh();
+  CHECK(holdFrames > kSm8750DpuVsyncOffFrames);
+  CHECK(r.f.expect(holdFrames) && r.f.vblank.enabled);
+  CHECK(r.dpu.regs[avr1] == 1 && r.f.leaving);
+  // First frameStarted() ends the stretched frame and counts as frame 1 of holdFrames.
+  CHECK(!r.f.frameStarted() && !r.dpu.regs[avr1] && !r.dpu.regs[avr2]);
+  uint32_t inputFrames = 2;
+  while (!r.f.frameStarted() && inputFrames < 1000) ++inputFrames;
+  CHECK(inputFrames == holdFrames && r.dpu.regs[avr1] == 1 && r.dpu.regs[avr2] == 1);
 }
 
 // No CPU can copy a compressed frame: it is shown without a cursor the pipe does not take. A plain one is refused and copied.

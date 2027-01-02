@@ -119,7 +119,7 @@ const char *take(unsigned &mode, unsigned &asked, Change change)
 {
   const char *why = asked == mode ? nullptr : change(kModes[mode], kModes[asked]);
   if (why) asked = mode;
-  else mode = asked;
+  else __atomic_store_n(&mode, asked, __ATOMIC_RELEASE);
   return why;
 }
 

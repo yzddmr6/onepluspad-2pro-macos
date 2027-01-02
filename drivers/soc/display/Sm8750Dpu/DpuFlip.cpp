@@ -986,7 +986,11 @@ extern "C" void sm8750_display_input(void)
   if (!ensureIntrLock()) return;
   const bool irqLive = gHw.irqLive();
   gHw.withIntrLock([&] {
-    if (irqLive && panelServing() && gFlipper.expect()) storeVsync<flip::PanelOutput>(gFlipper, true);
+    // Keep the panel out of 30 Hz AVR stretch for 1 s after touch/stylus/trackpad input (Android SurfaceFlinger's
+    // 1000 ms touch refresh-rate hold), then return cleanly to 30 Hz still-picture stretch when idle.
+    const uint32_t keep = gFlipper.refresh();
+    const uint32_t frames = keep > kSm8750DpuVsyncOffFrames ? keep : kSm8750DpuVsyncOffFrames;
+    if (irqLive && panelServing() && gFlipper.expect(frames)) storeVsync<flip::PanelOutput>(gFlipper, true);
   });
 }
 

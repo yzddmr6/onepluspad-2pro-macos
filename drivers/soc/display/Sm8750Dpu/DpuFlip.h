@@ -532,7 +532,7 @@ class Flipper {
   }
   uint32_t refresh() const   // Hz
   {
-    if constexpr (Out::kPanel) return kModes[mode].hz;
+    if constexpr (Out::kPanel) return kModes[__atomic_load_n(&mode, __ATOMIC_ACQUIRE)].hz;
     else return uint32_t(uint64_t(layout.timing.pixelKhz) * 1000 / layout.timing.htotal() / layout.timing.vtotal());
   }
   // One frame rounded up to ms, plus 1 ms for waitVsync()'s step: a vsync always falls into it.
