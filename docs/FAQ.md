@@ -92,6 +92,48 @@ Android 在 B 槽，而启动菜单启动的是 A 槽，那里的启动分区是
 
 **更新完成，版本号却没变**：从 1.2.0 或更早的版本在启动菜单里更新，要进两次“安装与更新”，第一次只换安装环境，第二次选“更新到 N”，见[在平板上更新](INSTALL.md#在平板上更新)。
 
+### 更新后每次登录都要等五分钟
+
+如果更换 macOS 版本后，每次登录都要等约五分钟才进桌面，先别重装。项目的启动监测程序会结束卡住的 `UserAccountUpdater`，但它启动的媒体服务迁移工具可能还在等钱包服务答复。下面只处理在 macOS 27.3.1（26C91）上实测过的这一种情况。
+
+进入桌面后，在受影响账户的“终端”里运行，输出留在本机：
+
+```sh
+sw_vers -buildVersion
+ps -axo uid=,pid=,etime=,comm= | awk -v u="$(id -u)" '$1 == u && $NF ~ /\/(AMSDataMigratorTool|accountsd|passd)$/'
+log show --last boot --style compact --predicate 'process == "passd" AND eventMessage CONTAINS "asked to respond to account update"'
+```
+
+只在版本为 `26C91`、三个进程各有一行时继续。第二列是 PID。确认本次迁移期间的日志里，`passd[数字:…]` 的数字与当前用户的 `passd` PID 相同。用 `AMSDataMigratorTool` 和 `accountsd` 的 PID 分别替换下面的 `MIGRATOR_PID` 和 `ACCOUNTSD_PID`，采样两次。
+
+```sh
+sample MIGRATOR_PID 1 -file /dev/stdout | awk '/Call graph:/{p=1} /Total number in stack|Binary Images:/{exit} p'
+sample ACCOUNTSD_PID 1 -file /dev/stdout | awk '/Call graph:/{p=1} /Total number in stack|Binary Images:/{exit} p'
+```
+
+两次采样都要看到下面两条调用链。每条链的函数要在同一线程的同一分支上。
+
+- `AMSDataMigratorTool` 的 `AMSCommerceMigrator` 等在 `AMSPromise`，还没有进入 `_migrateiTunesInformation`。
+- `accountsd` 从 `_saveWithError:` 经 `PKPassLibrary noteACAccountChanged:` 等在 `WAITING_FOR_A_SYNCHRONOUS_REPLY`。
+
+**任一项不符、命令出错，或正在使用钱包或 Apple Pay，都停在这里。** 符合时，通知当前用户的钱包服务退出一次，让系统按需重新启动它。
+
+```sh
+launchctl kill SIGTERM "gui/$(id -u)/com.apple.passd"
+```
+
+检查这次迁移有没有完成：
+
+```sh
+log show --last boot --style compact --predicate 'process == "AMSDataMigratorTool" AND eventMessage CONTAINS "Finished AppleMediaServices data migration"'
+defaults read com.apple.AppleMediaServices AMSLastMigratedBuildVersion
+sw_vers -buildVersion
+```
+
+如果完成记录的 PID 是原来的 `AMSDataMigratorTool`，且后两条命令输出一致，就保存工作、重启验证登录。
+
+没有完成记录时，重新核对进程、日志和采样。只有原迁移进程已走到 `_migrateiTunesInformation` 的 `saveVerifiedAccount`、新 `passd` 的 PID 对应的请求晚于第一次 `SIGTERM`、且 `accountsd` 再次卡在上述调用链时，才再发一次 `SIGTERM` 并核对结果。没有进展或仍未完成就停下，[报告问题](#怎么取日志)。不要停用钱包服务或手改迁移版本。
+
 ### 平板连不上 GitHub 或下载很慢怎么办
 
 安装时，平板从 GitHub 下载约 110 MiB，从 Apple 的服务器下载约 13 GiB。GitHub 慢或连不上时，按顺序试：

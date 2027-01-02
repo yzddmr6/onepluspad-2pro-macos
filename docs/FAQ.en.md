@@ -92,6 +92,48 @@ These cases come from the old installer on the tablet, and trying again does not
 
 **The update finished, but the version is the same**: an update from 1.2.0 or earlier in the boot menu takes "Install and update" twice. The first time replaces only the installer; the second time choose "Update to N". See [Updating on the tablet](INSTALL.en.md#updating-on-the-tablet).
 
+### Login takes five minutes every time after an update
+
+If login takes about five minutes on every boot after a change of macOS version, check this before reinstalling. The project's startup monitor ends a stuck `UserAccountUpdater`, but the media migration tool it started can still be waiting for Wallet to reply. These steps cover one case observed on macOS 27.3.1 (26C91).
+
+Once the desktop appears, run these commands in Terminal in the affected account. Keep the output local.
+
+```sh
+sw_vers -buildVersion
+ps -axo uid=,pid=,etime=,comm= | awk -v u="$(id -u)" '$1 == u && $NF ~ /\/(AMSDataMigratorTool|accountsd|passd)$/'
+log show --last boot --style compact --predicate 'process == "passd" AND eventMessage CONTAINS "asked to respond to account update"'
+```
+
+Continue only on `26C91` with one row for each process. The second column is the PID. Check that the number in `passd[number:…]` on a request during this migration matches this user's `passd` PID. Replace `MIGRATOR_PID` with the PID of `AMSDataMigratorTool` and `ACCOUNTSD_PID` with that of `accountsd`. Run both samples twice.
+
+```sh
+sample MIGRATOR_PID 1 -file /dev/stdout | awk '/Call graph:/{p=1} /Total number in stack|Binary Images:/{exit} p'
+sample ACCOUNTSD_PID 1 -file /dev/stdout | awk '/Call graph:/{p=1} /Total number in stack|Binary Images:/{exit} p'
+```
+
+Look for both of these call paths in both rounds. The frames in each path must be on the same branch of one thread.
+
+- In `AMSDataMigratorTool`, `AMSCommerceMigrator` is waiting on `AMSPromise` and has yet to enter `_migrateiTunesInformation`.
+- In `accountsd`, `_saveWithError:` calls through `PKPassLibrary noteACAccountChanged:` to `WAITING_FOR_A_SYNCHRONOUS_REPLY`.
+
+**Stop if anything differs, a command fails or Wallet or Apple Pay is in use.** If the samples match, ask this user's Wallet service to exit once. The system starts it again on demand.
+
+```sh
+launchctl kill SIGTERM "gui/$(id -u)/com.apple.passd"
+```
+
+Check whether migration finished.
+
+```sh
+log show --last boot --style compact --predicate 'process == "AMSDataMigratorTool" AND eventMessage CONTAINS "Finished AppleMediaServices data migration"'
+defaults read com.apple.AppleMediaServices AMSLastMigratedBuildVersion
+sw_vers -buildVersion
+```
+
+If the PID in the completion message matches the original `AMSDataMigratorTool` and the last two commands agree, save your work and restart to check login.
+
+If there is no completion message, check the processes, log and samples again. Send `SIGTERM` once more and check the result only if the same migrator has moved on to `saveVerifiedAccount` in `_migrateiTunesInformation`, the new `passd` PID logged a request after the first signal and `accountsd` is stuck in the same call path again. If still unfinished or there is no progress, stop and [report the problem](#how-to-collect-logs). Leave Wallet enabled and the migration version untouched.
+
 ### What if the tablet cannot reach GitHub or downloads slowly
 
 For an installation the tablet downloads about 110 MiB from GitHub and about 13 GiB from Apple's servers. When GitHub is slow or out of reach, try in this order:
