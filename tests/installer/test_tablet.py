@@ -898,6 +898,19 @@ class TabletFlows(unittest.TestCase):
                 else:
                     self.check_installed(t, layout)
 
+    def test_a_32_entry_tablet_installation_resumes_from_esp_state(self):
+        sectors, last, entries = 61716480, 61716477, 32
+        base = host.stock_table()
+        stock_32 = host.Table(sectors, last, host.GUID,
+                              base.parts[:-1] + [replace(base.parts[-1], last=last)], entries)
+        t = self.tablet(table=stock_32, name='cut-32-entries')
+        self.cut_boot_write(self.installer(t, 'install', 'macos', run=1))
+        resumed = self.installer(t, 'install', 'macos', run=2)
+        self.run_installer(resumed)
+        self.assertTrue(resumed.resumed)
+        self.assertEqual((t.table.sectors, t.table.last, t.table.entries), (sectors, last, entries))
+        self.assertEqual(t.table.part(MACOS_NAME).last, sectors - 6)
+
     def test_a_stopped_installation_goes_on_with_what_is_chosen_now(self):
         for index, (key, layout, region, table_writes) in enumerate([
                 ('flash:macos_nvram', 'macos', 'en_GB', 2), ('files:macos_esp', 'macos', 'zh_CN', 2),

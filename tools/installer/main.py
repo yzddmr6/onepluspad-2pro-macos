@@ -743,7 +743,7 @@ class Installer:
         self.validate_next_boot()
         saved = self.state['table']
         new = Table(saved['sectors'], saved['last'], saved['guid'],
-                    [Partition(**p) for p in saved['parts']])
+                    [Partition(**p) for p in saved['parts']], saved.get('entries', 128))
         need(self.table == new, 'Live GPT differs from saved plan; restore GPT before continuing')
         need('No problems found' in self.channel.run('sgdisk --verify ' + CFG['disk']),
              'Live GPT is invalid')

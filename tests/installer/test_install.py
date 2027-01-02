@@ -60,6 +60,7 @@ from layout import (  # noqa: E402
     plan,
     product,
     protected,
+    stock,
     validate,
 )
 from sparse import MAGIC, logical_size, zero_image  # noqa: E402
@@ -144,6 +145,7 @@ def captured(table):
     lines = [f'Disk {CFG["disk"]}: {table.sectors} sectors, 473.8 GiB',
              'Sector size (logical/physical): 4096/4096 bytes',
              'Disk identifier (GUID): ' + table.guid,
+             f'Partition table holds up to {table.entries} entries',
              f'First usable sector is 6, last usable sector is {table.last}']
     for p in table.parts:
         shown = p.name if len(p.name) <= 22 else p.name[:19] + '...'
@@ -3261,6 +3263,41 @@ class Acceptance(unittest.TestCase):
             self.run_app(app)
         self.assertFalse(self.writes(app))
 
+    def test_32_entry_256gb_gpt_installs_resumes_updates_and_restores(self):
+        # OPD2415 256 GB UFS LUN 0 (#1268): 61716480 sectors, 32 entries (1 backup entry sector), last usable 61716477.
+        sectors, last, entries = 61716480, 61716477, 32
+        base = model_stock_table(MODEL_SUPER_LAST['opd2415'])
+        stock_32 = parse(captured(Table(
+            sectors, last, GUID, base.parts[:-1] + [replace(base.parts[-1], last=last)], entries)))
+        bundle, _ = self.make_bundle('macos', self.root / 'bundle-opd2415-256', model='opd2415', disk_sectors=sectors)
+        app = self.app(action='install', apply=True, layout='macos', table=stock_32, bundle=bundle)
+        app.channel.project_id = '24976'
+        self.run_app(app)
+        installed = app.channel.table
+        self.assertEqual((installed.sectors, installed.last, installed.entries), (sectors, last, entries))
+        self.assertEqual(installed.part(MACOS_NAME).last, sectors - 6)
+        self.assertEqual(installed.part(MACOS_NAME).size, macos_bytes('macos', model='opd2415', disk_sectors=sectors))
+
+        # Resume on a 32-entry table preserves entries in save_state()'s file and matches the live GPT.
+        self.assertEqual(json.loads((app.work / 'install-state.json').read_text())['table']['entries'], entries)
+        resuming = self.app(action='resume', apply=False, layout='macos', table=installed, bundle=bundle)
+        resuming.channel.project_id = '24976'
+        resuming.args.work = resuming.work = app.work
+        self.run_app(resuming)
+
+        # Update with the same --disk-sectors 61716480 bundle accepts the 32-entry table's macos partition size.
+        updating = self.app(action='update', apply=False, layout='macos', table=installed, bundle=bundle)
+        updating.channel.project_id = '24976'
+        self.run_app(updating)
+
+        # Restore Android returns userdata to the 32-entry table's actual last_usable_lba (61716477).
+        restoring = self.app(action='restore-android', apply=True, table=installed, bundle=bundle)
+        restoring.channel.project_id = '24976'
+        restoring.args.backup = app.work / 'backup'
+        self.run_app(restoring)
+        self.assertEqual(restoring.channel.table.part('userdata').last, last)
+        self.assertEqual(restoring.channel.table.entries, entries)
+
 
 class Models(unittest.TestCase):
     def test_a_menu_the_installer_makes_has_the_tablets_name(self):
@@ -3317,6 +3354,59 @@ class Models(unittest.TestCase):
         usb = captured(table).replace('4096/4096', '512/512')
         with self.assertRaisesRegex(ValueError, f'has {table.sectors} sectors of 512 bytes, the last usable one {table.last}$'):
             parse(usb)
+
+    def test_32_to_128_entry_gpt_geometries_and_boundaries(self):
+        # 256 GB UFS (#1268 / #322): 61716480 sectors; 1-4 backup entry sectors give last usable sectors - 3 .. sectors - 6.
+        sectors = 61716480
+        base = model_stock_table(MODEL_SUPER_LAST['opd2415'])
+
+        def table_for(entries, last):
+            return parse(captured(Table(
+                sectors, last, GUID, base.parts[:-1] + [replace(base.parts[-1], last=last)], entries)))
+
+        for entries, last in ((32, sectors - 3), (64, sectors - 4), (96, sectors - 5), (128, sectors - 6)):
+            stock_table = table_for(entries, last)
+            self.assertEqual(validate(stock_table), 'stock')
+            for layout in LAYOUTS:
+                with self.subTest(entries=entries, last=last, layout=layout):
+                    planned = plan(stock_table, layout, 0)
+                    self.assertEqual((planned.last, planned.entries), (last, entries))
+                    self.assertEqual(planned.part(MACOS_NAME).last, sectors - 6)
+                    self.assertEqual(planned.part(MACOS_NAME).size,
+                                     macos_bytes(layout, model='opd2415', disk_sectors=sectors))
+                    self.assertEqual(validate(planned), 'linux-macos' if 'linux' in LAYOUT_SYSTEMS[layout] else 'macos')
+                    installed = replace(planned, parts=[replace(p, guid=GUID) for p in planned.parts])
+                    kept = keep_partitions(installed, plan(installed, layout, 0))
+                    self.assertIsNone(commands(installed, kept))
+                    restored = stock(installed)
+                    self.assertEqual((restored.part('userdata').last, restored.entries), (last, entries))
+
+        # give_to_macos keeps macos ending at sectors - 6 and matches plan() on a 32-entry table.
+        stock_32 = table_for(32, sectors - 3)
+        for layout, start_sizes, end_sizes in (('android-macos', dict(android_gib=32), dict(android_gib=16)),
+                                               ('android-linux-macos', dict(linux_gib=80), dict(linux_gib=65))):
+            with self.subTest('give_to_macos', layout=layout):
+                before = replace(plan(stock_32, layout, 0, **start_sizes), parts=[
+                    replace(p, guid=GUID) for p in plan(stock_32, layout, 0, **start_sizes).parts])
+                grown = give_to_macos(before, **end_sizes)
+                expected = plan(stock_32, layout, 0, **end_sizes)
+                self.assertEqual([(p.name, p.first, p.last) for p in grown.parts],
+                                 [(p.name, p.first, p.last) for p in expected.parts])
+                self.assertEqual((grown.last, grown.entries), (sectors - 3, 32))
+
+        # Out-of-range last_usable_lba or entry count is refused (matching drivers/soc/ufs/RootLayout.h:78-85).
+        for entries, last in ((128, sectors - 3), (64, sectors - 3), (32, sectors - 4), (32, sectors - 2),
+                              (32, sectors - 7), (14, sectors - 3), (0, sectors - 6), (129, sectors - 6)):
+            with self.subTest('refused', entries=entries, last=last):
+                with self.assertRaisesRegex(ValueError, f'disk \\({entries} entries\\) has {sectors} sectors of 4096 bytes, the last usable one {last}$'):
+                    validate(table_for(entries, last))
+
+        # A 16-entry GPT validates as stock (15 partitions) but is refused before writing when a layout needs more entries.
+        small = table_for(16, sectors - 3)
+        self.assertEqual(validate(small), 'stock')
+        for layout in ('macos', 'android-linux-macos'):
+            with self.assertRaisesRegex(ValueError, 'holds at most 16 partitions'):
+                plan(small, layout, 0)
 
     def test_vbmeta_pairs_in_either_order(self):
         for model, super_last in MODEL_SUPER_LAST.items():

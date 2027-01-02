@@ -128,6 +128,7 @@ class Table:
     last: int
     guid: str
     parts: list
+    entries: int = 128
 
     def part(self, name):
         found = [p for p in self.parts if p.name == name]
@@ -147,6 +148,7 @@ def parse(text):
         return match[1]
     sectors = int(field(r'Disk \S+: (\d+) sectors'))
     sector = int(field(r'Sector size \(logical/physical\): (\d+)/'))
+    entries = int(field(r'Partition table holds up to (\d+) entries'))
     last = int(field(r'last usable sector is (\d+)'))
     need(sector == SECTOR, f'Expected {SECTOR}-byte logical sectors; the disk has {geometry(sectors, sector, last)}')
     guid = field(r'Disk identifier \(GUID\): ([A-Fa-f0-9-]+)').upper()
@@ -165,14 +167,19 @@ def parse(text):
                                  field(r'^Attribute flags: ([A-Fa-f0-9]+)', info))
     for n, _, _ in rows:
         need(n in infos, f'Missing identity of partition {n}')
-    return Table(sectors, last, guid, [Partition(*row, *infos[row[0]]) for row in rows])
+    return Table(sectors, last, guid, [Partition(*row, *infos[row[0]]) for row in rows], entries)
 
 
 def validate(table):
     """The kind of layout TABLE has. Its partitions may have been resized since plan() made them: whole GiB, alignment
     and adjacency are plan()'s, not asked here. Nor are the partitions others() finds: only what writes a table refuses them."""
-    need(table.sectors >= MIN_DISK_SECTORS and table.last == table.sectors - 6,
-         'Only supported UFS disk geometries (>= 256 GB) are accepted; the disk has '
+    # Backup GPT on 4096-byte sectors: 1 header sector plus 1-4 entry-array sectors (1-128 entries, drivers/soc/ufs/RootLayout.h:78-85).
+    blocks = (table.entries * 128 + SECTOR - 1) // SECTOR
+    need(max((p.number for p in table.parts), default=0) <= table.entries <= 128
+         and table.entries >= 1
+         and table.sectors >= MIN_DISK_SECTORS
+         and table.last == table.sectors - blocks - 2,
+         f'Only supported UFS disk geometries (>= 256 GB, 1-128 entries) are accepted; the disk ({table.entries} entries) has '
          + geometry(table.sectors, SECTOR, table.last))
     # Those of the user's own may repeat each other's names, not one that is looked up by name (table.part, by-partlabel).
     taken = {p.name for p in others(table)} & {*(p.name for p in table.parts[:15]), *TRIPLET, *BOOTLOADER}
@@ -223,14 +230,16 @@ def plan(table, layout, disk_bytes, *, android_gib=None, linux_gib=None):
     android_gib = CFG['android_gib'] if android_gib is None else android_gib
     need(isinstance(android_gib, int) and android_gib >= CFG['android_gib'],
          f'android-gib must be at least {CFG["android_gib"]} GiB')
+    # End planned partitions at sectors - 6 (the 128-entry ceiling) so one --disk-sectors bundle fits 32-128-entry GPTs.
+    end = table.sectors - 6
     user_last = table.part('userdata').first + android_gib * GIB // SECTOR - 1
-    need(user_last < table.last, 'Android allocation exceeds disk')
+    need(user_last < end, 'Android allocation exceeds disk')
     user = replace(table.part('userdata'), last=user_last)
     cursor = align(user.last + 1)
     parts = table.parts[:14] + [user]
     def add(name, blocks):
         nonlocal cursor
-        need(blocks > 0 and cursor + blocks - 1 <= table.last, f'No room for {name}')
+        need(blocks > 0 and cursor + blocks - 1 <= end, f'No room for {name}')
         parts.append(Partition(len(parts) + 1, cursor, cursor + blocks - 1, name, TYPES[name], ''))
         cursor += blocks
     if 'linux' in LAYOUT_SYSTEMS[layout]:
@@ -240,24 +249,25 @@ def plan(table, layout, disk_bytes, *, android_gib=None, linux_gib=None):
                  f'linux-gib must be more than the {CFG["linux_root_gib"]} GiB of linux_rootfs')
             linux_blocks = align(linux_gib * GIB // SECTOR)
         else:
-            linux_blocks = ((table.last + 1 - cursor + ALIGN) // (2 * ALIGN)) * ALIGN
+            linux_blocks = ((end + 1 - cursor + ALIGN) // (2 * ALIGN)) * ALIGN
         add('linux_rootfs', root_blocks)
         add('linux_data', linux_blocks - root_blocks)
     else:
         need(linux_gib is None, '--linux-gib applies only to layouts with Linux')
     add('macos_esp', GIB // SECTOR)
     add(NVRAM_NAME, nvram_bytes // SECTOR)
-    add(MACOS_NAME, table.last + 1 - cursor)
+    add(MACOS_NAME, end + 1 - cursor)
+    need(len(parts) <= table.entries, f'The GPT holds at most {table.entries} partitions; this layout needs {len(parts)}')
     need(parts[-1].size >= CFG['macos_gib'] * GIB, f'The macos partition needs at least {CFG["macos_gib"]} GiB')
     blocks = (disk_bytes + SECTOR - 1) // SECTOR
     required = SECTOR * (1 + (blocks + 32767) // 32768 + blocks)
     need(parts[-1].size >= required, f'The system disk store needs {required} bytes; partition has {parts[-1].size}')
-    return Table(table.sectors, table.last, table.guid, parts)
+    return Table(table.sectors, table.last, table.guid, parts, table.entries)
 
 
 def give_to_macos(table, *, android_gib=None, linux_gib=None):
     """TABLE with the macOS partitions moved up behind a shorter Linux, LINUX_GIB in all, or without a Linux behind an Android of
-    ANDROID_GIB, and macos to the end of the disk. The others begin where they did and all keep their identity."""
+    ANDROID_GIB, and macos to sectors - 6 (as plan() lays it out). The others begin where they did and all keep their identity."""
     need(validate_own(table).endswith('macos'), 'macOS is not installed here')
     parts, linux = table.parts[:15], [p for p in table.parts if p.name in PARTITIONS['linux']]
 
@@ -275,7 +285,7 @@ def give_to_macos(table, *, android_gib=None, linux_gib=None):
     need(first < table.part(ESP_NAME).first, 'There is no space before macOS to give it')
     for name in (ESP_NAME, NVRAM_NAME, MACOS_NAME):
         part = table.part(name)
-        last = table.last if name == MACOS_NAME else first + part.last - part.first
+        last = table.sectors - 6 if name == MACOS_NAME else first + part.last - part.first
         parts.append(replace(part, number=len(parts) + 1, first=first, last=last))
         first = last + 1
     return replace(table, parts=parts)
@@ -337,11 +347,11 @@ def mkfs_esp(first, device):
             str(device)]
 
 
-def macos_bytes(layout, *, model=DEFAULT_MODEL, disk_sectors=None, last_usable_lba=None, android_gib=None, linux_gib=None):
+def macos_bytes(layout, *, model=DEFAULT_MODEL, disk_sectors=None, android_gib=None, linux_gib=None):
     """The size of the macos partition an install layout gives MODEL with a disk of DISK_SECTORS, in bytes."""
     need(model in VARIANTS, f'Unknown model {model}; known: {", ".join(VARIANTS)}')
     sectors = CFG['disk_sectors'] if disk_sectors is None else disk_sectors
-    last = (CFG['last_usable_lba'] if disk_sectors is None else sectors - 6) if last_usable_lba is None else last_usable_lba
+    last = CFG['last_usable_lba'] if disk_sectors is None else sectors - 6
     parts = [Partition(p['number'], p['first'], p['last'], p['name'], p['type'], '') for p in protected(model)]
     parts.append(Partition(15, parts[-1].last + 1, last, 'userdata', ANDROID, ''))
     table = Table(sectors, last, '', parts)

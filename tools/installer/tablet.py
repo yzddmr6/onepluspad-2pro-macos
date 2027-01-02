@@ -719,7 +719,8 @@ class TabletInstaller(main.Installer):
                 self.args.layout not in (None, state['layout']):
             return None
         saved = state['table']
-        table = Table(saved['sectors'], saved['last'], saved['guid'], [Partition(**p) for p in saved['parts']])
+        table = Table(saved['sectors'], saved['last'], saved['guid'],
+                      [Partition(**p) for p in saved['parts']], saved.get('entries', 128))
         if table != self.table:
             return None
         made = shares(table, state['layout'])
