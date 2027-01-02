@@ -16,6 +16,7 @@ struct Desk {
     };
     struct Frame {double kcycles,fixedNs;uint64_t since=0,done=0;};
     A830Dcvs &dcvs;
+    uint64_t period=Refresh;
     std::deque<Frame> gpu,shown;   // to be drawn, to be shown
     uint64_t tick=0,busySince=0,taken=0,due=0,refresh=0;
     unsigned frames=0;             // shown
@@ -23,7 +24,7 @@ struct Desk {
     double busyTicks=0;
     bool fresh=true;
 
-    explicit Desk(A830Dcvs &d):dcvs(d) {}
+    explicit Desk(A830Dcvs &d,uint64_t p=Refresh):dcvs(d),period(p) {}
     void count() {frames=0;khzNs=highNs=ns=0;}
     double fps() const {return frames*1e9/ns;}
     double mhz() const {return khzNs/ns/1000;}
@@ -34,13 +35,13 @@ struct Desk {
         const uint64_t end=gEnv.now+uint64_t(ms*1e6);
         for(;gEnv.now<end;gEnv.now+=Step) {
             const uint64_t now=gEnv.now;
-            if(now/Refresh!=refresh) {
-                refresh=now/Refresh;fresh=true;
+            if(now/period!=refresh) {
+                refresh=now/period;fresh=true;
                 if(taken && !shown.empty() && shown.front().done && shown.front().done+Margin/2<=now) {
                     shown.pop_front();taken=0;++frames;
                 }
             }
-            if(load && fresh && refresh%load->everyRefresh==0 && now%Refresh>=uint64_t(load->startMs*1e6)) {
+            if(load && fresh && refresh%load->everyRefresh==0 && now%period>=uint64_t(load->startMs*1e6)) {
                 fresh=false;
                 if(shown.size()<load->ahead) {
                     if(gpu.empty())busySince=now;
@@ -49,8 +50,8 @@ struct Desk {
                 }
             }
             if(!taken && !shown.empty()) {
-                taken=now;due=(now/Refresh+1)*Refresh-Margin;
-                if(shown.front().done)dcvs.noteFrame(shown.front().since,shown.front().done,due,Refresh);
+                taken=now;due=(now/period+1)*period-Margin;
+                if(shown.front().done)dcvs.noteFrame(shown.front().since,shown.front().done,due,period);
             }
             const double khz=dcvs.khz(dcvs.level());
             khzNs+=khz*Step;ns+=Step;
@@ -64,7 +65,7 @@ struct Desk {
                     gpu.pop_front();++gOps.retired;
                     size_t at=shown.size()-gpu.size()-1;
                     shown[at].since=busySince;shown[at].done=now+Step;
-                    if(at==0 && taken)dcvs.noteFrame(busySince,now+Step,due,Refresh);
+                    if(at==0 && taken)dcvs.noteFrame(busySince,now+Step,due,period);
                 }
             }
             if(now>=tick)tick=dcvs.serviceTick(now);
