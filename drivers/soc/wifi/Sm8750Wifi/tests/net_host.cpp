@@ -230,9 +230,9 @@ int main()
     CHECK(put == kNetQueueSlots - 1 && q.full == 1 && netQueueCount(q) == kNetQueueSlots - 1);
     const NetFrame *f = netQueuePeek(q);
     CHECK(f && f->traffic == NetTraffic::handshake && f->isControl() && f->length == 100);
-    netQueuePop(q, true);
+    netQueuePop(q, true, [](__mbuf *) {});
     CHECK(!netQueuePeek(q)->isControl() && q.sent == 1);
-    netQueueClear(q);
+    netQueueClear(q, [](__mbuf *) {});
     CHECK(!netQueuePeek(q) && q.dropped == kNetQueueSlots - 2 && netQueueCount(q) == 0);
   }
   // ---- the keys' order

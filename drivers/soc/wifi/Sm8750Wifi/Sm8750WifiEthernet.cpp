@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Sm8750WifiEthernet: the macOS side of the Wi-Fi path, an Ethernet-like interface: an IOEthernetController whose interface is
 // the tablet's built-in primary en0, as a MacBook's Wi-Fi is. It carries the station's frames (802.3 both ways) through
-// Sm8750Wifi's network boundary (Sm8750WifiNet.h): its output goes to sm8750_wifi_net_send_mbuf, Sm8750Wifi's thread hands it
+// Sm8750Wifi's network boundary (Sm8750WifiNet.h): its output goes to sm8750_wifi_net_enqueue_mbuf, Sm8750Wifi's thread hands it
 // the received frames and the link's state (up once the port is authorized, down when the association ends).
 //
 // Why a separate kext: the controller needs IONetworkingFamily, and Sm8750Wifi — which owns the chip, the rails and the DMA
@@ -367,10 +367,10 @@ UInt32 Sm8750WifiEthernet::sendPacket(mbuf_t packet, bool queued)
     if (demand & kChecksumUDPIPv6) csumFlags |= SM8750_WIFI_CSUM_UDP6;
   }
   const int rc = length <= SM8750_WIFI_NET_FRAME_MAX
-                     ? sm8750_wifi_net_send_mbuf(this, packet, uint32_t(length), queued, csumFlags)
+                     ? sm8750_wifi_net_enqueue_mbuf(this, packet, uint32_t(length), queued, csumFlags)
                      : EMSGSIZE;
   if (queued && rc == EAGAIN) return kIOReturnOutputStall;  // only the family owns this mbuf
-  freePacket(packet);
+  if (rc) freePacket(packet);
   if (!rc) {
     if (ifnet_t ifp = fInterface ? fInterface->getIfnet() : nullptr) {
       if (ifnet_capabilities_supported(ifp) & IFCAP_SKYWALK)

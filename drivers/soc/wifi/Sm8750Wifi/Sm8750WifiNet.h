@@ -33,14 +33,14 @@ extern "C" {
  * given to `input`, on Sm8750Wifi's own thread, only while the link is up; `flush` submits the queued batch at the end of a
  * poll or before an EAPOL handoff. The frame lives only during `input` (copy it). `csum_valid` carries SM8750_WIFI_CSUM_*
  * bits verified by hardware.
- * Sent frames: sm8750_wifi_net_send_mbuf copies the frame into Sm8750Wifi's queue and returns at once; the
+ * Sent frames: sm8750_wifi_net_enqueue_mbuf transfers packet ownership on success, queues and returns at once; the
  * queue is drained by Sm8750Wifi's thread. Only while the link is up (after the authorization): ENETDOWN otherwise.
  * The link: `link(ctx, SM8750_WIFI_LINK_DATA, mac, rate_mbps)` when the port is authorized (open networks: right after
  * the association; WPA2/WPA3/Enterprise: when the 802.1X client sends SM8750_WIFI_8021X_AUTHORIZE),
  * `link(ctx, SM8750_WIFI_LINK_EAP, mac, 0)` during an enterprise association before authorization (opens en0's TX queue
  * for PF_NDRV EAPOL-EAP frames only, keeping IFF_RUNNING and kIONetworkLinkActive clear), and
  * `link(ctx, SM8750_WIFI_LINK_DOWN, mac, 0)` when the association ends. */
-#define SM8750_WIFI_NET_VERSION 3u
+#define SM8750_WIFI_NET_VERSION 4u
 #define SM8750_WIFI_NET_FRAME_MAX 1600u
 #define SM8750_WIFI_NET_QUEUE_SLOTS 512u
 
@@ -73,10 +73,9 @@ typedef uint32_t (*sm8750_wifi_queue_handler)(void *ctx, enum sm8750_wifi_queue_
  * this returns (the link callback first, with the state at that moment), the handler under the same detach barrier. */
 int sm8750_wifi_net_attach_queue(const struct sm8750_wifi_net_client *client, sm8750_wifi_queue_handler handler);
 struct __mbuf;
-/* Copies the mbuf without consuming it. 0 queued, ENETDOWN (no link), ENOBUFS (the queue is full: the frame is dropped),
- * EMSGSIZE (shorter than 14 bytes or longer than SM8750_WIFI_NET_FRAME_MAX), EAGAIN (can_retry: IOBasicOutputQueue keeps the
- * frame and offers it again). Any thread, never blocks for long (a short lock). */
-int sm8750_wifi_net_send_mbuf(void *ctx, struct __mbuf *packet, uint32_t length, int can_retry, uint32_t csum_flags);
+/* Consumes `packet` on success (0); every error (ENETDOWN, ENOBUFS, EMSGSIZE, EAGAIN for IOBasicOutputQueue retry)
+ * leaves ownership with the caller. Any thread, never blocks for long (a short lock). */
+int sm8750_wifi_net_enqueue_mbuf(void *ctx, struct __mbuf *packet, uint32_t length, int can_retry, uint32_t csum_flags);
 /* Returns when no callback of the client runs and none will start. Never call it from inside a callback. */
 void sm8750_wifi_net_detach(void *ctx);
 

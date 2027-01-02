@@ -1879,6 +1879,55 @@ static void testAfterMission()
   l.regs[kMhiStatus] = 0xffffffffu;
   h = mhiHealth(l.io(), bhi);
   CHECK(h.gone && !h.dead());
+
+  // Mission-mode MHI state machine after level 5 (drivers/bus/mhi/host/pm.c:295-366, ath12k/wifi7/pci.c:60-77):
+  //   1. M1 on Event Ring 0 -> host writes M2 and pulses channel 127 wake doorbell 0 -> 1.
+  //   2. Synchronous MHISTATUS == M1 before an event-ring entry -> answered once without storming while awaiting M0.
+  //   3. M0 on Event Ring 0 -> re-rings MHI event/channel doorbells and runs the caller's CE/DP pending doorbell hook.
+  //   4. SYSERR / RDDM events flag fatal immediately.
+  {
+    Host m;
+    m.bring();
+    const uint32_t bhiOff = m.device.regs[kMhiBhiOff];
+    m.device.regs[kMhiStatus] = kStateM0 << kMhiStateShift | kMhiStatusReady;
+    m.device.regs[bhiOff + kBhiExecEnv] = kEeAmss;
+    MhiMission st;
+    unsigned m0Hooks = 0;
+    const uint32_t wakeReg = m.device.chdb + 8 * kMhiDevWakeChannel;
+
+    // Event-driven M1 -> M2 + wake toggle -> M0 -> onM0 re-ring.
+    m.side->event(0, 0, kStateM1 << 24, kEvTypeStateChange << 16);
+    CHECK(mhiEventPending(m.contexts));
+    const unsigned wakesBefore = m.device.writesTo[wakeReg];
+    mhiMissionStep(m.transport, m.contexts, m.device.io(), bhiOff, st, [&] { ++m0Hooks; });
+    CHECK(!st.fatal && st.m1Answers == 1 && st.m0Events == 0 && m0Hooks == 0);
+    CHECK(((m.device.regs[kMhiCtrl] >> kMhiStateShift) & 0xffu) == kStateM2);
+    CHECK(m.device.writesTo[wakeReg] == wakesBefore + 2 && m.device.regs[wakeReg] == 1);
+    CHECK(!mhiEventPending(m.contexts));
+
+    m.side->event(0, 0, kStateM0 << 24, kEvTypeStateChange << 16);
+    const unsigned er0Before = m.device.writesTo[m.device.erdb];
+    mhiMissionStep(m.transport, m.contexts, m.device.io(), bhiOff, st, [&] { ++m0Hooks; });
+    CHECK(!st.fatal && st.m0Events == 1 && m0Hooks == 1);
+    CHECK(m.device.writesTo[m.device.erdb] > er0Before);
+
+    // Register-observed M1 before event arrival: answered once, cleared on M0.
+    m.device.regs[kMhiStatus] = kStateM1 << kMhiStateShift | kMhiStatusReady;
+    const unsigned wakesBeforeSync = m.device.writesTo[wakeReg];
+    mhiMissionStep(m.transport, m.contexts, m.device.io(), bhiOff, st, [&] { ++m0Hooks; });
+    CHECK(st.m1Answers == 2 && m.device.writesTo[wakeReg] == wakesBeforeSync + 2);
+    mhiMissionStep(m.transport, m.contexts, m.device.io(), bhiOff, st, [&] { ++m0Hooks; });
+    CHECK(st.m1Answers == 2 && m.device.writesTo[wakeReg] == wakesBeforeSync + 2);
+    m.device.regs[kMhiStatus] = kStateM0 << kMhiStateShift | kMhiStatusReady;
+    m.side->event(0, 0, kStateM0 << 24, kEvTypeStateChange << 16);
+    mhiMissionStep(m.transport, m.contexts, m.device.io(), bhiOff, st, [&] { ++m0Hooks; });
+    CHECK(st.m0Events == 2 && m0Hooks == 2 && !st.m2Pending);
+
+    // Fatal SYSERR / RDDM events.
+    m.side->event(0, 0, kStateSysErr << 24, kEvTypeStateChange << 16);
+    mhiMissionStep(m.transport, m.contexts, m.device.io(), bhiOff, st, [&] { ++m0Hooks; });
+    CHECK(st.fatal);
+  }
 }
 
 // ========================================================================================================== the crash dump

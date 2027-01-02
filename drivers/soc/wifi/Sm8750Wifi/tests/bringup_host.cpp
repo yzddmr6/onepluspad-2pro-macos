@@ -344,6 +344,19 @@ static void testLink()
     CHECK(runLink(w, lw) == kErrNone);
     CHECK(lw.prefBefore == 0x0001fff1u && lw.ioBefore == 0x0101u && lw.pref == kPrefWindowClosed);
   }
+  {   // single-MSI ASPM disable (ath12k/pci.c:913-928, 1158-1161): L0s/L1 cleared on root port and endpoint without RW1C status writes
+    Model a;
+    a.regs[key(kWinDbi, 0x70 + kExpLinkCtlSta)] = 0xc0120043u;   // Common Clock (0x40) + ASPM L0s|L1 (0x03) + RW1C status bits 31:30
+    a.regs[key(kWinCfg, 0x70 + kExpLinkCtlSta)] = 0xc0120043u;
+    LinkState la;
+    CHECK(runLink(a, la) == kErrNone);
+    const Model::Store *rpCtl = a.last(kWinDbi, 0x70 + kExpLinkCtlSta);
+    const Model::Store *epCtl = a.last(kWinCfg, 0x70 + kExpLinkCtlSta);
+    CHECK(rpCtl && rpCtl->value == 0x00000040u && !(rpCtl->value >> 16));
+    CHECK(epCtl && epCtl->value == 0x00000040u && !(epCtl->value >> 16));
+    CHECK((la.rootLinkCtl & kExpLinkCtlAspmMask) == 0 && (la.rootLinkCtl & 0x40u) == 0x40u);
+    CHECK((la.endpointLinkCtl & kExpLinkCtlAspmMask) == 0 && (la.endpointLinkCtl & 0x40u) == 0x40u);
+  }
 }
 
 static void testLinkFaults()

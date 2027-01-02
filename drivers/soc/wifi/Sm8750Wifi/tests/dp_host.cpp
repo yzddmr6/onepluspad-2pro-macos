@@ -879,27 +879,55 @@ int main()
     CHECK(dpReapTx(dp, io) == 3);
     for (const DpTxBuf &b : dp.tx) CHECK(!b.busy);
   }
-  // a frame not acknowledged (reason 2), one released by the firmware, one with a cookie that is not in flight
+  // a frame not acknowledged (reason 2), one released by the firmware (htt_tx_wbm_completion: cookie in word 1, rsvd0[0] = 0),
+  // one released by firmware with a non-SW0 buffer manager, and one with an idle cookie
   {
     const uint32_t cookie = dp.freeTx;
+    CHECK(sendOne(out.data(), uint32_t(out.size())));
+    const uint32_t fwCookie = dp.freeTx;
+    CHECK(sendOne(out.data(), uint32_t(out.size())));
+    const uint32_t badRbmCookie = dp.freeTx;
     CHECK(sendOne(out.data(), uint32_t(out.size())));
     uint32_t compHead = dp.txComp.ours;
     uint8_t *e = dp.txComp.va + compHead * dp.txComp.words * 4;
     put32(e, uint32_t(dp.tx[cookie].bus));
-    put32(e + 4, (uint32_t(dp.tx[cookie].bus >> 32) & 0xffu) | 5u << 8 | cookie << 12);
+    put32(e + 4, (uint32_t(dp.tx[cookie].bus >> 32) & 0xffu) | kDpRbmSw0 << 8 | cookie << 12);
     put32(e + 8, kDpRelSrcTqm | 2u << kDpTqmReasonShift);
     compHead = (compHead + 1) % dp.txComp.entries;
-    const uint32_t otherCookie = (cookie + 3) % kDpTxBuffers;
+    // Firmware HTT WBM completion (ath12k/dp_htt.h:42-51, wifi7/dp_tx.c:983-1028): rsvd0[0] is 0, SW_COOKIE in word 1 [31:12].
     e = dp.txComp.va + compHead * dp.txComp.words * 4;
-    put32(e, uint32_t(dp.tx[otherCookie].bus));
-    put32(e + 4, (uint32_t(dp.tx[otherCookie].bus >> 32) & 0xffu) | 5u << 8 | otherCookie << 12);
+    put32(e, 0);
+    put32(e + 4, kDpRbmSw0 << 8 | fwCookie << 12);
     put32(e + 8, kDpRelSrcFw);
     compHead = (compHead + 1) % dp.txComp.entries;
+    // Wrong buffer manager on a firmware completion must be rejected without freeing badRbmCookie.
+    e = dp.txComp.va + compHead * dp.txComp.words * 4;
+    put32(e, 0);
+    put32(e + 4, kDpRbmSw1 << 8 | badRbmCookie << 12);
+    put32(e + 8, kDpRelSrcFw);
+    compHead = (compHead + 1) % dp.txComp.entries;
+    const uint32_t otherCookie = (badRbmCookie + 3) % kDpTxBuffers;
+    e = dp.txComp.va + compHead * dp.txComp.words * 4;
+    put32(e, 0);
+    put32(e + 4, kDpRbmSw0 << 8 | otherCookie << 12);
+    put32(e + 8, kDpRelSrcFw);
+    compHead = (compHead + 1) % dp.txComp.entries;
+    CHECK(!dpTxCompPending(dp));
     *dp.txComp.theirs = compHead * dp.txComp.words;
-    CHECK(dpPoll(dp, io, deliver) == 2);
-    CHECK(dp.st.txNotAcked == 1 && dp.st.txFwReleased == 1 && dp.st.txBadCookie == 1);
-    CHECK(dp.st.lastTxSource == kDpRelSrcFw);   // the last one seen
-    CHECK(!dp.tx[cookie].busy);
+    CHECK(dpTxCompPending(dp));
+    CHECK(dpPoll(dp, io, deliver) == 4);
+    CHECK(!dpTxCompPending(dp));
+    CHECK(dp.st.txNotAcked == 1 && dp.st.txFwReleased == 3 && dp.st.txBadCookie == 2);
+    CHECK(dp.st.lastTxSource == kDpRelSrcFw);
+    CHECK(!dp.tx[cookie].busy && !dp.tx[fwCookie].busy && dp.tx[badRbmCookie].busy);
+    // Cleanly complete badRbmCookie via TQM so all buffers are free for the exhaustion test below.
+    e = dp.txComp.va + compHead * dp.txComp.words * 4;
+    put32(e, uint32_t(dp.tx[badRbmCookie].bus));
+    put32(e + 4, (uint32_t(dp.tx[badRbmCookie].bus >> 32) & 0xffu) | kDpRbmSw0 << 8 | badRbmCookie << 12);
+    put32(e + 8, kDpRelSrcTqm);
+    compHead = (compHead + 1) % dp.txComp.entries;
+    *dp.txComp.theirs = compHead * dp.txComp.words;
+    CHECK(dpReapTx(dp, io) == 1 && !dp.tx[badRbmCookie].busy);
   }
   // the limits: too short, too long, every buffer in flight
   CHECK(!sendOne(out.data(), 10) && dp.st.txTooLong == 1);
@@ -961,10 +989,48 @@ int main()
     CHECK(more == kDpTclEntries - 1 && dp.st.txRingFull == 1);
     const uint32_t headBefore = dp.freeTx;
     CHECK(headBefore < kDpTxBuffers && !dp.tx[headBefore].busy);
+    CHECK(!dpTxHasRoom(dp));
     CHECK(!dpStageTx(dp, out.data(), uint32_t(out.size())));
     CHECK(dp.st.txRingFull == 2 && dp.freeTx == headBefore && !dp.tx[headBefore].busy);
     *dp.tcl.theirs = ((dp.tcl.ours + 2) % dp.tcl.entries) * dp.tcl.words;
+    CHECK(dpTxHasRoom(dp));
+    // Fill-callback dpStageTx: failed fill leaves freeTx and tcl.ours untouched; blocked ring never calls fill;
+    // valid fill writes directly into DpTxBuf::va once without an intermediate bounce buffer.
+    {
+      const uint32_t oursBefore = dp.tcl.ours, freeBefore = dp.freeTx, tooLongBefore = dp.st.txTooLong;
+      CHECK(dpStageTx(dp, uint32_t(out.size()), 0, [](uint8_t *) { return false; }) == TxStage::invalid);
+      CHECK(dp.freeTx == freeBefore && dp.tcl.ours == oursBefore && !dp.tx[freeBefore].busy);
+      CHECK(dp.st.txTooLong == tooLongBefore + 1);
+      unsigned fillCalls = 0;
+      CHECK(dpStageTx(dp, uint32_t(out.size()), SM8750_WIFI_CSUM_IP4 | SM8750_WIFI_CSUM_UDP4, [&](uint8_t *dst) {
+        ++fillCalls;
+        std::memcpy(dst, ip.data(), ip.size());
+        return true;
+      }) == TxStage::sent);
+      CHECK(fillCalls == 1 && dp.tx[freeBefore].busy && !dpTxHasRoom(dp));
+      // Full SW2TCL1 ring blocks before calling fill().
+      CHECK(dpStageTx(dp, uint32_t(out.size()), 0, [&](uint8_t *) { ++fillCalls; return true; }) == TxStage::blocked);
+      CHECK(fillCalls == 1);
+      dpFlushTx(dp, io);
+      *dp.tcl.theirs = ((dp.tcl.ours + 2) % dp.tcl.entries) * dp.tcl.words;
+      // Complete freeBefore so headBefore check below sees the next free buffer cleanly.
+      const uint32_t cslot = dp.txComp.ours;
+      uint8_t *ce = dp.txComp.va + cslot * dp.txComp.words * 4;
+      put32(ce, uint32_t(dp.tx[freeBefore].bus));
+      put32(ce + 4, (uint32_t(dp.tx[freeBefore].bus >> 32) & 0xffu) | kDpRbmSw0 << 8 | freeBefore << 12);
+      put32(ce + 8, kDpRelSrcTqm);
+      *dp.txComp.theirs = ((cslot + 1) % dp.txComp.entries) * dp.txComp.words;
+      CHECK(dpReapTx(dp, io) == 1 && dp.freeTx == freeBefore);
+    }
     CHECK(sendOne(out.data(), uint32_t(out.size())) && dp.tx[headBefore].busy);
+    // A SW2TCL1 doorbell write missed during MHI M1 transition is re-published by dpFlushPending() on M0 recovery,
+    // and emits zero MMIO once hardware catches up.
+    chip.regs[kDpTcl1R2] = 0;
+    const size_t beforeRecover = chip.writes.size();
+    CHECK(dpFlushPending(dp, io) == 1);
+    CHECK(chip.writes.size() == beforeRecover + 1 && chip.regs[kDpTcl1R2] == dp.tcl.ours * dp.tcl.words);
+    *dp.tcl.theirs = dp.tcl.ours * dp.tcl.words;
+    CHECK(dpFlushPending(dp, io) == 0 && chip.writes.size() == beforeRecover + 1);
   }
   dpTxStop(dp);
   CHECK(!sendOne(out.data(), uint32_t(out.size())));

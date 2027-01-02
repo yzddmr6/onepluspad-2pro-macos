@@ -538,7 +538,10 @@ inline uint32_t dpReapTx(Dp &dp, const ChipIo &io)
     } else {
       ++dp.st.txOtherRelease;
     }
-    if (cookie < kDpTxBuffers && dp.tx[cookie].busy && addrOf(e) == dp.tx[cookie].bus) {
+    // Firmware HTT completions overlay struct htt_tx_wbm_completion (ath12k/dp_htt.h:42-51, wifi7/dp_tx.c:983-1028),
+    // keeping BUFFER_ADDR_INFO1_SW_COOKIE and RBM in word 1 without preserving the 40-bit DMA paddr in rsvd0[0].
+    const bool match = source == kDpRelSrcFw ? rbmOf(e) == kDpRbmSw0 : addrOf(e) == dp.tx[cookie].bus;
+    if (cookie < kDpTxBuffers && dp.tx[cookie].busy && match) {
       dp.tx[cookie].busy = false;
       dp.tx[cookie].nextFree = uint16_t(dp.freeTx);
       dp.freeTx = cookie;
@@ -586,32 +589,38 @@ inline uint32_t dpRxCksumValid(uint32_t info11, uint32_t info13)
 }
 
 // Stage one 802.3 frame into a TX buffer and the TCL ring in memory without MMIO.
-// Caller must reap completions beforehand if dp.freeTx == kDpTxBuffers and call dpFlushTx() after a non-empty batch.
-inline bool dpStageTx(Dp &dp, const uint8_t *frame, uint32_t length, uint32_t csumFlags = 0)
+// Caller reaps pending completions beforehand and calls dpFlushTx() after a non-empty batch.
+enum class TxStage { blocked, invalid, sent };
+
+template <class Fill>
+inline TxStage dpStageTx(Dp &dp, uint32_t length, uint32_t csumFlags, Fill fill)
 {
   using namespace dpdetail;
   if (!dp.txReady) {
     ++dp.st.txNotReady;
-    return false;
+    return TxStage::blocked;
   }
-  if (!frame || length < 14 || length > kDpTxBufferBytes) {
+  if (length < 14 || length > kDpTxBufferBytes) {
     ++dp.st.txTooLong;
-    return false;
+    return TxStage::invalid;
   }
   const uint32_t buffer = dp.freeTx;
   if (buffer == kDpTxBuffers) {
     ++dp.st.txNoBuffer;
-    return false;
+    return TxStage::blocked;
   }
   CeRing &r = dp.tcl;
   const uint32_t theirs = slotOf(r, load(r.theirs));
   if ((r.ours + 1) % r.entries == theirs) {
     ++dp.st.txRingFull;
-    return false;
+    return TxStage::blocked;
   }
   DpTxBuf &b = dp.tx[buffer];
+  if (!fill(b.va)) {
+    ++dp.st.txTooLong;
+    return TxStage::invalid;
+  }
   dp.freeTx = b.nextFree;
-  __builtin_memcpy(b.va, frame, length);
   b.length = length;
   b.busy = true;
   uint8_t *e = r.va + r.ours * r.words * 4;
@@ -626,8 +635,21 @@ inline bool dpStageTx(Dp &dp, const uint8_t *frame, uint32_t length, uint32_t cs
   r.ours = (r.ours + 1) % r.entries;
   ++dp.st.txFrames;
   dp.st.txBytes += length;
-  if (frame[12] == 0x88 && frame[13] == 0x8e) ++dp.st.txEapol;
-  return true;
+  if (b.va[12] == 0x88 && b.va[13] == 0x8e) ++dp.st.txEapol;
+  return TxStage::sent;
+}
+
+inline bool dpStageTx(Dp &dp, const uint8_t *frame, uint32_t length, uint32_t csumFlags = 0)
+{
+  if (!frame) {
+    if (!dp.txReady) ++dp.st.txNotReady;
+    else ++dp.st.txTooLong;
+    return false;
+  }
+  return dpStageTx(dp, length, csumFlags, [&](uint8_t *dst) {
+    __builtin_memcpy(dst, frame, length);
+    return true;
+  }) == TxStage::sent;
 }
 
 // Publish all staged TCL descriptors to hardware with one DMA barrier and doorbell write.
@@ -637,6 +659,25 @@ inline void dpFlushTx(Dp &dp, const ChipIo &io)
   CeRing &r = dp.tcl;
   dmaWmb();
   write(dp, io, r.r2, r.ours * r.words);
+}
+
+// Re-publish unconsumed UMAC producer ring heads (SW2TCL1, SW2WBM0) after an MHI M1 -> M2 -> M0 wake
+// (ath12k/pci.c:1233, ath12k/wifi7/pci.c:60-77) so a doorbell written while the target bus was asleep is recovered.
+inline unsigned dpFlushPending(Dp &dp, const ChipIo &io)
+{
+  using namespace dpdetail;
+  if (!dp.programmed) return 0;
+  unsigned rung = 0;
+  if (dp.txReady && dp.tcl.entries && dp.tcl.ours != slotOf(dp.tcl, load(dp.tcl.theirs))) {
+    dpFlushTx(dp, io);
+    ++rung;
+  }
+  if (dp.linkReturn.entries && dp.linkReturn.ours != slotOf(dp.linkReturn, load(dp.linkReturn.theirs))) {
+    dmaWmb();
+    write(dp, io, dp.linkReturn.r2, dp.linkReturn.ours * dp.linkReturn.words);
+    ++rung;
+  }
+  return rung;
 }
 
 // What a received frame is to the owner: 0 an 802.3 frame for en0, 1 an EAPOL frame (for the 802.1X path), 2 a frame only AWDL
@@ -890,6 +931,21 @@ inline bool deliverCoalescedEx(Dp &dp, const uint8_t *const *vas, uint32_t count
   return true;
 }
 }  // namespace dpdetail
+
+// Whether WBM2SW0 holds completed TX descriptors to reap before staging new frames.
+inline bool dpTxCompPending(const Dp &dp)
+{
+  return dp.programmed && dpdetail::pending(dp.txComp) != 0;
+}
+
+// Whether SW2TCL1 and the software TX descriptor pool currently have room to stage at least one frame.
+inline bool dpTxHasRoom(const Dp &dp)
+{
+  using namespace dpdetail;
+  if (!dp.programmed || !dp.txReady || dp.freeTx == kDpTxBuffers || !dp.tcl.entries) return false;
+  const uint32_t theirs = slotOf(dp.tcl, load(dp.tcl.theirs));
+  return (dp.tcl.ours + 1) % dp.tcl.entries != theirs;
+}
 
 // Recheck hardware ring heads and deferred refill credit before sleeping,
 // matching ath12k/pci.c ath12k_pci_ext_grp_napi_poll (work_done < budget).

@@ -114,7 +114,8 @@ private:
 
   void requestDatapathSync();
   void syncQueuesAndLink();
-  void pushRadioConfig(bool active = true);
+  void pushRadioConfig(bool active);
+  void syncRadioConfig();
   void pushSyncFrame();
   void pushMifFrame();
   void publishDiagnostics();
@@ -152,6 +153,7 @@ private:
   bool syncNeeded_ = false;
   bool queuesEnabled_ = false;
   bool linkReportedUp_ = false;
+  bool radioActive_ = false;
   bool radioAttached_ = false;
   bool radioReady_ = false;
   bool retiring_ = false;

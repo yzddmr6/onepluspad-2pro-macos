@@ -168,8 +168,10 @@ constexpr uint32_t kParfDeviceTypeRc = 4, kParfPhyTestPwrDown = 1u << 0, kParfBd
 // the requester ID's high byte then its low byte) of the requester ID; used once the bypass bit is clear.
 constexpr uint8_t kBdfHashPoly = 0x07;
 constexpr uint16_t kRootRid = 0x0000, kEndpointRid = 0x0100;
-// DBI: the type 1 header's memory window, and the PCI Express capability's link control 2 (capability + 0x30)
+// DBI: the type 1 header's memory window, and the PCI Express capability's link control / link control 2 (capability + 0x10 / + 0x30)
 constexpr uint32_t kDbiMemBaseLimit = 0x20, kExpLinkCap = 0x0c, kExpLinkCtlSta = 0x10, kExpLinkCtl2 = 0x30;
+// Linux ath12k/pci.c:913-928, 1158-1161: PCI_EXP_LNKCTL_ASPMC (bits 1:0 = L0s | L1) stays clear in single-MSI mode.
+constexpr uint32_t kExpLinkCtlAspmMask = 0x3u, kExpLinkCtlMask = 0xffffu;
 constexpr uint32_t kCommandMemory = 1u << 1, kCommandMaster = 1u << 2;
 // iATU, unrolled: control 1 (+0, the TLP type), control 2 (+4, bit 31 enable), base (+8/+0xc), limit (+0x10), target (+0x14/+0x18),
 // upper limit (+0x20)

@@ -441,6 +441,27 @@ inline bool ceIdle(const Ce &ce)
   return true;
 }
 
+// Re-publish host head pointers on producer rings with unconsumed descriptors after an MHI M0 transition
+// (drivers/bus/mhi/host/pm.c:295-325, ath12k/pci.c:1233) so a doorbell written during M1 entry is not lost.
+inline unsigned ceFlushPending(Ce &ce, const ChipIo &io)
+{
+  using namespace cedetail;
+  unsigned rung = 0;
+  dmaWmb();
+  for (unsigned i = 0; i < kCeHostPipeCount; ++i) {
+    CePipe &pipe = ce.pipes[i];
+    if (pipe.hasSrc && pipe.src.entries && pipe.src.ours != slotOf(pipe.src, load(pipe.src.theirs))) {
+      chipWrite(ce, io, pipe.src.r2, pointerOf(pipe.src, pipe.src.ours));
+      ++rung;
+    }
+    if (pipe.hasDst && pipe.dst.entries && pipe.dst.ours != slotOf(pipe.dst, load(pipe.dst.theirs))) {
+      chipWrite(ce, io, pipe.dst.r2, pointerOf(pipe.dst, pipe.dst.ours));
+      ++rung;
+    }
+  }
+  return rung;
+}
+
 // Which of our pipes carries a given pipe number (the service tables of level 5 name pipe numbers, not indexes).
 inline int ceIndexOf(uint32_t pipe)
 {

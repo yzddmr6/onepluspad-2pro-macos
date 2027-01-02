@@ -1885,50 +1885,21 @@ void wlfwEventNote(void *, const WlfwEvent &e)
 // gChipDead says that it died rather than refused.
 bool gChipDead;
 unsigned gM0Events, gM1Answers;
+MhiMission gMhiMission;
 unsigned pump(bool &stop)
 {
-  bool fatal = false;
-  const unsigned seen = ipcrPoll(gIpcr, gContexts, gMhiIo, [&](uint32_t kind, uint32_t, uint32_t code, uint32_t length,
-                                                               uint8_t *va) {
-    switch (kind) {
-    case kIpcrPacket:
-      if (qcom_qrtr_receive(&gRouter, va, length)) ++gQrtrUnrouted;
-      break;
-    case kIpcrState:
-      note("level 5: the chip reports state %#x", code);
-      if (code == kStateM0) {
-        // The MHI host's M0 in mission mode: every event ring, the command ring with a command waiting, every running channel
-        // rung again, so that a device that came back from a low-power state sees where the host is.
-        ++gM0Events;
-        ipcrRingAll(gIpcr, gContexts, gMhiIo);
-      } else if (code == kStateM1) {
-        // The device idled although the wake doorbell is asserted: the MHI host's answer is M2, and a host that still needs the
-        // device then toggles the wake doorbell, which brings it back to M0.
-        ++gM1Answers;
-        mhiSetState(gMhiIo, kStateM2);
-        mhiDevWake(gMhiIo, gMhiRegLen, false);
-        mhiDevWake(gMhiIo, gMhiRegLen, true);
-      } else if (code == kStateSysErr) {
-        fatal = true;
-      }
-      break;
-    case kIpcrEe:
-      note("level 5: the chip reports environment %s", mhiEeName(code));
-      if (code == kEeRddm) fatal = true;
-      break;
-    default:
-      break;
-    }
-  });
-  // Every buffer a packet came back in goes onto channel 21's ring again (from the walk after 21's start on: before it the
-  // transport posts nothing, since 21's preparation puts its ring back at the base).
-  if (seen) ipcrPostRx(gIpcr, gMhiIo);
+  const unsigned seen = mhiMissionStep(
+      gIpcr, gContexts, gMhiIo, gBoot.bhi, gMhiMission,
+      [] {},
+      [](uint8_t *va, uint32_t length) {
+        if (qcom_qrtr_receive(&gRouter, va, length)) ++gQrtrUnrouted;
+      });
+  gM0Events = gMhiMission.m0Events;
+  gM1Answers = gMhiMission.m1Answers;
   // A flow-control answer the link refused when it was due goes out now (the firmware sends nothing more to our port without it).
   qcom_qrtr_poll(&gRouter);
-  const MhiHealth h = mhiHealth(gMhiIo, gBoot.bhi);
-  if (h.dead()) fatal = true;
-  if (fatal) gChipDead = true;
-  stop = fatal;
+  if (gMhiMission.fatal) gChipDead = true;
+  stop = gMhiMission.fatal;
   return seen;
 }
 
@@ -2374,10 +2345,24 @@ void level8Program()
   gSyncNotes = 0;
 }
 
+// Mission-mode MHI power-state service for levels 6 to 8: answers M1 with M2 + channel-127 wake toggle before any
+// BAR0 windowed access and re-rings unconsumed CE/DP producer doorbells on M0 recovery.
+bool mhiTurn()
+{
+  mhiMissionStep(gIpcr, gContexts, gMhiIo, gBoot.bhi, gMhiMission, [] {
+    ceFlushPending(gCe, gChipIo);
+    if (gDpPlanned && gDp.programmed) dpFlushPending(gDp, gChipIo);
+  });
+  gM0Events = gMhiMission.m0Events;
+  gM1Answers = gMhiMission.m1Answers;
+  if (gMhiMission.fatal) gChipDead = true;
+  return gMhiMission.fatal;
+}
+
 // One step of a machine that moves over the copy engine alone.
 void linkSleep(uint32_t seen)
 {
-  workSleep(seen, kStepMs, [] { return cePending(gCe); });
+  workSleep(seen, kStepMs, [] { return mhiEventPending(gContexts) || cePending(gCe); });
 }
 
 // The teardown: the scan stopped and the virtual device deleted, waited for (bounded), then the rings disabled.
@@ -2390,6 +2375,7 @@ void linkTeardown()
   bool idle = false;
   while (!idle && nowMs() < deadline) {
     const uint32_t seen = gWork.now();
+    if (mhiTurn()) break;
     idle = linkStopRequest(gLink, nowMs());
     if (!idle) linkSleep(seen);
   }
@@ -2517,12 +2503,15 @@ int level6(IOService *owner)
       break;
     }
     const uint32_t seen = gWork.now();
+    if (mhiTurn()) {   // MHI carries both low-power M1/M0 transitions and the firmware's health while the copy engine runs
+      note("level 6: the chip reported a system error or its crash dump environment during %s", linkStepName(step));
+      break;
+    }
     step = linkRun(gLink, nowMs());
     // Released buffers are given back from here on; frames are counted and dropped (nothing is associated yet).
     if (gDpPlanned && gDp.programmed) dpPoll(gDp, gChipIo, [](uint32_t, const uint8_t *, uint32_t, uint32_t) {});
-    if (mhiHealth(gMhiIo, gBoot.bhi).dead()) {   // MHI still carries the firmware's health while the copy engine runs
+    if (mhiTurn()) {
       note("level 6: the chip reported a system error or its crash dump environment during %s", linkStepName(step));
-      gChipDead = true;
       break;
     }
     if (nowMs() > overall || levelLate()) {
@@ -3251,7 +3240,7 @@ sm8750_wifi_queue_handler gQueueHandler;
 bool gNetAttached, gNetToldAny;
 int gNetToldState = SM8750_WIFI_LINK_DOWN;
 NetQueue gTxQueue;       // frames of en0 and EAPOL frames of the port, for the ladder's thread to send
-uint32_t gNetSendDown, gNetSendFull, gNetSendSize, gNetSendOk;   // sm8750_wifi_net_send_mbuf's answers (atomics)
+uint32_t gNetSendDown, gNetSendFull, gNetSendSize, gNetSendOk;   // sm8750_wifi_net_enqueue_mbuf's answers (atomics)
 
 uint32_t netQueueAction(sm8750_wifi_queue_action action)
 {
@@ -3260,6 +3249,35 @@ uint32_t netQueueAction(sm8750_wifi_queue_action action)
   const uint32_t result = gNetAttached && gQueueHandler ? gQueueHandler(gNetClient.ctx, action) : 0;
   IOLockUnlock(gNetCallLock);
   return result;
+}
+
+// Detach queued mbufs under gTxLock and free the singly-linked packet chain outside gTxLock.
+struct TxRetired {
+  mbuf_t head = nullptr, tail = nullptr;
+  void add(mbuf_t packet)
+  {
+    if (!packet) return;
+    mbuf_setnextpkt(packet, nullptr);
+    if (tail) mbuf_setnextpkt(tail, packet);
+    else head = packet;
+    tail = packet;
+  }
+  void release()
+  {
+    if (head) mbuf_freem_list(head);
+    head = tail = nullptr;
+  }
+};
+
+bool clearTxQueue()
+{
+  TxRetired retired;
+  IOLockLock(gTxLock);
+  const bool resume = gTxQueue.stalled;
+  netQueueClear(gTxQueue, [&](mbuf_t packet) { retired.add(packet); });
+  IOLockUnlock(gTxLock);
+  retired.release();
+  return resume;
 }
 
 // Called under gTxLock, after a successful enqueue.
@@ -3273,10 +3291,11 @@ void wakeTx()
 // kext's, and a native kext's static data has to fit into the gaps the kernel collection's own __DATA leaves, which every
 // native kext shares. A refused allocation is tried again at half the size; the sizes taken are logged.
 template <class T>
-T *allocateHalving(uint32_t want, uint32_t minimum, uint32_t &got)
+T *allocateHalving(uint32_t want, uint32_t minimum, uint32_t &got, bool withPointers = false)
 {
   for (got = want; got >= minimum; got /= 2) {
-    T *items = static_cast<T *>(IOMallocZeroData(sizeof(T) * size_t(got)));
+    const size_t bytes = sizeof(T) * size_t(got);
+    T *items = static_cast<T *>(withPointers ? IOMallocZero(bytes) : IOMallocZeroData(bytes));
     if (!items) continue;
     for (uint32_t i = 0; i < got; ++i) ::new (static_cast<void *>(items + i)) T();
     return items;
@@ -3288,8 +3307,8 @@ T *allocateHalving(uint32_t want, uint32_t minimum, uint32_t &got)
 void allocateLists()
 {
   if (!gLink.scan.entries) gLink.scan.entries = allocateHalving<ScanEntry>(kScanEntriesMax, 1, gLink.scan.capacity);
-  // A ring needs at least two slots (one frame and its empty sentinel).
-  if (!gTxQueue.slot) gTxQueue.slot = allocateHalving<NetFrame>(kNetQueueSlots, 2, gTxQueue.slots);
+  // A ring needs at least two slots (one frame and its empty sentinel); TX slots carry mbuf pointers.
+  if (!gTxQueue.slot) gTxQueue.slot = allocateHalving<NetFrame>(kNetQueueSlots, 2, gTxQueue.slots, true);
   note("start: the scan list keeps up to %u network(s) (of %u), the transmit queue %u frame(s) (of %u)%s", gLink.scan.capacity,
        kScanEntriesMax, gTxQueue.slots, kNetQueueSlots,
        gLink.scan.capacity < kScanEntriesMax || gTxQueue.slots < kNetQueueSlots ? ": an allocation was refused" : "");
@@ -3781,18 +3800,21 @@ extern "C" int sm8750_wifi_net_attach_queue(const struct sm8750_wifi_net_client 
 extern "C" void sm8750_wifi_net_detach(void *ctx)
 {
   if (!gNetLock || !gNetCallLock) return;
+  bool detached = false;
   IOLockLock(gNetCallLock);   // no callback runs once this is held
   IOLockLock(gNetLock);
   if (gNetAttached && gNetClient.ctx == ctx) {
     gQueueHandler = nullptr;
     gNetAttached = false;
     gNetClient = sm8750_wifi_net_client{};
+    detached = true;
   }
   IOLockUnlock(gNetLock);
   IOLockUnlock(gNetCallLock);
+  if (detached && gTxLock) clearTxQueue();
 }
 
-extern "C" int sm8750_wifi_net_send_mbuf(void *ctx, mbuf_t packet, uint32_t length, int can_retry, uint32_t csum_flags)
+extern "C" int sm8750_wifi_net_enqueue_mbuf(void *ctx, mbuf_t packet, uint32_t length, int can_retry, uint32_t csum_flags)
 {
   if (!ctx || !packet) return EINVAL;
   uint8_t header[kNativeEapolHeaderBytes] = {};
@@ -3809,10 +3831,12 @@ extern "C" int sm8750_wifi_net_send_mbuf(void *ctx, mbuf_t packet, uint32_t leng
                                                      headerBytes, length, gNetLink.own, gNetLink.bssid)
                                     : NetInterfaceTx{};
   IOLockUnlock(gNetLock);
+  const bool wasStalled = gTxQueue.stalled;
   const NetOffer result = netOffer(gTxQueue, tx.open, tx.traffic, can_retry != 0, length, [&](NetFrame &f) {
-    return mbuf_copydata(packet, 0, length, f.bytes) == 0;
+    f.packet = packet;
+    return true;
   }, csum_flags);
-  if (result == NetOffer::queued) wakeTx();
+  if (netOfferWakes(gTxQueue, result, wasStalled)) workKick();
   IOLockUnlock(gTxLock);
   switch (result) {
   case NetOffer::queued: __atomic_add_fetch(&gNetSendOk, 1u, __ATOMIC_RELAXED); return 0;
@@ -4135,7 +4159,7 @@ __attribute__((noinline)) void awdlShutdownBounded(IOService *owner, uint32_t ma
     const uint64_t deadline = nowMs() + maxMs;
     gAwdlBridge->beginShutdown(nowMs(), stepTimeoutMs);
     while (gAwdlBridge->state != AwdlState::Off && nowMs() < deadline) {
-      if (gLink.step == kLinkStopped || mhiHealth(gMhiIo, gBoot.bhi).dead()) break;
+      if (mhiTurn() || gLink.step == kLinkStopped) break;
       const uint32_t seen = gWork.now();
       const uint64_t now = nowMs();
       linkRun(gLink, now);
@@ -5022,11 +5046,7 @@ void level8Follow(uint64_t now)
       }
       dpTxStop(gDp);
       gL8.txUp = false;
-      IOLockLock(gTxLock);
-      const bool resume = gTxQueue.stalled;
-      netQueueClear(gTxQueue);
-      IOLockUnlock(gTxLock);
-      if (resume) netQueueAction(SM8750_WIFI_TX_RESUME);
+      if (clearTxQueue()) netQueueAction(SM8750_WIFI_TX_RESUME);
       return;
     }
     if (gUserControl.allowed(gUserControl.read()) && gL8.disconnectGraceUntil && now < gL8.disconnectGraceUntil) return;
@@ -5050,9 +5070,7 @@ void level8Follow(uint64_t now)
     gNetLink.rateMbps = 0;
     IOLockUnlock(gNetLock);
     if (__atomic_load_n(&gNetToldState, __ATOMIC_ACQUIRE) != SM8750_WIFI_LINK_DOWN) netTellLink(SM8750_WIFI_LINK_DOWN);
-    IOLockLock(gTxLock);
-    netQueueClear(gTxQueue);
-    IOLockUnlock(gTxLock);
+    clearTxQueue();
     IOLockLock(gPortLock);
     netKeysReset(gKeys);
     netSaeAuthReset(gSaePortAuth);
@@ -5363,10 +5381,12 @@ void level8Requests(uint64_t now)
 void level8Transmit()
 {
   // Reap completed TX cookies before taking gTxLock so PCIe MMIO never runs under gTxLock.
-  if (gDp.freeTx == kDpTxBuffers) dpReapTx(gDp, gChipIo);
-  // Stage frames into the TCL ring in memory under one gTxLock hold, then ring the doorbell once outside gTxLock.
+  if (dpTxCompPending(gDp)) dpReapTx(gDp, gChipIo);
+  // Stage frames into the TCL ring in memory under one gTxLock hold, then ring the doorbell and free retired mbufs outside gTxLock.
   // One slice can fill up to kDpTxBuffers; re-enter the worker loop between slices so RX and WMI control get a turn.
   bool staged = false;
+  TxRetired retired;
+  auto retire = [&](mbuf_t packet) { retired.add(packet); };
   IOLockLock(gTxLock);
   netDrain(kDpTxBuffers, [&] {
     const NetFrame *f = netQueuePeek(gTxQueue);
@@ -5375,12 +5395,17 @@ void level8Transmit()
     const bool allowNativeEap = f->traffic == NetTraffic::nativeEap && gL8.live && staEnterpriseActive(gSta);
     const bool allowFrame = f->traffic == NetTraffic::handshake || allowNativeEap || gSta.authorized;
     if (!gDp.txReady || !allowFrame) {
-      netQueuePop(gTxQueue, false);
+      netQueuePop(gTxQueue, false, retire);
       return TxStep::advanced;
     }
-    if (dpStageTx(gDp, f->bytes, f->length, f->csumFlags)) {
-      staged = true;
-      netQueuePop(gTxQueue, true);
+    const TxStage stage = dpStageTx(gDp, f->length, f->csumFlags, [&](uint8_t *dst) {
+      if (f->packet) return mbuf_copydata(f->packet, 0, f->length, dst) == 0;
+      __builtin_memcpy(dst, f->bytes, f->length);
+      return true;
+    });
+    if (stage != TxStage::blocked) {
+      if (stage == TxStage::sent) staged = true;
+      netQueuePop(gTxQueue, stage == TxStage::sent, retire);
       return TxStep::advanced;
     }
     return TxStep::blocked;
@@ -5388,6 +5413,7 @@ void level8Transmit()
   const bool resume = netQueueResume(gTxQueue);
   IOLockUnlock(gTxLock);
   if (staged) dpFlushTx(gDp, gChipIo);
+  retired.release();
   if (resume) netQueueAction(SM8750_WIFI_TX_RESUME);
 }
 
@@ -5397,6 +5423,7 @@ uint64_t turnMark()
 {
   const DpStats &dp = gDp.st;
   const uint32_t state[] = {
+      gM0Events, gM1Answers,
       gCe.sent, gCe.received, gCe.completions,
       dp.rxEntries, dp.excEntries, dp.relEntries, dp.errDstEntries, dp.txCompletions, dp.txFrames,
       uint32_t(gSta.step), gSta.outLength, uint32_t(gSta.disconnect), gSta.vdevUp, gSta.authorized,
@@ -5409,14 +5436,20 @@ uint64_t turnMark()
   return mark;
 }
 
+bool txQueueWaiting()
+{
+  return gL8.on && gDp.txReady && netQueuePending(gTxQueue);
+}
+
 // A machine between two steps of its own: the join and its teardown, a country on its way through the firmware, a key for the
-// 802.1X client that its socket had no room for, an EAP request kept until eapolclient listens, and AWDL while it is stepping,
-// draining work, or polling kHttErrDst after hearing a peer (scheduled sync/retry deadlines sleep until awdlNextWakeMs).
+// 802.1X client that its socket had no room for, an EAP request kept until eapolclient listens, queued TX frames waiting for
+// SW2TCL1 room (which advances without a consumer MSI), and AWDL while it is stepping, draining work, or polling kHttErrDst
+// after hearing a peer (scheduled sync/retry deadlines sleep until awdlNextWakeMs).
 bool turnMoves()
 {
   const bool joining = gSta.step != kStaIdle && gSta.step != kStaProfileWait && gSta.step != kStaAssociated && !staFinished(gSta);
   return joining || gSta.outLength || gSta.saQuery.active || gLink.countryState != kCountryIdle || __atomic_load_n(&gEntPmkPending, __ATOMIC_ACQUIRE) ||
-         gL8.earlyEap.length || dpWaitsForRoom(gDp) || (gL8.on && awdlNeedsFastWake());
+         gL8.earlyEap.length || dpWaitsForRoom(gDp) || txQueueWaiting() || (gL8.on && awdlNeedsFastWake());
 }
 
 // The end of a turn of level 7's loops; `seen` and `mark` are from its beginning, `until` is the caller's own deadline.
@@ -5431,7 +5464,10 @@ void turnSleep(uint32_t seen, uint64_t mark, uint64_t until = 0)
   for (const uint64_t due : dues)
     if (due > now && due - now < ms) ms = uint32_t(due - now);
   const bool pollErrDst = gAwdlBridge && gAwdlBridge->rxFilterDirty();
-  workSleep(seen, ms, [pollErrDst] { return cePending(gCe) || (gL8.on && dpTrafficPending(gDp, pollErrDst)); });
+  workSleep(seen, ms, [pollErrDst] {
+    return mhiEventPending(gContexts) || cePending(gCe) || (gL8.on && dpTrafficPending(gDp, pollErrDst)) ||
+           (txQueueWaiting() && dpTxHasRoom(gDp));
+  });
 }
 
 // One turn of level 8 on the ladder's thread.
@@ -5538,9 +5574,7 @@ void level8End(IOService *owner, uint64_t now)
     gL8.lastState = SM8750_WIFI_8021X_STATE_IDLE;
     portSendLink(SM8750_WIFI_8021X_STATE_IDLE);
   }
-  IOLockLock(gTxLock);
-  netQueueClear(gTxQueue);
-  IOLockUnlock(gTxLock);
+  clearTxQueue();
   IOLockLock(gPortLock);
   netKeysReset(gKeys);
   netSaeAuthReset(gSaePortAuth);
@@ -6013,6 +6047,7 @@ __attribute__((noinline)) void ladderReset()
   gMsiPage = nullptr;
   gChipDead = false;
   gM0Events = gM1Answers = 0;
+  renew(gMhiMission);
   renew(gRouter);
   renew(gClient);
   gQrtrUnrouted = 0;
@@ -6073,15 +6108,13 @@ __attribute__((noinline)) const char *rejoinWait(IOService *owner, uint32_t wait
       return nullptr;
     }
     if (!gUserControl.allowed(gUserControl.read())) return nullptr;
+    if (mhiTurn()) return "the chip died";
     linkRun(gLink, now);
     if (gLink.step == kLinkStopped) return linkErrorName(gLink.error);
     countryTurn(owner, now, false);
     liveScanTurn(owner, now, false);   // (between joins: an ask ends at once)
     level8Turn(now);
-    if (mhiHealth(gMhiIo, gBoot.bhi).dead()) {
-      gChipDead = true;
-      return "the chip died";
-    }
+    if (mhiTurn()) return "the chip died";
     turnSleep(seen, mark, until);
   }
   return nullptr;
@@ -6099,6 +6132,7 @@ int stopScan(uint32_t id)
   const uint64_t until = nowMs() + 300;
   do {
     const uint32_t seen = gWork.now();
+    if (mhiTurn()) break;
     rc = n ? linkSendWmi(gLink, command, n) : -1;
     if (rc) break;
     linkRun(gLink, nowMs());
@@ -6284,12 +6318,13 @@ int level7(IOService *owner)
     gUserControl.stopped(user);  // no station exists between joins
     if (!request.terminal && request.result(now) == 9)
       recordAppleJoin(request.generation, 9, now);
+    if (mhiTurn()) { why = "the idle firmware stopped"; break; }
     linkRun(gLink, now);
     countryTurn(owner, now, false);
     level8Turn(now);
     if (gArgs.apple80211 || gLive.bgRide) bgScanTurn(owner, now, true, false, true);
     liveScanTurn(owner, now, true);
-    if (gLink.step == kLinkStopped || mhiHealth(gMhiIo, gBoot.bhi).dead()) { why = "the idle firmware stopped"; break; }
+    if (gLink.step == kLinkStopped || mhiTurn()) { why = "the idle firmware stopped"; break; }
     turnSleep(seen, mark);
   }
   if (stoppedOnRequest || why) break;
@@ -6319,6 +6354,13 @@ int level7(IOService *owner)
   while (!staFinished(gSta)) {
     const uint32_t seen = gWork.now();
     const uint64_t mark = turnMark(), now = nowMs();
+    if (mhiTurn()) {
+      note("level 7: the chip reported a system error or its crash dump environment during %s (the last command went out at "
+           "step %u)",
+           staStepName(gSta.step), gSta.lastCommandStep);
+      why = "the chip died";
+      break;
+    }
     // a system sleep and its wake with the radio kept on: noted once each, the association looked at by the turn
     if (gSleeps != sleepsSeen || gWakes != wakesSeen) {
       if (gWakes != wakesSeen)
@@ -6414,11 +6456,10 @@ int level7(IOService *owner)
         break;
       }
     }
-    if (mhiHealth(gMhiIo, gBoot.bhi).dead()) {
+    if (mhiTurn()) {
       note("level 7: the chip reported a system error or its crash dump environment during %s (the last command went out at "
            "step %u)",
            staStepName(gSta.step), gSta.lastCommandStep);
-      gChipDead = true;
       why = "the chip died";
       break;
     }

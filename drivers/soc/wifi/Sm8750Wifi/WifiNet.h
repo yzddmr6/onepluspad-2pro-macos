@@ -390,10 +390,11 @@ inline const char *netEapolMessageName(uint32_t message)
 
 // ---------------------------------------------------------------------------------------------- the frame queue
 // Frames handed in by other threads (en0's output, the 802.1X port's EAPOL_TX) for the ladder's thread to send; a fixed ring
-// of copies. EAPOL frames may go out before the port is open; the others only after. Sized to SM8750_WIFI_NET_QUEUE_SLOTS
-// (512, matching kDpTclEntries) so burst uploads do not stall IOBasicOutputQueue prematurely.
+// of owned mbufs or inline control copies. EAPOL frames may go out before the port is open; the others only after. Sized to
+// SM8750_WIFI_NET_QUEUE_SLOTS (512, matching kDpTclEntries) so burst uploads do not stall IOBasicOutputQueue prematurely.
 constexpr uint32_t kNetQueueSlots = SM8750_WIFI_NET_QUEUE_SLOTS;
 struct NetFrame {
+  __mbuf *packet = nullptr;
   uint16_t length = 0;
   uint8_t csumFlags = 0;
   NetTraffic traffic = NetTraffic::data;
@@ -412,6 +413,12 @@ struct NetQueue {
 };
 
 inline uint32_t netQueueCount(const NetQueue &q) { return q.slots ? (q.head + q.slots - q.tail) % q.slots : 0; }
+
+// Lock-free emptiness check for the worker thread's sleep recheck (paired with release stores on head/tail under gTxLock).
+inline bool netQueuePending(const NetQueue &q)
+{
+  return q.slots && __atomic_load_n(&q.head, __ATOMIC_ACQUIRE) != __atomic_load_n(&q.tail, __ATOMIC_ACQUIRE);
+}
 
 // Leave one usable slot for the supplicant during a group rekey under load.
 inline uint32_t netDataCapacity(const NetQueue &q)
@@ -440,7 +447,7 @@ inline NetOffer netOffer(NetQueue &q, bool open, NetTraffic traffic, bool canRet
   f.csumFlags = control ? 0 : uint8_t(csumFlags & SM8750_WIFI_CSUM_MASK);
   f.traffic = traffic;
   f.length = uint16_t(length);
-  q.head = (q.head + 1) % q.slots;
+  __atomic_store_n(&q.head, (q.head + 1) % q.slots, __ATOMIC_RELEASE);
   ++q.queued;
   return NetOffer::queued;
 }
@@ -453,9 +460,14 @@ inline bool netQueuePut(NetQueue &q, const uint8_t *frame, uint32_t length, bool
   }) == NetOffer::queued;
 }
 
-// The sender's thread empties the queue in one turn or leaves it full of frames the hardware has no room for: only the first
-// frame of a queue has to wake it.
+// The sender's thread empties the queue in one turn or leaves it full of frames the hardware has no room for: wake on the
+// empty -> non-empty edge and once on the stall edge if producers filled the queue during a full-ring turn.
 inline bool netQueueWake(const NetQueue &q) { return netQueueCount(q) == 1; }
+
+inline bool netOfferWakes(const NetQueue &q, NetOffer result, bool wasStalled)
+{
+  return (result == NetOffer::queued && netQueueWake(q)) || (result == NetOffer::retry && !wasStalled && q.stalled);
+}
 
 // Resume once the software ring has drained to half the usable data quota (matches Sm8750UsbNet's size / 2 low-water mark).
 inline bool netQueueResume(NetQueue &q)
@@ -467,22 +479,28 @@ inline bool netQueueResume(NetQueue &q)
 
 inline const NetFrame *netQueuePeek(const NetQueue &q) { return q.head == q.tail ? nullptr : &q.slot[q.tail]; }
 
-inline void netQueuePop(NetQueue &q, bool sent)
+template <class Retire>
+inline void netQueuePop(NetQueue &q, bool sent, Retire retire)
 {
   if (q.head == q.tail) return;
+  if (__mbuf *packet = q.slot[q.tail].packet) {
+    q.slot[q.tail].packet = nullptr;
+    retire(packet);
+  }
   if (!q.slot[q.tail].isControl()) --q.dataCount;
   q.slot[q.tail].length = 0;
   q.slot[q.tail].csumFlags = 0;
   q.slot[q.tail].traffic = NetTraffic::data;
-  q.tail = (q.tail + 1) % q.slots;
+  __atomic_store_n(&q.tail, (q.tail + 1) % q.slots, __ATOMIC_RELEASE);
   if (sent) ++q.sent;
   else ++q.dropped;
 }
 
-inline void netQueueClear(NetQueue &q)
+template <class Retire>
+inline void netQueueClear(NetQueue &q, Retire retire)
 {
   q.stalled = false;
-  while (q.head != q.tail) netQueuePop(q, false);
+  while (q.head != q.tail) netQueuePop(q, false, retire);
 }
 
 // The owner returns to RX, completions and station control between slices. A blocked head
