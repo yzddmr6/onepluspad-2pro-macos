@@ -945,3 +945,6 @@ reboot_reason_ppid = 0x071
 reboot_reason_offset = 0x48
 reboot_reason_shift = 1
 reboot_mode_bootloader = 0x02
+# PMK8550 SDAM5 and SDAM6 (SID 0, 0x7400 and 0x7500): the PMIC PON log FIFO, read only
+# (OnePlus sun-pmic-overlay.dtsi and drivers/soc/qcom/pmic-pon-log.c).
+pon_log_ppid = 0x074

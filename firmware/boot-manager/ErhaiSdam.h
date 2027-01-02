@@ -15,6 +15,8 @@
 #define ERHAI_SPMI_REG_STATUS       0x08U
 #define ERHAI_SPMI_REG_WDATA0       0x10U
 #define ERHAI_SPMI_REG_RDATA0       0x18U
+#define ERHAI_SPMI_REG_RDATA1       0x1CU
+#define ERHAI_SPMI_MAX_BURST        8U
 #define ERHAI_SPMI_OP_EXT_WRITEL    0U
 #define ERHAI_SPMI_OP_EXT_READL     1U
 #define ERHAI_SPMI_STATUS_DONE      0x01U
@@ -37,7 +39,7 @@ ErhaiSpmiWaitChannel(UINTN ChannelBase)
 }
 
 STATIC EFI_STATUS
-ErhaiSdamFindEe0Apid(UINT16 Ppid, UINT16 *OutApid)
+ErhaiSdamFindApid(UINT16 Ppid, BOOLEAN RequireEe0, UINT16 *OutApid)
 {
     if (Ppid == 0 || OutApid == NULL) {
         return EFI_INVALID_PARAMETER;
@@ -47,6 +49,8 @@ ErhaiSdamFindEe0Apid(UINT16 Ppid, UINT16 *OutApid)
     if ((Version >> 28) != 7U || Count == 0 || Count > ERHAI_SPMI_MAX_APIDS) {
         return EFI_UNSUPPORTED;
     }
+    UINT16  Fallback = 0;
+    BOOLEAN Found    = FALSE;
     for (UINT32 i = 0; i < Count; ++i) {
         UINT32 Map = MmioRead32(ERHAI_SPMI_CORE + ERHAI_SPMI_APID_MAP_OFFSET + 4U * i);
         if (Map == 0 || ((Map >> 8) & 0xFFFU) != Ppid) {
@@ -56,20 +60,56 @@ ErhaiSdamFindEe0Apid(UINT16 Ppid, UINT16 *OutApid)
             *OutApid = (UINT16)i;
             return EFI_SUCCESS;
         }
+        if (!RequireEe0 && !Found) {
+            Fallback = (UINT16)i;
+            Found    = TRUE;
+        }
+    }
+    if (Found) {
+        *OutApid = Fallback;
+        return EFI_SUCCESS;
     }
     return EFI_NOT_FOUND;
 }
 
 STATIC EFI_STATUS
-ErhaiSdamRead8(UINT16 Apid, UINT8 Offset, UINT8 *Value)
+ErhaiSdamFindEe0Apid(UINT16 Ppid, UINT16 *OutApid)
 {
+    return ErhaiSdamFindApid(Ppid, TRUE, OutApid);
+}
+
+/* Observer channels serve any owner on SPMI arbiter v7 (preferring EE 0). */
+STATIC inline EFI_STATUS
+ErhaiSdamFindReadApid(UINT16 Ppid, UINT16 *OutApid)
+{
+    return ErhaiSdamFindApid(Ppid, FALSE, OutApid);
+}
+
+STATIC EFI_STATUS
+ErhaiSdamRead(UINT16 Apid, UINT8 Offset, UINT8 *Buf, UINTN Len)
+{
+    if (Buf == NULL || Len == 0 || Len > ERHAI_SPMI_MAX_BURST || (UINTN)Offset + Len > 0x100U) {
+        return EFI_INVALID_PARAMETER;
+    }
     UINTN Obsv = ERHAI_SPMI_OBSERVER + (UINTN)ERHAI_SPMI_OBSV_STRIDE * Apid;
-    MmioWrite32(Obsv + ERHAI_SPMI_REG_CMD, (ERHAI_SPMI_OP_EXT_READL << 27) | ((UINT32)Offset << 4));
+    MmioWrite32(Obsv + ERHAI_SPMI_REG_CMD,
+                (ERHAI_SPMI_OP_EXT_READL << 27) | ((UINT32)Offset << 4) | (UINT32)(Len - 1U));
     EFI_STATUS Status = ErhaiSpmiWaitChannel(Obsv);
     if (!EFI_ERROR(Status)) {
-        *Value = (UINT8)MmioRead32(Obsv + ERHAI_SPMI_REG_RDATA0);
+        UINT32 Data[2];
+        Data[0] = MmioRead32(Obsv + ERHAI_SPMI_REG_RDATA0);
+        Data[1] = (Len > 4U) ? MmioRead32(Obsv + ERHAI_SPMI_REG_RDATA1) : 0U;
+        for (UINTN i = 0; i < Len; ++i) {
+            Buf[i] = (UINT8)((Data[i >> 2] >> ((i & 3U) * 8U)) & 0xFFU);
+        }
     }
     return Status;
+}
+
+STATIC EFI_STATUS
+ErhaiSdamRead8(UINT16 Apid, UINT8 Offset, UINT8 *Value)
+{
+    return ErhaiSdamRead(Apid, Offset, Value, 1U);
 }
 
 STATIC EFI_STATUS

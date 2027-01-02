@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "../BootHandoff.h"
+#include "../ErhaiPmicLog.h"
 #include "../ButtonsLogic.h"
 #include "../PickerLogic.h"
 
@@ -156,36 +157,55 @@ static void test_handoff_menu_policy(void)
     d = boot_apply_handoff_policy(triple_ids, 6, 0, 0, &h);
     assert(d.menu_countdown_sec == -1 && d.notice != NULL && strstr(d.notice, "cleared") != NULL);
 
-    /* Started by the charger alone and without Android: the installer environment's charging screen, whatever
-     * failed before. A volume key, a request or a config without the installer starts as always. */
+    /* Started by the charger according to the PMIC PON log (regardless of ABL boot_mode or Android presence):
+     * the installer environment's charging screen, whatever failed before. A volume key, a one-shot request,
+     * FORCE_MENU, REQ_CLEAR_ERR, an absent handoff or a config without the installer starts as always. */
     {
         const char *const ids[] = {"macos", "linux", "installer", "reset"};
         const struct boot_guard failed = { 0U, 0U, 2U, 0U };
         memset(&h, 0, sizeof(h));
-        h.boot_mode = STAGE0_MODE_CHARGER;
-        d = boot_apply_handoff_policy_ex(ids, 4, 0, 5, &h, &failed, 0);
+        h.boot_mode = STAGE0_MODE_NORMAL;
+        d = boot_apply_handoff_policy_ex(ids, 4, 0, 5, &h, &failed, 0, 1);
         assert(d.arg && !strcmp(d.arg, BOOT_CHARGING_ARG) && d.default_index == 2 && d.menu_countdown_sec == 0 && d.notice == NULL);
-        d = boot_apply_handoff_policy(ids, 2, 0, 5, &h);
+        /* Android-kept layouts behave identically when ABL reports STAGE0_MODE_NORMAL. */
+        h.flags = STAGE0_HF_HAVE_ANDROID;
+        d = boot_apply_handoff_policy_ex(ids, 4, 0, 5, &h, &failed, 0, 1);
+        assert(d.arg && !strcmp(d.arg, BOOT_CHARGING_ARG) && d.default_index == 2 && d.menu_countdown_sec == 0 && d.notice == NULL);
+        /* Without the installer entry, fall through to the regular menu. */
+        d = boot_apply_handoff_policy_ex(ids, 2, 0, 5, &h, NULL, 0, 1);
         assert(!d.arg && d.default_index == 0 && d.menu_countdown_sec == 5);
+        /* Absent handoff (temporary RAM boot) never hijacks into charging. */
+        d = boot_apply_handoff_policy_ex(ids, 4, 0, 5, NULL, NULL, 0, 1);
+        assert(!d.arg && d.default_index == 0 && d.menu_countdown_sec == 5);
+        /* ABL boot_mode alone no longer triggers charging when the PMIC log says otherwise. */
+        h.flags = 0;
+        h.boot_mode = STAGE0_MODE_CHARGER;
+        d = boot_apply_handoff_policy_ex(ids, 4, 0, 5, &h, NULL, 0, 0);
+        assert(!d.arg && d.default_index == 0 && d.menu_countdown_sec == 5);
+        h.boot_mode = STAGE0_MODE_NORMAL;
         h.keys = STAGE0_KEY_VOL_UP;
-        d = boot_apply_handoff_policy(ids, 4, 0, 5, &h);
+        d = boot_apply_handoff_policy_ex(ids, 4, 0, 5, &h, NULL, 0, 1);
         assert(!d.arg && d.default_index == 0 && d.menu_countdown_sec == -1);
         h.keys = 0;
+        h.flags = STAGE0_HF_FORCE_MENU;
+        d = boot_apply_handoff_policy_ex(ids, 4, 0, 5, &h, NULL, 0, 1);
+        assert(!d.arg && d.default_index == 0 && d.menu_countdown_sec == -1);
+        h.flags = STAGE0_HF_REQ_CLEAR_ERR;
+        d = boot_apply_handoff_policy_ex(ids, 4, 0, 5, &h, NULL, 0, 1);
+        assert(!d.arg && d.default_index == 0 && d.menu_countdown_sec == -1);
+        h.flags = 0;
         h.target = STAGE0_ID_LINUX;
-        d = boot_apply_handoff_policy(ids, 4, 0, 5, &h);
+        d = boot_apply_handoff_policy_ex(ids, 4, 0, 5, &h, NULL, 0, 1);
         assert(!d.arg && d.default_index == 1 && d.menu_countdown_sec == 0);
         h.target = STAGE0_ID_NONE;
-        h.flags = STAGE0_HF_HAVE_ANDROID;
-        assert(!boot_apply_handoff_policy(ids, 4, 0, 5, &h).arg);
-        h.flags = 0;
-        h.boot_mode = STAGE0_MODE_NORMAL;
-        assert(!boot_apply_handoff_policy(ids, 4, 0, 5, &h).arg && !boot_apply_handoff_policy(ids, 4, 0, 5, NULL).arg);
+        assert(!boot_apply_handoff_policy_ex(ids, 4, 0, 5, &h, NULL, 0, 0).arg);
+        assert(!boot_apply_handoff_policy(ids, 4, 0, 5, NULL).arg);
 
         /* An update the user confirmed: the installer at once, told so, whatever failed before. With a volume key held,
          * or without the installer, the menu waits, and a start from there is not told so. */
         memset(&h, 0, sizeof(h));
         h.target = STAGE0_ID_UPDATE;
-        d = boot_apply_handoff_policy_ex(ids, 4, 0, 5, &h, &failed, 0);
+        d = boot_apply_handoff_policy_ex(ids, 4, 0, 5, &h, &failed, 0, 0);
         assert(d.arg && !strcmp(d.arg, BOOT_UPDATE_ARG) && d.default_index == 2 && d.menu_countdown_sec == 0 && !d.notice);
         d = boot_apply_handoff_policy(ids, 2, 0, 5, &h);
         assert(!d.arg && d.default_index == 0 && d.menu_countdown_sec == -1 && d.notice);
@@ -211,22 +231,22 @@ static void test_handoff_menu_policy(void)
     struct boot_guard g = { 0U, 0U, 2U, 0U };
     memset(&h, 0, sizeof(h));
     h.target = STAGE0_ID_MACOS;
-    d = boot_apply_handoff_policy_ex(triple_ids, 6, 0, 0, &h, &g, 0);
+    d = boot_apply_handoff_policy_ex(triple_ids, 6, 0, 0, &h, &g, 0, 0);
     assert(d.default_index == 0 && d.menu_countdown_sec == -1 && d.notice != NULL);
     assert(strstr(d.notice, "macOS") != NULL);
 
     /* The guard alone pauses: a temporary RAM boot has no handoff record. */
-    d = boot_apply_handoff_policy_ex(triple_ids, 6, 0, 3, NULL, &g, 0);
+    d = boot_apply_handoff_policy_ex(triple_ids, 6, 0, 3, NULL, &g, 0, 0);
     assert(d.default_index == 0 && d.menu_countdown_sec == -1 && d.notice != NULL);
 
     h.target = STAGE0_ID_LINUX;
-    d = boot_apply_handoff_policy_ex(triple_ids, 6, 0, 3, &h, &g, 0);
+    d = boot_apply_handoff_policy_ex(triple_ids, 6, 0, 3, &h, &g, 0, 0);
     assert(d.default_index == 1 && d.menu_countdown_sec == 0 && d.notice == NULL);
 
     /* Android is not counted and never pauses at the menu. */
     memset(&h, 0, sizeof(h));
     g = (struct boot_guard){ 2U, 2U, 2U, 2U };
-    d = boot_apply_handoff_policy_ex(triple_ids, 6, 2, 3, &h, &g, 0);
+    d = boot_apply_handoff_policy_ex(triple_ids, 6, 2, 3, &h, &g, 0, 0);
     assert(d.default_index == 2 && d.menu_countdown_sec == 3 && d.notice == NULL);
 
     /* All four wait (-1) cases resolve to bounded auto-targets; not-installed and
@@ -235,7 +255,7 @@ static void test_handoff_menu_policy(void)
 
     memset(&h, 0, sizeof(h));
     g = (struct boot_guard){ 0U, 0U, 0U, 2U };
-    d = boot_apply_handoff_policy_ex(triple_ids, 6, 1, 3, &h, &g, 0);
+    d = boot_apply_handoff_policy_ex(triple_ids, 6, 1, 3, &h, &g, 0, 0);
     assert(d.menu_countdown_sec == -1);
     at = boot_select_auto_target(triple_ids, 6, d.default_index, 0ULL, &g, 0, STAGE0_OS_ALL_MASK);
     assert(at.kind == BOOT_AUTO_ENTRY && at.entry_index == 0U);
@@ -349,7 +369,7 @@ static void test_launcher_and_darwin_fallback_guard(void)
     assert(g.launcher == 0U && g.boot_bin == 1U && g.macos == 1U);
 
     /* Boot 2 (after the 1st XNU hang): primary BOOT.BIN tried a 2nd time (boot_bin=2, macos=2). */
-    struct boot_menu_decision d = boot_apply_handoff_policy_ex(triple_ids, 6, 0, 0, NULL, &g, 1);
+    struct boot_menu_decision d = boot_apply_handoff_policy_ex(triple_ids, 6, 0, 0, NULL, &g, 1, 0);
     assert(d.default_index == 0 && d.menu_countdown_sec == 0 && d.notice == NULL);
     assert(boot_darwin_select_bundle(g.boot_bin) == BOOT_DARWIN_TRY_PRIMARY);
     assert(boot_darwin_record_attempt(&io, 0) == 0);
@@ -358,9 +378,9 @@ static void test_launcher_and_darwin_fallback_guard(void)
      * menu boots with a notice and DarwinLoader selects BOOT.PREV.BIN. */
     boot_guard_read(&io, &g);
     assert(g.boot_bin == 2U && g.macos == 2U);
-    d = boot_apply_handoff_policy_ex(triple_ids, 6, 0, 0, NULL, &g, 0);
+    d = boot_apply_handoff_policy_ex(triple_ids, 6, 0, 0, NULL, &g, 0, 0);
     assert(d.menu_countdown_sec == -1 && d.notice != NULL);
-    d = boot_apply_handoff_policy_ex(triple_ids, 6, 0, 0, NULL, &g, 1);
+    d = boot_apply_handoff_policy_ex(triple_ids, 6, 0, 0, NULL, &g, 1, 0);
     assert(d.default_index == 0 && d.menu_countdown_sec == 0);
     assert(d.notice != NULL && strstr(d.notice, "previous BOOT.BIN") != NULL);
     assert(boot_darwin_select_bundle(g.boot_bin) == BOOT_DARWIN_USE_PREV);
@@ -368,7 +388,7 @@ static void test_launcher_and_darwin_fallback_guard(void)
 
     /* Boot 4: BOOT.PREV.BIN hangs too, and BOOT.BIN is started once more (macos=3 -> 4). */
     boot_guard_read(&io, &g);
-    d = boot_apply_handoff_policy_ex(triple_ids, 6, 0, 0, NULL, &g, 1);
+    d = boot_apply_handoff_policy_ex(triple_ids, 6, 0, 0, NULL, &g, 1, 0);
     assert(d.menu_countdown_sec == 0 && d.notice == NULL);
     assert(boot_darwin_select_bundle(g.boot_bin) == BOOT_DARWIN_TRY_PRIMARY);
     assert(boot_darwin_record_attempt(&io, 0) == 0);
@@ -376,7 +396,7 @@ static void test_launcher_and_darwin_fallback_guard(void)
     /* Boot 5: both files failed: the menu pauses automatic boot. */
     boot_guard_read(&io, &g);
     assert(g.macos == 4U);
-    d = boot_apply_handoff_policy_ex(triple_ids, 6, 0, 0, NULL, &g, 1);
+    d = boot_apply_handoff_policy_ex(triple_ids, 6, 0, 0, NULL, &g, 1, 0);
     assert(d.menu_countdown_sec == -1 && d.notice != NULL && strstr(d.notice, "macOS failed twice") != NULL);
 
     /* BOOT.PREV.BIN, chosen in the menu, reaches the desktop: it stays the one that starts, however often it is confirmed. */
@@ -386,7 +406,7 @@ static void test_launcher_and_darwin_fallback_guard(void)
         assert(boot_guard_clear(&io) == 0);
         boot_guard_read(&io, &g);
         assert(g.launcher == 0U && g.boot_bin == BOOT_GUARD_STAY_ON_PREV && g.macos == 0U && g.linux_os == 0U);
-        d = boot_apply_handoff_policy_ex(triple_ids, 6, 0, 0, NULL, &g, 1);
+        d = boot_apply_handoff_policy_ex(triple_ids, 6, 0, 0, NULL, &g, 1, 0);
         assert(d.default_index == 0 && d.menu_countdown_sec == 0);
         assert(boot_darwin_select_bundle(g.boot_bin) == BOOT_DARWIN_USE_PREV);
         assert(boot_darwin_record_attempt(&io, 1) == 0);
@@ -427,7 +447,7 @@ static int darwin_start(const struct boot_guard_io *io, const int loads[2])
     int tried_other = 0;
 
     boot_guard_read(io, &g);
-    assert(boot_apply_handoff_policy_ex(ids, 2, 0, 0, NULL, &g, loads[1]).menu_countdown_sec == 0);
+    assert(boot_apply_handoff_policy_ex(ids, 2, 0, 0, NULL, &g, loads[1], 0).menu_countdown_sec == 0);
     int used_prev = boot_darwin_select_bundle(g.boot_bin) == BOOT_DARWIN_USE_PREV;
     while (!loads[used_prev]) {
         if (!boot_darwin_try_other(&used_prev, &tried_other)) {
@@ -576,7 +596,7 @@ static void test_incident_replay_and_failure_fallback(void)
     assert(stage0_handoff_consume(mailbox, &h) == 1);
 
     boot_guard_read(&io, &g);
-    struct boot_menu_decision d = boot_apply_handoff_policy_ex(triple_ids, 6, 0, 3, &h, &g, 0);
+    struct boot_menu_decision d = boot_apply_handoff_policy_ex(triple_ids, 6, 0, 3, &h, &g, 0, 0);
     assert(d.default_index == 1U && d.menu_countdown_sec == 0);
     assert(boot_record_entry_failure(&io, "linux", 0) == 0);
     boot_guard_read(&io, &g);
@@ -590,7 +610,7 @@ static void test_incident_replay_and_failure_fallback(void)
     stage0_emit_handoff(mailbox, &in, &out, flags);
     assert(stage0_handoff_consume(mailbox, &h) == 1);
     assert(h.target == STAGE0_ID_NONE);
-    d = boot_apply_handoff_policy_ex(triple_ids, 6, 0, 3, &h, &g, 0);
+    d = boot_apply_handoff_policy_ex(triple_ids, 6, 0, 3, &h, &g, 0, 0);
     assert(d.default_index == 0U && d.menu_countdown_sec == 3);
     struct boot_auto_target at = boot_select_auto_target(triple_ids, 6, d.default_index, 0ULL, &g, 0, STAGE0_OS_ALL_MASK);
     assert(at.kind == BOOT_AUTO_ENTRY && at.entry_index == 0U);
@@ -604,7 +624,7 @@ static void test_incident_replay_and_failure_fallback(void)
     boot_guard_read(&io, &g);
     assert(g.linux_os == 2U);
 
-    d = boot_apply_handoff_policy_ex(triple_ids, 6, 1, 3, &h, &g, 0);
+    d = boot_apply_handoff_policy_ex(triple_ids, 6, 1, 3, &h, &g, 0, 0);
     assert(d.default_index == 1U && d.menu_countdown_sec == -1 && d.notice != NULL);
 
     /* Paused default linux fails manually -> menu fallback (no infinite reset loop). */
@@ -665,7 +685,7 @@ static void test_macos_loop_reaches_threshold(void)
                 (void)boot_guard_note_launcher(&io);
                 /* UniXNU menu (ErhaiApplyStage0Handoff): the menu waits, the loop is over. */
                 boot_guard_read(&io, &g);
-                d = boot_apply_handoff_policy_ex(triple_ids, 6, 0, 3, NULL, &g, has_prev);
+                d = boot_apply_handoff_policy_ex(triple_ids, 6, 0, 3, NULL, &g, has_prev, 0);
                 if (d.menu_countdown_sec < 0) {
                     paused_at = boot;
                     break;
@@ -900,7 +920,7 @@ static void test_installed_os_inventory_and_filtering(void)
     memset(&h, 0, sizeof(h));
     h.flags  = STAGE0_HF_HAVE_ANDROID | STAGE0_HF_REQ_CLEARED;
     h.target = STAGE0_ID_LINUX;
-    struct boot_menu_decision d = boot_apply_handoff_policy_ex(filtered_ids, n, def, 3, &h, NULL, 0);
+    struct boot_menu_decision d = boot_apply_handoff_policy_ex(filtered_ids, n, def, 3, &h, NULL, 0, 0);
     assert(d.default_index == 0U && d.menu_countdown_sec == -1 && d.notice != NULL);
     assert(strstr(d.notice, "not installed") != NULL);
 
@@ -1035,15 +1055,15 @@ static void test_picker_layout_touch_and_assets(void)
     struct stage0_record hr;
     memset(&hr, 0, sizeof(hr));
     hr.flags = STAGE0_HF_REQ_CLEAR_ERR;
-    const char *n_clear = boot_apply_handoff_policy_ex(ids_n, 2U, 0U, 3, &hr, NULL, 0).notice;
+    const char *n_clear = boot_apply_handoff_policy_ex(ids_n, 2U, 0U, 3, &hr, NULL, 0, 0).notice;
     memset(&hr, 0, sizeof(hr));
     hr.target = STAGE0_ID_LINUX;
-    const char *n_missing = boot_apply_handoff_policy_ex(ids_n, 2U, 0U, 3, &hr, NULL, 0).notice;
+    const char *n_missing = boot_apply_handoff_policy_ex(ids_n, 2U, 0U, 3, &hr, NULL, 0, 0).notice;
     const struct boot_guard g_prev = { 0U, BOOT_GUARD_PAUSE_ATTEMPTS, 0U, 0U };
-    const char *n_prev = boot_apply_handoff_policy_ex(ids_n, 2U, 0U, 3, NULL, &g_prev, 1).notice;
+    const char *n_prev = boot_apply_handoff_policy_ex(ids_n, 2U, 0U, 3, NULL, &g_prev, 1, 0).notice;
     memset(&hr, 0, sizeof(hr));
     hr.target = STAGE0_ID_FASTBOOT;
-    const char *n_fastboot = boot_apply_handoff_policy_ex(ids_n, 2U, 0U, 3, &hr, NULL, 0).notice;
+    const char *n_fastboot = boot_apply_handoff_policy_ex(ids_n, 2U, 0U, 3, &hr, NULL, 0, 0).notice;
     const char *handoff_notices[7] = {
         n_clear, n_missing, n_prev, n_fastboot,
         boot_entry_pause_notice("macos"),
@@ -1091,11 +1111,11 @@ static void test_paused_macos_selects_installer(void)
     boot_guard_zero(&g);
     stage0_u32 both = STAGE0_OS_MACOS | STAGE0_OS_LINUX;
 
-    struct boot_menu_decision d = boot_apply_handoff_policy_ex(ids, 6, 0, 3, NULL, &g, 0);
+    struct boot_menu_decision d = boot_apply_handoff_policy_ex(ids, 6, 0, 3, NULL, &g, 0, 0);
     assert(d.default_index == 0 && d.menu_countdown_sec == 3 && d.notice == NULL);
 
     g.macos = BOOT_GUARD_PAUSE_ATTEMPTS;
-    d = boot_apply_handoff_policy_ex(ids, 6, 0, 3, NULL, &g, 0);
+    d = boot_apply_handoff_policy_ex(ids, 6, 0, 3, NULL, &g, 0, 0);
     assert(d.default_index == 2 && d.menu_countdown_sec == -1);
     assert(strcmp(d.notice, "macOS failed twice in a row; Install and update selected") == 0);
     struct boot_auto_target t = boot_select_auto_target(ids, 6, d.default_index, 0, &g, 0, both);
@@ -1107,13 +1127,13 @@ static void test_paused_macos_selects_installer(void)
     t = boot_select_auto_target(ids, 6, d.default_index, 1ULL << 2, &g, 0, both);
     assert(t.kind == BOOT_AUTO_TERMINAL);
 
-    d = boot_apply_handoff_policy_ex(no_ids, 5, 0, 3, NULL, &g, 0);
+    d = boot_apply_handoff_policy_ex(no_ids, 5, 0, 3, NULL, &g, 0, 0);
     assert(d.default_index == 0 && d.menu_countdown_sec == -1);
     assert(strcmp(d.notice, "macOS failed twice in a row; automatic boot paused") == 0);
 
     boot_guard_zero(&g);
     g.linux_os = BOOT_GUARD_PAUSE_ATTEMPTS;
-    d = boot_apply_handoff_policy_ex(ids, 6, 1, 3, NULL, &g, 0);
+    d = boot_apply_handoff_policy_ex(ids, 6, 1, 3, NULL, &g, 0, 0);
     assert(d.default_index == 1 && d.menu_countdown_sec == -1);
 
     /* Never an installed system: kept by the filter, never counted or paused, no cold reset on failure. */
@@ -1122,9 +1142,349 @@ static void test_paused_macos_selects_installer(void)
     assert(boot_decide_after_failure(BOOT_INSTALLER_ENTRY, 2, 2, 0, 0) == BOOT_FAIL_MENU_FALLBACK);
 }
 
+/* Mock SPMI arbiter v7 MMIO to test ErhaiSdam.h read-only lookup and burst reads directly. */
+#define MOCK_SPMI_CORE  0x10000000UL
+#define MOCK_SPMI_CNFG  0x20000000UL
+#define MOCK_SPMI_OBSV  0x30000000UL
+#define MOCK_SPMI_CHNL  0x40000000UL
+#define ERHAI_SPMI_CORE     MOCK_SPMI_CORE
+#define ERHAI_SPMI_CONFIG   MOCK_SPMI_CNFG
+#define ERHAI_SPMI_OBSERVER MOCK_SPMI_OBSV
+#define ERHAI_SPMI_CHANNELS MOCK_SPMI_CHNL
+#define ERHAI_SDAM_PPID     0x071U
+#define ERHAI_SDAM_OFFSET   0x50U
+
+#ifndef UNIXNU_TOML_SRC
+typedef void     VOID;
+typedef uint64_t UINT64;
+typedef size_t   UINTN;
+typedef uint8_t  BOOLEAN;
+typedef uint64_t EFI_STATUS;
+#define TRUE  ((BOOLEAN)1)
+#define FALSE ((BOOLEAN)0)
+#define EFI_SUCCESS           0ULL
+#define EFI_INVALID_PARAMETER 0x8000000000000002ULL
+#define EFI_ERROR(s)          (((s) & 0x8000000000000000ULL) != 0)
+#endif
+#define EFI_UNSUPPORTED       0x8000000000000003ULL
+#define EFI_DEVICE_ERROR      0x8000000000000007ULL
+#define EFI_NOT_FOUND         0x800000000000000EULL
+#define EFI_TIMEOUT           0x8000000000000012ULL
+
+struct mock_bs {
+    void (*Stall)(UINTN us);
+};
+static void mock_stall(UINTN us) { (void)us; }
+static struct mock_bs mock_bs_inst = { mock_stall };
+static struct mock_bs *gBS = &mock_bs_inst;
+
+static struct {
+    UINT32 version;
+    UINT32 count;
+    UINT32 map[16];
+    UINT32 owner[16];
+    UINT8  regs[16][256];
+    UINT32 last_cmd[16];
+    UINT32 status_override;
+    UINT32 stalls;
+    UINT32 rdata[16][2];
+} mock_spmi;
+
+static UINT32 MmioRead32(UINTN addr)
+{
+    if (addr == MOCK_SPMI_CORE) return mock_spmi.version;
+    if (addr == MOCK_SPMI_CORE + 4U) return mock_spmi.count;
+    if (addr >= MOCK_SPMI_CORE + 0x2000UL && addr < MOCK_SPMI_CORE + 0x2000UL + 16U * 4U) {
+        return mock_spmi.map[(addr - (MOCK_SPMI_CORE + 0x2000UL)) / 4U];
+    }
+    if (addr >= MOCK_SPMI_CNFG && addr < MOCK_SPMI_CNFG + 16U * 4U) {
+        return mock_spmi.owner[(addr - MOCK_SPMI_CNFG) / 4U];
+    }
+    if (addr >= MOCK_SPMI_OBSV && addr < MOCK_SPMI_OBSV + 16U * 0x20UL) {
+        UINTN apid = (addr - MOCK_SPMI_OBSV) / 0x20UL;
+        UINTN off  = (addr - MOCK_SPMI_OBSV) % 0x20UL;
+        if (off == 0x08U) {
+            if (mock_spmi.stalls > 0U) {
+                --mock_spmi.stalls;
+                return 0U;
+            }
+            return mock_spmi.status_override ? mock_spmi.status_override : 0x01U;
+        }
+        if (off == 0x18U) return mock_spmi.rdata[apid][0];
+        if (off == 0x1CU) return mock_spmi.rdata[apid][1];
+    }
+    assert(0 && "unexpected MmioRead32 address");
+    return 0U;
+}
+
+static void MmioWrite32(UINTN addr, UINT32 val)
+{
+    if (addr >= MOCK_SPMI_OBSV && addr < MOCK_SPMI_OBSV + 16U * 0x20UL) {
+        UINTN apid = (addr - MOCK_SPMI_OBSV) / 0x20UL;
+        UINTN off  = (addr - MOCK_SPMI_OBSV) % 0x20UL;
+        assert(off == 0x00U);
+        mock_spmi.last_cmd[apid] = val;
+        UINT32 op  = val >> 27;
+        UINT32 reg = (val >> 4) & 0xFFU;
+        UINT32 len = (val & 0x7U) + 1U;
+        assert(op == 1U && reg + len <= 256U);
+        UINT32 d[2] = { 0U, 0U };
+        for (UINT32 i = 0; i < len; ++i) {
+            d[i >> 2] |= (UINT32)mock_spmi.regs[apid][reg + i] << ((i & 3U) * 8U);
+        }
+        mock_spmi.rdata[apid][0] = d[0];
+        mock_spmi.rdata[apid][1] = d[1];
+        return;
+    }
+    assert(0 && "unexpected MmioWrite32 address");
+}
+
+#include "../ErhaiSdam.h"
+
+struct pmic_sim {
+    struct erhai_pmic_log log;
+    unsigned at;
+    unsigned blocks;
+};
+
+static void pmic_sim_reset(struct pmic_sim *s, unsigned blocks)
+{
+    memset(s, 0, sizeof(*s));
+    s->blocks = blocks;
+    s->log.bytes[0][0] = (stage0_u8)(blocks - 1U);
+    s->log.bytes[0][1] = (stage0_u8)(ERHAI_PMIC_LOG_FIRST + ERHAI_PMIC_LOG_HEAD);
+    s->log.bytes[0][2] = 0U;
+}
+
+static void pmic_sim_push(struct pmic_sim *s, unsigned event, unsigned data)
+{
+    const unsigned ring_bytes = s->blocks * ERHAI_PMIC_LOG_RING;
+    const stage0_u8 rec[4] = { 4U, (stage0_u8)event, (stage0_u8)(data >> 8), (stage0_u8)data };
+    for (unsigned i = 0; i < 4U; ++i) {
+        unsigned pos = (s->at + i) % ring_bytes;
+        s->log.bytes[pos / ERHAI_PMIC_LOG_RING][ERHAI_PMIC_LOG_HEAD + pos % ERHAI_PMIC_LOG_RING] = rec[i];
+    }
+    s->at = (s->at + 4U) % ring_bytes;
+    s->log.bytes[0][0] = (stage0_u8)(s->blocks - 1U);
+    s->log.bytes[0][1] = (stage0_u8)(ERHAI_PMIC_LOG_FIRST + ERHAI_PMIC_LOG_HEAD + s->at % ERHAI_PMIC_LOG_RING);
+    s->log.bytes[0][2] = (stage0_u8)(s->at / ERHAI_PMIC_LOG_RING);
+}
+
+static void pmic_sim_start(struct pmic_sim *s, unsigned t1, unsigned t2)
+{
+    pmic_sim_push(s, 0x03U, 0x0078U);
+    pmic_sim_push(s, 0x05U, 0x03ebU);
+    if (t1) pmic_sim_push(s, ERHAI_PMIC_PON_TRIGGER, t1);
+    if (t2) pmic_sim_push(s, ERHAI_PMIC_PON_TRIGGER, t2);
+    pmic_sim_push(s, 0x0dU, 0U);
+    pmic_sim_push(s, 0x0fU, 0x70b2U);
+    pmic_sim_push(s, ERHAI_PMIC_ON, 0U);
+}
+
+static void test_pmic_log_charger_detection(void)
+{
+    struct pmic_sim s;
+    struct erhai_pmic_start st;
+
+    /* Invalid / empty / zero header never triggers charging. */
+    memset(&s, 0, sizeof(s));
+    assert(!erhai_pmic_log_inspect(&s.log, &st) && !st.valid && !st.charger_start);
+    assert(!erhai_pmic_log_charger_start(NULL));
+
+    pmic_sim_reset(&s, 2U);
+    assert(!erhai_pmic_log_inspect(&s.log, &st) && !st.valid && !st.charger_start);
+
+    /* Corrupt push offset or block count. */
+    s.log.bytes[0][1] = 0x4AU;
+    assert(!erhai_pmic_log_charger_start(&s.log));
+    s.log.bytes[0][1] = 0x4BU;
+    s.log.bytes[0][0] = 2U;
+    assert(!erhai_pmic_log_charger_start(&s.log));
+    s.log.bytes[0][0] = 1U;
+    s.log.bytes[0][2] = 2U;
+    assert(!erhai_pmic_log_charger_start(&s.log));
+
+    /* Fresh ring (e.g. battery empty/cut off) started by charger only. */
+    pmic_sim_reset(&s, 2U);
+    pmic_sim_start(&s, ERHAI_PMIC_TRIG_CHARGER, 0U);
+    assert(erhai_pmic_log_inspect(&s.log, &st) && st.valid && st.charger_start);
+    assert(st.reset_type == 0U && st.last_trigger == ERHAI_PMIC_TRIG_CHARGER);
+
+    /* Fresh ring with both charger and hard-reset trigger: no shutdown proof -> do not hijack. */
+    pmic_sim_reset(&s, 2U);
+    pmic_sim_start(&s, ERHAI_PMIC_TRIG_CHARGER, ERHAI_PMIC_TRIG_HARD_RESET);
+    assert(erhai_pmic_log_inspect(&s.log, &st) && st.valid && !st.charger_start);
+
+    /* macOS / fastboot shutdown (07:0004) with charger attached -> charger restarts immediately. */
+    pmic_sim_reset(&s, 2U);
+    pmic_sim_start(&s, ERHAI_PMIC_TRIG_POWER_KEY, 0U);
+    pmic_sim_push(&s, ERHAI_PMIC_RESET_TRIGGER, 0x0084U);
+    pmic_sim_push(&s, ERHAI_PMIC_RESET_TYPE, ERHAI_PMIC_RESET_SHUTDOWN);
+    pmic_sim_start(&s, ERHAI_PMIC_TRIG_CHARGER, 0U);
+    assert(erhai_pmic_log_inspect(&s.log, &st) && st.valid && st.charger_start);
+    assert(st.reset_type == ERHAI_PMIC_RESET_SHUTDOWN && st.last_trigger == ERHAI_PMIC_TRIG_CHARGER);
+
+    /* Same shutdown with charger if Gen3 also appends 01:0085 or 01:0084 (either order). */
+    pmic_sim_push(&s, ERHAI_PMIC_RESET_TRIGGER, 0x0084U);
+    pmic_sim_push(&s, ERHAI_PMIC_RESET_TYPE, ERHAI_PMIC_RESET_SHUTDOWN);
+    pmic_sim_start(&s, ERHAI_PMIC_TRIG_CHARGER, ERHAI_PMIC_TRIG_HARD_RESET);
+    assert(erhai_pmic_log_charger_start(&s.log));
+    pmic_sim_push(&s, ERHAI_PMIC_RESET_TRIGGER, 0x0084U);
+    pmic_sim_push(&s, ERHAI_PMIC_RESET_TYPE, ERHAI_PMIC_RESET_SHUTDOWN);
+    pmic_sim_start(&s, ERHAI_PMIC_TRIG_PS_HOLD, ERHAI_PMIC_TRIG_CHARGER);
+    assert(erhai_pmic_log_charger_start(&s.log));
+
+    /* Supply voltage drop shutdown (09:0040 + 07:0004) with charger stays on charging screen. */
+    pmic_sim_push(&s, ERHAI_PMIC_RESET_TRIGGER, 0x0084U);
+    pmic_sim_push(&s, 0x09U, 0x0040U);
+    pmic_sim_push(&s, ERHAI_PMIC_RESET_TYPE, ERHAI_PMIC_RESET_SHUTDOWN);
+    pmic_sim_start(&s, ERHAI_PMIC_TRIG_CHARGER, 0U);
+    assert(erhai_pmic_log_charger_start(&s.log));
+
+    /* Normal reboot (07:0007) with charger plugged in (including power-key exit from charging screen). */
+    pmic_sim_push(&s, ERHAI_PMIC_RESET_TRIGGER, 0x0084U);
+    pmic_sim_push(&s, ERHAI_PMIC_RESET_TYPE, ERHAI_PMIC_RESET_HARD);
+    pmic_sim_start(&s, ERHAI_PMIC_TRIG_CHARGER, ERHAI_PMIC_TRIG_HARD_RESET);
+    assert(erhai_pmic_log_inspect(&s.log, &st) && st.valid && !st.charger_start);
+    assert(st.reset_type == ERHAI_PMIC_RESET_HARD && st.last_trigger == ERHAI_PMIC_TRIG_HARD_RESET);
+
+    /* Hard reset (07:0007) or warm reset (07:0001) with charger alone still never enters charging. */
+    pmic_sim_push(&s, ERHAI_PMIC_RESET_TYPE, ERHAI_PMIC_RESET_HARD);
+    pmic_sim_start(&s, ERHAI_PMIC_TRIG_CHARGER, 0U);
+    assert(!erhai_pmic_log_charger_start(&s.log));
+    pmic_sim_push(&s, ERHAI_PMIC_RESET_TYPE, 0x0001U);
+    pmic_sim_start(&s, ERHAI_PMIC_TRIG_CHARGER, 0U);
+    assert(!erhai_pmic_log_charger_start(&s.log));
+
+    /* Power key, volume key, RTC alarm, SMPL, unknown trigger (alone or alongside charger in either order). */
+    const unsigned bad_triggers[] = {
+        ERHAI_PMIC_TRIG_POWER_KEY, ERHAI_PMIC_TRIG_VOL_KEY,
+        0x0621U, 0x0640U, 0x18C0U
+    };
+    for (unsigned i = 0; i < (unsigned)(sizeof(bad_triggers) / sizeof(bad_triggers[0])); ++i) {
+        pmic_sim_push(&s, ERHAI_PMIC_RESET_TYPE, ERHAI_PMIC_RESET_SHUTDOWN);
+        pmic_sim_start(&s, bad_triggers[i], 0U);
+        assert(!erhai_pmic_log_charger_start(&s.log));
+        pmic_sim_push(&s, ERHAI_PMIC_RESET_TYPE, ERHAI_PMIC_RESET_SHUTDOWN);
+        pmic_sim_start(&s, ERHAI_PMIC_TRIG_CHARGER, bad_triggers[i]);
+        assert(!erhai_pmic_log_charger_start(&s.log));
+        pmic_sim_push(&s, ERHAI_PMIC_RESET_TYPE, ERHAI_PMIC_RESET_SHUTDOWN);
+        pmic_sim_start(&s, bad_triggers[i], ERHAI_PMIC_TRIG_CHARGER);
+        assert(!erhai_pmic_log_charger_start(&s.log));
+    }
+
+    /* Stage 3 fundamental key reset (0c:0080) with charger -> normal boot. */
+    pmic_sim_push(&s, ERHAI_PMIC_FUNDAMENTAL, 0x0080U);
+    pmic_sim_start(&s, ERHAI_PMIC_TRIG_CHARGER, ERHAI_PMIC_TRIG_HARD_RESET);
+    assert(!erhai_pmic_log_charger_start(&s.log));
+
+    /* Records pushed after the newest ON record are skipped when locating the current boot cycle. */
+    pmic_sim_push(&s, ERHAI_PMIC_RESET_TYPE, ERHAI_PMIC_RESET_SHUTDOWN);
+    pmic_sim_start(&s, ERHAI_PMIC_TRIG_CHARGER, 0U);
+    pmic_sim_push(&s, 0x05U, 0x03ebU);
+    assert(erhai_pmic_log_charger_start(&s.log));
+
+    /* Wrap around SDAM6 -> SDAM5 across arbitrary non-4-byte offsets (2 * 117 = 234 bytes). */
+    for (unsigned i = 0; i < 60U; ++i) {
+        pmic_sim_push(&s, ERHAI_PMIC_RESET_TYPE, ERHAI_PMIC_RESET_HARD);
+        pmic_sim_start(&s, ERHAI_PMIC_TRIG_CHARGER, ERHAI_PMIC_TRIG_HARD_RESET);
+        assert(!erhai_pmic_log_charger_start(&s.log));
+        pmic_sim_push(&s, ERHAI_PMIC_RESET_TYPE, ERHAI_PMIC_RESET_SHUTDOWN);
+        pmic_sim_start(&s, ERHAI_PMIC_TRIG_CHARGER, 0U);
+        assert(erhai_pmic_log_charger_start(&s.log));
+    }
+
+    /* Full ring with no ON record at all -> invalid, not charger. */
+    pmic_sim_reset(&s, 2U);
+    for (unsigned i = 0; i < 70U; ++i) {
+        pmic_sim_push(&s, ERHAI_PMIC_PON_TRIGGER, ERHAI_PMIC_TRIG_CHARGER);
+    }
+    assert(!erhai_pmic_log_inspect(&s.log, &st) && !st.valid && !st.charger_start);
+
+    /* Full ring where the only ON record leaves no prior ON inside the ring -> truncated, fail safe. */
+    pmic_sim_reset(&s, 2U);
+    for (unsigned i = 0; i < 60U; ++i) {
+        pmic_sim_push(&s, 0x05U, 0x03ebU);
+    }
+    pmic_sim_push(&s, ERHAI_PMIC_PON_TRIGGER, ERHAI_PMIC_TRIG_CHARGER);
+    pmic_sim_push(&s, ERHAI_PMIC_ON, 0U);
+    assert(!erhai_pmic_log_charger_start(&s.log));
+
+    /* Single-block (SDAM5 only) log works cleanly. */
+    pmic_sim_reset(&s, 1U);
+    pmic_sim_start(&s, ERHAI_PMIC_TRIG_CHARGER, 0U);
+    assert(erhai_pmic_log_charger_start(&s.log));
+    pmic_sim_push(&s, ERHAI_PMIC_RESET_TYPE, ERHAI_PMIC_RESET_HARD);
+    pmic_sim_start(&s, ERHAI_PMIC_TRIG_CHARGER, ERHAI_PMIC_TRIG_HARD_RESET);
+    assert(!erhai_pmic_log_charger_start(&s.log));
+}
+
+static void test_sdam_read_observer(void)
+{
+    memset(&mock_spmi, 0, sizeof(mock_spmi));
+    mock_spmi.version = 7U << 28;
+    mock_spmi.count   = 4U;
+    /* APID 0: PPID 0x074 owned by EE 2 (non-EE0). APID 1: PPID 0x075 owned by EE 3 then APID 2 owned by EE 0. */
+    mock_spmi.map[0]   = 0x074U << 8;
+    mock_spmi.owner[0] = 2U;
+    mock_spmi.map[1]   = 0x075U << 8;
+    mock_spmi.owner[1] = 3U;
+    mock_spmi.map[2]   = 0x075U << 8;
+    mock_spmi.owner[2] = 0U;
+
+    UINT16 apid = 99U;
+    assert(ErhaiSdamFindEe0Apid(0x074U, &apid) == EFI_NOT_FOUND);
+    assert(ErhaiSdamFindReadApid(0x074U, &apid) == EFI_SUCCESS && apid == 0U);
+    /* Prefers EE 0 over earlier non-EE 0 entry. */
+    assert(ErhaiSdamFindReadApid(0x075U, &apid) == EFI_SUCCESS && apid == 2U);
+    assert(ErhaiSdamFindEe0Apid(0x075U, &apid) == EFI_SUCCESS && apid == 2U);
+    assert(ErhaiSdamFindReadApid(0x076U, &apid) == EFI_NOT_FOUND);
+
+    /* Burst read: 8-byte chunk and trailing 3-byte chunk at 0xbd..0xbf. */
+    UINT8 buf[8];
+    for (unsigned i = 0; i < 8U; ++i) mock_spmi.regs[0][0x45U + i] = (UINT8)(0xA0U + i);
+    mock_spmi.regs[0][0xBDU] = 0x11U;
+    mock_spmi.regs[0][0xBEU] = 0x22U;
+    mock_spmi.regs[0][0xBFU] = 0x33U;
+    mock_spmi.stalls = 2U;
+    assert(ErhaiSdamRead(0U, 0x45U, buf, 8U) == EFI_SUCCESS);
+    for (unsigned i = 0; i < 8U; ++i) assert(buf[i] == (UINT8)(0xA0U + i));
+    assert((mock_spmi.last_cmd[0] & 0x7U) == 7U);
+    memset(buf, 0xCC, sizeof(buf));
+    assert(ErhaiSdamRead(0U, 0xBDU, buf, 3U) == EFI_SUCCESS);
+    assert(buf[0] == 0x11U && buf[1] == 0x22U && buf[2] == 0x33U && buf[3] == 0xCCU);
+    assert((mock_spmi.last_cmd[0] & 0x7U) == 2U);
+
+    UINT8 single = 0U;
+    assert(ErhaiSdamRead8(0U, 0xBEU, &single) == EFI_SUCCESS && single == 0x22U);
+
+    /* Bounds and error/timeout checks. */
+    assert(ErhaiSdamRead(0U, 0x45U, NULL, 1U) == EFI_INVALID_PARAMETER);
+    assert(ErhaiSdamRead(0U, 0x45U, buf, 0U) == EFI_INVALID_PARAMETER);
+    assert(ErhaiSdamRead(0U, 0x45U, buf, 9U) == EFI_INVALID_PARAMETER);
+    assert(ErhaiSdamRead(0U, 0xFEU, buf, 3U) == EFI_INVALID_PARAMETER);
+    mock_spmi.status_override = 0x09U;
+    assert(ErhaiSdamRead(0U, 0x45U, buf, 1U) == EFI_DEVICE_ERROR);
+    mock_spmi.status_override = 0U;
+    mock_spmi.stalls = ERHAI_SPMI_POLL_LIMIT_US + 1U;
+    assert(ErhaiSdamRead(0U, 0x45U, buf, 1U) == EFI_TIMEOUT);
+    mock_spmi.stalls = 0U;
+    /* ErhaiSdamInit requires EE 0 for the writable SDAM2 mailbox (PPID 0x071). */
+    struct stage0_sdam_io io;
+    mock_spmi.map[3]   = 0x071U << 8;
+    mock_spmi.owner[3] = 1U;
+    assert(ErhaiSdamInit(&io, &apid) == EFI_NOT_FOUND);
+    mock_spmi.owner[3] = 0U;
+    assert(ErhaiSdamInit(&io, &apid) == EFI_SUCCESS && apid == 3U && io.base == ERHAI_SDAM_OFFSET);
+    mock_spmi.version = 5U << 28;
+    assert(ErhaiSdamFindReadApid(0x074U, &apid) == EFI_UNSUPPORTED);
+}
+
 int main(int argc, char **argv)
 {
     test_handoff_menu_policy();
+    test_pmic_log_charger_detection();
+    test_sdam_read_observer();
     test_paused_macos_selects_installer();
     test_incident_replay_and_failure_fallback();
     test_launcher_and_darwin_fallback_guard();
