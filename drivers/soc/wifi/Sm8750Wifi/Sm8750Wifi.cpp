@@ -2939,8 +2939,8 @@ bool rearmJoin()
 
 bool level8Event(uint32_t id, const uint8_t *payload, uint32_t length);
 
-// Level 7's background scan: one passive scan of every channel beside the association (the firmware leaves the channel between its
-// beacons) or on the idle radio. Its frames fill the link's list as level 6's do.
+// Level 7's background scan visits every channel beside the association or on the idle radio.
+// Its frames fill the link's list as level 6's do.
 enum : uint32_t { kBgScanNone = 0, kBgScanArmed, kBgScanSent, kBgScanOver };
 uint32_t gBgScan, gBgScanIdNow, gBgScanSeed, gBgScanCount;
 bool gBgScanDone, gBgScanRefused;
@@ -5679,16 +5679,8 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, bool m
   // (one scan at a time: the menu's scan for a name first)
   if (gBgScan == kBgScanArmed && !stopping && !nameScanActive(gNameScan) && mayScan) {
     static WmiScanRequest request;   // a few hundred bytes: not on the ladder's stack
-    request = gLink.request;         // level 6's channels (the regulatory list's), its dwell times
     gBgScanIdNow = kBgScanId + (gBgScanCount & 1u);   // the two ids in turn: a late event of the last one ends nothing
-    request.scanId = gBgScanIdNow;
-    request.vdevId = gLink.options.vdevId;
-    request.passive = true;
-    request.ssids = nullptr;
-    request.ssidCount = 0;
-    request.extraIe = nullptr;
-    request.extraIeLength = 0;
-    if (!request.channelCount) wmiScanChannels(request);
+    planBgScan(request, gLink, gBgScanIdNow, idle);
     WmiWriter w;
     const uint32_t n = wmiBuildStartScan(w, gL8Out, sizeof gL8Out, request);
     const int rc = n ? linkSendWmi(gLink, gL8Out, n) : -1;
