@@ -1817,6 +1817,7 @@ class Protocol(unittest.TestCase):
                     'installed': (dict, type(None)), 'modes': list, 'change': (dict, type(None)),
                     'update_check': (dict, type(None))},
         'layouts': {'disk_gb': int, 'options': list, 'selected': str, 'region': str, 'regions': list},
+        'resize_space': {'end_gib': float, 'need_gib': float, 'room_gib': float},
         'account': {'error': (str, type(None))},
         'wifi': {'networks': list, 'connecting': (str, type(None)), 'error': (str, type(None)),
                  'download_mib': int, 'can_back': bool},
@@ -1981,6 +1982,93 @@ class Protocol(unittest.TestCase):
         if RECORDING:
             Path(RECORDING).write_text('\n'.join(sent) + '\n')
 
+    def resize_server(self, layout, **sizes):
+        probe = object.__new__(tablet.TabletInstaller)
+        probe.table = tablet.plan(host.stock_table(), layout, 0, **sizes)
+        probe.installed_layout = lambda: layout
+        server = setup.Server(lambda line: None, mark=lambda: None)
+        server.probe, server.stopped = probe, {}
+        server.send(dict(screen='welcome'))
+        return server
+
+    def test_resize_uses_the_last_occupied_page_before_offering_sizes(self):
+        server = self.resize_server('android-macos', android_gib=64)
+        probe = server.probe
+        pages = tablet.system_disk.store_pages(probe.table.part(MACOS_NAME).size)
+        header = tablet.system_disk.store_header(pages, 1)
+        probe.read_macos = lambda blocks: {b: bytes(BLOCK) if b else header for b in blocks}
+        tools = tablet.system_disk.volume_tools()
+        tools.Transaction = mock.Mock()
+        txn = tools.Transaction.return_value
+        main_start = tablet.system_disk.main_window()
+        # Two occupied pages far apart. The rest, including the tail after the second, is free.
+        blocks = tablet.system_disk.geometry(pages * BLOCK)[1][1] // BLOCK
+        txn.sb = bytes(40) + blocks.to_bytes(8, 'little')
+        layout = tools.grow.spaceman_expect(BLOCK, blocks)
+        txn.per_chunk, txn.ip_count = layout['per_chunk'], layout['ip_blocks']
+        txn.cibs = [(0, bytes(BLOCK))] * layout['cibs']
+        # #1342's log puts the new internal pool at block 55541760 of the main container.
+        tools.grow.unused_chunk = mock.Mock(return_value=55541760 // txn.per_chunk)
+
+        def enter(end):
+            last = end - main_start
+            txn.unused_runs.return_value = [(1, last - 2), (last, blocks - last)]
+            with mock.patch.object(tablet.system_disk, 'volume_tools', return_value=tools):
+                server.handle(dict(action='mode', value='resize'))
+            return server.current()
+        end = round(205.8 * main.GIB / BLOCK)
+        refused = enter(end)
+        self.assertEqual(refused['screen'], 'resize_space')
+        self.assertEqual((round(refused['end_gib'], 1), round(refused['room_gib'], 1)), (205.8, 47.0))
+        self.assertEqual(round(refused['need_gib'], 1), 212.9)
+        self.assertIsNone(server.worker)
+        self.check(json.dumps(refused))
+        server.handle(dict(action='back'))
+        tools.grow.unused_chunk.return_value = 1
+        new = tablet.give_to_macos(probe.table, android_gib=16).part(MACOS_NAME)
+        room = probe.table.part(tablet.ESP_NAME).first - new.first - 1 - tablet.system_disk.bitmap_blocks(
+            tablet.system_disk.store_pages(new.size))
+        self.assertEqual(enter(room + 1)['screen'], 'resize_space')
+        server.handle(dict(action='back'))
+        macos = new.size // main.GIB
+        self.assertEqual(enter(room)['options'][0]['parts'], [['android', 16, 16], ['macos', macos, macos]])
+        server.handle(dict(action='back'))
+        # The data alone fits, but the first untouched chunk for the larger pool lies beyond it.
+        tools.grow.unused_chunk.return_value = (room - main_start) // txn.per_chunk + 1
+        self.assertEqual(enter(room)['screen'], 'resize_space')
+
+    def test_resize_of_the_default_ubuntu_split_agrees_with_confirmation(self):
+        # The default split leaves fractions of a GiB on both sides of the divider.
+        server = self.resize_server('android-linux-macos')
+        server.probe.store_bytes = lambda: 24 * main.GIB
+        end = 24 * main.GIB // BLOCK
+        with mock.patch.object(tablet.store_move, 'move_end', return_value=(end, lambda pages: end)):
+            server.handle(dict(action='mode', value='resize'))
+        first = server.current()['options'][0]['parts']
+        self.assertEqual(first, [['linux', 196, 61], ['macos', 246, 246]])
+        server.handle(dict(action='layout', sizes={'linux': 61}))
+        self.assertEqual(dict(server.current()['sizes'])['macos'], 381)
+        server.handle(dict(action='back'))
+        self.assertEqual(server.current()['options'][0]['parts'], [['linux', 61, 61], ['macos', 381, 246]])
+
+    def test_resize_counts_the_existing_ubuntu_partitions_without_the_gap(self):
+        server = self.resize_server('android-linux-macos')
+        probe = server.probe
+        probe.store_bytes = lambda: 24 * main.GIB
+        root, data = probe.table.parts[15:17]
+        # A resized root just over 60 GiB and one unallocated sector before linux_data.
+        probe.table.parts[15:17] = [replace(root, last=root.last + 1), replace(data, first=data.first + 2)]
+        end = 24 * main.GIB // BLOCK
+        with mock.patch.object(tablet.store_move, 'move_end', return_value=(end, lambda pages: end)):
+            server.handle(dict(action='mode', value='resize'))
+        donor, macos = server.current()['options'][0]['parts']
+        self.assertEqual(donor[2], 62)
+        server.handle(dict(action='layout', sizes={'linux': 61}))
+        self.assertEqual(server.current()['screen'], 'layouts')
+        server.handle(dict(action='layout', sizes={'linux': 62}))
+        sizes = dict(server.current()['sizes'])
+        self.assertEqual((sizes['linux'], sizes['macos']), (62, macos[1] + donor[1] - 62))
+
     def test_more_space_for_macos_asks_for_sizes_only(self):
         flows = TabletFlows('test_low_battery_without_charger_stops_before_any_write')
         TabletFlows.setUpClass()
@@ -2001,20 +2089,28 @@ class Protocol(unittest.TestCase):
                 board_toml=flows.fx.board_toml, gop_toml=flows.fx.gop_toml))
             server.start()
             self.assertEqual(server.current()['modes'], ['update', 'reinstall-macos', 'resize', 'install', 'restore-android'])
-            server.handle(dict(action='mode', value='resize'))
+            end = 24 * main.GIB // BLOCK
+            with mock.patch.object(tablet.store_move, 'move_end', return_value=(end, lambda pages: end)) as read:
+                server.handle(dict(action='mode', value='resize'))
             macos = shares(t.table, layout)['macos']
-            self.assertEqual(server.current()['options'], [dict(id=layout, parts=[[system, least + 50, least], ['macos', macos, macos]])])
+            # 25 GiB leaves less than 24 GiB after the ESP, NVRAM and the new store's header and bitmap.
+            parts = [[system, least + 24, least], ['macos', macos + 26, macos + 26]]
+            self.assertEqual(server.current()['options'], [dict(id=layout, parts=parts)])
             choose = lambda gib: server.handle(dict(action='layout', id=layout, region='', sizes={system: gib}))
-            for gib in (least + 50, least - 1, 0):
+            for gib in (least + 50, least + 25, least - 1, 0):
                 choose(gib)
                 self.assertEqual(server.current()['screen'], 'layouts')
+            choose(least + 24)
+            self.assertEqual(dict(server.current()['sizes'])['macos'], macos + 26)
+            server.handle(dict(action='back'))
             choose(least)
             confirm = server.current()
             self.assertEqual((confirm['screen'], confirm['erase'], dict(confirm['sizes'])[system]), ('confirm', erased, least))
             self.assertEqual(dict(confirm['sizes'])['macos'], macos + 50)
             self.assertIn('macos_data', confirm['keep'])
             server.handle(dict(action='back'))
-            self.assertEqual(server.current()['options'][0]['parts'], [[system, least, least], ['macos', macos + 50, macos]])
+            self.assertEqual(server.current()['options'][0]['parts'], [[system, least, least], ['macos', macos + 50, macos + 26]])
+            read.assert_called_once()
             choose(least)
             server.handle(dict(action='confirm'))
             server.worker.join()

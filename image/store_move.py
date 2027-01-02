@@ -40,6 +40,33 @@ def used_runs(txn):
         yield at, end - at
 
 
+def data_base(first, pages):
+    """Block of page zero after the store header and bitmap in a partition starting at FIRST."""
+    return first + 1 + system_disk.bitmap_blocks(pages)
+
+
+def move_end(read, pages):
+    """The end of the installed data and a function giving the end including growth, both in pages of the system disk."""
+    tools, main = system_disk.volume_tools(), system_disk.main_window()
+    with system_disk.SystemUpdate.refusal():
+        store = system_disk.Store(read, pages)
+        txn = tools.Transaction(store.window(main))
+        end = main + max(map(sum, used_runs(txn)))
+        chunk = tools.grow.unused_chunk([data for _, data in txn.cibs], txn.per_chunk)
+        if chunk is None:
+            # Growth fills out a partial, untouched last chunk before appending whole ones.
+            chunk = len(txn.chunks) - (not txn.chunk(len(txn.chunks) - 1)[4])
+        pool = main + chunk * txn.per_chunk
+        count, cibs = txn.ip_count, len(txn.cibs)
+
+    def needed(new_pages):
+        # grow_internal_pool writes the old pool, one bitmap and the additional chunk-info blocks here.
+        blocks = system_disk.geometry(new_pages * PAGE)[1][1] // PAGE
+        extra = tools.grow.spaceman_expect(PAGE, blocks)['cibs'] - cibs
+        return max(end, pool + count + 1 + extra)
+    return end, needed
+
+
 class Changes(dict):
     """The memory map grow_container() works on: blocks read through READ(block), changed ones kept here, {block: bytes}."""
 
@@ -78,7 +105,7 @@ class StoreMove:
             image = object.__new__(self.tools.Image)
             image.map, image.changed = Changes(lambda block: window.read([block])[block]), set()
             self.tools.grow.grow_container(image, system_disk.geometry(self.pages * PAGE)[1][1] // PAGE)
-        self.base = new[0] + 1 + system_disk.bitmap_blocks(self.pages)
+        self.base = data_base(new[0], self.pages)
         self.changes = {**{self.main + block: data for block, data in image.map.items()}, **system_disk.gpt_pages(self.pages * PAGE, 0)}
         writes = sorted([*beside, (new[0], self.base - new[0]), *((self.base + first, count) for first, count in self.runs),
                          *((self.base + page, 1) for page in self.changes)])

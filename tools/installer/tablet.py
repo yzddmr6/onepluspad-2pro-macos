@@ -400,7 +400,37 @@ class TabletInstaller(main.Installer):
     def can_give(self, layout):
         """The system of LAYOUT before macOS that can give it space, (name, GiB, the least it keeps), or None."""
         name, gib = list(shares(self.table, layout).items())[-2:][0]
-        return (name, gib, LEAST_GIB[name]) if name != 'macos' and gib > LEAST_GIB[name] else None
+        least = LEAST_GIB[name]
+        if name == 'linux':
+            # give_to_macos keeps the existing root and at least one GiB of linux_data.
+            root = self.table.part('linux_rootfs').size
+            least = max(least, (root + main.GIB - 1) // main.GIB + 1)
+        return (name, gib, least) if name != 'macos' and gib > least else None
+
+    def resize_limit(self, system, gib, least):
+        """The table giving macOS just enough whole GiB, or the sizes in GiB explaining why none fits."""
+        end, needed = store_move.move_end(self.read_macos, system_disk.store_pages(self.table.part(MACOS_NAME).size))
+
+        def space(keep):
+            new = give_to_macos(self.table, **{system + '_gib': keep})
+            part = new.part(MACOS_NAME)
+            pages = system_disk.store_pages(part.size)
+            room = self.table.part(ESP_NAME).first - store_move.data_base(part.first, pages)
+            return new, needed(pages), max(0, room)
+
+        limit, required, room = space(least)
+        if required > room:
+            unit = main.GIB // system_disk.PAGE
+            return None, dict(end_gib=end / unit, need_gib=required / unit, room_gib=room / unit)
+        # Each GiB kept moves the new disk forward by a GiB less the reduction in its bitmap.
+        while gib - least > 1:
+            keep = (least + gib) // 2
+            new, required, available = space(keep)
+            if required <= available:
+                least, limit = keep, new
+            else:
+                gib = keep
+        return limit, None
 
     def store_bytes(self):
         """What the store on the macos partition holds, in bytes."""

@@ -35,7 +35,7 @@ enum {
     S_PRODUCT, S_MEMORY, S_SYSTEMS, S_DEFAULT_SYSTEM, S_AUTO_SAVE, S_SAVED, S_RESTART_NOW, S_NONE,
     S_BATTERY, S_PLUGGED, S_UNFINISHED,
     S_MAINTAIN, S_INSTALLED, S_THIS_RELEASE, S_LAYOUT_TITLE, S_RESIZE,
-    S_RESIZE_TITLE, S_RESIZE_NOTE, S_RANGE, S_REST, S_REGION, S_CONTINUE, S_BACK, S_WIFI_TITLE,
+    S_RESIZE_TITLE, S_RESIZE_NOTE, S_RESIZE_SPACE, S_RESIZE_WHY, S_RANGE, S_REST, S_REGION, S_CONTINUE, S_BACK, S_WIFI_TITLE,
     S_ACCOUNT, S_USER, S_REPEAT, S_DEFAULT, S_PUBLIC, S_RESERVED, S_BAD_USER, S_BAD_PASSWORD,
     S_WIFI_NEED, S_SCAN, S_NO_NETWORKS, S_OPEN, S_NETWORK, S_PICK_NETWORK, S_PASSWORD, S_SHOW, S_HIDE,
     S_PROXY, S_PROXY_HINT, S_CONNECT, S_CONNECTING, S_ERR_AUTH, S_ERR_DHCP, S_ERR_DNS, S_ERR_PROXY, S_ERR_TIMEOUT,
@@ -77,6 +77,12 @@ static const char *const STR[S_COUNT][2] = {
     [S_RESIZE_TITLE] = { "分配空间", "Divide the storage" },
     [S_RESIZE_NOTE] = { "拖动分隔条，或选一个系统输入数字，其余归 macOS。",
                         "Drag a divider, or choose a system and enter its size. macOS takes the rest." },
+    [S_RESIZE_SPACE] = { "空间不够，无法移动 macOS", "Not enough room to move macOS" },
+    [S_RESIZE_WHY] = { "macOS 数据最远用到 %.1f GiB。算上扩容时要写的元数据，需要 %.*f GiB，前面最多能腾出 %.*f GiB。"
+                       "数据位置和分区不变，重试结果也一样。",
+                       "macOS data extends to %.1f GiB. Including metadata for the larger disk, the copy needs %.*f GiB. "
+                       "At most %.*f GiB is available before the old copy. Trying again with the same layout and data positions "
+                       "gives the same result." },
     [S_RANGE] = { "%d–%d GB", "%d–%d GB" },
     [S_REST] = { "其余空间", "The rest" },
     [S_REGION] = { "语言与地区", "Language and region" },
@@ -694,7 +700,7 @@ static void on_layout_go(lv_event_t *e)
     cJSON_AddStringToObject(m, "action", "layout");
     cJSON_AddStringToObject(m, "id", sel_layout);
     cJSON_AddStringToObject(m, "region", sel_region);
-    if (resizable) {
+    if (resizable || resizing) {
         cJSON *sizes = cJSON_AddObjectToObject(m, "sizes");
         for (int i = 0; i < shares - 1; i++)
             cJSON_AddNumberToObject(sizes, share[i].id, share[i].gb);
@@ -769,10 +775,10 @@ static void on_resize(lv_event_t *e)
     redraw();
 }
 
-/* Without regions there is nothing but the sizes to choose. */
+/* Without regions the sizes must be sent even when just one choice fits. */
 static int only_sizes(const cJSON *m)
 {
-    return resizable && !cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(m, "regions"));
+    return shares > 1 && !cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(m, "regions"));
 }
 
 static void on_resized(lv_event_t *e)
@@ -1623,6 +1629,16 @@ static void build_error(const cJSON *m)
     lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_row(card, 28, 0);
     lv_obj_align(card, LV_ALIGN_CENTER, 0, 10);
+    if (!strcmp(jstr(m, "screen"), "resize_space")) {
+        double need = jnum(m, "need_gib", 0), room = jnum(m, "room_gib", 0);
+        /* A single 4 KiB page must still distinguish the two numbers. */
+        int digits = need - room < 0.1 ? 6 : 1;
+        text(card, T(S_RESIZE_SPACE), F96, C_FG, 2008);
+        snprintf(a, sizeof a, T(S_RESIZE_WHY), jnum(m, "end_gib", 0), digits, need, digits, room);
+        text(card, a, F52, C_MUTED, 2008);
+        button(card, 400, 150, T(S_BACK), 1, on_action, "back");
+        return;
+    }
     text(card, T(S_ERR_TITLE), F96, C_FG, 0);
     snprintf(a, sizeof a, T(S_ERR_STEP), name_of(STEP_NAMES, jstr(m, "step")));
     text(card, a, F52, C_AMBER, 0);
@@ -1720,7 +1736,7 @@ static void draw(const cJSON *m, int entering)
         build_progress(m);
     else if (!strcmp(s, "done"))
         build_done(m);
-    else if (!strcmp(s, "error"))
+    else if (!strcmp(s, "error") || !strcmp(s, "resize_space"))
         build_error(m);
     else if (!strcmp(s, "host_busy"))
         build_host_busy();

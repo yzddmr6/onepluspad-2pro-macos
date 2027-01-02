@@ -51,8 +51,10 @@ def main():
     layouts = first['layouts']
     fixed = dict(layouts, options=[{'id': 'android-macos', 'parts': [['android', 128, None], ['macos', 330, None]]}],
                  selected='android-macos')
-    only_sizes = dict(layouts, options=[{'id': 'android-linux-macos', 'parts': [['linux', 221, 61], ['macos', 221, 221]]}],
+    only_sizes = dict(layouts, options=[{'id': 'android-linux-macos', 'parts': [['linux', 195, 61], ['macos', 247, 247]]}],
                       selected='android-linux-macos', region='', regions=[])
+    single = dict(only_sizes, options=[{'id': 'android-macos', 'parts': [['android', 16, 16], ['macos', 442, 442]]}],
+                  selected='android-macos')
     # A tap on a label that is not on the screen ends the run.
     restore = [step for m, labels in zip([m for m in samples if m.get('mode') == 'restore-android'],
                                          [['确认恢复 Android'], ['正在恢复 Android'], ['已恢复 Android', '重启进入 Android'], ['已恢复 Android', '重启']])
@@ -76,7 +78,10 @@ def main():
         {'tap': 'Android 120 GB  ·  Ubuntu 274 GB  ·  macOS 64 GB'}, {'tap': '继续'},
         {'tap': 'Ubuntu + macOS'}, {'tap': 'Android + Ubuntu + macOS'},
         {'tap': 'Android 16 GB  ·  Ubuntu 221 GB  ·  macOS 221 GB'}, {'tap': '返回'},
-        only_sizes, {'tap': '61–221 GB'}, {'tap': '返回'}, only_sizes, *digits('64'), {'tap': '378 GB'}, {'tap': '继续'},
+        first['resize_space'], {'tap': '空间不够，无法移动 macOS'}, {'tap': '返回'},
+        single, {'tap': '16–16 GB'}, {'tap': '继续'},
+        only_sizes, {'tap': '61–195 GB'}, *digits('196'), {'tap': '继续'}, {'tap': '返回'},
+        only_sizes, *digits('64'), {'tap': '378 GB'}, {'tap': '继续'},
         *(step for m, labels in zip([m for m in samples if m.get('mode') == 'resize'],
                                     [['确认调整大小'], ['正在调整大小'], ['大小已调整']]) for step in (m, *({'tap': label} for label in labels))),
         fixed, {'tap': '继续'}, layouts, {'tap': 'macOS'}, {'tap': '继续'},
@@ -135,6 +140,7 @@ def main():
         {'action': 'mode', 'value': 'reinstall-macos'},
         *({'action': 'layout', 'id': 'android-linux-macos', 'region': 'en_US', 'sizes': {'android': android, 'linux': linux}}
           for android, linux in ((16, 221), (120, 99), (120, 274))), {'action': 'back'},
+        {'action': 'back'}, {'action': 'layout', 'id': 'android-macos', 'region': '', 'sizes': {'android': 16}},
         {'action': 'back'}, {'action': 'layout', 'id': 'android-linux-macos', 'region': '', 'sizes': {'linux': 64}},
         {'action': 'layout', 'id': 'android-macos', 'region': 'zh_CN'}, {'action': 'layout', 'id': 'macos', 'region': 'zh_CN'},
         {'action': 'account', 'user': 'a', 'password': '1', 'confirm': '1'}, {'action': 'default_account'},
